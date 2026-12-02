@@ -537,12 +537,12 @@ void FileDownloader::handle_segment_finished(u64 download_id, size_t segment_ind
     active->segments[segment_index].request = nullptr;
 
     if (!is_segmented) {
-        download->total_size = delivered_size;
-
-        if (network_error.has_value())
-            fail_download(download_id, status_to_error_string(network_error, {}, {}));
-        else
+        if (network_error.has_value()) {
+            fail_or_pause_download(download_id, status_to_error_string(network_error, {}, {}));
+        } else {
+            download->total_size = delivered_size;
             finish_download(download_id);
+        }
 
         return;
     }
@@ -1218,6 +1218,7 @@ void FileDownloader::finish_download(u64 id)
     }
 
     forget_persisted_download(id);
+    m_retry_contexts.remove(id);
 
     download->status = DownloadStatus::Completed;
     download->bytes_per_second = {};
@@ -1264,7 +1265,48 @@ void FileDownloader::resume_download(u64 id)
     static constexpr u64 resume_rewind_margin = 1 * MiB;
 
     auto* download = mutable_download_or_null(id);
-    if (!download || download->status != DownloadStatus::Paused)
+    if (!download)
+        return;
+
+    if (download->status == DownloadStatus::Failed) {
+        if (!download->can_resume || !download->url.scheme().is_one_of("http"sv, "https"sv))
+            return;
+
+        auto temporary_destination = temporary_destination_for(download->destination, id);
+        auto file_or_error = Core::File::open(temporary_destination.string(), Core::File::OpenMode::ReadWrite | Core::File::OpenMode::MustBeNew);
+        if (file_or_error.is_error()) {
+            download->error = MUST(String::formatted("Unable to save downloaded file: {}", file_or_error.error()));
+            notify_download_updated(*download);
+            return;
+        }
+        auto file = file_or_error.release_value();
+        mark_as_downloaded(*file, temporary_destination, download->is_private);
+
+        auto retry_context = m_retry_contexts.take(id);
+        auto active = make<ActiveDownload>(move(file), temporary_destination);
+        active->can_issue_own_requests = true;
+        active->can_restart_from_zero = true;
+        if (retry_context.has_value()) {
+            active->custom_request_headers = move(retry_context->custom_request_headers);
+            active->same_site_context = retry_context->same_site_context;
+            active->may_replace_destination = retry_context->may_replace_destination;
+        }
+        m_active_downloads.set(id, move(active));
+
+        download->status = DownloadStatus::InProgress;
+        download->downloaded_size = 0;
+        download->total_size = {};
+        download->error = {};
+        download->bytes_per_second = {};
+        download->can_resume = false;
+        download->is_waiting_to_retry = false;
+        download->finished_time = {};
+        notify_download_updated(*download);
+        start_download_request(id, download->url);
+        return;
+    }
+
+    if (download->status != DownloadStatus::Paused)
         return;
 
     auto* active = active_download(id);
@@ -1725,7 +1767,9 @@ void FileDownloader::cancel_download(u64 id)
 
     download->status = DownloadStatus::Canceled;
     download->error = {};
+    download->can_resume = false;
     forget_persisted_download(id);
+    m_retry_contexts.remove(id);
 
     discard_active_download(id);
 
@@ -1737,6 +1781,21 @@ void FileDownloader::fail_download(u64 id, String error)
     auto* download = mutable_download_or_null(id);
     if (!download || !status_is_active(download->status))
         return;
+
+    auto* active = active_download(id);
+    if (download->url.scheme().is_one_of("http"sv, "https"sv) && (!active || !active->resumable_producer)) {
+        if (active) {
+            m_retry_contexts.set(id, RetryContext {
+                .custom_request_headers = active->custom_request_headers,
+                .same_site_context = active->same_site_context,
+                .may_replace_destination = active->may_replace_destination,
+            });
+        }
+        download->can_resume = true;
+    } else {
+        m_retry_contexts.remove(id);
+        download->can_resume = false;
+    }
 
     download->status = DownloadStatus::Failed;
     download->error = move(error);
@@ -1779,6 +1838,7 @@ Vector<u64> FileDownloader::remove_inactive_downloads_created_since(UnixDateTime
             continue;
 
         forget_persisted_download(id);
+        m_retry_contexts.remove(id);
         m_active_downloads.remove(id);
         m_downloads.remove(index);
         removed_download_ids.append(id);

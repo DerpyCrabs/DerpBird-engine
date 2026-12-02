@@ -173,7 +173,7 @@ void DownloadsPage::resume_download(JsonValue const& data)
     if (!download.has_value())
         return;
 
-    if (download->status != FileDownloader::DownloadStatus::Paused)
+    if (download->status != FileDownloader::DownloadStatus::Paused && download->status != FileDownloader::DownloadStatus::Failed)
         return;
 
     RemoteDownloads::the().resume_download(download->id);

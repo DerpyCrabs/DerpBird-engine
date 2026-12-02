@@ -173,8 +173,15 @@ private:
     void notify_download_updated(Download&);
     void notify_download_removed(u64 id, IsPrivate);
 
+    struct RetryContext {
+        RefPtr<HTTP::HeaderList> custom_request_headers;
+        HTTP::Cookie::SameSiteContext same_site_context;
+        bool may_replace_destination { false };
+    };
+
     Vector<Download> m_downloads;
     HashMap<u64, NonnullOwnPtr<ActiveDownload>> m_active_downloads;
+    HashMap<u64, RetryContext> m_retry_contexts;
     Vector<FileDownloaderObserver&> m_observers;
     DownloadStore* m_download_store { nullptr };
     HashTable<ByteString> m_directories_cleared_of_orphaned_temporary_files;
