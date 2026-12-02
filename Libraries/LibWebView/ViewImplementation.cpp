@@ -651,6 +651,17 @@ void ViewImplementation::set_system_visibility_state(Web::HTML::VisibilityState 
     }
 }
 
+void ViewImplementation::prewarm_frame()
+{
+    if (traversable().system_visibility_state() == Web::HTML::VisibilityState::Visible)
+        return;
+
+    Application::the().prewarm_compositor_context(page().compositor_context_id());
+    traversable().for_each_hosting_page([](WebContentPage& page) {
+        page.async_prewarm_frame();
+    });
+}
+
 void ViewImplementation::start_being_hidden()
 {
     m_hidden_since = MonotonicTime::now();

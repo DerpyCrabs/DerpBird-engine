@@ -186,8 +186,13 @@ impl CompositorCore {
     }
 
     pub(super) fn context_is_effectively_visible_inner(&self, context_id: CompositorContextId) -> bool {
-        self.context_if_present(self.root_context_id_of(context_id))
-            .is_some_and(|root| root.borrow().visibility() == ContextVisibility::Visible)
+        let root_id = self.root_context_id_of(context_id);
+        self.context_if_present(root_id).is_some_and(|root| {
+            root.borrow().visibility() == ContextVisibility::Visible
+                || self
+                    .presenting_of(root_id)
+                    .is_some_and(|presenting| presenting.borrow().prewarm_pending)
+        })
     }
 
     // The display a context is shown on and its refresh rate: its own, or those of the nearest context it is nested in
@@ -595,6 +600,17 @@ impl CompositorCore {
                     device_pixel_ratio: delivery.device_pixel_ratio,
                 },
             );
+            if self
+                .context_if_present(context_id)
+                .is_some_and(|context| context.borrow().visibility() == ContextVisibility::Hidden)
+                && let Some(presenting) = self.presenting_of(context_id)
+            {
+                let mut presenting = presenting.borrow_mut();
+                if presenting.prewarm_pending {
+                    presenting.prewarm_pending = false;
+                    presenting.schedule_hidden_store_retirement(context_id, &self.host);
+                }
+            }
         }
         self.resize_backing_stores_if_needed(context_id, now);
         self.schedule_pending_present_frame_if_unblocked(context_id, now);

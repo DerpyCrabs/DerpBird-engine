@@ -403,6 +403,30 @@ bool WaylandPageSurface::would_change_placement(Frame const& frame) const
     return m_position != frame.position || m_presented_source != frame.source || m_presented_destination != frame.destination || m_above != frame.above || m_presented_opaque != frame.is_opaque;
 }
 
+void WaylandPageSurface::prepare_buffer(Frame const& frame)
+{
+    (void)buffer_for(frame);
+}
+
+bool WaylandPageSurface::is_buffer_ready(Gfx::SharedImageBuffer const& shared_image_buffer, Gfx::LinuxDmaBufHandle const& dmabuf, bool is_opaque) const
+{
+    if (dmabuf.objects.is_empty() || dmabuf.planes.is_empty())
+        return false;
+    struct stat object_stat {};
+    if (fstat(dmabuf.objects[0].fd(), &object_stat) < 0)
+        return false;
+    auto drm_format = is_opaque ? opaque_drm_format(dmabuf.drm_format) : dmabuf.drm_format;
+    for (auto const& buffer : m_buffers) {
+        if (buffer->shared_image_buffer == &shared_image_buffer
+            && buffer->device == object_stat.st_dev
+            && buffer->inode == object_stat.st_ino
+            && buffer->drm_format == drm_format) {
+            return buffer->state == BufferState::Ready;
+        }
+    }
+    return false;
+}
+
 WaylandPageSurface::PresentResult WaylandPageSurface::present(QWindow& parent, Frame const& frame)
 {
     // NB: The source has to lie within the buffer, or the compositor disconnects us.

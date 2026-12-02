@@ -3830,6 +3830,24 @@ void ConnectionFromClient::set_system_visibility_state(Web::PageId page_id, Web:
         page->page().set_system_visibility_state(system_visibility_state);
 }
 
+void ConnectionFromClient::prewarm_frame(Web::PageId page_id)
+{
+    auto page = this->page(page_id);
+    if (!page.has_value())
+        return;
+
+    auto local_roots = page->page().local_roots();
+    if (local_roots.is_empty())
+        return;
+
+    page->page().prepare_canvas_contexts_for_compositing();
+    for (auto const& navigable : local_roots) {
+        if (!navigable->has_been_destroyed())
+            navigable->paint_next_frame_if_needed(Web::DOM::UpdateLayoutReason::ProcessScreenshot);
+    }
+    Web::HTML::main_thread_event_loop().take_committed_frames_in();
+}
+
 void ConnectionFromClient::set_browsing_context_group(Web::PageId page_id, u64 browsing_context_group_id)
 {
     if (auto page = this->page(page_id); page.has_value())

@@ -610,6 +610,14 @@ DerpBirdChrome::DerpBirdChrome(BrowserWindow& window)
     m_content = window.tab_widget().detach_page_stack(this);
     m_content->hide();
     m_content->layout()->setEnabled(false);
+    m_transition_hold_timer = new QTimer(this);
+    m_transition_hold_timer->setSingleShot(true);
+    m_transition_hold_timer->setInterval(150);
+    connect(m_transition_hold_timer, &QTimer::timeout, this, [this] { finish_tab_transition(true); });
+    m_prewarm_timer = new QTimer(this);
+    m_prewarm_timer->setSingleShot(true);
+    m_prewarm_timer->setInterval(50);
+    connect(m_prewarm_timer, &QTimer::timeout, this, [this] { prewarm_next_tabs(); });
     connect(&window.tab_widget(), &TabWidget::current_tab_changed, this,
         [this] { workspace_tab_changed(); clear_autofill(); if (m_credential_fill) m_credential_fill->cancel(); m_credential_proposal.clear(); place_content(); queue_snapshot(); });
     connect(window.tab_widget().tab_bar(), &QTabBar::tabMoved, this,
@@ -727,6 +735,21 @@ DerpBirdChrome::DerpBirdChrome(BrowserWindow& window)
 
 DerpBirdChrome::~DerpBirdChrome()
 {
+    for (auto* process : findChildren<QProcess*>()) {
+        process->disconnect(this);
+        if (process->state() != QProcess::NotRunning) {
+            process->kill();
+            process->waitForFinished(100);
+        }
+    }
+    if (m_transition_hold_timer) m_transition_hold_timer->stop();
+    if (m_prewarm_timer) m_prewarm_timer->stop();
+    if (m_transition_hold_tab && m_transition_hold_is_closing) {
+        auto* held = m_transition_hold_tab.data();
+        m_transition_hold_tab = nullptr;
+        m_transition_hold_is_closing = false;
+        delete held;
+    }
     m_window_dialog.changed = {};
     if (m_window_dialog.is_open()) m_window_dialog.dismiss();
     DerpBirdAutomation::the().remove_window(m_automation_window_id);
@@ -898,6 +921,10 @@ void DerpBirdChrome::observe_tab(Tab& tab)
         // Native surfaces can change while QStackedWidget is removing a page,
         // before its stack and tab bar have matching indices again.
         connect(&tab.view(), &WebContentView::native_surface_changed, scope, [this] { place_content(); }, Qt::QueuedConnection);
+        connect(&tab.view(), &WebContentView::ready_to_paint, scope, [this, target = QPointer(&tab)] {
+            if (target && target == m_transition_target_tab)
+                maybe_finish_tab_transition();
+        });
         auto back = make<NavigationObserver>(*this);
         observation.back = back.ptr();
         tab.view().navigate_back_action().add_observer(AK::move(back));
@@ -906,13 +933,25 @@ void DerpBirdChrome::observe_tab(Tab& tab)
         tab.view().navigate_forward_action().add_observer(AK::move(forward));
         WebView::ViewImplementation::NavigationListener listener;
         listener.on_load_start = [self = QPointer(this), view = QPointer(&tab.view())](auto const&) { if (self && self->m_autofill_view == view) self->clear_autofill(); };
-        listener.on_load_finish = [self = QPointer(this)](auto const&) {
+        listener.on_load_finish = [self = QPointer(this), target = QPointer(&tab)](auto const&) {
             if (self) {
                 if (self->m_content->isHidden()) self->place_content();
                 self->queue_snapshot();
+                if (target && target != self->m_window.current_tab()) {
+                    if (auto* active = self->m_window.current_tab(); active && self->peek_successor_for_close(*active) == target)
+                        self->prewarm_tab(target, true);
+                }
             }
         };
         observation.navigation_listener = tab.view().add_navigation_listener(AK::move(listener));
+        if (&tab != m_window.current_tab() && m_content) {
+            auto placement = m_surface_state.placement(rect());
+            if (placement.visible() && !placement.viewport.isEmpty() && !tab.has_had_real_size()) {
+                tab.setGeometry(QRect(QPoint(), placement.viewport.size()));
+                tab.did_get_real_size();
+                tab.view().push_viewport_size();
+            }
+        }
         place_content();
     };
     if (tab.is_loaded())
@@ -1008,6 +1047,8 @@ void DerpBirdChrome::did_replace_tab(Tab& old_tab, Tab& new_tab)
 
 void DerpBirdChrome::unobserve_tab(Tab& tab)
 {
+    if (&tab == m_last_visible_tab) m_last_visible_tab = nullptr;
+    if (&tab == m_transition_hold_tab && !m_transition_hold_is_closing) finish_tab_transition(false);
     auto overlay = m_activity_overlays.take(qstring_from_ak_string(tab_id(tab)));
     if (overlay) delete overlay;
     if (tab.session_tab_id().has_value() && m_tree_tabs.value(*tab.session_tab_id()).data() == &tab)
@@ -1208,20 +1249,12 @@ Tab* DerpBirdChrome::create_workspace_replacement_tab(Tab& closing)
     return &replacement;
 }
 
-Tab* DerpBirdChrome::successor_for_close(Tab& closing)
+Tab* DerpBirdChrome::peek_successor_for_close(Tab& closing)
 {
     auto workspace = tab_workspace(closing);
     auto tabs = workspace_tabs_ordered(workspace);
     int closing_index = tabs.indexOf(&closing);
-    if (closing_index < 0) return nullptr;
-    if (tabs.size() <= 1) {
-        if (m_window.tab_count() > 1) {
-            auto* replacement = create_workspace_replacement_tab(closing);
-            m_pending_close_successor = replacement;
-            return replacement;
-        }
-        return nullptr;
-    }
+    if (closing_index < 0 || tabs.size() <= 1) return nullptr;
 
     QHash<Tab*, int> local_ids;
     local_ids.reserve(tabs.size());
@@ -1254,7 +1287,25 @@ Tab* DerpBirdChrome::successor_for_close(Tab& closing)
     }
 
     int target = TabPolicy::successor_index_for_close(nodes, closing_index, batch_ids);
-    auto* next = target >= 0 ? tabs[target] : nullptr;
+    return target >= 0 ? tabs[target] : nullptr;
+}
+
+Tab* DerpBirdChrome::successor_for_close(Tab& closing)
+{
+    auto workspace = tab_workspace(closing);
+    auto tabs = workspace_tabs_ordered(workspace);
+    int closing_index = tabs.indexOf(&closing);
+    if (closing_index < 0) return nullptr;
+    if (tabs.size() <= 1) {
+        if (m_window.tab_count() > 1) {
+            auto* replacement = create_workspace_replacement_tab(closing);
+            m_pending_close_successor = replacement;
+            return replacement;
+        }
+        return nullptr;
+    }
+
+    auto* next = peek_successor_for_close(closing);
     m_pending_close_successor = next;
     return next;
 }
@@ -2055,19 +2106,21 @@ ErrorOr<void> DerpBirdChrome::command(JsonValue const& value)
             } else if (!m_download_thumbnails.contains(*id)) {
                 m_download_thumbnails.insert(*id, String {});
                 auto* process = new QProcess(this);
-                connect(process, &QProcess::finished, this, [this, process, id = *id](int code, QProcess::ExitStatus status) {
+                connect(process, &QProcess::finished, this, [self = QPointer<DerpBirdChrome>(this), process, id = *id](int code, QProcess::ExitStatus status) {
                     auto png = process->readAllStandardOutput();
-                    if (status == QProcess::NormalExit && !code && !png.isEmpty() && m_download_thumbnails.contains(id)) {
-                        m_download_thumbnails[id] = ak_string_from_qstring("data:image/png;base64," + QString::fromLatin1(png.toBase64()));
-                        queue_snapshot();
-                    } else {
-                        m_download_thumbnails.remove(id);
+                    if (self) {
+                        if (status == QProcess::NormalExit && !code && !png.isEmpty() && self->m_download_thumbnails.contains(id)) {
+                            self->m_download_thumbnails[id] = ak_string_from_qstring("data:image/png;base64," + QString::fromLatin1(png.toBase64()));
+                            self->queue_snapshot();
+                        } else {
+                            self->m_download_thumbnails.remove(id);
+                        }
                     }
                     process->deleteLater();
                 });
-                connect(process, &QProcess::errorOccurred, this, [this, process, id = *id](QProcess::ProcessError error) {
+                connect(process, &QProcess::errorOccurred, this, [self = QPointer<DerpBirdChrome>(this), process, id = *id](QProcess::ProcessError error) {
                     if (error == QProcess::FailedToStart) {
-                        m_download_thumbnails.remove(id);
+                        if (self) self->m_download_thumbnails.remove(id);
                         process->deleteLater();
                     }
                 });
@@ -2313,6 +2366,10 @@ ErrorOr<void> DerpBirdChrome::command(JsonValue const& value)
             m_shell->setFocus(Qt::OtherFocusReason);
         return {};
     }
+    if (type == "tab.prewarm"sv) {
+        prewarm_tab(tab);
+        return {};
+    }
     if (type == "tab.tree-move"sv) {
         auto target_id = data.get_string("targetId"sv);
         auto placement = data.get_string("placement"sv);
@@ -2545,6 +2602,115 @@ void DerpBirdChrome::restore_splits()
     }
 }
 
+static bool is_shell_new_tab_page(Tab const* tab)
+{
+    return tab && (tab->url() == WebView::Settings::default_new_tab_page_url()
+        || (tab->is_loaded() && tab->url_is_hidden() && (tab->url().scheme().is_empty() || tab->url() == URL::about_blank())));
+}
+
+void DerpBirdChrome::schedule_prewarm()
+{
+    if (m_prewarm_timer)
+        m_prewarm_timer->start();
+}
+
+void DerpBirdChrome::prewarm_tab(Tab* tab, bool force)
+{
+    if (!tab || !m_content || !tab->is_loaded()) return;
+    auto* active = m_window.current_tab();
+    if (tab == active) return;
+    if (auto* split = split_for(active); split && (tab == split->first || tab == split->second)) return;
+    if (is_shell_new_tab_page(tab)) return;
+    auto placement = m_surface_state.placement(rect());
+    if (!placement.visible() || placement.viewport.isEmpty()) return;
+    QRect target_rect(QPoint(), placement.viewport.size());
+    if (tab->geometry() != target_rect || !tab->has_had_real_size()) {
+        tab->setGeometry(target_rect);
+        tab->did_get_real_size();
+        tab->view().push_viewport_size();
+    }
+    if (!force) {
+        auto dpr = tab->view().device_pixel_ratio();
+        int expected_w = qRound(target_rect.width() * dpr);
+        int expected_h = qRound(target_rect.height() * dpr);
+        auto frame_size = tab->view().rendered_frame_size();
+        bool size_matches = frame_size.has_value()
+            && std::abs(frame_size->width() - expected_w) <= 2
+            && std::abs(frame_size->height() - expected_h) <= 2;
+        if (tab->view().has_ready_frame_for_presentation() && size_matches)
+            return;
+    }
+    tab->view().prewarm_frame();
+}
+
+void DerpBirdChrome::prewarm_next_tabs()
+{
+    auto* active = m_window.current_tab();
+    if (!active || split_for(active)) return;
+    if (auto* next = peek_successor_for_close(*active))
+        prewarm_tab(next);
+}
+
+bool DerpBirdChrome::hold_closing_tab_for_transition(Tab& closing, Tab* successor)
+{
+    if (!m_content || !successor || &closing == successor)
+        return false;
+    if (!closing.is_loaded() || !closing.isVisible() || !closing.view().has_ready_frame_for_presentation())
+        return false;
+    if (split_for(&closing) || split_for(successor) || is_shell_new_tab_page(successor))
+        return false;
+    if (m_transition_hold_tab)
+        finish_tab_transition(false);
+    if (closing.view().page_mute_state() != Web::HTML::MuteState::Muted)
+        closing.view().toggle_page_mute_state();
+    closing.view().set_system_visibility_state(Web::HTML::VisibilityState::Hidden);
+    closing.setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    m_transition_hold_tab = &closing;
+    m_transition_target_tab = successor;
+    m_transition_hold_is_closing = true;
+    if (m_transition_hold_timer)
+        m_transition_hold_timer->start();
+    return true;
+}
+
+void DerpBirdChrome::maybe_finish_tab_transition()
+{
+    if (!m_transition_hold_tab)
+        return;
+    if (!m_transition_target_tab || m_transition_target_tab != m_window.current_tab()) {
+        finish_tab_transition(true);
+        return;
+    }
+    if (m_transition_target_tab->is_loaded() && m_transition_target_tab->view().has_ready_frame_for_presentation())
+        finish_tab_transition(true);
+}
+
+void DerpBirdChrome::finish_tab_transition(bool defer_delete)
+{
+    if (m_transition_hold_timer)
+        m_transition_hold_timer->stop();
+    auto held = m_transition_hold_tab;
+    bool closing = m_transition_hold_is_closing;
+    m_transition_hold_tab = nullptr;
+    m_transition_target_tab = nullptr;
+    m_transition_hold_is_closing = false;
+    if (held) {
+        held->setAttribute(Qt::WA_TransparentForMouseEvents, false);
+        if (closing) {
+            held->hide();
+            if (defer_delete) {
+                QTimer::singleShot(32, held, [held] {
+                    if (held) held->deleteLater();
+                });
+            } else {
+                held->deleteLater();
+            }
+        }
+    }
+    if (!m_placing_content)
+        place_content();
+}
+
 void DerpBirdChrome::place_content()
 {
     if (!m_content || m_placing_content) return;
@@ -2554,9 +2720,11 @@ void DerpBirdChrome::place_content()
     auto* split = split_for(active);
     // The shell paints the empty new tab. The native web canvas can already
     // be white before the shell receives its first snapshot for this tab.
-    bool shell_new_tab = active && !split && (active->url() == WebView::Settings::default_new_tab_page_url()
-        || (active->is_loaded() && active->url_is_hidden() && (active->url().scheme().is_empty() || active->url() == URL::about_blank())));
+    bool shell_new_tab = !split && is_shell_new_tab_page(active);
     if (!placement.visible() || shell_new_tab) {
+        if (m_transition_hold_tab)
+            finish_tab_transition(false);
+        m_last_visible_tab = nullptr;
         m_shell->set_compositing_above(nullptr);
         m_content->hide();
         return;
@@ -2568,6 +2736,8 @@ void DerpBirdChrome::place_content()
     QPointer<Tab> second = split ? split->second : nullptr;
     QRect first_rect(QPoint(), placement.viewport.size()), second_rect;
     if (split) {
+        if (m_transition_hold_tab)
+            finish_tab_transition(false);
         int available = std::max(0, (split->vertical ? first_rect.height() : first_rect.width()) - 6);
         int size = static_cast<int>(std::floor(available * split->ratio));
         second_rect = first_rect;
@@ -2581,24 +2751,73 @@ void DerpBirdChrome::place_content()
     if (second) second->did_get_real_size();
     if (first) first->ensure_loaded();
     if (second) second->ensure_loaded();
-    for (int i = 0; i < m_window.tab_count(); ++i) {
-        auto* tab = m_window.tab_at(i);
-        if (!tab) continue;
-        bool visible = tab == first || tab == second;
-        if (tab->is_loaded()) tab->view().set_system_visibility_state(visible ? Web::HTML::VisibilityState::Visible : Web::HTML::VisibilityState::Hidden);
-        if (visible) {
-            auto geometry = tab == first ? first_rect : second_rect;
-            if (tab->geometry() != geometry) tab->setGeometry(geometry);
-            tab->show();
-        } else tab->hide();
+
+    // If switching between open tabs and the target tab has no ready frame yet,
+    // keep the previous tab's frame on top briefly instead of flashing empty background.
+    if (!split && !m_transition_hold_tab && first && m_last_visible_tab && m_last_visible_tab != first
+        && m_window.tab_index(m_last_visible_tab) >= 0
+        && m_last_visible_tab->is_loaded() && m_last_visible_tab->view().has_ready_frame_for_presentation()
+        && (!first->is_loaded() || !first->view().has_ready_frame_for_presentation())) {
+        m_last_visible_tab->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+        m_transition_hold_tab = m_last_visible_tab;
+        m_transition_target_tab = first;
+        m_transition_hold_is_closing = false;
+        if (m_transition_hold_timer)
+            m_transition_hold_timer->start();
     }
+
+    // Check whether an active transition hold can finish immediately (target is already ready or changed).
+    bool hold_active = false;
+    if (m_transition_hold_tab) {
+        bool target_matches = !split && first && first == m_transition_target_tab;
+        bool target_ready = target_matches && first->is_loaded() && first->view().has_ready_frame_for_presentation();
+        if (!target_matches) {
+            finish_tab_transition(true);
+        } else if (!target_ready) {
+            hold_active = true;
+        }
+    }
+
+    // Show and present visible tabs first so their Wayland subsurfaces commit before hiding old tabs.
+    auto show_tab = [&](Tab* tab, QRect const& geometry) {
+        if (!tab) return;
+        if (tab->is_loaded()) tab->view().set_system_visibility_state(Web::HTML::VisibilityState::Visible);
+        if (tab->geometry() != geometry) tab->setGeometry(geometry);
+        tab->show();
+    };
+    show_tab(first, first_rect);
+    show_tab(second, second_rect);
     if (first && first->is_loaded()) first->view().set_compositing_above(nullptr);
     if (second && second->is_loaded()) second->view().set_compositing_above(first && first->is_loaded() ? &first->view() : nullptr);
-    auto* top = second ? second.data() : first.data();
+
+    if (hold_active && m_transition_hold_tab) {
+        if (m_transition_hold_tab->geometry() != first_rect)
+            m_transition_hold_tab->setGeometry(first_rect);
+        m_transition_hold_tab->show();
+        m_transition_hold_tab->raise();
+        if (m_transition_hold_tab->is_loaded()) {
+            m_transition_hold_tab->view().set_system_visibility_state(Web::HTML::VisibilityState::Hidden);
+            m_transition_hold_tab->view().set_compositing_above(first && first->is_loaded() ? &first->view() : nullptr);
+        }
+    } else if (m_transition_hold_tab) {
+        // Target tab is already shown and presented; release the held tab cleanly in the same parent commit.
+        finish_tab_transition(true);
+    }
+
+    for (int i = 0; i < m_window.tab_count(); ++i) {
+        auto* tab = m_window.tab_at(i);
+        if (!tab || tab == first || tab == second || (hold_active && tab == m_transition_hold_tab)) continue;
+        if (tab->is_loaded()) tab->view().set_system_visibility_state(Web::HTML::VisibilityState::Hidden);
+        tab->hide();
+    }
+
+    auto* top = (hold_active && m_transition_hold_tab) ? m_transition_hold_tab.data() : (second ? second.data() : first.data());
     m_shell->set_compositing_above(top && top->is_loaded() ? &top->view() : nullptr);
     m_content->show();
     if (m_surface_state.captures_input()) m_shell->raise();
     else m_content->raise();
+    m_last_visible_tab = !split ? first : nullptr;
+    schedule_prewarm();
 }
 
 } // namespace Ladybird

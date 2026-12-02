@@ -76,6 +76,8 @@ public:
         Failed,
     };
     PresentResult present(QWindow& parent, Frame const&);
+    void prepare_buffer(Frame const&);
+    bool is_buffer_ready(Gfx::SharedImageBuffer const&, Gfx::LinuxDmaBufHandle const&, bool is_opaque) const;
     wl_surface* surface() const { return m_surface; }
     // Whether the frame would show a different part of its buffer, or show it somewhere else, than the surface does.
     bool would_change_placement(Frame const&) const;

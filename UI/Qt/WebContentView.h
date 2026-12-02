@@ -177,6 +177,8 @@ public:
     void set_bookmarks_bar_overlay_height(int);
     void set_transparent_background(bool);
     void set_compositing_above(WebContentView*);
+    bool has_ready_frame_for_presentation() const;
+    Optional<Gfx::IntSize> rendered_frame_size() const;
     // How much the page is dimmed under a page dialog, from 0 to 1, where the page is presented above anything Qt paints
     // over it.
     void set_page_dim(qreal);

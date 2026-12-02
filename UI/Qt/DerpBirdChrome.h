@@ -58,6 +58,8 @@ public:
     int new_tab_index() const;
     int end_of_workspace_index(QString const& workspace = {}) const;
     Tab* successor_for_close(Tab&);
+    Tab* peek_successor_for_close(Tab&);
+    bool hold_closing_tab_for_transition(Tab& closing, Tab* successor);
     Tab* create_workspace_replacement_tab(Tab& closing);
     void activate_close_successor(Tab& successor);
     Tab* tree_parent(Tab&) const;
@@ -146,6 +148,17 @@ private:
     ErrorOr<JsonValue> request(JsonValue const&);
     ErrorOr<void> command(JsonValue const&);
     void place_content();
+    void schedule_prewarm();
+    void prewarm_next_tabs();
+    void prewarm_tab(Tab* tab, bool force = false);
+    void maybe_finish_tab_transition();
+    void finish_tab_transition(bool defer_delete = false);
+    QPointer<Tab> m_last_visible_tab;
+    QPointer<Tab> m_transition_hold_tab;
+    QPointer<Tab> m_transition_target_tab;
+    bool m_transition_hold_is_closing { false };
+    QTimer* m_transition_hold_timer { nullptr };
+    QTimer* m_prewarm_timer { nullptr };
     struct Split { QPointer<Tab> first; QPointer<Tab> second; bool vertical { false }; double ratio { .5 }; };
     QVector<Split> m_splits;
     Split* split_for(Tab*);

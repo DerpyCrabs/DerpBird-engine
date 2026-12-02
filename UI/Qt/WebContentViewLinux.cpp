@@ -1276,9 +1276,35 @@ void WebContentView::schedule_vulkan_window_update()
         // NB: Qt paints the page itself while an overlay covers it, which is fastest from CPU memory. Switching costs
         //     the page all its backing stores, so a hidden view keeps them, and so does one under a floating surface
         //     such as a hover card, which comes and goes quickly. Qt reads the frame back from GPU memory then.
-        if (isVisible())
+        if (isVisible()) {
             set_presents_from_cpu_memory(is_page_covered_by_overlay());
-        update_page_surface(PageSurfaceContent::MayHaveChanged);
+            update_page_surface(PageSurfaceContent::MayHaveChanged);
+        } else {
+            if (m_page_surface->is_showing())
+                hide_page_surface();
+            if (!m_page_surface_failed) {
+                auto paintable = current_paintable();
+                auto const* dmabuf = paintable.has_value() && paintable->shared_image_buffer ? paintable->shared_image_buffer->linux_dmabuf_handle() : nullptr;
+                auto const& gpu = presentation_gpu();
+                if (dmabuf && !paintable->bitmap_size.is_empty()) {
+                    if (auto modifier = wayland_modifier_for_layout(dmabuf->modifier, gpu.has_value() ? gpu->drm_format_modifiers.span() : ReadonlySpan<u64> {}); modifier.has_value()) {
+                        m_page_surface->forget_buffers_except(backing_stores().shared_image_buffers());
+                        WaylandPageSurface::Frame frame {
+                            .shared_image_buffer = *paintable->shared_image_buffer,
+                            .dmabuf = *dmabuf,
+                            .modifier = *modifier,
+                            .page_id = paintable->page_id,
+                            .bitmap_id = paintable->bitmap_id,
+                            .source = {},
+                            .position = {},
+                            .destination = {},
+                            .is_opaque = !has_transparent_background(),
+                        };
+                        m_page_surface->prepare_buffer(frame);
+                    }
+                }
+            }
+        }
         return;
     }
 #endif
@@ -1354,7 +1380,10 @@ bool WebContentView::create_page_surface()
         release_backing_store_to_page(store.page_id, store.bitmap_id);
     };
     m_page_surface->on_ready_to_present = [this] {
-        schedule_vulkan_window_update();
+        if (isVisible()) {
+            schedule_vulkan_window_update();
+            emit ready_to_paint();
+        }
     };
     return true;
 }

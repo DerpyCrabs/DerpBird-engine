@@ -2221,6 +2221,28 @@ void WebContentView::set_compositing_above(WebContentView* view)
 #endif
 }
 
+Optional<Gfx::IntSize> WebContentView::rendered_frame_size() const
+{
+    auto paintable = current_paintable();
+    if (!paintable.has_value() || paintable->bitmap_size.is_empty())
+        return {};
+    return paintable->bitmap_size;
+}
+
+bool WebContentView::has_ready_frame_for_presentation() const
+{
+    auto paintable = current_paintable();
+    if (!paintable.has_value() || !paintable->shared_image_buffer || paintable->bitmap_size.is_empty())
+        return false;
+#ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
+    if (m_page_surface && !m_page_surface_failed) {
+        if (auto const* dmabuf = paintable->shared_image_buffer->linux_dmabuf_handle())
+            return m_page_surface->is_buffer_ready(*paintable->shared_image_buffer, *dmabuf, !has_transparent_background());
+    }
+#endif
+    return true;
+}
+
 void WebContentView::set_bookmarks_bar_overlay_height([[maybe_unused]] int height)
 {
 #ifdef LADYBIRD_QT_USE_D3D_RHI_WIDGET
@@ -2307,14 +2329,43 @@ void WebContentView::hideEvent(QHideEvent* event)
 #endif
 }
 
+static Core::AnonymousBuffer load_cached_system_theme(bool dark_theme)
+{
+    static Optional<Gfx::SystemTheme> cached_dark;
+    static Optional<Gfx::SystemTheme> cached_default;
+
+    auto load_one = [](StringView name, Optional<Gfx::SystemTheme>& slot) {
+        if (slot.has_value())
+            return;
+        auto uri = String::formatted("resource://themes/{}.ini", name);
+        if (uri.is_error())
+            return;
+        auto resource = Core::Resource::load_from_uri(uri.release_value());
+        if (resource.is_error())
+            return;
+        auto buffer = Gfx::load_system_theme(resource.value()->filesystem_path().to_byte_string());
+        if (buffer.is_error())
+            return;
+        slot = *buffer.value().data<Gfx::SystemTheme>();
+    };
+
+    // Warm both themes once at startup so opening a tab never hits disk (e.g. during a live package upgrade).
+    load_one("Dark"sv, cached_dark);
+    load_one("Default"sv, cached_default);
+
+    auto& selected = dark_theme ? cached_dark : cached_default;
+    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(sizeof(Gfx::SystemTheme)));
+    if (selected.has_value())
+        *buffer.data<Gfx::SystemTheme>() = *selected;
+    return buffer;
+}
+
 static Core::AnonymousBuffer make_system_theme_from_qt_palette(QWidget& widget, WebContentView::PaletteMode mode)
 {
     auto qt_palette = widget.palette();
     auto dark = websites_prefer_dark();
 
-    auto theme_file = mode == WebContentView::PaletteMode::Dark || dark ? "Dark"sv : "Default"sv;
-    auto theme_ini = MUST(Core::Resource::load_from_uri(MUST(String::formatted("resource://themes/{}.ini", theme_file))));
-    auto theme = Gfx::load_system_theme(theme_ini->filesystem_path().to_byte_string()).release_value_but_fixme_should_propagate_errors();
+    auto theme = load_cached_system_theme(mode == WebContentView::PaletteMode::Dark || dark);
 
     auto palette_impl = Gfx::PaletteImpl::create_with_anonymous_buffer(theme);
     auto palette = Gfx::Palette(move(palette_impl));

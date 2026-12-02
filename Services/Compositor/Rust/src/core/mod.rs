@@ -800,12 +800,35 @@ impl CompositorCore {
                 .schedule_hidden_store_retirement(context_id, &self.host);
         }
         if became_visible {
+            if let Some(presenting) = self.presenting_of(context_id) {
+                presenting.borrow_mut().prewarm_pending = false;
+            }
             self.host.cancel_timer(context_id, ContextTimer::HiddenStoreRetirement);
             self.restore_backing_stores_retired_while_hidden(context_id, now);
             self.resume_presentation_after_becoming_visible(context_id, now);
         }
         self.finish_entry(now);
         became_visible
+    }
+
+    pub fn prewarm_context(&self, context_id: CompositorContextId, now: MonotonicTime) {
+        let _entered = self.enter();
+
+        let (Some(context), Some(presenting)) = (self.context_if_present(context_id), self.presenting_of(context_id))
+        else {
+            self.finish_entry(now);
+            return;
+        };
+        if context.borrow().visibility() == ContextVisibility::Visible {
+            self.finish_entry(now);
+            return;
+        }
+        presenting.borrow_mut().prewarm_pending = true;
+        self.host.cancel_timer(context_id, ContextTimer::HiddenStoreRetirement);
+        self.restore_backing_stores_retired_while_hidden(context_id, now);
+        self.resize_backing_stores_if_needed(context_id, now);
+        self.resume_presentation_after_becoming_visible(context_id, now);
+        self.finish_entry(now);
     }
 
     pub fn timer_fired(&self, number: u64, now: MonotonicTime) {

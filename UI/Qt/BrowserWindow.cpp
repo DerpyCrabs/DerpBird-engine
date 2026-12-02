@@ -1291,8 +1291,12 @@ bool BrowserWindow::close_tab(int index, SessionStore::KeepForReopening keep_for
         auto detached = m_derpbird_chrome->detach_tree_tab(*tab);
         if (detached.is_error()) { dbgln("Cannot update tab tree: {}", detached.error()); return false; }
     }
-    if (successor && tab == m_current_tab)
+    bool held_for_transition = false;
+    if (successor && tab == m_current_tab) {
+        if (m_derpbird_chrome)
+            held_for_transition = m_derpbird_chrome->hold_closing_tab_for_transition(*tab, successor);
         activate_tab(tab_index(successor));
+    }
     m_tabs_container->remove_tab(index);
     if (auto session_tab_id = tab->session_tab_id(); session_tab_id.has_value()) {
         SessionStore::TabClosed closed {
@@ -1304,7 +1308,8 @@ bool BrowserWindow::close_tab(int index, SessionStore::KeepForReopening keep_for
             dbgln("Unable to record the closed tab in the session store: {}", result.error());
     }
     Application::the().update_reopen_recently_closed_actions();
-    tab->deleteLater();
+    if (!held_for_transition)
+        tab->deleteLater();
 
     if (m_tabs_container->count() == 0)
         close();

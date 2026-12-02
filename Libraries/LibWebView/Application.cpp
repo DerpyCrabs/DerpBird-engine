@@ -1806,6 +1806,15 @@ void Application::update_compositor_context_visibility(Web::CompositorContextId 
     m_compositor_client->async_set_context_visibility(context_id, context_visibility);
 }
 
+void Application::prewarm_compositor_context(Web::CompositorContextId context_id)
+{
+    if (!can_send_compositor_process_ipc(m_compositor_client))
+        return;
+    VERIFY(m_compositor_client);
+
+    m_compositor_client->async_prewarm_context(context_id);
+}
+
 Optional<Application::RemoteLayer> Application::create_remote_layer()
 {
     if (!m_compositor_presentation_client || !can_send_compositor_process_ipc(m_compositor_client))

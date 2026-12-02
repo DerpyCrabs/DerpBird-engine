@@ -248,6 +248,7 @@ public:
     void set_window_position(Gfx::IntPoint);
     void set_window_size(Gfx::IntSize);
     void set_system_visibility_state(Web::HTML::VisibilityState);
+    void prewarm_frame();
 
     // A tab that the user doesn't see may be discarded: its pages close, so that the processes hosting them can let go
     // of their memory, and the tab stays in the tab strip to restore its current session history entry once the user

@@ -295,6 +295,7 @@ pub struct ContextPresenting {
     // The context was hidden long enough to keep only the store that holds its latest frame, and gets no new stores
     // until it is shown again.
     stores_are_retired_while_hidden: bool,
+    pub prewarm_pending: bool,
 
     surface_drawn_by_parent: Option<Rc<PaintingSurface>>,
     unbounded_raster_scale_of_embedding: FloatSize,
@@ -338,6 +339,7 @@ impl ContextPresenting {
             store_damage: StoreDamage::default(),
             surplus_store_retirement_is_scheduled: false,
             stores_are_retired_while_hidden: false,
+            prewarm_pending: false,
             surface_drawn_by_parent: None,
             unbounded_raster_scale_of_embedding: FloatSize {
                 width: 1.0,

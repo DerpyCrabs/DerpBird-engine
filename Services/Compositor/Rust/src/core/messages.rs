@@ -22,7 +22,7 @@ use libcompositing_rust::display_list::storage::DisplayListStorage;
 use libcompositing_rust::display_list::window::RecordedWindow;
 use libcompositing_rust::ipc_types::compositor_control_server::messages::{
     AwaitSynchronizedResizeFrame, BeginSynchronizedResize, BindPresentation, BindPresentationResponse,
-    CommitSynchronizedResize, CreateRemoteLayer, CreateRemoteLayerResponse, DestroyRemoteLayer,
+    CommitSynchronizedResize, CreateRemoteLayer, CreateRemoteLayerResponse, DestroyRemoteLayer, PrewarmContext,
     SetContextPresentsFromCpuMemory, SetContextScalesFramesToFit, SetDisplayMetadata, SetRemoteLayerFit, SetUiOverlays,
     SetWindowServerMayShowHighDynamicRange, ShowContextInRemoteLayer,
 };
@@ -1270,6 +1270,11 @@ impl compositor_control_server::Stub for MessagesFromControl<'_> {
     fn set_context_scales_frames_to_fit(&mut self, message: SetContextScalesFramesToFit) -> Result<(), Misbehavior> {
         self.core
             .set_scales_frames_to_fit(message.context_id, message.scales_frames_to_fit, self.now);
+        Ok(())
+    }
+
+    fn prewarm_context(&mut self, message: PrewarmContext) -> Result<(), Misbehavior> {
+        self.core.prewarm_context(message.context_id, self.now);
         Ok(())
     }
 }
