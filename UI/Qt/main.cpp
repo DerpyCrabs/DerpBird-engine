@@ -36,6 +36,10 @@
 
 ErrorOr<int> ladybird_main(Main::Arguments arguments)
 {
+#if !defined(AK_OS_WINDOWS)
+    MUST(Core::System::signal(SIGPIPE, SIG_IGN));
+#endif
+
     AK::set_rich_debug_enabled(true);
 
 #ifdef LADYBIRD_HUB_IN_OWN_PROCESS
@@ -99,7 +103,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
             app->on_new_tab({ file_url });
         };
 
-        // NB: URLs from outside the browser, such as a link clicked in another app, never open in a private window.
+        // NB: A request for a regular tab can arrive while a private window is active.
         app->on_new_tab = [&](auto const& urls) {
             auto* non_private_window = app->non_private_window_if_any();
             if (!non_private_window) {
@@ -121,7 +125,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
             window.raise();
         };
 
-        app->on_new_window = [&](auto const& urls, bool app_window) {
+        app->on_new_window = [&](auto const& urls, WebView::IsPrivate is_private, bool app_window) {
             if (app_window && urls.size() == 1) {
                 auto serialized = urls.first().serialize();
                 auto digest = QCryptographicHash::hash(QByteArray(serialized.bytes_as_string_view().characters_without_null_termination(), serialized.bytes_as_string_view().length()), QCryptographicHash::Sha256);
@@ -130,18 +134,22 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                 app->new_window(urls, config);
                 return;
             }
-            if (!app->non_private_window_if_any())
+            if (is_private == WebView::IsPrivate::No && !app->non_private_window_if_any())
                 app->on_new_tab(urls);
             else
-                app->new_window(urls, app->configuration_for_new_window());
+                app->new_window(urls, app->configuration_for_new_window(), Ladybird::BrowserWindow::IsPopupWindow::No, is_private);
         };
 
         auto configuration = app->configuration_for_new_window();
         auto agent_id = qEnvironmentVariable("DERPBIRD_AGENT_WINDOW");
         if (browser_options.new_window == WebView::NewWindow::App) {
-            app->on_new_window(browser_options.urls, true);
+            app->on_new_window(browser_options.urls, WebView::IsPrivate::No, true);
         } else if (!agent_id.isEmpty()) {
             app->new_window(browser_options.urls, configuration, Ladybird::BrowserWindow::IsPopupWindow::No, WebView::IsPrivate::No, {}, Ladybird::ShowWindow::Yes, {}, agent_id);
+        } else if (browser_options.new_window == WebView::NewWindow::Private) {
+            app->restore_previous_session(configuration);
+            app->offer_to_restore_unexpectedly_closed_tabs();
+            app->on_new_window(browser_options.urls, WebView::IsPrivate::Yes, false);
         } else if (auto* restored_window = app->restore_previous_session(configuration)) {
             // A whole restored session replaces the usual startup tab, so only the URLs the user passed open with it.
             // With only pinned tabs restored, the usual startup tabs open after them. A restart passes on the URLs
@@ -150,11 +158,11 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
             auto restored_everything = app->launch_restore_policy() == Ladybird::SessionLaunchPolicy::Everything;
             if (!follows_restart && (!restored_everything || !browser_options.raw_urls.is_empty()))
                 app->open_startup_tabs(*restored_window, browser_options.urls);
-            app->offer_to_restore_unexpectedly_closed_tabs(*restored_window);
+            app->offer_to_restore_unexpectedly_closed_tabs();
         } else {
             auto& window = app->new_window(browser_options.urls, configuration);
             window.setWindowTitle("DerpBird");
-            app->offer_to_restore_unexpectedly_closed_tabs(window);
+            app->offer_to_restore_unexpectedly_closed_tabs();
         }
     }
 

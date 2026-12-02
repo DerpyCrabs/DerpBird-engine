@@ -17,8 +17,6 @@ if (LINUX)
     target_sources(AudioServer PRIVATE SandboxLinux.cpp)
 elseif (APPLE)
     target_sources(AudioServer PRIVATE SandboxMacOS.cpp)
-else()
-    target_sources(AudioServer PRIVATE SandboxUnimplemented.cpp)
 endif()
 
 add_dependencies(audioserverservice
@@ -66,4 +64,5 @@ if (WIN32)
     ladybird_windows_bin(AudioServer CONSOLE)
 endif()
 
+set_target_properties(AudioServer PROPERTIES OUTPUT_NAME ladybird-audio)
 ladybird_sign_helper_process(AudioServer)

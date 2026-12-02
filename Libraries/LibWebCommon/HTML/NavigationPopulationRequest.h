@@ -58,6 +58,10 @@ struct NavigationPopulationRequest {
     Bindings::NavigationHistoryBehavior history_handling;
     UserNavigationInvolvement user_involvement;
     Utf16String navigation_id;
+    // navTimingType: "navigate" for a navigation, and what step 12.8.1 of apply the history step chose for a traversal.
+    Bindings::NavigationTimingType navigation_timing_type;
+    // Set by the UI process for the single reload of a blocked frame.
+    bool derpbird_approved_navigation { false };
 };
 
 // The result of running population through step 4. The UI process applies the redirect
@@ -73,6 +77,8 @@ struct NavigationPopulationResult {
     // The origin the UI process gives a document created for inline content in place of the response.
     bool derpbird_click_to_load_placeholder { false };
     Optional<URL::Origin> inline_content_origin {};
+    // The origin the UI process gives the PDF viewer, if the process creating the document shows the response in it.
+    Optional<URL::Origin> pdf_viewer_origin {};
     Optional<CrossProcessId> document_id {};
 };
 

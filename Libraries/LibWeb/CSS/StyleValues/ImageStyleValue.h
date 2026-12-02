@@ -9,7 +9,7 @@
 
 #pragma once
 
-#include <LibWeb/Page/DerpBirdInsertionAuthority.h>
+#include <LibFetch/Loader/DerpBirdInsertionAuthority.h>
 #include <AK/HashMap.h>
 #include <AK/HashTable.h>
 #include <AK/Optional.h>

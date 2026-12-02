@@ -42,6 +42,7 @@ public:
     Web::HTML::CrossProcessId id() const { return m_id; }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#concept-environment-creation-url
+    Optional<URL::URL> derpbird_blocked_frame_url;
     URL::URL const& creation_url() const { return m_creation_url; }
 
     // https://dom.spec.whatwg.org/#concept-document-origin
@@ -56,6 +57,11 @@ public:
 
     // https://html.spec.whatwg.org/multipage/browsers.html#active-sandboxing-flag-set
     Web::HTML::SandboxingFlagSet active_sandboxing_flag_set() const { return m_active_sandboxing_flag_set; }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#snapshotting-source-snapshot-params
+    // allows downloading: false if sourceDocument's active sandboxing flag set has the sandboxed downloads browsing
+    //                     context flag set; otherwise true
+    bool allows_downloading() const { return !has_flag(m_active_sandboxing_flag_set, Web::HTML::SandboxingFlagSet::SandboxedDownloads); }
 
     // https://html.spec.whatwg.org/multipage/dom.html#is-initial-about:blank
     bool is_initial_about_blank() const { return m_is_initial_about_blank == IsInitialAboutBlank::Yes; }

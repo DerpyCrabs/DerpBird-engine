@@ -7,6 +7,7 @@
 #pragma once
 
 #include <LibWeb/Bindings/MediaStreamTrack.h>
+#include <LibWeb/Bindings/RTCRtpSender.h>
 #include <LibWeb/Bindings/RTCRtpTransceiver.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/WebIDL/ExceptionOr.h>
@@ -25,12 +26,15 @@ public:
     static GC::Ref<RTCRtpTransceiver> create(RTCPeerConnection&, GC::Ref<RTCRtpSender>, GC::Ref<RTCRtpReceiver>, Bindings::RTCRtpTransceiverDirection, Bindings::MediaStreamTrackKind);
     virtual ~RTCRtpTransceiver() override;
 
+    Optional<Utf16String> const& mid() const { return m_mid; }
+    void set_mid(Optional<Utf16String> mid) { m_mid = move(mid); }
     GC::Ref<RTCRtpSender> sender() const { return m_sender; }
     GC::Ref<RTCRtpReceiver> receiver() const { return m_receiver; }
     Bindings::RTCRtpTransceiverDirection direction() const { return m_direction; }
     void set_direction(Bindings::RTCRtpTransceiverDirection);
     Bindings::MediaStreamTrackKind kind() const { return m_kind; }
     Optional<Bindings::RTCRtpTransceiverDirection> current_direction() const { return m_current_direction; }
+    void set_current_direction(Optional<Bindings::RTCRtpTransceiverDirection> direction) { m_current_direction = direction; }
     bool is_stopped() const { return m_stopped; }
     bool is_stopping() const { return m_stopping; }
 
@@ -44,6 +48,8 @@ public:
     void set_receptive(bool v) { m_receptive = v; }
 
     WebIDL::ExceptionOr<void> stop_method();
+    WebIDL::ExceptionOr<void> set_codec_preferences(Vector<Bindings::RTCRtpCodec>);
+    Vector<Bindings::RTCRtpCodec> const& preferred_codecs() const { return m_preferred_codecs; }
 
     void stop_sending_and_receiving(bool disappear = false);
     void stop(bool disappear = false);
@@ -54,6 +60,8 @@ private:
 
     // [[Connection]]
     GC::Ref<RTCPeerConnection> m_connection;
+    // [[Mid]]
+    Optional<Utf16String> m_mid;
     // [[Sender]]
     GC::Ref<RTCRtpSender> m_sender;
     // [[Receiver]]
@@ -68,6 +76,8 @@ private:
     bool m_stopped { false };
     // [[Receptive]]
     bool m_receptive { false };
+    // [[PreferredCodecs]]
+    Vector<Bindings::RTCRtpCodec> m_preferred_codecs;
 
     Bindings::MediaStreamTrackKind m_kind;
     u64 m_transceiver_id { 0 };

@@ -1019,8 +1019,7 @@ void capture_screenshot(HTML::Navigable& navigable, JsonObject const& params, On
 
         // 11. Let source x be rect's x coordinate multiplied by ratio, and let source y be rect's y coordinate multiplied
         //     by ratio.
-        // NB: The compositor captures the viewport, so the source rectangle is measured from the viewport's origin.
-        // Document captures replay the same display list with only the root scroll offset cleared.
+        // A document capture clears the root scroll offset before applying the source rectangle.
         auto viewport_rect = get_the_origin_rectangle(document, "viewport"sv);
         bool document_origin = origin == "document"sv;
         auto source_x = (rect.x - (document_origin ? 0 : viewport_rect.x)) * ratio;
@@ -1049,28 +1048,23 @@ void capture_screenshot(HTML::Navigable& navigable, JsonObject const& params, On
         if (viewport_device_rect.is_empty())
             return state->complete(Error::from_code(ErrorCode::UnableToCaptureScreen, "The viewport is empty"sv));
 
-        auto capture_width = document_origin ? ceil((rect.x + rect.width) * ratio) : viewport_device_rect.width();
-        auto capture_height = document_origin ? ceil((rect.y + rect.height) * ratio) : viewport_device_rect.height();
-        if (!(capture_width > 0 && capture_height > 0 && capture_width <= MAXIMUM_FRAMEBUFFER_DIMENSION
-                && capture_height <= MAXIMUM_FRAMEBUFFER_DIMENSION && capture_width * capture_height <= 64 * 1024 * 1024))
+        // NB: The compositor paints only the source rectangle, with its top left corner at the framebuffer's.
+        auto framebuffer_size = source_rectangle.size();
+        if (framebuffer_size.width() > MAXIMUM_FRAMEBUFFER_DIMENSION || framebuffer_size.height() > MAXIMUM_FRAMEBUFFER_DIMENSION
+            || static_cast<u64>(framebuffer_size.width()) * framebuffer_size.height() > 64 * 1024 * 1024)
             return state->complete(Error::from_code(ErrorCode::UnsupportedOperation, "The screenshot is too large"sv));
-        Gfx::IntSize capture_size { static_cast<int>(capture_width), static_cast<int>(capture_height) };
-        auto framebuffer = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, capture_size);
+
+        auto framebuffer = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, framebuffer_size);
         if (framebuffer.is_error())
             return state->complete(Error::from_code(ErrorCode::UnableToCaptureScreen, "Unable to allocate the screenshot"sv));
 
         auto bitmap = framebuffer.release_value();
-        HTML::PaintConfig paint_config { .screenshot_document_origin = document_origin, .canvas_fill_rect = Gfx::IntRect { {}, capture_size } };
-        navigable->render_screenshot(bitmap, paint_config, [state, framebuffer = bitmap, source_rectangle, destination_size, format_type = move(format_type), format_quality](auto result) mutable {
+        HTML::PaintConfig paint_config { .screenshot_document_origin = document_origin, .canvas_fill_rect = source_rectangle };
+        auto on_screenshot = [state, framebuffer = bitmap, destination_size, format_type = move(format_type), format_quality](auto result) mutable {
             if (result == Compositor::ScreenshotResult::Failed)
                 return state->complete(Error::from_code(ErrorCode::UnsupportedOperation, "The compositor did not take the screenshot"sv));
 
-            auto cropped = framebuffer->cropped(source_rectangle);
-            // NB: A screenshot too large to allocate is an unsupported operation.
-            if (cropped.is_error())
-                return state->complete(Error::from_code(ErrorCode::UnsupportedOperation, "The screenshot is too large"sv));
-
-            auto canvas = scale_bitmap(cropped.value(), destination_size);
+            auto canvas = scale_bitmap(framebuffer, destination_size);
             if (canvas.is_error())
                 return state->complete(Error::from_code(ErrorCode::UnableToCaptureScreen, "Unable to scale the screenshot"sv));
 
@@ -1087,7 +1081,8 @@ void capture_screenshot(HTML::Navigable& navigable, JsonObject const& params, On
 
             // 17. Return success with data body.
             state->complete(JsonValue { move(body) });
-        });
+        };
+        navigable->render_screenshot(bitmap, paint_config, move(on_screenshot), source_rectangle.location());
     }));
     document->page().client().request_frame();
 }

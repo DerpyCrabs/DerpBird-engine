@@ -98,7 +98,6 @@ pub(crate) fn read_database(realm: Gc<Realm>, name: &Utf16String) -> (i64, Vec<u
 
 /// A WebIDL::DOMException of LibWeb.
 #[derive(Clone, Trace)]
-#[gc(crate = libjs_rust)]
 pub(crate) struct DomException(CppCell);
 
 impl DomException {

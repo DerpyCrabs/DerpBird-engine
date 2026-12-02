@@ -277,15 +277,17 @@ struct SpawnedChildContext {
     int child_errno { 0 };
 };
 
+[[noreturn]] NO_SANITIZE_ADDRESS static void report_errno_and_exit(SpawnedChildContext& context, int error)
+{
+    context.child_errno = error;
+    _exit(127);
+}
+
 // The child shares our memory but has its own stack until exec(), while the spawning thread waits.
 // Like a vfork() child, it may only make system calls: allocating could corrupt our heap.
 NO_SANITIZE_ADDRESS static int spawned_child_main(void* argument)
 {
     auto& context = *static_cast<SpawnedChildContext*>(argument);
-    auto report_errno_and_exit = [&](int error) {
-        context.child_errno = error;
-        _exit(127);
-    };
 
     // Reset handlers before unblocking signals so they cannot touch our shared state.
     // Use raw syscalls to avoid sanitizer wrappers modifying bookkeeping in our memory.
@@ -298,7 +300,9 @@ NO_SANITIZE_ADDRESS static int spawned_child_main(void* argument)
         KernelSignalAction action {};
         if (syscall(SYS_rt_sigaction, signal_number, nullptr, &action, kernel_signal_set_size) < 0)
             continue;
-        if (action.handler == reinterpret_cast<void*>(SIG_IGN) || action.handler == reinterpret_cast<void*>(SIG_DFL))
+        // NB: Spawned programs get SIGPIPE's default action, even if we ignore it.
+        if (action.handler == reinterpret_cast<void*>(SIG_DFL)
+            || (action.handler == reinterpret_cast<void*>(SIG_IGN) && signal_number != SIGPIPE))
             continue;
         KernelSignalAction default_action {};
         default_action.handler = reinterpret_cast<void*>(SIG_DFL);
@@ -307,29 +311,28 @@ NO_SANITIZE_ADDRESS static int spawned_child_main(void* argument)
 
     if (context.options.die_with_parent) {
         if (prctl(PR_SET_PDEATHSIG, SIGKILL) < 0)
-            report_errno_and_exit(errno);
+            report_errno_and_exit(context, errno);
         if (getppid() != context.parent_pid)
             _exit(127);
     }
 
     if (context.options.new_process_group && setpgid(0, 0) < 0)
-        report_errno_and_exit(errno);
+        report_errno_and_exit(context, errno);
 
     if (auto error = run_file_actions_in_child(context.options.file_actions); error.has_value())
-        report_errno_and_exit(error.value());
+        report_errno_and_exit(context, error.value());
     if (auto error = close_undeclared_descriptors(context.descriptors_to_keep); error.has_value())
-        report_errno_and_exit(error.value());
+        report_errno_and_exit(context, error.value());
 
     if (syscall(SYS_rt_sigprocmask, SIG_SETMASK, &context.child_signal_mask, nullptr, kernel_signal_set_size) < 0)
-        report_errno_and_exit(errno);
+        report_errno_and_exit(context, errno);
 
     if (context.options.search_for_executable_in_path)
         execvpe(context.options.executable.characters(), const_cast<char* const*>(context.arguments.data()), context.environment);
     else
         execve(context.options.executable.characters(), const_cast<char* const*>(context.arguments.data()), context.environment);
 
-    report_errno_and_exit(errno);
-    return 127;
+    report_errno_and_exit(context, errno);
 }
 
 // Share memory until exec(), as posix_spawn() does, to avoid fork()'s page-table copying and copy-on-write setup.
@@ -457,6 +460,13 @@ ErrorOr<Process> Process::spawn(ProcessSpawnOptions const& options)
             CHECK(posix_spawn_file_actions_addinherit_np(&spawn_actions, fd));
     }
 #endif
+
+    // Spawned programs get SIGPIPE's default action, even if we ignore it.
+    sigset_t default_signals;
+    sigemptyset(&default_signals);
+    sigaddset(&default_signals, SIGPIPE);
+    CHECK(posix_spawnattr_setsigdefault(&spawn_attributes, &default_signals));
+    spawn_flags |= POSIX_SPAWN_SETSIGDEF;
 
     CHECK(posix_spawnattr_setflags(&spawn_attributes, spawn_flags));
 

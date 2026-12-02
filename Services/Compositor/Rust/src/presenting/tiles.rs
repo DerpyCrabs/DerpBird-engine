@@ -26,11 +26,11 @@ use libgfx_rust::{Color, FloatPoint, FloatSize, IntRect, IntSize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
-const RASTER_SCRATCH_SURFACE_RELEASE_DELAY: Duration = Duration::from_milliseconds(3000);
-const TIME_SPARE_TILE_STAYS_POOLED_FOR_CONTENT_THAT_COMES_BACK: Duration = Duration::from_milliseconds(3000);
-const TIME_SPARE_SURFACE_IS_KEPT_FOR_NEXT_TILE: Duration = Duration::from_milliseconds(3000);
-// About the tiles of two rows of a wide viewport, which a scroll lets go of and needs anew with each row it passes.
-const MAXIMUM_SPARE_SURFACE_COUNT: usize = 16;
+const RASTER_SCRATCH_SURFACE_RELEASE_DELAY: Duration = Duration::from_milliseconds(1000);
+const TIME_SPARE_TILE_STAYS_POOLED_FOR_CONTENT_THAT_COMES_BACK: Duration = Duration::from_milliseconds(1000);
+const TIME_SPARE_SURFACE_IS_KEPT_FOR_NEXT_TILE: Duration = Duration::from_milliseconds(1000);
+// Keep a small pool of spare tile surfaces for smooth scrolling without holding tens of MiB of idle GPU textures.
+const MAXIMUM_SPARE_SURFACE_COUNT: usize = 4;
 
 pub(super) struct TileShownInFrame {
     pub(super) coord: TileCoord,
@@ -130,11 +130,10 @@ impl PooledTile {
 
 type TilePool = HashMap<ContentHash, PooledTile>;
 
-/// The tiles a layer holds, by cell, and a version that changes with them.
+/// The tiles a layer holds, by cell.
 #[derive(Default)]
 struct HeldTiles {
     by_cell: BTreeMap<TileCoord, ContentHash>,
-    content_version: u64,
 }
 
 fn pooled_held_tiles<'a>(
@@ -224,11 +223,6 @@ impl LayerTiles {
             .get(&content_hash)
             .filter(|pooled| pooled.holds_current_pixels_over_ignoring_backend(part_of_cell_needed))
             .map(PooledTile::coverage)
-    }
-
-    /// The content version of the tiles the layer holds, or none for a layer that holds no tiles yet.
-    pub(super) fn content_version_of(&self, identity: &LayerIdentity) -> Option<u64> {
-        Some(self.held_by_layer.get(identity)?.content_version)
     }
 
     pub(super) fn bounds_held_by(&self, identity: &LayerIdentity) -> IntRect {
@@ -755,7 +749,6 @@ impl LayerTiles {
             });
         }
         if held_tiles_changed || !tiles_to_raster.is_empty() {
-            held.content_version = held.content_version.wrapping_add(1);
             self.changed_since_eviction = true;
         }
         if tiles_to_raster.is_empty() {
@@ -1053,7 +1046,7 @@ fn batch_tiles_to_raster_by_cuts(shown: &[TileShownInFrame], tiles_to_raster: &[
 #[cfg(test)]
 mod tests {
     use super::*;
-    use libcompositing_rust::display_list::layers::{LayerIndex, PlacementNodeIdentity};
+    use libcompositing_rust::display_list::layers::{LayerIndex, LayerPresentation, PlacementNodeIdentity};
     use libgfx_rust::AffineTransform;
 
     const VIEWPORT: IntRect = IntRect::new(0, 0, 800, 600);
@@ -1071,7 +1064,7 @@ mod tests {
             space_to_frame: SpaceToFrame::Transform(transform),
             composite_clip: None,
             rounded_composite_clips: Vec::new(),
-            shown_by_window_server: false,
+            presentation: LayerPresentation::HeldByFrame,
         }
     }
 
@@ -1098,13 +1091,7 @@ mod tests {
             })
             .collect();
         LayerTiles {
-            held_by_layer: HashMap::from([(
-                LAYER,
-                HeldTiles {
-                    by_cell,
-                    content_version: 0,
-                },
-            )]),
+            held_by_layer: HashMap::from([(LAYER, HeldTiles { by_cell })]),
             pool,
             ..LayerTiles::default()
         }

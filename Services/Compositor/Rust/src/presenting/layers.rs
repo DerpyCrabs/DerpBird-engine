@@ -7,6 +7,12 @@
 //! The layers a frame is painted in, each cached as tiles from one frame and one list to the next, and what of them the
 //! window server shows above the frame by itself.
 
+mod precomposited_effects;
+
+use precomposited_effects::precomposited_effects_of_frame;
+pub(super) use precomposited_effects::{PrecompositedEffect, SurfacesOfPrecompositedEffects};
+
+use super::damage::FrameDamage;
 use super::layer_overlay::{
     FrameWorkCounts, LayerOverlayModel, MediaPresentation, ModelLayer, ModelLayerContent, NamedVisualContextNode,
     PaintedLayerPresentation, RasterCountsByCause, layers_whose_names_are_shown,
@@ -20,8 +26,9 @@ use super::{
     apply_raster_transform, composite_inside_effects_of_frame, inflated, replay_into, replay_with_scroll_offsets,
 };
 use crate::context_scene::ReceivedLayerPlan;
-use crate::raster_host::{FfiSublayer, LiveContent, RasterHost, SurfaceSampling};
+use crate::raster_host::{LiveContent, RasterHost, SurfaceSampling};
 use crate::surfaces::painting_surface::PaintingSurface;
+use crate::window_server::PlannedSublayer;
 use libcompositing_rust::display_list::commands::{
     CanvasId, CompositorContextId, EffectNodeIndex, ImageFrameResourceId, SpatialNodeIndex, VideoSinkHandle,
 };
@@ -29,8 +36,8 @@ use libcompositing_rust::display_list::effect_geometry::{
     backdrop_filter_read_reach, composited_filter_read_reach_in_device_pixels, spreading_filter_of,
 };
 use libcompositing_rust::display_list::layers::{
-    BandIndex, LayerContent, LayerIdentity, LayerIndex, LayerStack, LayeringObstacles, NodeNamesFromIndices,
-    PlacementNodeIdentity, RasterSpaceIndex, SpaceToFrame, StackLayer, VisualContextNodeNamer,
+    BandIndex, LayerContent, LayerIdentity, LayerIndex, LayerPresentation, LayerStack, LayeringObstacles,
+    NodeNamesFromIndices, PlacementNodeIdentity, RasterSpaceIndex, SpaceToFrame, StackLayer, VisualContextNodeNamer,
     WhatWindowServerShowsOfFrame, WhyFrameHoldsLayer, WhyListIsOneLayer, WindowServerCompositing,
     WindowServerPlacementsOfEffects, WindowServerPlacementsOfMedia,
 };
@@ -38,7 +45,9 @@ use libcompositing_rust::display_list::placement::{
     RasterSpaceGeometry, RasterSpaces, WhatEverySpaceOfTreeShares, raster_scroll_offsets,
 };
 use libcompositing_rust::display_list::reach::Reach;
-use libcompositing_rust::display_list::replay::{CompositeClipsOfRaster, ReplaySelection};
+use libcompositing_rust::display_list::replay::{
+    CompositeClipsOfRaster, CompositedInto, EffectGeometrySharedAmongReplays, ReplaySelection,
+};
 use libcompositing_rust::display_list::storage::ListSpan;
 use libcompositing_rust::display_list::tile_keys::{
     BandTileKeys, ContentHash, FrameStateReadByReplay, LayerRasterSettings, LiveContentVersions, TileCoverage,
@@ -46,14 +55,17 @@ use libcompositing_rust::display_list::tile_keys::{
 };
 use libcompositing_rust::display_list::tiles::{TILE_HEIGHT_IN_DEVICE_PIXELS, TILE_WIDTH_IN_DEVICE_PIXELS};
 use libcompositing_rust::scrolling::DisplayList;
-use libcompositing_rust::visual_context::{VisualContextTree, WorldTransforms};
+use libcompositing_rust::visual_context::{
+    EntriesWorkedOutAsRead, SpatialNodeTransforms, VisualContextTree, WorldTransformsWorkedOutAsRead,
+};
 use libgfx_rust::{
     AffineTransform, Color, CornerRadii, FloatMatrix4x4, FloatPoint, IntPoint, IntRect, multiply_affine,
 };
 use std::borrow::Cow;
-use std::cell::{OnceCell, RefCell};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 
 // A frame drawn with a plan may show tiles, of one color or not, of as many pixels as this many layers that each show
 // every cell a rect of the viewport's size can touch, which a viewport smaller than a cell needs whole. The layers of a
@@ -96,7 +108,7 @@ impl LiveContentVersions for LiveContentVersionsOfFrame<'_> {
         self.live_content
             .video_sinks
             .get(&video_sink.0)
-            .and_then(|sink| sink.has_frame.then_some(sink.frame_id))
+            .and_then(|sink| sink.frame.is_some().then_some(sink.frame_id))
     }
 
     fn image_frame_pixel_generation(&self, image_frame: ImageFrameResourceId) -> Option<u64> {
@@ -109,8 +121,7 @@ impl LiveContentVersions for LiveContentVersionsOfFrame<'_> {
 }
 
 /// Where a frame composites a layer: offset by the scroll offsets of its space's anchors, within its composite clip
-/// and the rounded composite clips inside it, and whether the frame holds it or the window server shows it by
-/// itself.
+/// and the rounded composite clips inside it, and how the layer reaches the screen.
 #[derive(Clone, Debug)]
 pub struct LayerCompositingInFrame {
     /// Where the layer is in the stack the frame draws with.
@@ -119,10 +130,12 @@ pub struct LayerCompositingInFrame {
     pub(super) space_to_frame: SpaceToFrame,
     pub(super) composite_clip: Option<IntRect>,
     pub(super) rounded_composite_clips: Vec<(IntRect, CornerRadii)>,
-    pub(super) shown_by_window_server: bool,
+    /// A band it names is one of the stack the frame draws with.
+    pub(super) presentation: LayerPresentation,
 }
 
-// Two frames composite a layer alike wherever their stacks hold it.
+// Two frames composite a layer alike wherever their stacks hold it, and however a layer the frame does not hold reaches
+// the screen.
 impl PartialEq for LayerCompositingInFrame {
     fn eq(&self, other: &Self) -> bool {
         let Self {
@@ -131,17 +144,21 @@ impl PartialEq for LayerCompositingInFrame {
             space_to_frame,
             composite_clip,
             rounded_composite_clips,
-            shown_by_window_server,
+            presentation,
         } = self;
         *identity == other.identity
             && *space_to_frame == other.space_to_frame
             && *composite_clip == other.composite_clip
             && *rounded_composite_clips == other.rounded_composite_clips
-            && *shown_by_window_server == other.shown_by_window_server
+            && presentation.is_held_by_frame() == other.presentation.is_held_by_frame()
     }
 }
 
 impl LayerCompositingInFrame {
+    pub(super) fn is_held_by_frame(&self) -> bool {
+        self.presentation.is_held_by_frame()
+    }
+
     pub(super) fn rect_in_frame(&self, rect_in_layer_space: IntRect, within: IntRect) -> IntRect {
         rect_in_frame_of_space(rect_in_layer_space, self.space_to_frame, self.composite_clip, within)
     }
@@ -171,7 +188,7 @@ impl LayerCompositingInFrame {
 
 /// The tile keys of a band of the stack of frames, and the geometry they were bound with besides the list of the stack.
 struct BandTileKeysOfFrame {
-    geometry: Rc<RasterSpaceGeometry>,
+    geometry: Rc<RasterSpaceGeometry<'static>>,
     tile_keys: BandTileKeys,
 }
 
@@ -184,6 +201,9 @@ pub struct LayerUpdate {
     // Per layer of the stack.
     shown_tiles_by_layer: Vec<Vec<TileShownInFrame>>,
     composited_filter_read_reach_by_layer: Vec<i32>,
+    // Per raster space of the stack.
+    composite_offsets: Vec<IntPoint>,
+    spaces_to_frame: Vec<SpaceToFrame>,
     pub(super) frame_allows_lcd_text: bool,
     /// Whether the window server shows by itself a canvas or video that draws something else than in the latest frame,
     /// or that was no layer of it, which the window server shows only once the frame is presented.
@@ -204,17 +224,12 @@ impl LayerUpdate {
         self.layers.window_server_shows_every_layer()
     }
 
-    /// Whether the window server shows layers of the frame tile by tile, which the frame rasters the tiles of even
-    /// where it paints nothing into a store.
-    pub fn window_server_shows_tiles(&self) -> bool {
-        self.layers.shown_by_window_server() && self.layers.window_server_compositing.shows_tiles_of_painted_layers
-    }
-
     /// Has the frame hold every layer, as where the window server could not be given what it was to show.
     pub(super) fn hold_every_layer_in_frame(&mut self) {
         for compositing in &mut self.layers.compositing_of_layers {
-            compositing.shown_by_window_server = false;
+            compositing.presentation = LayerPresentation::HeldByFrame;
         }
+        self.layers.precomposited_effects.clear();
     }
 
     /// The damage grown over all that a composited effect reads wherever it reaches that, as compositing the effect
@@ -241,12 +256,14 @@ impl LayerUpdate {
 struct CachedRasterSpaceGeometry {
     tree_copy_number: u64,
     tree_copy_without_animation_samples: u64,
-    geometry: Rc<RasterSpaceGeometry>,
+    geometry: Rc<RasterSpaceGeometry<'static>>,
 }
 
 #[derive(Clone)]
 struct NameOfLayerForOverlay {
     name: Rc<str>,
+    name_without_index_and_raster_space: Rc<str>,
+    raster_space: Rc<str>,
     nodes_named: Rc<[NamedVisualContextNode]>,
 }
 
@@ -343,9 +360,9 @@ impl StackOfFrames {
     /// Per raster space, its geometry under the tree and the scroll offsets of the frame.
     fn geometries_of_spaces(
         &mut self,
-        tree: &VisualContextTree,
+        tree: &Arc<VisualContextTree>,
         scroll_offsets: &[FloatPoint],
-    ) -> Vec<Rc<RasterSpaceGeometry>> {
+    ) -> Vec<Rc<RasterSpaceGeometry<'static>>> {
         let stack = &self.stack;
         let mut geometries = Vec::with_capacity(stack.spaces.len());
         for (space_index, cached_geometry) in self.geometry_by_space.iter_mut().enumerate() {
@@ -371,11 +388,12 @@ impl StackOfFrames {
                             == offset_of_node(scroll_offsets, node_index)
                     }),
                     None => {
-                        cached.geometry.raster_scroll_offsets
-                            == raster_scroll_offsets(&stack.spaces, raster_space_index, scroll_offsets)
+                        *cached.geometry.raster_scroll_offsets
+                            == *raster_scroll_offsets(&stack.spaces, raster_space_index, scroll_offsets)
                     }
                 }
             {
+                cached.geometry.world.read_tree(tree);
                 geometries.push(cached.geometry.clone());
                 continue;
             }
@@ -395,12 +413,21 @@ impl StackOfFrames {
                         .1
                 }
             };
-            let geometry = Rc::new(RasterSpaceGeometry::new(
+            let raster_scroll_offsets: Rc<[FloatPoint]> =
+                raster_scroll_offsets(&stack.spaces, raster_space_index, scroll_offsets).into();
+            let world = Rc::new(WorldTransformsWorkedOutAsRead::new(
+                tree.clone(),
+                raster_scroll_offsets.clone(),
+                Some(self.viewport_to_raster_transform),
+                stack.spaces[space_index].raster_root(),
+                EntriesWorkedOutAsRead::default(),
+            ));
+            let geometry = Rc::new(RasterSpaceGeometry::with_world(
                 tree,
                 raster_spaces,
                 raster_space_index,
-                scroll_offsets,
-                self.viewport_to_raster_transform,
+                raster_scroll_offsets,
+                world,
                 what_every_space_of_tree_shares,
             ));
             *cached_geometry = Some(CachedRasterSpaceGeometry {
@@ -431,6 +458,8 @@ pub struct PaintedLayers {
     pub(super) stack: Rc<LayerStack>,
     /// From the base layer up, the layers that can hold something, and where the frame composites each.
     pub(super) compositing_of_layers: Vec<LayerCompositingInFrame>,
+    /// The effects the frame precomposites and shows something of, bottom to top.
+    pub(super) precomposited_effects: Vec<PrecompositedEffect>,
     pub(super) window_server_placements_of_media: WindowServerPlacementsOfMedia,
     pub(super) window_server_placements_of_effects: WindowServerPlacementsOfEffects,
     /// What the window server that shows the frame composites by itself, besides canvases and videos.
@@ -443,25 +472,19 @@ pub struct PaintedLayers {
 }
 
 impl PaintedLayers {
-    /// Whether the window server shows layers of the frame by itself.
+    /// Whether the window server shows layers of the frame, by themselves or inside precomposited effects.
     pub fn shown_by_window_server(&self) -> bool {
         self.compositing_of_layers
             .iter()
-            .any(|compositing| compositing.shown_by_window_server)
+            .any(|compositing| !compositing.is_held_by_frame())
     }
 
-    /// Whether the window server shows every layer of the frame by itself, so that the frame holds none and needs no
-    /// store. It shows the base layer only where it shows every layer above it.
+    /// Whether the window server shows every layer of the frame, so that the frame holds none and needs no store. It
+    /// shows the base layer only where it shows every layer above it.
     pub fn window_server_shows_every_layer(&self) -> bool {
         self.compositing_of_layers
             .first()
-            .is_some_and(|base_layer_compositing| base_layer_compositing.shown_by_window_server)
-    }
-
-    /// Whether the window server shows the tiles of the layer by itself, so that what changes of them changes
-    /// nothing of what the frame holds.
-    fn window_server_shows_tiles_of(&self, compositing: &LayerCompositingInFrame) -> bool {
-        compositing.shown_by_window_server && self.window_server_compositing.shows_tiles_of_painted_layers
+            .is_some_and(|base_layer_compositing| !base_layer_compositing.is_held_by_frame())
     }
 }
 
@@ -472,6 +495,7 @@ pub struct ContextLayers {
     stack_of_frames: Option<StackOfFrames>,
     layering_obstacles_of_frames_not_drawn_as_planned: Option<LayeringObstaclesOfListAndTree>,
     pub(super) tiles: LayerTiles,
+    pub(super) surfaces_of_precomposited_effects: SurfacesOfPrecompositedEffects,
     pub(super) window_server: WindowServerLayers,
     /// The plan whose frames at a raster scale show more tiles than a frame may, which frames at that scale draw as one
     /// layer until another plan comes. The address of its stack is kept from being taken by the stack of another plan.
@@ -682,7 +706,7 @@ fn rect_of_kept_tiles(
 fn composited_filter_read_reach_by_layer(
     stack: &LayerStack,
     tree: &VisualContextTree,
-    geometries: &[Rc<RasterSpaceGeometry>],
+    geometries: &[Rc<RasterSpaceGeometry<'static>>],
 ) -> Vec<i32> {
     stack.summed_read_reach_of_composited_filters_by_layer(|node_index, effect| {
         let effect_node = &tree.effect_nodes[effect.0 as usize];
@@ -883,11 +907,10 @@ fn damage_of_layers_moved_by_animated_transforms(
         if latest == current {
             continue;
         }
-        // The window server moves and clips a layer it shows tile by tile, which changes nothing of what the frame
-        // holds.
-        let window_server_shows_layer_in_both_frames = latest.identity == current.identity
-            && latest.shown_by_window_server
-            && layer_update.layers.window_server_shows_tiles_of(current);
+        // The window server moves and clips a layer it shows, by itself or inside a precomposited effect, which changes
+        // nothing of what the frame holds.
+        let window_server_shows_layer_in_both_frames =
+            latest.identity == current.identity && !latest.is_held_by_frame() && !current.is_held_by_frame();
         if window_server_shows_layer_in_both_frames {
             continue;
         }
@@ -931,7 +954,7 @@ struct CompositedEffectsOfFrame {
 fn composited_effects_of_frame(
     stack: &LayerStack,
     tree: &VisualContextTree,
-    geometries: &[Rc<RasterSpaceGeometry>],
+    geometries: &[Rc<RasterSpaceGeometry<'static>>],
     tile_keying_by_raster_space: &[TileKeyingOfRasterSpace<'_>],
     composite_offsets: &[IntPoint],
     spaces_to_frame: &[SpaceToFrame],
@@ -986,7 +1009,61 @@ fn composited_effects_of_frame(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LayersToComposite {
     HeldByFrame,
+    /// By itself or inside a precomposited effect, as a snapshot of the frame on screen composites them.
     ShownByWindowServer,
+    /// Inside the effect of the band, as precompositing the effect composites them.
+    InsidePrecompositedEffect(BandIndex),
+}
+
+impl LayersToComposite {
+    fn includes(self, compositing: &LayerCompositingInFrame) -> bool {
+        match self {
+            LayersToComposite::HeldByFrame => compositing.is_held_by_frame(),
+            LayersToComposite::ShownByWindowServer => !compositing.is_held_by_frame(),
+            LayersToComposite::InsidePrecompositedEffect(band_index) => {
+                compositing.presentation == LayerPresentation::InPrecompositedEffect(band_index)
+            }
+        }
+    }
+}
+
+pub(super) enum CompositionStep<Composited> {
+    EnterBandOfCompositedEffect(BandIndex),
+    LeaveInnermostBandEntered,
+    Composite(Composited),
+}
+
+/// Walks what is composited from the bottom up, each with the bands of composited effects it is composited inside,
+/// innermost first: enters the bands around each that the one before was not in, once it left those that this one is
+/// not in, and leaves every band entered at the end.
+pub(super) fn walk_composition<Composited>(
+    composited_with_bands_around: impl IntoIterator<Item = (Composited, impl IntoIterator<Item = BandIndex>)>,
+    mut step: impl FnMut(CompositionStep<Composited>),
+) {
+    let mut entered_composited_bands: Vec<BandIndex> = Vec::new();
+    let mut composited_bands_around: Vec<BandIndex> = Vec::new();
+    for (composited, bands_around_innermost_first) in composited_with_bands_around {
+        composited_bands_around.clear();
+        composited_bands_around.extend(bands_around_innermost_first);
+        composited_bands_around.reverse();
+        let count_of_bands_still_entered = entered_composited_bands
+            .iter()
+            .zip(&composited_bands_around)
+            .take_while(|(entered, around)| entered == around)
+            .count();
+        while entered_composited_bands.len() > count_of_bands_still_entered {
+            entered_composited_bands.pop();
+            step(CompositionStep::LeaveInnermostBandEntered);
+        }
+        for &band_index in &composited_bands_around[count_of_bands_still_entered..] {
+            entered_composited_bands.push(band_index);
+            step(CompositionStep::EnterBandOfCompositedEffect(band_index));
+        }
+        step(CompositionStep::Composite(composited));
+    }
+    for _ in entered_composited_bands {
+        step(CompositionStep::LeaveInnermostBandEntered);
+    }
 }
 
 fn compositing_of_layer(
@@ -1004,7 +1081,7 @@ fn compositing_of_layer(
             stack.layers[layer_index.0].placement_node_index,
             composite_offsets,
         ),
-        shown_by_window_server: false,
+        presentation: LayerPresentation::HeldByFrame,
     }
 }
 
@@ -1027,7 +1104,7 @@ impl ContextPresenting {
         frame_allows_lcd_text: bool,
     ) -> (LayerUpdate, IntRect) {
         let raster_transform = self.raster_transform();
-        let tree = frame.frame_inputs.visual_context_tree.as_arc();
+        let tree = &frame.frame_inputs.visual_context_tree;
         // A plan places spaces that scroll at whole device pixels of the viewport it was made within, which a raster
         // that scales them or shifts them by a fraction lacks, as does a viewport of another size. So only a stack of
         // one layer, in the viewport's space, is drawn under a raster transform other than identity, and what
@@ -1092,7 +1169,7 @@ impl ContextPresenting {
         frame_allows_lcd_text: bool,
     ) -> Option<(LayerUpdate, IntRect)> {
         let storage = frame.display_list.storage();
-        let tree = frame.frame_inputs.visual_context_tree.as_arc();
+        let tree = &frame.frame_inputs.visual_context_tree;
         let scroll_offsets = frame.frame_inputs.presented_scroll_state_snapshot.device_offsets();
         let raster_transform = self.raster_transform();
         let stack_of_frames = self
@@ -1115,60 +1192,58 @@ impl ContextPresenting {
         let stack = stack_the_frame_draws_with.as_ref();
         let extent_of_viewport_space = extent_of_viewport_space(stack);
         let rect_of_raster_shown = raster_shown_through_frame.intersected(extent_of_viewport_space);
-        // Built at the first question, as only media the window server may show and spaces whose anchors the
-        // compositor animates ask for it.
-        let world_transforms_of_frame = OnceCell::new();
-        let world_of_frame = || {
-            world_transforms_of_frame
-                .get_or_init(|| WorldTransforms::new(tree, scroll_offsets, Some(FloatMatrix4x4::identity())))
-        };
-        let window_server_may_show_media = self.why_window_server_shows_no_media_of_this_context(env).is_none();
+        let world_of_frame = WorldTransformsWorkedOutAsRead::new(
+            tree.as_ref(),
+            scroll_offsets,
+            Some(FloatMatrix4x4::identity()),
+            None,
+            EntriesWorkedOutAsRead::default(),
+        );
         let window_server_compositing = self.window_server_compositing(env);
-        let window_server_placements_of_media = if window_server_may_show_media {
-            stack.window_server_placements_of_media(storage, tree, world_of_frame, extent_of_viewport_space)
+        let window_server_placements_of_media = if window_server_compositing.shows_tiles_of_painted_layers {
+            stack.window_server_placements_of_media(storage, tree, &world_of_frame, extent_of_viewport_space)
         } else {
             WindowServerPlacementsOfMedia::default()
         };
         let composite_offsets = stack.composite_offsets(scroll_offsets);
-        let spaces_to_frame = stack.spaces_to_frame(&composite_offsets, |anchor| world_of_frame().draw_matrix(anchor));
+        let spaces_to_frame = stack.spaces_to_frame(&composite_offsets, |anchor| world_of_frame.draw_matrix(anchor));
         let window_server_placements_of_effects = if window_server_compositing.shows_tiles_of_painted_layers {
             stack.window_server_placements_of_composited_effects(
                 storage,
                 tree,
-                world_of_frame,
+                &world_of_frame,
                 window_server_compositing,
             )
         } else {
             WindowServerPlacementsOfEffects::default()
         };
-        let shown_by_window_server_by_layer = if window_server_may_show_media {
-            stack.layers_the_window_server_shows(
-                &composite_offsets,
-                &WhatWindowServerShowsOfFrame {
-                    compositing: window_server_compositing,
-                    can_show_media_of_layer: &|layer_index| {
-                        self.why_window_server_does_not_show_media_layer(
-                            env,
-                            &window_server_placements_of_media,
-                            layer_index,
-                            &stack.layers[layer_index.0],
-                            live_content,
-                        )
-                        .is_none()
-                    },
-                    can_composite_effect_of_node: &|node_index| {
-                        matches!(window_server_placements_of_effects.of_node(node_index), Some(Ok(_)))
-                    },
+        let presentation_by_layer = stack.presentation_of_layers(
+            &composite_offsets,
+            &WhatWindowServerShowsOfFrame {
+                compositing: window_server_compositing,
+                can_show_media_of_layer: &|layer_index| {
+                    self.why_window_server_does_not_show_media_layer(
+                        env,
+                        &window_server_placements_of_media,
+                        layer_index,
+                        &stack.layers[layer_index.0],
+                        live_content,
+                    )
+                    .is_none()
                 },
-            )
-        } else {
-            vec![false; stack.layers.len()]
-        };
+                can_composite_effect_of_node: &|node_index| {
+                    matches!(window_server_placements_of_effects.of_node(node_index), Some(Ok(_)))
+                },
+                can_precomposite_effect_of_node: &|node_index| {
+                    window_server_placements_of_effects.can_precomposite_effect_of_node(node_index)
+                },
+            },
+        );
         let compositing_of_layers: Vec<LayerCompositingInFrame> = (stack.base_layer.0..stack.layers.len())
             .map(LayerIndex)
             .filter(|&layer_index| layer_index == stack.base_layer || stack.layers[layer_index.0].may_hold_content)
             .map(|layer_index| LayerCompositingInFrame {
-                shown_by_window_server: shown_by_window_server_by_layer[layer_index.0],
+                presentation: presentation_by_layer[layer_index.0],
                 ..compositing_of_layer(stack, layer_index, &composite_offsets, &spaces_to_frame)
             })
             .collect();
@@ -1352,12 +1427,12 @@ impl ContextPresenting {
                 };
                 let media_replayed_in_latest_frame =
                     painted.and_then(|painted| painted.media_replayed_by_identity.get(&layer.identity).copied());
-                if !compositing.shown_by_window_server && media_replayed_in_latest_frame != Some(media_replayed) {
+                if compositing.is_held_by_frame() && media_replayed_in_latest_frame != Some(media_replayed) {
                     stale_rect = stale_rect.united(media_replayed.reach_in_frame).united(
                         media_replayed_in_latest_frame.map_or(IntRect::default(), |latest| latest.reach_in_frame),
                     );
                 }
-                if compositing.shown_by_window_server
+                if compositing.presentation == LayerPresentation::ShownByWindowServer
                     && matches!(layer.content, LayerContent::Media { .. })
                     && media_replayed_in_latest_frame
                         .is_none_or(|latest| latest.content_hash != media_replayed.content_hash)
@@ -1371,9 +1446,9 @@ impl ContextPresenting {
                 .iter()
                 .filter(|tile| matches!(tile.coverage, TileCoverage::OneColor(_)))
                 .count() as u64;
-            // The window server shows the tiles of the layer as they are, so the frame holds nothing that goes stale
-            // with them.
-            if compositing.shown_by_window_server && window_server_compositing.shows_tiles_of_painted_layers {
+            // The window server shows the tiles of the layer as they are, or inside a precomposited effect, so the
+            // frame holds nothing that goes stale with them.
+            if !compositing.is_held_by_frame() {
                 continue;
             }
             stale_rect = stale_rect.united(self.layers.tiles.stale_rect_of_layer(
@@ -1383,10 +1458,20 @@ impl ContextPresenting {
                 composited_filter_read_reach_by_layer[layer_index.0],
             ));
         }
+        let precomposited_effects = precomposited_effects_of_frame(
+            stack,
+            tree,
+            &geometries,
+            &composite_offsets,
+            &spaces_to_frame,
+            rect_of_raster_shown,
+            &compositing_of_layers,
+        );
         let layer_update = LayerUpdate {
             layers: PaintedLayers {
                 stack: stack_the_frame_draws_with,
                 compositing_of_layers,
+                precomposited_effects,
                 window_server_placements_of_media,
                 window_server_placements_of_effects,
                 window_server_compositing,
@@ -1397,6 +1482,8 @@ impl ContextPresenting {
             read_reaches_of_composited_effects_in_frame: composited_effects.read_reaches_in_frame,
             shown_tiles_by_layer,
             composited_filter_read_reach_by_layer,
+            composite_offsets,
+            spaces_to_frame,
             frame_allows_lcd_text,
             media_shown_by_window_server_changed,
             work_counts,
@@ -1432,6 +1519,8 @@ impl ContextPresenting {
         let mut names_of_layers = stack_of_frames.names_of_layers_for_overlay.borrow_mut();
         let name_not_shown = NameOfLayerForOverlay {
             name: Rc::from(""),
+            name_without_index_and_raster_space: Rc::from(""),
+            raster_space: Rc::from(""),
             nodes_named: Rc::default(),
         };
         let why_context_shows_no_media = self.why_window_server_shows_no_media_of_this_context(env);
@@ -1446,9 +1535,7 @@ impl ContextPresenting {
                 let content = match &layer.content {
                     LayerContent::Painted => ModelLayerContent::Painted {
                         tiles: self.layers.tiles.model_tiles_of(&compositing.identity),
-                        presentation: if window_server_shows_layers && compositing.shown_by_window_server {
-                            PaintedLayerPresentation::ShownByWindowServer
-                        } else {
+                        presentation: if !window_server_shows_layers || compositing.is_held_by_frame() {
                             let why = match why_context_shows_no_media {
                                 Some(why_context_shows_no_media) => why_context_shows_no_media.to_string(),
                                 None if some_tiles_were_painted_straight => {
@@ -1459,15 +1546,24 @@ impl ContextPresenting {
                                     .to_string(),
                             };
                             PaintedLayerPresentation::HeldByFrame { why }
+                        } else if compositing.presentation == LayerPresentation::ShownByWindowServer {
+                            PaintedLayerPresentation::ShownByWindowServer
+                        } else {
+                            PaintedLayerPresentation::InPrecompositedEffect
                         },
                     },
                     LayerContent::Media { .. } | LayerContent::OwnSurface { .. } => ModelLayerContent::Media {
                         reach: layer.reach,
-                        presentation: if window_server_shows_layers && compositing.shown_by_window_server {
+                        presentation: if window_server_shows_layers
+                            && compositing.presentation == LayerPresentation::ShownByWindowServer
+                        {
                             MediaPresentation::ShownByWindowServer
                         } else {
                             let why = match why_context_shows_no_media {
                                 Some(why_context_shows_no_media) => why_context_shows_no_media.to_string(),
+                                None if window_server_shows_layers && !compositing.is_held_by_frame() => {
+                                    WhyMediaIsReplayed::InsideAPrecompositedEffect.to_string()
+                                }
                                 // The compositor paints the surface of a caret or scroll bar, which the frame holds only
                                 // as it holds a painted layer.
                                 None if matches!(layer.content, LayerContent::OwnSurface { .. }) => self
@@ -1494,14 +1590,24 @@ impl ContextPresenting {
                         },
                     },
                 };
-                let NameOfLayerForOverlay { name, nodes_named } = if name_is_shown_by_layer[position] {
+                let NameOfLayerForOverlay {
+                    name,
+                    name_without_index_and_raster_space,
+                    raster_space,
+                    nodes_named,
+                } = if name_is_shown_by_layer[position] {
                     names_of_layers
                         .entry(layer_index)
                         .or_insert_with(|| {
                             let node_namer = NodeNamesFromIndicesNotingNodes::default();
                             let name = Rc::from(stack.name_of_layer(layer_index, &node_namer));
+                            let name_without_index_and_raster_space =
+                                Rc::from(stack.name_of_layer_without_index_and_raster_space(layer_index, &node_namer));
+                            let raster_space = Rc::from(stack.name_of_raster_space_of_layer(layer_index, &node_namer));
                             NameOfLayerForOverlay {
                                 name,
+                                name_without_index_and_raster_space,
+                                raster_space,
                                 nodes_named: Rc::from(node_namer.nodes_named.into_inner()),
                             }
                         })
@@ -1520,7 +1626,10 @@ impl ContextPresenting {
                 };
                 ModelLayer {
                     identity: compositing.identity,
+                    layer_index,
                     name,
+                    name_without_index_and_raster_space,
+                    raster_space,
                     nodes_named,
                     hidden: hidden_by_layer[position],
                     space_to_frame,
@@ -1539,7 +1648,7 @@ impl ContextPresenting {
                 .as_ref()
                 .map_or_else(Rc::default, |layer_plan| layer_plan.note_lines.clone()),
             work_counts_of_frame: layer_update.work_counts,
-            visual_context_tree_structural_epoch: frame.frame_inputs.visual_context_tree.structural_epoch(),
+            visual_context_tree_structural_epoch: frame.frame_inputs.visual_context_tree.structural_epoch,
             raster_counts_since_reset: RasterCountsByCause::default(),
             frames_rastering_since_reset: 0,
         };
@@ -1579,6 +1688,11 @@ impl ContextPresenting {
                         Some(Ok(_))
                     )
                 },
+                can_precomposite_effect_of_node: &|node_index| {
+                    painted_layers
+                        .window_server_placements_of_effects
+                        .can_precomposite_effect_of_node(node_index)
+                },
             },
         )
     }
@@ -1602,35 +1716,35 @@ impl ContextPresenting {
                 .iter()
                 .map(|compositing| compositing.identity)
                 .collect();
-            layers.window_server.keep_only_layers(&identities_in_stack);
             layers.tiles.keep_only_layers(&identities_in_stack);
         }
         layers.tiles.evict_spare_tiles_if_tiles_changed(env);
         painted_layers
     }
 
-    /// Paints what the frame holds of its layers over `damage_rect`, and presents the layers the window server shows to
-    /// it. Answers the rect it painted, which grows to the whole raster where the frame has to hold what the window
-    /// server was to show by itself, and the sublayers the window server shows of the frame, bottom to top. Unless
-    /// `paints_ui_overlays` is set, the frame leaves out the overlays of the browser and of the layers.
+    /// Rasters the tiles of the layers of the frame, made like `like`, precomposites the effects the frame
+    /// precomposites, and presents the layers the window server shows to it. Where it cannot be given them, the frame
+    /// holds every layer and repaints all of the raster. A frame that changes nothing it holds rasters no tile unless
+    /// the window server shows layers of it, and keeps the overlays the window server shows where they draw as in the
+    /// latest frame. Answers the sublayers the window server shows of the frame, bottom to top, and the rects of the
+    /// frame where tiles are painted straight from the list.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn paint_layered_frame(
+    pub(super) fn raster_and_present_layers(
         &mut self,
         env: &PresentingEnvironment<'_>,
-        surface: &Rc<PaintingSurface>,
+        like: &Rc<PaintingSurface>,
         frame: &FrameToPaint<'_>,
-        mut damage_rect: IntRect,
-        layer_update: &mut LayerUpdate,
+        frame_damage: &mut FrameDamage,
         live_content: &LiveContent,
-        paints_ui_overlays: bool,
-    ) -> (IntRect, Vec<FfiSublayer>) {
-        // A store can miss the damage of several frames, which joined can reach part of what a composited effect reads.
-        // A frame that maps the raster to its pixels through a transform repaints all of them, and what effects read is
-        // in the pixels of the raster.
-        if frame.frame_inputs.raster_to_frame.is_none() {
-            damage_rect = layer_update.damage_grown_over_what_composited_effects_read(damage_rect);
-        }
-        let rects_painted_straight = self.raster_tiles_of_layers(env, surface, frame, layer_update);
+        frame_changes_nothing_it_holds: bool,
+        overlays_draw_same_as_in_latest_frame: bool,
+    ) -> (Vec<PlannedSublayer>, Vec<IntRect>) {
+        let layer_update = &mut frame_damage.layers;
+        let rects_painted_straight = if frame_changes_nothing_it_holds && !layer_update.shown_by_window_server() {
+            Vec::new()
+        } else {
+            self.raster_tiles_of_layers(env, like, frame, layer_update)
+        };
 
         // The overlay goes into the surface the window server shows the overlays from, so it is worked out first,
         // expecting presenting to the window server to succeed.
@@ -1647,20 +1761,29 @@ impl ContextPresenting {
 
         let mut sublayers = Vec::new();
         if layer_update.shown_by_window_server() {
-            let presented_sublayers = rects_painted_straight
-                .is_empty()
+            let can_present_layers_to_window_server =
+                rects_painted_straight.is_empty() && self.precomposite_effects(env, like, frame, layer_update);
+            let presented_sublayers = can_present_layers_to_window_server
                 .then(|| {
-                    self.present_layers_to_window_server(env, frame, &layer_update.layers, surface, live_content, false)
+                    self.present_layers_to_window_server(
+                        env,
+                        frame,
+                        &layer_update.layers,
+                        like,
+                        live_content,
+                        frame_changes_nothing_it_holds && overlays_draw_same_as_in_latest_frame,
+                    )
                 })
                 .flatten();
             match presented_sublayers {
                 Some(presented_sublayers) => sublayers = presented_sublayers,
                 None => {
                     layer_update.hold_every_layer_in_frame();
-                    damage_rect = self.raster_rect();
+                    frame_damage.rect_in_raster_device_pixels = self.raster_rect();
                 }
             }
         }
+        let layer_update = &frame_damage.layers;
         if layer_update.shown_by_window_server() != expected_shown_by_window_server {
             self.update_layer_overlay_with_frame(
                 env,
@@ -1671,55 +1794,11 @@ impl ContextPresenting {
                 live_content,
             );
         }
-
-        self.composite_frame_from_layers(
-            env,
-            surface,
-            frame,
-            damage_rect,
-            layer_update,
-            &rects_painted_straight,
-            paints_ui_overlays,
-        );
-        if !layer_update.shown_by_window_server() {
-            self.layers.window_server.did_paint_compositor_overlays_into_store();
-        }
+        self.layers
+            .surfaces_of_precomposited_effects
+            .keep_only_those_of(&layer_update.layers.precomposited_effects);
         self.layer_overlay.did_paint_frame();
-        (damage_rect, sublayers)
-    }
-
-    /// Presents to the window server the layers it shows of a frame that changes nothing of what the frame holds, or
-    /// that holds nothing, once it has rastered the tiles those layers show, and answers the sublayers the window
-    /// server then shows of the frame, bottom to top. None where the window server cannot be given the layers, which
-    /// the frame then has to hold.
-    pub(super) fn present_layers_of_frame_painted_into_no_store(
-        &mut self,
-        env: &PresentingEnvironment<'_>,
-        frame: &FrameToPaint<'_>,
-        layer_update: &mut LayerUpdate,
-        live_content: &LiveContent,
-        overlays_draw_same_as_in_latest_frame: bool,
-    ) -> Option<Vec<FfiSublayer>> {
-        let surface_tiles_are_made_like = self
-            .layers
-            .window_server
-            .surface_tiles_are_made_like_without_store(env)?;
-        let rects_painted_straight =
-            self.raster_tiles_of_layers(env, &surface_tiles_are_made_like, frame, layer_update);
-        if !rects_painted_straight.is_empty() {
-            return None;
-        }
-        self.update_layer_overlay_with_frame(env, frame, layer_update, true, false, live_content);
-        let sublayers = self.present_layers_to_window_server(
-            env,
-            frame,
-            &layer_update.layers,
-            &surface_tiles_are_made_like,
-            live_content,
-            overlays_draw_same_as_in_latest_frame,
-        )?;
-        self.layer_overlay.did_paint_frame();
-        Some(sublayers)
+        (sublayers, rects_painted_straight)
     }
 
     /// Rasters the tiles that each painted layer of the frame shows and that lack current pixels, and answers the
@@ -1748,6 +1827,8 @@ impl ContextPresenting {
         let raster_shown_through_frame = frame.rect_of_raster_shown_in(viewport_rect);
         let rect_of_raster_shown = raster_shown_through_frame.intersected(extent_of_viewport_space);
         let tiles_replay_the_whole_list = stack.one_layer_list_cannot_tell_which_records_show_in_tile();
+        let effect_geometry_by_raster_space: Vec<EffectGeometrySharedAmongReplays> =
+            stack.spaces.iter().map(|_| Default::default()).collect();
         let mut rects_painted_straight = Vec::new();
         for compositing in &layer_update.layers.compositing_of_layers {
             let layer_index = compositing.layer_index;
@@ -1782,13 +1863,14 @@ impl ContextPresenting {
                     allows_lcd_text,
                     frame_edge_backdrop_blurs_mirror_at: frame_rect_in_layer_space.map(IntRect::to_float),
                     raster_root: stack.spaces[raster_space_index.0].raster_root(),
+                    effect_geometry_shared_among_replays: Some(&effect_geometry_by_raster_space[raster_space_index.0]),
                     ..ReplaySelection::default()
                 };
                 apply_raster_transform(raster, target, raster_scale, raster_translation);
                 replay_with_scroll_offsets(env, target, frame, selection, &geometry.raster_scroll_offsets);
             };
             if let LayerContent::OwnSurface { record_span } = layer.content {
-                if layer_update.layers.window_server_shows_tiles_of(compositing) {
+                if compositing.presentation == LayerPresentation::ShownByWindowServer {
                     let painting = OwnSurfacePainting {
                         content_hash: layer_update.layers.media_replayed_by_identity[&compositing.identity]
                             .content_hash,
@@ -1833,7 +1915,7 @@ impl ContextPresenting {
                     ),
                     clear_color: clear_color_of_layer(stack, layer_index, surface_clear_color),
                     rastered_within: stack.rect_rasters_of_space_stay_within(raster_space_index),
-                    shown_by_window_server: layer_update.layers.window_server_shows_tiles_of(compositing),
+                    shown_by_window_server: compositing.presentation == LayerPresentation::ShownByWindowServer,
                     window_server_shows_tiles: layer_update
                         .layers
                         .window_server_compositing
@@ -1858,17 +1940,25 @@ impl ContextPresenting {
         rects_painted_straight
     }
 
+    /// Composites what the frame holds of its layers into the surface over `damage_rect`, and answers the rect it
+    /// painted. Unless `paints_ui_overlays` is set, the frame leaves out the overlays of the browser and of the layers.
     #[allow(clippy::too_many_arguments)]
-    fn composite_frame_from_layers(
-        &self,
+    pub(super) fn composite_frame_from_layers(
+        &mut self,
         env: &PresentingEnvironment<'_>,
         surface: &Rc<PaintingSurface>,
         frame: &FrameToPaint<'_>,
-        damage_rect: IntRect,
+        mut damage_rect: IntRect,
         layer_update: &LayerUpdate,
         rects_painted_straight: &[IntRect],
         paints_ui_overlays: bool,
-    ) {
+    ) -> IntRect {
+        // A store can miss the damage of several frames, which joined can reach part of what a composited effect reads.
+        // A frame that maps the raster to its pixels through a transform repaints all of them, and what effects read is
+        // in the pixels of the raster.
+        if frame.frame_inputs.raster_to_frame.is_none() {
+            damage_rect = layer_update.damage_grown_over_what_composited_effects_read(damage_rect);
+        }
         let raster = env.raster;
         let save_count = raster.save(surface);
         raster.clip_rect(surface, damage_rect);
@@ -1885,7 +1975,7 @@ impl ContextPresenting {
             .layers
             .compositing_of_layers
             .first()
-            .filter(|base_layer_compositing| !base_layer_compositing.shown_by_window_server)
+            .filter(|base_layer_compositing| base_layer_compositing.is_held_by_frame())
         {
             if self.layer_overlay.hides_layer(&base_layer_compositing.identity) {
                 raster.clear(surface, frame.surface_clear_color());
@@ -1934,10 +2024,14 @@ impl ContextPresenting {
             self.paint_overlays(env, surface, frame.frame_inputs);
         }
         raster.restore_to_count(surface, save_count);
+        if !window_server_shows_layers {
+            self.layers.window_server.did_paint_compositor_overlays_into_store();
+        }
+        damage_rect
     }
 
-    /// Composites the layers that the window server showed by itself with the latest frame into the surface, which
-    /// holds the rest of the frame, as for a snapshot of the frame on screen.
+    /// Composites the layers that the window server showed with the latest frame, by themselves or inside precomposited
+    /// effects, into the surface, which holds the rest of the frame, as for a snapshot of the frame on screen.
     pub(super) fn composite_layers_shown_by_window_server(
         &self,
         env: &PresentingEnvironment<'_>,
@@ -1953,7 +2047,7 @@ impl ContextPresenting {
         if let Some(base_layer_compositing) = painted
             .compositing_of_layers
             .first()
-            .filter(|base_layer_compositing| base_layer_compositing.shown_by_window_server)
+            .filter(|base_layer_compositing| !base_layer_compositing.is_held_by_frame())
         {
             raster.clear(surface, frame.surface_clear_color());
             if !self.layer_overlay.hides_layer(&base_layer_compositing.identity) {
@@ -1985,53 +2079,62 @@ impl ContextPresenting {
         composited_filter_read_reach_by_layer: &[i32],
         layers_to_composite: LayersToComposite,
     ) {
-        let composites_layers_the_window_server_shows = layers_to_composite == LayersToComposite::ShownByWindowServer;
         let (stack, compositing_of_layers) = (&painted_layers.stack, &painted_layers.compositing_of_layers);
-        if compositing_of_layers
+        if !compositing_of_layers
             .iter()
             .skip(1)
-            .all(|compositing| compositing.shown_by_window_server != composites_layers_the_window_server_shows)
+            .any(|compositing| layers_to_composite.includes(compositing))
         {
             return;
         }
         debug_assert!(self.raster_transform() == FloatMatrix4x4::identity());
-        composite_inside_effects_of_frame(env, surface, frame, |compositing_session| {
-            let mut entered_composited_bands: Vec<BandIndex> = Vec::new();
-            let mut composited_bands_around_layer: Vec<BandIndex> = Vec::new();
-            for compositing in compositing_of_layers
-                .iter()
-                .skip(1)
-                .filter(|compositing| compositing.shown_by_window_server == composites_layers_the_window_server_shows)
-                .filter(|compositing| !self.layer_overlay.hides_layer(&compositing.identity))
-            {
-                let layer_index = compositing.layer_index;
+        let layers = compositing_of_layers
+            .iter()
+            .skip(1)
+            .filter(|compositing| layers_to_composite.includes(compositing))
+            .filter(|compositing| !self.layer_overlay.hides_layer(&compositing.identity));
+        // The window server composites the effects around a precomposited effect, around the surface of that effect.
+        let (composited_into, outermost_band_entered) = match layers_to_composite {
+            LayersToComposite::InsidePrecompositedEffect(band_index) => (
+                CompositedInto::SurfaceOfPrecompositedEffect {
+                    effect_composited_around_surface: stack.composited_effect_around_band(band_index),
+                    frame_rect: self.raster_rect().to_float(),
+                },
+                Some(band_index),
+            ),
+            LayersToComposite::HeldByFrame | LayersToComposite::ShownByWindowServer => {
+                (CompositedInto::SurfaceOfFrame, None)
+            }
+        };
+        let layers_with_bands_entered = layers.map(|compositing| {
+            let bands_entered = stack
+                .composited_bands_around_layer_innermost_first_out_to(compositing.layer_index, outermost_band_entered);
+            (compositing, bands_entered)
+        });
+        composite_inside_effects_of_frame(env, surface, frame, composited_into, |compositing_session| {
+            walk_composition(layers_with_bands_entered, |step| {
+                let compositing = match step {
+                    CompositionStep::EnterBandOfCompositedEffect(band_index) => {
+                        let effect = stack.nodes[stack.bands[band_index.0].placement_node_index.0]
+                            .composited_effect
+                            .expect("a composited band is of a composited node");
+                        compositing_session.enter_effect(effect);
+                        return;
+                    }
+                    CompositionStep::LeaveInnermostBandEntered => {
+                        compositing_session.leave_effect();
+                        return;
+                    }
+                    CompositionStep::Composite(compositing) => compositing,
+                };
                 let layer = compositing.layer_in(stack);
                 let damage_grown_by_filter_reads = inflated(
                     damage_rect,
                     composited_filter_read_reach_by_layer
-                        .get(layer_index.0)
+                        .get(compositing.layer_index.0)
                         .copied()
                         .unwrap_or(0),
                 );
-                composited_bands_around_layer.clear();
-                composited_bands_around_layer.extend(stack.composited_bands_around_layer_innermost_first(layer_index));
-                composited_bands_around_layer.reverse();
-                let count_of_bands_still_entered = entered_composited_bands
-                    .iter()
-                    .zip(&composited_bands_around_layer)
-                    .take_while(|(entered, around_layer)| entered == around_layer)
-                    .count();
-                while entered_composited_bands.len() > count_of_bands_still_entered {
-                    compositing_session.leave_effect();
-                    entered_composited_bands.pop();
-                }
-                for &band_index in &composited_bands_around_layer[count_of_bands_still_entered..] {
-                    let effect = stack.nodes[stack.bands[band_index.0].placement_node_index.0]
-                        .composited_effect
-                        .expect("a composited band is of a composited node");
-                    compositing_session.enter_effect(effect);
-                    entered_composited_bands.push(band_index);
-                }
                 if let LayerContent::Media { record_span } | LayerContent::OwnSurface { record_span } = &layer.content {
                     if !compositing
                         .rect_in_frame(layer.reach, damage_grown_by_filter_reads)
@@ -2039,7 +2142,7 @@ impl ContextPresenting {
                     {
                         compositing_session.replay_records(*record_span);
                     }
-                    continue;
+                    return;
                 }
                 let clips_of_layer = CompositeClipsOfRaster {
                     rect: compositing.composite_clip,
@@ -2081,10 +2184,7 @@ impl ContextPresenting {
                         TileDraw::FillOfJoinedOneColorTiles { .. } => {}
                     }
                 }
-            }
-            for _ in entered_composited_bands {
-                compositing_session.leave_effect();
-            }
+            });
         });
     }
 }
@@ -2354,7 +2454,7 @@ mod tests {
             space_to_frame: SpaceToFrame::Transform(AffineTransform::new(1.0, 0.0, 0.0, 1.0, 100.0, y)),
             composite_clip: None,
             rounded_composite_clips: Vec::new(),
-            shown_by_window_server: false,
+            presentation: LayerPresentation::HeldByFrame,
         };
         let (latest, current) = (composited_at(100.0), composited_at(200.0));
         let layer_update = layer_update_of(Rc::new(stack), vec![current.clone()], Vec::new());
@@ -2379,9 +2479,12 @@ mod tests {
         LayerUpdate {
             shown_tiles_by_layer: compositing_of_layers.iter().map(|_| Vec::new()).collect(),
             composited_filter_read_reach_by_layer: vec![0; compositing_of_layers.len()],
+            composite_offsets: Vec::new(),
+            spaces_to_frame: Vec::new(),
             layers: PaintedLayers {
                 stack,
                 compositing_of_layers,
+                precomposited_effects: Vec::new(),
                 window_server_placements_of_media: WindowServerPlacementsOfMedia::default(),
                 window_server_placements_of_effects: WindowServerPlacementsOfEffects::default(),
                 window_server_compositing: WindowServerCompositing::default(),

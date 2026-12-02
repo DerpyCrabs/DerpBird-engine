@@ -6,7 +6,7 @@
 
 #pragma once
 
-#include <LibWeb/Page/DerpBirdInsertionAuthority.h>
+#include <LibFetch/Loader/DerpBirdInsertionAuthority.h>
 #include <AK/HashFunctions.h>
 #include <AK/Optional.h>
 #include <AK/Traits.h>

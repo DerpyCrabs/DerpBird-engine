@@ -2,7 +2,7 @@
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
 #include <AK/Utf16StringBuilder.h>
-#include <LibWeb/Page/DerpBirdRegexResponseReplacement.h>
+#include <LibFetch/Loader/DerpBirdRegexResponseReplacement.h>
 #include <AK/ScopeGuard.h>
 #include <LibJS/Script.h>
 #include <LibJS/Runtime/NativeFunction.h>

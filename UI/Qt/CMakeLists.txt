@@ -50,6 +50,7 @@ add_library(ladybird_impl STATIC
     NotificationBar.cpp
     PageCard.cpp
     PerformanceMonitorWidget.cpp
+    PasskeyPopover.cpp
     PermissionPromptPopover.cpp
     PictureInPictureWindow.cpp
     PlainText.cpp
@@ -303,6 +304,11 @@ if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(DERPBIRD_SECRET REQUIRED IMPORTED_TARGET libsecret-1>=0.19)
     target_link_libraries(ladybird_impl PRIVATE PkgConfig::DERPBIRD_SECRET)
+endif()
+
+if (LINUX AND TARGET TestUIQt)
+    # TestUIQt also launches the browser offscreen. Static Qt needs the plugin in both executables.
+    ladybird_import_qt_plugin(ladybird QOffscreenIntegrationPlugin)
 endif()
 
 if (LINUX AND NOT BUILD_SHARED_LIBS AND NOT (ENABLE_ADDRESS_SANITIZER OR ENABLE_MEMORY_SANITIZER OR ENABLE_THREAD_SANITIZER OR ENABLE_UNDEFINED_SANITIZER))

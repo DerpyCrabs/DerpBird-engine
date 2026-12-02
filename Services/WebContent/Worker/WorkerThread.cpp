@@ -15,7 +15,7 @@
 #include <LibJS/Runtime/VM.h>
 #include <LibThreading/Thread.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
-#include <LibWeb/Fetch/Fetching/FetchEngine.h>
+#include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
 #include <LibWebCommon/HTML/WorkerAgentTypes.h>
 #include <WebContent/Worker/ConnectionFromClient.h>
@@ -47,9 +47,6 @@ bool is_worker_thread()
 static intptr_t run_worker_thread(IPC::TransportHandle const& worker_handle, Web::HTML::AgentType agent_type, RefPtr<DedicatedWorkerThreadLink> const& dedicated_worker_thread_link)
 {
     s_is_worker_thread = true;
-
-    // NB: A worker has several connections, none of them busy for long, and most workers do not use most of them.
-    IPC::ScopedSharedIOThread shared_io_thread;
 
     auto transport_or_error = worker_handle.create_transport();
     if (transport_or_error.is_error()) {
@@ -134,8 +131,7 @@ void post_to_worker_threads(void (*function)())
 {
     MutexLocker locker(worker_threads().mutex);
     for (auto& reference : worker_threads().event_loops) {
-        if (auto event_loop = reference->take(); event_loop.is_alive())
-            event_loop->deferred_invoke([function] { function(); });
+        reference->deferred_invoke([function] { function(); });
     }
 }
 

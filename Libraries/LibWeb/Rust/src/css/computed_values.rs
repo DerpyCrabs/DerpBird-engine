@@ -30,7 +30,7 @@ use crate::abort_on_panic;
 pub use crate::css::computed_value_types::{
     AlignmentValues, AnchorValues, AnimationValues, BackgroundValues, BorderValues, BoxValues, ComputedAspectRatio,
     ComputedClipEdge, ComputedColorOrAuto, ComputedContainIntrinsicSize, ComputedCursor, ComputedFilter,
-    ComputedFilterOperation, ComputedFlexBasis, ComputedGap, ComputedGridArea, ComputedGridPlacement,
+    ComputedFilterOperation, ComputedFlexBasis, ComputedGap, ComputedGapRules, ComputedGridArea, ComputedGridPlacement,
     ComputedGridPlacementKind, ComputedGridTrackBreadth, ComputedGridTrackEntry, ComputedGridTrackEntryKind,
     ComputedGridTrackList, ComputedLengthBox, ComputedLengthPercentageOrAuto, ComputedOverflowClipMargin,
     ComputedOverflowClipMarginSide, ComputedPositionTryFallback, ComputedResolvedTransform, ComputedSize,
@@ -319,6 +319,9 @@ impl_computed_payload_clone_and_eq!(MiscLayoutValues {
     shape_image_threshold,
     shape_margin,
     shape_outside,
+    column_rules => paint_only,
+    row_rules => paint_only,
+    rule_overlap => paint_only,
     content_visibility,
 });
 impl_computed_payload_clone_and_eq!(MiscInteractionValues {
@@ -351,7 +354,6 @@ impl Clone for FontValues {
             resolved_font_cap_height: self.resolved_font_cap_height,
             resolved_font_zero_advance: self.resolved_font_zero_advance,
             resolved_first_available_font: self.resolved_first_available_font,
-            font_cascade_list: self.font_cascade_list.clone(),
             frozen_font_list: self.frozen_font_list.clone(),
             font_weight: self.font_weight,
             font_width: self.font_width,
@@ -363,6 +365,7 @@ impl Clone for FontValues {
             font_optical_sizing: self.font_optical_sizing.clone(),
             font_synthesis_weight: self.font_synthesis_weight.clone(),
             font_synthesis_style: self.font_synthesis_style.clone(),
+            font_synthesis_small_caps: self.font_synthesis_small_caps.clone(),
             font_feature_settings: self.font_feature_settings.clone(),
             font_kerning: self.font_kerning.clone(),
             font_language_override: self.font_language_override.clone(),
@@ -398,7 +401,6 @@ impl PartialEq for FontValues {
             && self.font_size == other.font_size
             && self.line_height_used() == other.line_height_used()
             && self.font_variant_emoji == other.font_variant_emoji
-            && self.font_cascade_list == other.font_cascade_list
             && self.frozen_font_list == other.frozen_font_list
             && self.font_weight == other.font_weight
             && self.font_width == other.font_width
@@ -410,6 +412,7 @@ impl PartialEq for FontValues {
             && self.font_optical_sizing == other.font_optical_sizing
             && self.font_synthesis_weight == other.font_synthesis_weight
             && self.font_synthesis_style == other.font_synthesis_style
+            && self.font_synthesis_small_caps == other.font_synthesis_small_caps
             && self.font_feature_settings == other.font_feature_settings
             && self.font_kerning == other.font_kerning
             && self.font_language_override == other.font_language_override
@@ -874,11 +877,12 @@ impl StyleGroupImageValues for BackgroundValues {
 
 impl StyleGroupImageValues for MaskValues {
     fn holds_image_values(&self) -> bool {
-        layer_values_hold_image(&self.mask_image)
+        layer_values_hold_image(&self.mask_image) || handle_holds_image(&self.mask_border_source)
     }
 
     fn image_values_differ(&self, new: &Self) -> bool {
         image_handles_differ(&self.mask_image, &new.mask_image, layer_values_hold_image)
+            || image_handles_differ(&self.mask_border_source, &new.mask_border_source, handle_holds_image)
     }
 }
 
@@ -2689,6 +2693,25 @@ pub(crate) fn group_field_descriptors(group: usize) -> &'static [GroupFieldDescr
             SHAPE_MARGIN => RequireZeroPx,
             SHAPE_OUTSIDE => RequireKeyword(k::NONE),
             CONTENT_VISIBILITY @ content_visibility => EnumKeyword(enums::keyword_to_content_visibility),
+            COLUMN_RULE_COLOR @ column_rules.color => RetainedData,
+            COLUMN_RULE_STYLE @ column_rules.style => RetainedData,
+            COLUMN_RULE_WIDTH @ column_rules.width => RetainedData,
+            COLUMN_RULE_INSET_CAP_START @ column_rules.inset_cap_start => RetainedData,
+            COLUMN_RULE_INSET_CAP_END @ column_rules.inset_cap_end => RetainedData,
+            COLUMN_RULE_INSET_JUNCTION_START @ column_rules.inset_junction_start => RetainedData,
+            COLUMN_RULE_INSET_JUNCTION_END @ column_rules.inset_junction_end => RetainedData,
+            COLUMN_RULE_BREAK @ column_rules.rule_break => EnumKeyword(enums::keyword_to_rule_break),
+            COLUMN_RULE_VISIBILITY_ITEMS @ column_rules.visibility_items => EnumKeyword(enums::keyword_to_rule_visibility_items),
+            ROW_RULE_COLOR @ row_rules.color => RetainedData,
+            ROW_RULE_STYLE @ row_rules.style => RetainedData,
+            ROW_RULE_WIDTH @ row_rules.width => RetainedData,
+            ROW_RULE_INSET_CAP_START @ row_rules.inset_cap_start => RetainedData,
+            ROW_RULE_INSET_CAP_END @ row_rules.inset_cap_end => RetainedData,
+            ROW_RULE_INSET_JUNCTION_START @ row_rules.inset_junction_start => RetainedData,
+            ROW_RULE_INSET_JUNCTION_END @ row_rules.inset_junction_end => RetainedData,
+            ROW_RULE_BREAK @ row_rules.rule_break => EnumKeyword(enums::keyword_to_rule_break),
+            ROW_RULE_VISIBILITY_ITEMS @ row_rules.visibility_items => EnumKeyword(enums::keyword_to_rule_visibility_items),
+            RULE_OVERLAP @ rule_overlap => EnumKeyword(enums::keyword_to_rule_overlap),
         },
         group_index::MISC_INTERACTION => fields! { MiscInteractionValues:
             SCROLL_MARGIN_TOP => RequireZeroPx,
@@ -2781,6 +2804,12 @@ pub(crate) fn group_field_descriptors(group: usize) -> &'static [GroupFieldDescr
             MASK_ORIGIN => RequireInitialValue,
             MASK_SIZE => RequireInitialValue,
             MASK_COMPOSITE => RequireInitialValue,
+            MASK_BORDER_SOURCE => RequireKeyword(k::NONE),
+            MASK_BORDER_SLICE => RequireInitialValue,
+            MASK_BORDER_WIDTH => RequireInitialValue,
+            MASK_BORDER_OUTSET => RequireInitialValue,
+            MASK_BORDER_REPEAT => RequireInitialValue,
+            MASK_BORDER_MODE => RequireInitialValue,
         },
         // Elements without animations, timelines or transitions adopt a shared payload.
         group_index::ANIMATION => fields! { AnimationValues:
@@ -3655,7 +3684,7 @@ const PAYLOAD_TYPED_LONGHANDS: [(u16, usize, usize, u8); 18] = {
 
 /// The longhands whose computed value a handle of their group's payload holds as it is, by the
 /// handle's offset: the group's values keep no second copy of them.
-const PAYLOAD_HANDLE_LONGHANDS: [(u16, usize, usize); 54] = {
+const PAYLOAD_HANDLE_LONGHANDS: [(u16, usize, usize); 61] = {
     use crate::css::computed_value_types::{BackgroundValues, EffectsValues, FontValues, MaskValues, SVGResetValues};
     use crate::css::property_metadata::property_id as p;
     use std::mem::offset_of;
@@ -3725,6 +3754,12 @@ const PAYLOAD_HANDLE_LONGHANDS: [(u16, usize, usize); 54] = {
         (p::MASK_ORIGIN, mask, offset_of!(MaskValues, mask_origin)),
         (p::MASK_SIZE, mask, offset_of!(MaskValues, mask_size)),
         (p::MASK_COMPOSITE, mask, offset_of!(MaskValues, mask_composite)),
+        (p::MASK_BORDER_SOURCE, mask, offset_of!(MaskValues, mask_border_source)),
+        (p::MASK_BORDER_SLICE, mask, offset_of!(MaskValues, mask_border_slice)),
+        (p::MASK_BORDER_WIDTH, mask, offset_of!(MaskValues, mask_border_width)),
+        (p::MASK_BORDER_OUTSET, mask, offset_of!(MaskValues, mask_border_outset)),
+        (p::MASK_BORDER_REPEAT, mask, offset_of!(MaskValues, mask_border_repeat)),
+        (p::MASK_BORDER_MODE, mask, offset_of!(MaskValues, mask_border_mode)),
         (p::OPACITY, effects, offset_of!(EffectsValues, opacity_style_value)),
         (p::FILTER, effects, offset_of!(EffectsValues, filter_style_value)),
         (
@@ -3766,6 +3801,11 @@ const PAYLOAD_HANDLE_LONGHANDS: [(u16, usize, usize); 54] = {
             p::FONT_SYNTHESIS_STYLE,
             font,
             offset_of!(FontValues, font_synthesis_style),
+        ),
+        (
+            p::FONT_SYNTHESIS_SMALL_CAPS,
+            font,
+            offset_of!(FontValues, font_synthesis_small_caps),
         ),
         (
             p::FONT_FEATURE_SETTINGS,
@@ -6371,6 +6411,12 @@ impl MaskValues {
             mask_origin: initial(property_id::MASK_ORIGIN),
             mask_size: initial(property_id::MASK_SIZE),
             mask_composite: initial(property_id::MASK_COMPOSITE),
+            mask_border_source: initial(property_id::MASK_BORDER_SOURCE),
+            mask_border_slice: initial(property_id::MASK_BORDER_SLICE),
+            mask_border_width: initial(property_id::MASK_BORDER_WIDTH),
+            mask_border_outset: initial(property_id::MASK_BORDER_OUTSET),
+            mask_border_repeat: initial(property_id::MASK_BORDER_REPEAT),
+            mask_border_mode: initial(property_id::MASK_BORDER_MODE),
         }
     }
 }
@@ -6583,6 +6629,29 @@ impl MiscLayoutValues {
             shape_image_threshold: 0.0,
             shape_margin: initial(property_id::SHAPE_MARGIN),
             shape_outside: initial(property_id::SHAPE_OUTSIDE),
+            column_rules: ComputedGapRules {
+                color: initial(property_id::COLUMN_RULE_COLOR),
+                style: initial(property_id::COLUMN_RULE_STYLE),
+                width: initial(property_id::COLUMN_RULE_WIDTH),
+                inset_cap_start: initial(property_id::COLUMN_RULE_INSET_CAP_START),
+                inset_cap_end: initial(property_id::COLUMN_RULE_INSET_CAP_END),
+                inset_junction_start: initial(property_id::COLUMN_RULE_INSET_JUNCTION_START),
+                inset_junction_end: initial(property_id::COLUMN_RULE_INSET_JUNCTION_END),
+                rule_break: crate::css::css_enums::rule_break::NORMAL,
+                visibility_items: crate::css::css_enums::rule_visibility_items::NORMAL,
+            },
+            row_rules: ComputedGapRules {
+                color: initial(property_id::ROW_RULE_COLOR),
+                style: initial(property_id::ROW_RULE_STYLE),
+                width: initial(property_id::ROW_RULE_WIDTH),
+                inset_cap_start: initial(property_id::ROW_RULE_INSET_CAP_START),
+                inset_cap_end: initial(property_id::ROW_RULE_INSET_CAP_END),
+                inset_junction_start: initial(property_id::ROW_RULE_INSET_JUNCTION_START),
+                inset_junction_end: initial(property_id::ROW_RULE_INSET_JUNCTION_END),
+                rule_break: crate::css::css_enums::rule_break::NORMAL,
+                visibility_items: crate::css::css_enums::rule_visibility_items::NORMAL,
+            },
+            rule_overlap: crate::css::css_enums::rule_overlap::ROW_OVER_COLUMN,
             content_visibility: crate::css::css_enums::content_visibility::VISIBLE,
         }
     }
@@ -6634,7 +6703,6 @@ impl FontValues {
             resolved_font_cap_height: 0.0,
             resolved_font_zero_advance: 0.0,
             resolved_first_available_font: std::ptr::null(),
-            font_cascade_list: libgfx_rust::font::FontCascadeListHandle::null(),
             frozen_font_list: libgfx_rust::font::FrozenFontListRef::null(),
             font_weight: 400.0,
             font_width: 100.0,
@@ -6646,6 +6714,7 @@ impl FontValues {
             font_optical_sizing: initial(property_id::FONT_OPTICAL_SIZING),
             font_synthesis_weight: initial(property_id::FONT_SYNTHESIS_WEIGHT),
             font_synthesis_style: initial(property_id::FONT_SYNTHESIS_STYLE),
+            font_synthesis_small_caps: initial(property_id::FONT_SYNTHESIS_SMALL_CAPS),
             font_feature_settings: initial(property_id::FONT_FEATURE_SETTINGS),
             font_kerning: initial(property_id::FONT_KERNING),
             font_language_override: initial(property_id::FONT_LANGUAGE_OVERRIDE),

@@ -9,8 +9,6 @@ if (LINUX)
     target_sources(VideoDecoderServer PRIVATE SandboxLinux.cpp)
 elseif (APPLE)
     target_sources(VideoDecoderServer PRIVATE SandboxMacOS.cpp)
-else()
-    target_sources(VideoDecoderServer PRIVATE SandboxUnimplemented.cpp)
 endif()
 
 add_dependencies(videodecoderserverservice
@@ -30,4 +28,5 @@ if (WIN32)
     ladybird_windows_bin(VideoDecoderServer CONSOLE)
 endif()
 
+set_target_properties(VideoDecoderServer PROPERTIES OUTPUT_NAME ladybird-video)
 ladybird_sign_helper_process(VideoDecoderServer)

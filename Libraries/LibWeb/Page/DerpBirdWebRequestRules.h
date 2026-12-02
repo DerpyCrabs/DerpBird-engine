@@ -3,7 +3,7 @@
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
 #include <LibURL/Parser.h>
-#include <LibWeb/Page/DerpBirdRegexResponseReplacement.h>
+#include <LibFetch/Loader/DerpBirdRegexResponseReplacement.h>
 #include <LibWeb/Page/DerpBirdScriptURLPolicy.h>
 
 namespace Web {

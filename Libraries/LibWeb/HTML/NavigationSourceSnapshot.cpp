@@ -6,10 +6,10 @@
 
 #include <LibJS/Runtime/Realm.h>
 #include <LibWeb/HTML/NavigationSourceSnapshot.h>
-#include <LibWeb/HTML/PolicyContainers.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/FetchClient.h>
 #include <LibWeb/HTML/SourceSnapshotParams.h>
+#include <LibWebCommon/HTML/PolicyContainers.h>
 
 namespace Web::HTML {
 
@@ -25,7 +25,6 @@ NavigationSourceSnapshot create_navigation_source_snapshot(SourceSnapshotParams 
                 [](NonnullRefPtr<RemoteEnvironmentSettings const> const& settings) { return settings->settings; });
         }),
         .source_policy_container = snapshot.source_policy_container->serialize(),
-        .text_directive_user_activation = snapshot.text_directive_user_activation,
         .browsing_context_group_has_multiple_contexts = snapshot.browsing_context_group_has_multiple_contexts,
         .browsing_context_group_has_remote_contexts = snapshot.browsing_context_group_has_remote_contexts,
         .derpbird_popup_source = snapshot.derpbird_popup_source,
@@ -47,7 +46,6 @@ GC::Ref<SourceSnapshotParams> create_source_snapshot_params_from_navigation_sour
         snapshot.allows_downloading,
         fetch_client,
         create_a_policy_container_from_serialized_policy_container(snapshot.source_policy_container),
-        snapshot.text_directive_user_activation,
         snapshot.browsing_context_group_has_multiple_contexts,
         snapshot.browsing_context_group_has_remote_contexts);
     result->derpbird_popup_source = snapshot.derpbird_popup_source;

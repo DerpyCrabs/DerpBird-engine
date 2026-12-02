@@ -13,7 +13,6 @@
 namespace IPC {
 
 class Attachment;
-class AutoCloseFileDescriptor;
 class Decoder;
 class Encoder;
 class Message;
@@ -30,15 +29,9 @@ class TransportHandle;
 
 #if defined(AK_OS_MACOS) || defined(AK_OS_IOS)
 class MachBootstrapListener;
-class TransportMachPort;
-using Transport = TransportMachPort;
-#elif !defined(AK_OS_WINDOWS)
-class TransportSocket;
-using Transport = TransportSocket;
-#else
-class TransportWindows;
-using Transport = TransportWindows;
 #endif
+
+class Transport;
 
 template<typename T>
 ErrorOr<void> encode(Encoder&, T const&);

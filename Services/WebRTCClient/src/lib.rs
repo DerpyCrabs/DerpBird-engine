@@ -42,12 +42,23 @@ fn take_over_transport(_: &str) -> Result<Transport> {
     unsafe { std::env::remove_var("SOCKET_TAKEOVER") };
     // NB: The Browser gave this process its end of a connected socket, which nothing else here owns.
     let socket = unsafe { UnixStream::from_raw_fd(fd) };
-    Ok(Transport::new(socket)?)
+    Ok(Transport::new(socket.into())?)
 }
 
 #[cfg(windows)]
 fn take_over_transport(_: &str) -> Result<Transport> {
-    Ok(Transport::take_over()?)
+    use anyhow::anyhow;
+    use libipc_rust::transport_windows::OwnedDescriptor;
+
+    unsafe extern "C" {
+        fn ipc_windows_take_over_startup_descriptor(descriptor: *mut i32) -> bool;
+    }
+
+    let mut descriptor = -1;
+    if !unsafe { ipc_windows_take_over_startup_descriptor(&raw mut descriptor) } {
+        return Err(anyhow!("the Browser handed this process no transport"));
+    }
+    Ok(Transport::new(unsafe { OwnedDescriptor::from_raw(descriptor) })?)
 }
 
 #[cfg(target_vendor = "apple")]
@@ -106,7 +117,7 @@ pub unsafe extern "C" fn webrtc_client_run(
     match run(mach_server_name, network_access) {
         Ok(()) => 0,
         Err(error) => {
-            eprintln!("WebRTCClient: {error:#}");
+            ak::warnln!("WebRTCClient: {error:#}");
             1
         }
     }

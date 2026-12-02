@@ -9,7 +9,7 @@
 
 #pragma once
 
-#include <LibWeb/Page/DerpBirdInsertionAuthority.h>
+#include <LibFetch/Loader/DerpBirdInsertionAuthority.h>
 #include <AK/Badge.h>
 #include <AK/Function.h>
 #include <AK/NonnullOwnPtr.h>
@@ -44,7 +44,7 @@ namespace Web::CSS {
 class SharedCompiledStyleSheet;
 class StyleSheetImport;
 class StyleScope;
-struct StyleRuleCache;
+class StyleRuleCache;
 
 // https://drafts.csswg.org/cssom/#dictdef-cssstylesheetinit
 struct CSSStyleSheetOptions {

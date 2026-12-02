@@ -249,6 +249,71 @@ pub(crate) struct OwnedUsedGridTracks {
     pub(crate) rows: OwnedUsedGridTrackList,
     /// The area the grid's tracks and gutters cover, relative to the container's content box.
     pub(crate) grid_area: CssPixelRect,
+    pub(crate) gaps: Option<GridGapGeometry>,
+}
+
+/// The tracks and gutters of one axis of a grid's layout frame, as its gap decorations need them.
+#[derive(PartialEq, Eq)]
+pub(crate) struct GridGapAxis {
+    /// Where the first track starts, followed by where each track and gutter ends in turn, as offsets from the content
+    /// edge the tracks start at.
+    pub(crate) interleaved_offsets: Vec<CssPixels>,
+    pub(crate) collapsed_gutters: Vec<bool>,
+    pub(crate) collapsed_tracks: Vec<bool>,
+    /// The size the offsets are mirrored in when the tracks start at the far side of the frame axis.
+    pub(crate) mirrored_in: Option<CssPixels>,
+}
+
+impl GridGapAxis {
+    pub(crate) fn track_count(&self) -> usize {
+        self.interleaved_offsets.len() / 2
+    }
+
+    /// The start and end offsets of a gutter, measured from the side the tracks start at.
+    pub(crate) fn gutter(&self, index: usize) -> (CssPixels, CssPixels) {
+        (
+            self.interleaved_offsets[index * 2 + 1],
+            self.interleaved_offsets[index * 2 + 2],
+        )
+    }
+
+    pub(crate) fn tracks_start(&self) -> CssPixels {
+        self.interleaved_offsets[0]
+    }
+
+    pub(crate) fn tracks_end(&self) -> CssPixels {
+        *self.interleaved_offsets.last().unwrap()
+    }
+
+    /// Maps a range of offsets measured from the side the tracks start at to the offset of its near edge from the
+    /// content edge the frame axis starts at.
+    pub(crate) fn frame_offset(&self, start: CssPixels, end: CssPixels) -> CssPixels {
+        match self.mirrored_in {
+            Some(size) => size - end,
+            None => start,
+        }
+    }
+}
+
+/// The tracks of each axis of the layout frame that a grid item's area covers.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct GridGapItemArea {
+    pub(crate) frame_horizontal: Range<usize>,
+    pub(crate) frame_vertical: Range<usize>,
+}
+
+/// What a grid's gap decorations are laid out from.
+// https://drafts.csswg.org/css-gaps-1/#geometry
+#[derive(PartialEq, Eq)]
+pub(crate) struct GridGapGeometry {
+    /// The frame the grid was laid out in, whose axes the geometry follows.
+    pub(crate) frame: geometry::Frame,
+    pub(crate) frame_horizontal: GridGapAxis,
+    pub(crate) frame_vertical: GridGapAxis,
+    /// Whether the grid's columns run along the frame's vertical axis, as when the grid's writing mode is orthogonal
+    /// to the frame's.
+    pub(crate) axes_are_transposed: bool,
+    pub(crate) items: Vec<GridGapItemArea>,
 }
 
 // https://drafts.csswg.org/css-grid/#overlarge-grids
@@ -2177,6 +2242,7 @@ impl<'pass> GridFormattingContext<'pass> {
             let box_facts = self.facts(child);
             if box_facts.is_box()
                 && !box_facts.is_absolutely_positioned()
+                && !box_facts.is_svg_resource_box()
                 && !self.run.pass.can_skip_is_anonymous_text_run(child)
             {
                 debug_assert!(
@@ -2560,6 +2626,13 @@ impl<'pass> GridFormattingContext<'pass> {
         //     stays unless the alignment is safe.
         self.content_alignment(axis)
             .offset(container_size - self.track_sum(axis), OverflowSafety::Unsafe)
+    }
+
+    // Absolute positioning happens after the grid has been sized, so the padding edges are those of its final size,
+    // which its content can make larger than the size it was laid out against (one from its aspect-ratio, e.g.).
+    fn container_content_size(&self, axis: Axis) -> CssPixels {
+        let cells = self.container_cells.get();
+        axis.select(cells.content_inline_size, cells.content_block_size)
     }
 
     fn container_padding_start(&self, axis: Axis) -> CssPixels {
@@ -3081,7 +3154,7 @@ impl<'pass> GridFormattingContext<'pass> {
     fn min_content_contribution_with(&self, item: GridItem, axis: Axis, preferred_behaves_as_auto: bool) -> CssPixels {
         let max = self.maximum_size(item, axis);
         let maximum = if max.is_length_percentage() && !max.contains_percentage() {
-            max.to_px(CssPixels::default())
+            self.outer_maximum_size(item, axis)
         } else if axis.is_column()
             && max.is_length_percentage()
             && formatting_context::cyclic_percentage_intrinsic_contribution(
@@ -3138,7 +3211,7 @@ impl<'pass> GridFormattingContext<'pass> {
     fn max_content_contribution_with(&self, item: GridItem, axis: Axis, preferred_behaves_as_auto: bool) -> CssPixels {
         let max = self.maximum_size(item, axis);
         let maximum = if max.is_length_percentage() && !max.contains_percentage() {
-            max.to_px(CssPixels::default())
+            self.outer_maximum_size(item, axis)
         } else {
             CssPixels::from_raw(i32::MAX)
         };
@@ -3184,6 +3257,18 @@ impl<'pass> GridFormattingContext<'pass> {
     // hypothetical auto-sized float that contains only that box, if that hypothetical float's containing block is
     // zero-sized/infinitely-sized.
     // NB: The box in that float has its min and max sizes applied, and its min size wins over its max size.
+    // A maximum clamps an outer size, so it includes the item's margins, borders and padding, whatever its box-sizing.
+    fn outer_maximum_size(&self, item: GridItem, axis: Axis) -> CssPixels {
+        let inner_maximum = self.sizing().calculate_inner_size_for_property(
+            sizing_context::SizedBox::new(item.box_, &self.cells_of(item)),
+            axis.sizing_axis(),
+            axis.select(SizingProperty::MaxWidth, SizingProperty::MaxHeight),
+            self.item_available_space(item),
+            self.track_sizing_constraints(),
+        );
+        self.add_outer_size(item, axis, inner_maximum)
+    }
+
     fn clamp_contribution(&self, item: GridItem, axis: Axis, content: CssPixels, maximum: CssPixels) -> CssPixels {
         let contribution = self.add_outer_size(item, axis, content).min(maximum);
         if !self.minimum_size(item, axis).is_length_percentage() {
@@ -5129,11 +5214,10 @@ impl<'pass> GridFormattingContext<'pass> {
         let Some((position, span)) = placement else {
             let padding_start = self.container_padding_start(axis);
             let padding_end = self.container_padding_end(axis);
-            let content_size = match self.axis_available(axis) {
-                AvailableSize::Definite(size) => size,
-                _ => self.track_sum(axis),
-            };
-            return (-padding_start, content_size + padding_start + padding_end);
+            return (
+                -padding_start,
+                self.container_content_size(axis) + padding_start + padding_end,
+            );
         };
         self.placed_axis_grid_area(axis, position, span, &self.axis_track_offsets(axis))
     }
@@ -5231,12 +5315,7 @@ impl<'pass> GridFormattingContext<'pass> {
             if is_start {
                 -self.container_padding_start(axis)
             } else {
-                let mut offset = match self.axis_available(axis) {
-                    AvailableSize::Definite(size) => size,
-                    _ => self.track_sum(axis),
-                };
-                offset += self.container_padding_end(axis);
-                offset
+                self.container_content_size(axis) + self.container_padding_end(axis)
             }
         };
         let start_offset = start_line.map_or_else(|| augmented_edge(true), |line| explicit_line_position(line, false));
@@ -5841,6 +5920,51 @@ impl<'pass> GridFormattingContext<'pass> {
                 self.track_sum(Axis::Column),
                 self.track_sum(Axis::Row),
             ),
+            gaps: self.lanes.is_none().then(|| self.gap_geometry()),
+        }
+    }
+
+    fn gap_geometry(&self) -> GridGapGeometry {
+        let axis = |axis: Axis| {
+            let mut interleaved_offsets = self.axis_track_offsets(axis).aligned_offset_after_interleaved_entries;
+            // NB: A subgridded axis has its parent's tracks and gutters. Its gaps and edges are where the extra margins
+            //     of its items at them put them: its own gutters around the parent's, and its content edges.
+            if let Some((start, end)) = self.subgrid_edge_extra_margins(axis) {
+                let last = interleaved_offsets.len() - 1;
+                interleaved_offsets[0] += start;
+                interleaved_offsets[last] -= end;
+            }
+            let gap_extra_margin = self.subgrid_gap_extra_margin(axis);
+            for gutter in 0..self.axis_tracks(axis).len().saturating_sub(1) {
+                interleaved_offsets[gutter * 2 + 1] -= gap_extra_margin;
+                interleaved_offsets[gutter * 2 + 2] += gap_extra_margin;
+            }
+            GridGapAxis {
+                interleaved_offsets,
+                collapsed_gutters: collapsed_gutters(self.axis_tracks(axis)),
+                collapsed_tracks: self.axis_tracks(axis).iter().map(|track| track.is_collapsed).collect(),
+                mirrored_in: self
+                    .tracks_are_reversed(axis)
+                    .then(|| self.grid_container_alignment_size(axis)),
+            }
+        };
+        let track_range = |item: GridItem, axis: Axis| {
+            let start = item.position(axis).max(0) as usize;
+            start..start + item.span(axis)
+        };
+        GridGapGeometry {
+            frame: self.run.pass.frame,
+            frame_horizontal: axis(Axis::Column),
+            frame_vertical: axis(Axis::Row),
+            axes_are_transposed: self.grid_axes_are_transposed,
+            items: self
+                .items
+                .iter()
+                .map(|&item| GridGapItemArea {
+                    frame_horizontal: track_range(item, Axis::Column),
+                    frame_vertical: track_range(item, Axis::Row),
+                })
+                .collect(),
         }
     }
 
@@ -5955,7 +6079,6 @@ impl<'pass> GridFormattingContext<'pass> {
         self.initialize_tracks(grid_style, &columns, &rows);
         if let Some(lanes) = self.lanes {
             self.run_grid_lanes_track_sizing_and_placement(lanes);
-            self.resolve_track_spacing(Axis::Column);
             return self.track_sum(Axis::Column);
         }
         self.resolve_item_metrics(Axis::Column);
@@ -5969,7 +6092,8 @@ impl<'pass> GridFormattingContext<'pass> {
             self.resolve_item_sizes(Axis::Row);
             self.re_resolve_columns_with_row_sizes();
         }
-        self.resolve_track_spacing(Axis::Column);
+        // An intrinsic size is the tracks and the gutters as they were sized, without the space that content alignment
+        // would distribute among them.
         self.track_sum(Axis::Column)
     }
 

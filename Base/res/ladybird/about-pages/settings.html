@@ -73,6 +73,10 @@
                 width: 50%;
             }
 
+            .config-row.dependent {
+                padding-left: 24px;
+            }
+
             .config-row > input[type="number"] {
                 max-width: 256px;
                 flex-shrink: 0;
@@ -1033,31 +1037,81 @@
                             </div>
                         </div>
                         <div id="tab-layout-group" class="card-group">
-
+                            <span id="tab-layout-title">Layout</span>
+                            <div class="tab-options" role="radiogroup" aria-labelledby="tab-layout-title">
+                                <label class="tab-option choice-card">
+                                    <input type="radio" name="tab-layout" value="horizontal" />
+                                    <span class="tab-preview horizontal-preview" aria-hidden="true">
+                                        <span class="preview-strip"><i class="active"></i><i></i><i></i></span>
+                                        <span class="preview-toolbar"><i></i></span>
+                                    </span>
+                                    <span class="tab-option-label">Tabs on top</span>
+                                </label>
+                                <label class="tab-option choice-card">
+                                    <input type="radio" name="tab-layout" value="vertical" />
+                                    <span class="tab-preview vertical-preview" aria-hidden="true">
+                                        <span class="preview-sidebar"><i></i><i class="active"></i><i></i></span>
+                                        <span class="preview-main">
+                                            <span class="preview-toolbar"><i></i></span>
+                                        </span>
+                                    </span>
+                                    <span class="tab-option-label">Tabs on the side</span>
+                                </label>
+                                <label class="tab-option choice-card">
+                                    <input type="radio" name="tab-layout" value="sidebar" />
+                                    <span class="tab-preview vertical-preview" aria-hidden="true">
+                                        <span class="preview-sidebar"><b></b><i></i><i class="active"></i><i></i></span>
+                                        <span class="preview-main"></span>
+                                    </span>
+                                    <span class="tab-option-label">Everything in the sidebar</span>
+                                </label>
+                            </div>
                         </div>
-                        <div class="card-group inline-container hidden">
-                            <label for="vertical-tabs-expand-on-hover"
-                                >Expand vertical tabs on hover when collapsed</label
-                            >
+                        <div class="card-group inline-container control-row hidden">
+                            <label for="vertical-tabs-expand-on-hover">
+                                Expand vertical tabs on hover when collapsed
+                            </label>
                             <input id="vertical-tabs-expand-on-hover" type="checkbox" switch />
                         </div>
-                        <div class="card-group inline-container hidden">
+                        <div class="card-group inline-container control-row hidden">
                             <label for="vertical-tabs-position">Sidebar position</label>
                             <select id="vertical-tabs-position">
                                 <option value="left">Left</option>
                                 <option value="right">Right</option>
                             </select>
                         </div>
-                        <div class="card-group inline-container" id="show-menu-bar-group">
+                        <div class="card-group inline-container control-row">
+                            <label for="show-all-tabs-button">Show tab search button</label>
+                            <input id="show-all-tabs-button" type="checkbox" switch />
+                        </div>
+                        <div id="show-sidebar-button-group" class="card-group inline-container control-row hidden">
+                            <label for="show-sidebar-button">Show sidebar button</label>
+                            <input id="show-sidebar-button" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container control-row">
+                            <label for="always-show-scrollbars">Always show scrollbars</label>
+                            <input id="always-show-scrollbars" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container control-row" id="show-menu-bar-group">
                             <label for="show-menu-bar">Show system menu bar</label>
                             <input id="show-menu-bar" type="checkbox" switch />
                         </div>
-                        <div class="card-group inline-container">
+                        <div class="card-group inline-container control-row hidden" id="window-decorations-group">
+                            <label for="use-client-side-window-decorations">
+                                Use client-side window decorations
+                                <p class="description">
+                                    Use custom title bar and window controls instead of the system window frame.
+                                </p>
+                            </label>
+                            <input id="use-client-side-window-decorations" type="checkbox" switch />
+                        </div>
+                        <div class="card-group inline-container control-row">
                             <label for="show-bookmarks-bar">Show bookmarks bar</label>
                             <select id="show-bookmarks-bar">
                                 <option value="always">Always</option>
                                 <option value="never">Never</option>
                                 <option value="onHover">Only when hovering the navigation toolbar</option>
+                                <option value="onNewTabPage">Only on the new tab page</option>
                             </select>
                         </div>
                     </div>
@@ -1271,6 +1325,23 @@
                     </div>
                 </div>
 
+                <h3 class="card-title">Passkeys</h3>
+                <div class="card">
+                    <div class="card-body">
+                        <div class="card-group inline-container control-row">
+                            <label for="passkeys-show">
+                                Passkeys in Ladybird
+                                <p id="passkeys-description" class="description">
+                                    Ladybird keeps the passkeys that you create with it on this device. Passkeys on a
+                                    security key are not listed here.
+                                </p>
+                            </label>
+                            <button id="passkeys-show" class="secondary-button">Show…</button>
+                        </div>
+                        <div id="passkeys-list"></div>
+                    </div>
+                </div>
+
                 <h3 class="card-title">Automatic connections</h3>
                 <p class="description">
                     Services are automatic connections Ladybird makes for browser features in the background. These
@@ -1299,7 +1370,8 @@
                         <label for="update-checks">
                             Update checks
                             <p id="update-checks-description" class="description">
-                                Periodically check whether a newer version of Ladybird is available.
+                                Ladybird tells you when a newer version is available. Shares your version and system
+                                type, without an identifier.
                             </p>
                         </label>
                         <input id="update-checks" type="checkbox" switch />
@@ -1327,6 +1399,16 @@
                                     <option value="block-audio-and-video">Block audio and video</option>
                                 </select>
                                 <button id="autoplay-settings" class="secondary-button row-action">Exceptions…</button>
+                            </div>
+                        </div>
+                        <div class="card-group inline-container control-row">
+                            <label for="camera-policy">
+                                Camera
+                                <p class="description">Sites can ask to use your camera.</p>
+                            </label>
+                            <div class="setting-controls">
+                                <input id="camera-policy" type="checkbox" switch />
+                                <button id="camera-settings" class="secondary-button row-action">Exceptions…</button>
                             </div>
                         </div>
                         <div class="card-group inline-container control-row">

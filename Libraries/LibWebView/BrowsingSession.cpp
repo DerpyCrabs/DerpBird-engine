@@ -4,9 +4,11 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibFetch/Fetch/Engine/FetchExecutor.h>
 #include <LibWebView/BlobURLStore.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/CookieJar.h>
+#include <LibWebView/FileSystemStore.h>
 #include <LibWebView/HSTSStore.h>
 #include <LibWebView/PermissionManager.h>
 #include <LibWebView/StorageJar.h>
@@ -25,6 +27,8 @@ BrowsingSession::~BrowsingSession()
 {
     if (on_derpbird_values_close)
         on_derpbird_values_close();
+    if (navigation_fetch_executor)
+        navigation_fetch_executor->shutdown();
 }
 
 NonnullRefPtr<BrowsingSession> BrowsingSession::create(IsPrivate is_private)
@@ -35,6 +39,10 @@ NonnullRefPtr<BrowsingSession> BrowsingSession::create(IsPrivate is_private)
         session->cookie_jar = CookieJar::create(IsPrivate::Yes);
         session->storage_jar = StorageJar::create();
         session->blob_url_store = make<BlobURLStore>();
+        if (auto store = FileSystemStore::create_temporary(); store.is_error())
+            warnln("Unable to create a file system store for a private session: {}", store.error());
+        else
+            session->file_system_store = store.release_value();
         session->hsts_store = HSTSStore::create();
     }
 

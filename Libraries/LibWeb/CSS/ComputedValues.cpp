@@ -262,8 +262,8 @@ static NonnullRefPtr<StyleValue const> animation_style_value(ComputedValuesFFI::
 
 Gfx::FontCascadeList const& ComputedValues::FontValues::font_list_value() const
 {
-    VERIFY(font_cascade_list.pointer);
-    return *static_cast<Gfx::FontCascadeList const*>(font_cascade_list.pointer);
+    VERIFY(frozen_font_list.pointer);
+    return *static_cast<Gfx::FontCascadeList const*>(frozen_font_list.pointer);
 }
 
 FontStyleKeyword ComputedValues::FontValues::font_style_keyword() const
@@ -371,6 +371,11 @@ Optional<URL> ComputedValues::MaskValues::clip_path_value() const
 Vector<RefPtr<AbstractImageStyleValue const>> ComputedValues::MaskValues::mask_images_value() const
 {
     return abstract_image_items(mask_image);
+}
+
+RefPtr<AbstractImageStyleValue const> ComputedValues::MaskValues::mask_border_source_value() const
+{
+    return abstract_image_value(static_cast<StyleValueFFI::StyleValueData const*>(mask_border_source.pointer));
 }
 
 ComputedValues::ComputedValues() = default;

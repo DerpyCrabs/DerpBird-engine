@@ -5,10 +5,10 @@
 interface RTCRtpReceiver {
     readonly attribute MediaStreamTrack track;
     [FIXME] readonly attribute RTCDtlsTransport? transport;
-    [FIXME] static RTCRtpCapabilities? getCapabilities(DOMString kind);
+    static RTCRtpCapabilities? getCapabilities(DOMString kind);
     [FIXME] RTCRtpReceiveParameters getParameters();
-    [FIXME] sequence<RTCRtpContributingSource> getContributingSources();
-    [FIXME] sequence<RTCRtpSynchronizationSource> getSynchronizationSources();
+    sequence<RTCRtpContributingSource> getContributingSources();
+    sequence<RTCRtpSynchronizationSource> getSynchronizationSources();
     [FIXME] Promise<RTCStatsReport> getStats();
     [FIXME] attribute DOMHighResTimeStamp? jitterBufferTarget;
 };

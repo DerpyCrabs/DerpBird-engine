@@ -3,7 +3,7 @@
 #include <AK/NonnullOwnPtr.h>
 #include <AK/ScopeGuard.h>
 #include <AK/Weakable.h>
-#include <LibWeb/Page/DerpBirdInsertionAuthority.h>
+#include <LibFetch/Loader/DerpBirdInsertionAuthority.h>
 #include <AK/Utf16StringBuilder.h>
 #include <LibWeb/Page/DerpBirdScriptValues.h>
 #include <LibWeb/Page/DerpBirdWebRequestRegistration.h>

@@ -51,10 +51,10 @@ void RequestControlClient::network_usage(Vector<NetworkUsage> usage, u64 interva
         on_network_usage(move(usage), interval_microseconds);
 }
 
-void RequestControlClient::rejected_self_signed_certificate(ByteString host, u16 port, ByteString fingerprint)
+void RequestControlClient::rejected_certificate(ByteString host, u16 port, ByteString fingerprint, CertificateError errors, ByteString details)
 {
-    if (on_rejected_self_signed_certificate)
-        on_rejected_self_signed_certificate(host, port, fingerprint);
+    if (on_rejected_certificate)
+        on_rejected_certificate(host, port, fingerprint, errors, details);
 }
 
 void RequestControlClient::client_disconnected(int client_id)
@@ -71,6 +71,12 @@ void RequestControlClient::retrieve_http_cookie(int client_id, u64 request_id, R
         cookie = on_retrieve_http_cookie(client_id, url, partition_context, same_site_context);
 
     async_retrieved_http_cookie(client_id, request_id, request_type, cookie_request_id, cookie);
+}
+
+void RequestControlClient::look_up_known_hsts_host(int client_id, u64 lookup_id, String host)
+{
+    auto is_known = on_look_up_known_hsts_host ? on_look_up_known_hsts_host(client_id, host) : true;
+    async_looked_up_known_hsts_host(client_id, lookup_id, is_known);
 }
 
 // RequestServer gives up on a system lookup once it has waited this long for the answer, the same deadline that its
@@ -97,10 +103,7 @@ void RequestControlClient::resolve_host_with_system_resolver(u64 resolution_id, 
             }
         }
 
-        auto origin_event_loop = event_loop->take();
-        if (!origin_event_loop.is_alive())
-            return;
-        origin_event_loop->deferred_invoke([weak_this = move(weak_this), resolution_id, addresses = move(addresses), canonical_name = move(canonical_name)] mutable {
+        event_loop->deferred_invoke([weak_this = move(weak_this), resolution_id, addresses = move(addresses), canonical_name = move(canonical_name)] mutable {
             if (auto self = weak_this.strong_ref())
                 self->async_resolved_host_with_system_resolver(resolution_id, move(addresses), move(canonical_name));
         });

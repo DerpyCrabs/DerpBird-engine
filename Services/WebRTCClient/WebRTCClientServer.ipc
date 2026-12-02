@@ -1,5 +1,13 @@
 #include <LibIPC/TransportHandle.h>
 
+// Codec preference in RTCRtpCapabilities format.
+struct WebRTCClient::CodecPreference {
+    String mime_type;
+    u32 clock_rate;
+    Optional<u16> channels;
+    Optional<String> sdp_fmtp_line;
+}
+
 endpoint WebRTCClientServer
 {
     init_transport(int peer_pid) => (int peer_pid)
@@ -13,7 +21,9 @@ endpoint WebRTCClientServer
     create_offer(u64 pc_id, u64 request_id, bool ice_restart) =|
     create_answer(u64 pc_id, u64 request_id) =|
 
-    set_local_description(u64 pc_id, u64 request_id, String sdp_type, String sdp) =|
+    // An offer or answer without SDP stands for the one that was created last, as does one that the page modified,
+    // whose SDP only has to be well-formed.
+    set_local_description(u64 pc_id, u64 request_id, String sdp_type, String sdp, bool is_modified) =|
     set_remote_description(u64 pc_id, u64 request_id, String sdp_type, String sdp) =|
 
     add_ice_candidate(u64 pc_id, u64 request_id, String candidate, Optional<String> sdp_mid, Optional<u32> sdp_mline_index, Optional<String> ufrag) =|
@@ -21,6 +31,8 @@ endpoint WebRTCClientServer
     add_transceiver(u64 pc_id, u64 transceiver_id, String kind, String direction) =|
     set_transceiver_direction(u64 pc_id, u64 transceiver_id, String direction) =|
     stop_transceiver(u64 pc_id, u64 transceiver_id) =|
+    // Use these codecs in order for offers and answers; an empty list restores all codecs.
+    set_codec_preferences(u64 pc_id, u64 transceiver_id, Vector<WebRTCClient::CodecPreference> codecs) =|
 
     add_audio_track(u64 pc_id, u64 sender_id) =|
     remove_track(u64 pc_id, u64 sender_id) =|
@@ -28,6 +40,18 @@ endpoint WebRTCClientServer
     // Sends encoded (possibly E2E-encrypted via DAVE/SFrame) Opus bytes verbatim, bypassing the Rust encoder.
     // webrtc-rs advances the RTP timestamp by duration_micros, typically 20000 for a 20 ms frame.
     audio_track_encoded_frame(u64 sender_id, u32 duration_micros, ByteBuffer payload) =|
+
+    // Makes a sender ready to send video, which is answered with on_video_track_added. The codecs ("VP8", "VP9",
+    // "H264") are the ones the renderer can encode: the sender takes the first of the codecs negotiated for it that
+    // is one of them, and says which with on_video_sender_codec, again whenever that changes.
+    add_video_track(u64 pc_id, u64 sender_id, Vector<String> codecs) =|
+
+    // Sends one encoded (and possibly encrypted) video frame, in the codec's bitstream format, which the helper
+    // splits into packets. The RTP timestamp advances by duration_micros afterwards.
+    video_track_encoded_frame(u64 sender_id, u32 duration_micros, ByteBuffer payload) =|
+
+    // Asks the sender of a received video track for a frame that can be decoded on its own.
+    request_key_frame(u64 pc_id, u64 receiver_id) =|
 
     add_data_channel(u64 pc_id, u64 channel_id, String label, bool ordered, Optional<u16> max_packet_life_time, Optional<u16> max_retransmits, String protocol, bool negotiated, Optional<u16> id) =|
     data_channel_send_text(u64 channel_id, String data) =|

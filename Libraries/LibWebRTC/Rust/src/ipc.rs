@@ -10,30 +10,24 @@ use anyhow::{Result, anyhow};
 use libipc_rust::EndpointMessage;
 use libipc_rust::wire::{Encoder, Utf8String};
 
-#[cfg(target_vendor = "apple")]
-pub use libipc_rust::transport::{ReceivedMessage, TransportMachPort as Transport};
-#[cfg(all(unix, not(target_vendor = "apple")))]
-pub use libipc_rust::transport_socket::{ReceivedMessage, TransportSocket as Transport};
-#[cfg(windows)]
-pub use libipc_rust::transport_windows::{ReceivedMessage, TransportWindows as Transport};
+pub use libipc_rust::transport::{ReceivedMessage, Transport};
 
 /// Both ends of a new connection within this process.
 pub fn create_paired_transports() -> std::io::Result<(Transport, Transport)> {
     let (local, handle) = Transport::create_paired()?;
-    #[cfg(target_vendor = "apple")]
     let remote = Transport::from_handle(handle)?;
-    #[cfg(not(target_vendor = "apple"))]
-    let remote = Transport::new(handle)?;
     Ok((local, remote))
 }
 
-// NB: The generated code names the types an .ipc file declares as crate::ipc::ipc_types::Namespace_Name.
+// NB: The generated code names the types an .ipc file declares as crate::ipc_types::Namespace_Name, which is where
+//     the crate root re-exports this module.
 #[allow(clippy::all, unused_imports)]
-mod ipc_types {
+pub(crate) mod ipc_types {
     include!(concat!(env!("OUT_DIR"), "/WebRTCClientServerEndpoint.rs"));
     include!(concat!(env!("OUT_DIR"), "/WebRTCClientClientEndpoint.rs"));
 }
 
+pub use ipc_types::WebRTCClient_TransceiverState as TransceiverState;
 pub use ipc_types::web_rtcclient_client::Message as ClientMessage;
 pub use ipc_types::web_rtcclient_client::messages as client;
 pub use ipc_types::web_rtcclient_server::Message as ServerMessage;

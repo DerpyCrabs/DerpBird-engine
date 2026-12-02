@@ -12,12 +12,20 @@
 #include <AK/NonnullOwnPtr.h>
 #include <AK/OwnPtr.h>
 #include <AK/RefCounted.h>
+#include <AK/RefPtr.h>
 #include <AK/Time.h>
 #include <AK/Types.h>
 #include <AK/Vector.h>
 #include <AK/Weakable.h>
+#include <LibRequests/CertificateError.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/Forward.h>
+
+namespace Web::Fetch::Engine {
+
+class FetchExecutor;
+
+}
 
 namespace WebView {
 
@@ -48,13 +56,21 @@ public:
     OwnPtr<CookieJar> cookie_jar;
     OwnPtr<StorageJar> storage_jar;
     OwnPtr<BlobURLStore> blob_url_store;
+    // NB: Null if the store could not be created, which leaves the session without an origin private file system.
+    OwnPtr<FileSystemStore> file_system_store;
     OwnPtr<HSTSStore> hsts_store;
     OwnPtr<PermissionManager> permission_manager;
+    // Runs the fetches of the navigations that the UI process fetches, once one starts.
+    RefPtr<Web::Fetch::Engine::FetchExecutor> navigation_fetch_executor;
 
     struct CertificateException {
         ByteString host;
         u16 port { 0 };
         ByteString fingerprint;
+        // Trust covers only the errors the user reviewed.
+        Requests::CertificateError errors { Requests::CertificateError::None };
+        // RequestServer's description of unnamed errors.
+        ByteString error_details;
 
         bool operator==(CertificateException const&) const = default;
     };
@@ -64,7 +80,7 @@ public:
         CertificateException certificate;
         MonotonicTime rejected_at;
     };
-    HashMap<ByteString, Vector<RejectedCertificate>> rejected_self_signed_certificates;
+    HashMap<ByteString, Vector<RejectedCertificate>> rejected_certificates;
 
     // Every RequestServer of the session accepts these, including those launched after the user trusted them.
     Vector<CertificateException> trusted_certificates;

@@ -7,12 +7,12 @@
 #include <LibWeb/TrustedTypes/TrustedHTML.h>
 #include <LibTextCodec/Decoder.h>
 #include <LibWeb/DOM/Document.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/Responses.h>
+#include <LibFetch/Fetch/Infrastructure/HTTP/Responses.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
 #include <LibWeb/HTML/HTMLLinkElement.h>
 #include <LibWeb/HTML/Parser/HTMLEncodingDetection.h>
 #include <LibWeb/HTML/Parser/HTMLParser.h>
-#include <LibWeb/Loader/ContentBlocker.h>
+#include <LibFetch/Loader/ContentBlocker.h>
 #include <LibWeb/Page/DerpBirdScriptWorld.h>
 
 namespace Web {

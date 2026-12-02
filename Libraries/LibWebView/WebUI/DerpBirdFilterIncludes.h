@@ -5,7 +5,7 @@
 #include <AK/StringBuilder.h>
 #include <LibURL/Parser.h>
 #include <LibURL/Origin.h>
-#include <LibWeb/Page/DerpBirdFilterPreprocessor.h>
+#include <LibFetch/Loader/DerpBirdFilterPreprocessor.h>
 
 namespace WebView {
 

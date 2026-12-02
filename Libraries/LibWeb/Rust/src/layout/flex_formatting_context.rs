@@ -1216,7 +1216,7 @@ impl<'pass> FlexFormattingContext<'pass> {
             if facts.is_box() {
                 let skip = self.run.pass.can_skip_is_anonymous_text_run(child);
                 // Skip any "out-of-flow" children
-                if !skip && !facts.is_absolutely_positioned() {
+                if !skip && !facts.is_absolutely_positioned() && !facts.is_svg_resource_box() {
                     // Flex inhibits floating, so only absolute positioning is out of flow here.
                     debug_assert!(
                         node_facts::has_flag(facts.data(), NodeFlag::IsFlexItem),
@@ -1654,11 +1654,14 @@ impl<'pass> FlexFormattingContext<'pass> {
         // AD-HOC: This is not mentioned in the spec, but if the item has an aspect ratio, we may need
         //         to adjust the main size in these ways:
         //         - using stretch-fit main size if the flex basis is indefinite, there is no
-        //           intrinsic size and no cross size to resolve the ratio against.
+        //           intrinsic size and no cross size to resolve the ratio against. Only along the
+        //           inline axis: in the block axis, the size comes from the fit-content inline size
+        //           through the ratio, as for any other block.
         //         - in response to cross size min/max constraints.
         let inputs = self.flex_item_details[index].inputs;
         if inputs.auto_content_size.aspect_ratio.is_some()
             && !basis_is_definite
+            && self.main_axis_is_parallel_to_inline_axis_of_item(index)
             && !inputs.auto_content_size.width.is_some()
             && !inputs.auto_content_size.height.is_some()
             && !self.has_definite_cross_size(index)
@@ -3320,6 +3323,15 @@ impl<'pass> FlexFormattingContext<'pass> {
             sizing: RootSizingDirectives::default(),
             participation: ParticipationInParentFormattingContext::Item,
         };
+        // A grid sizes its tracks against the block size it was flexed to, even when that size isn't definite for the
+        // percentages of its content: https://github.com/w3c/csswg-drafts/issues/4852
+        if !self.main_axis_is_parallel_to_inline_axis_of_item(index)
+            && self.flex_items[index].main_size.is_some()
+            && input.available_space.block_size == AvailableSize::Indefinite
+            && self.style(self.flex_items[index].box_).display().is_grid_inside()
+        {
+            input.available_space.block_size = AvailableSize::definite(cells.content_block_size());
+        }
         // https://drafts.csswg.org/css-flexbox-1/#flex-items
         // In the case of flex items with display: table, the table wrapper box becomes the flex item,
         // so the align-self property applies to it.
@@ -4586,6 +4598,7 @@ impl<'pass> FlexFormattingContext<'pass> {
             let facts = self.facts(child);
             if facts.is_box()
                 && !facts.is_absolutely_positioned()
+                && !facts.is_svg_resource_box()
                 && !self.run.pass.can_skip_is_anonymous_text_run(child)
             {
                 let index = self.index_of_flex_item(child)?;

@@ -31,6 +31,6 @@ inline void install_derpbird_click_to_load(DOM::Document& document, URL::URL con
         return JS::js_undefined();
     }), 1, Utf16FlyString {}, &realm);
     auto callback = GC::Heap::the().allocate<WebIDL::CallbackType>(*listener, realm);
-    document.add_event_listener_without_options("click"_utf16_fly_string, *DOM::IDLEventListener::create(*callback));
+    document.add_event_listener("click"_utf16_fly_string, *DOM::IDLEventListener::create(*callback), {});
 }
 }
