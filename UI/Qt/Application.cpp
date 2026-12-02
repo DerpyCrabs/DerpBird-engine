@@ -2728,11 +2728,18 @@ void Application::open_navigation_in_new_window(Web::HTML::PreparedNavigationDes
     new_window({ move(url) }, configuration_for_new_window(), BrowserWindow::IsPopupWindow::No, is_private, {}, ShowWindow::Yes, move(navigation));
 }
 
-void Application::ask_user_for_download_path(u64 request_id, ByteString const& file) const
+void Application::ask_user_for_download_path(u64 request_id, ByteString const& file, Optional<ByteString> const& initial_directory) const
 {
     auto settings_path = QString::fromUtf8(Application::the().derpbird_profile_paths().config.characters()) + "/DerpBirdChrome.ini";
     QSettings settings(settings_path, QSettings::IniFormat);
-    auto directory = settings.value("downloads/lastDirectory").toString();
+    QString directory;
+    if (initial_directory.has_value() && !initial_directory->is_empty()) {
+        auto candidate = qstring_from_ak_string(initial_directory->view());
+        if (QFileInfo(candidate).isDir())
+            directory = candidate;
+    }
+    if (directory.isEmpty())
+        directory = settings.value("downloads/lastDirectory").toString();
     if (directory.isEmpty() || !QFileInfo(directory).isDir())
         directory = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
     auto* dialog = new QFileDialog(nullptr, "Select save location", directory);

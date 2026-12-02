@@ -90,6 +90,7 @@ enum class ActionID {
     CopyURL,
 
     OpenImage,
+    DownloadImage,
     SaveImage,
     CopyImage,
 

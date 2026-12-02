@@ -164,7 +164,7 @@ private:
     virtual void app_display_download_confirmation_dialog(String download_name, ByteString path) override;
     virtual void app_read_clipboard_text(u64 request_id, WebView::Application::ClipboardType type) override;
     virtual void app_read_clipboard_item(u64 request_id) override;
-    virtual void app_ask_user_for_download_path(u64 request_id, ByteString file) override;
+    virtual void app_ask_user_for_download_path(u64 request_id, ByteString file, Optional<ByteString> initial_directory) override;
     virtual void settings_changed(ByteString settings_json, u64 last_applied_change_id) override;
     virtual void web_ui_opened(u64 web_ui_id, String host, WebView::IsPrivate is_private) override;
     virtual void web_ui_message(u64 web_ui_id, String name, JsonValue data) override;

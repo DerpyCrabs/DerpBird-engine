@@ -354,7 +354,10 @@ public:
     virtual bool should_capture_web_content_output() const { return false; }
 
     virtual ErrorOr<LexicalPath> default_path_for_downloaded_file(ByteString const& file) const;
-    NonnullRefPtr<Core::Promise<LexicalPath>> path_for_downloaded_file(ByteString const& file) const;
+    ErrorOr<LexicalPath> default_path_for_downloaded_file_for_site(ByteString const& file, Optional<StringView> site) const;
+    NonnullRefPtr<Core::Promise<LexicalPath>> path_for_downloaded_file(ByteString const& file, Optional<ByteString> initial_directory = {}) const;
+    Optional<ByteString> download_directory_for_site(StringView site) const;
+    void set_download_directory_for_site(StringView site, ByteString directory);
 
     virtual void display_download_confirmation_dialog(StringView download_name, LexicalPath const& path) const;
     virtual void display_error_dialog(StringView error_message) const;
@@ -485,7 +488,7 @@ protected:
     virtual bool captures_browser_crashes() const { return false; }
     virtual bool should_use_os_geolocation() const { return true; }
 
-    virtual NonnullRefPtr<Core::Promise<ByteString>> ask_user_for_download_path(ByteString const& file) const;
+    virtual NonnullRefPtr<Core::Promise<ByteString>> ask_user_for_download_path(ByteString const& file, Optional<ByteString> initial_directory = {}) const;
 
     virtual void update_tabs_display() const { }
 
@@ -807,6 +810,10 @@ private:
 
     mutable HashMap<u64, u64> m_navigation_listener_ids;
     Optional<JsonValue> m_derpbird_user_scripts;
+    mutable HashMap<ByteString, ByteString> m_site_download_directories;
+    mutable bool m_site_download_directories_loaded { false };
+    void ensure_site_download_directories_loaded() const;
+    void save_site_download_directories() const;
 };
 
 }

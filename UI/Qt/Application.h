@@ -300,7 +300,7 @@ private:
     void launch_external_url(u64 handler_id, u64 request_id, URL::URL const&);
     void release_external_url_handler(u64 handler_id);
 
-    void ask_user_for_download_path(u64 request_id, ByteString const& file) const;
+    void ask_user_for_download_path(u64 request_id, ByteString const& file, Optional<ByteString> const& initial_directory = {}) const;
     void display_download_confirmation_dialog(StringView download_name, ByteString const& path) const;
     void display_error_dialog(StringView error_message) const;
     void display_openssl_mismatch(String const& curl_openssl_version, String const& linked_openssl_version);

@@ -3052,6 +3052,74 @@ static LexicalPath unique_download_path(ByteString const& downloads_directory, S
     }
 }
 
+void Application::ensure_site_download_directories_loaded() const
+{
+    if (m_site_download_directories_loaded)
+        return;
+    m_site_download_directories_loaded = true;
+    auto path = LexicalPath::join(profile().paths().config, "DerpBirdDownloadDirs.json"sv).string();
+    auto file = Core::File::open(path, Core::File::OpenMode::Read);
+    if (file.is_error())
+        return;
+    auto content = file.value()->read_until_eof();
+    if (content.is_error())
+        return;
+    auto parsed = JsonValue::from_string(content.value());
+    if (parsed.is_error() || !parsed.value().is_object())
+        return;
+    parsed.value().as_object().for_each_member([&](auto const& key, auto const& value) {
+        if (value.is_string() && !key.is_empty() && !value.as_string().is_empty())
+            m_site_download_directories.set(key.to_byte_string().to_lowercase(), value.as_string().to_byte_string());
+    });
+}
+
+void Application::save_site_download_directories() const
+{
+    JsonObject object;
+    for (auto const& [site, directory] : m_site_download_directories) {
+        if (auto key = String::from_utf8(site.view()); !key.is_error()) {
+            if (auto val = String::from_utf8(directory.view()); !val.is_error())
+                object.set(key.release_value(), val.release_value());
+        }
+    }
+    auto serialized = object.serialized();
+    auto path = LexicalPath::join(profile().paths().config, "DerpBirdDownloadDirs.json"sv).string();
+    auto temp = ByteString::formatted("{}.tmp", path);
+    auto file = Core::File::open(temp, Core::File::OpenMode::Write);
+    if (file.is_error())
+        return;
+    if (file.value()->write_until_depleted(serialized.bytes()).is_error()) {
+        (void)FileSystem::remove(temp, FileSystem::RecursionMode::Disallowed);
+        return;
+    }
+    file.value()->close();
+    (void)FileSystem::move_file(path, temp);
+}
+
+Optional<ByteString> Application::download_directory_for_site(StringView site) const
+{
+    if (site.is_empty())
+        return {};
+    ensure_site_download_directories_loaded();
+    auto normalized = site.to_byte_string().to_lowercase();
+    auto found = m_site_download_directories.get(normalized);
+    if (!found.has_value() || !FileSystem::is_directory(*found))
+        return {};
+    return *found;
+}
+
+void Application::set_download_directory_for_site(StringView site, ByteString directory)
+{
+    if (site.is_empty() || directory.is_empty() || !FileSystem::is_directory(directory))
+        return;
+    ensure_site_download_directories_loaded();
+    auto normalized = site.to_byte_string().to_lowercase();
+    if (auto existing = m_site_download_directories.get(normalized); existing.has_value() && *existing == directory)
+        return;
+    m_site_download_directories.set(move(normalized), move(directory));
+    save_site_download_directories();
+}
+
 ErrorOr<LexicalPath> Application::default_path_for_downloaded_file(ByteString const& file) const
 {
     auto downloads_directory = Core::StandardPaths::downloads_directory();
@@ -3064,7 +3132,16 @@ ErrorOr<LexicalPath> Application::default_path_for_downloaded_file(ByteString co
     return unique_download_path(downloads_directory, Web::sanitize_suggested_download_filename(file));
 }
 
-NonnullRefPtr<Core::Promise<LexicalPath>> Application::path_for_downloaded_file(ByteString const& file) const
+ErrorOr<LexicalPath> Application::default_path_for_downloaded_file_for_site(ByteString const& file, Optional<StringView> site) const
+{
+    if (site.has_value()) {
+        if (auto site_directory = download_directory_for_site(*site); site_directory.has_value())
+            return unique_download_path(*site_directory, Web::sanitize_suggested_download_filename(file));
+    }
+    return default_path_for_downloaded_file(file);
+}
+
+NonnullRefPtr<Core::Promise<LexicalPath>> Application::path_for_downloaded_file(ByteString const& file, Optional<ByteString> initial_directory) const
 {
     if (browser_options().headless_mode.has_value()) {
         auto download_path = default_path_for_downloaded_file(file);
@@ -3073,12 +3150,12 @@ NonnullRefPtr<Core::Promise<LexicalPath>> Application::path_for_downloaded_file(
         return Core::Promise<LexicalPath>::resolved(download_path.release_value());
     }
 
-    return ask_user_for_download_path(Web::sanitize_suggested_download_filename(file).to_byte_string())->map<LexicalPath>([](auto& download_path) {
+    return ask_user_for_download_path(Web::sanitize_suggested_download_filename(file).to_byte_string(), move(initial_directory))->map<LexicalPath>([](auto& download_path) {
         return LexicalPath { download_path };
     });
 }
 
-NonnullRefPtr<Core::Promise<ByteString>> Application::ask_user_for_download_path(ByteString const&) const
+NonnullRefPtr<Core::Promise<ByteString>> Application::ask_user_for_download_path(ByteString const&, Optional<ByteString>) const
 {
     return Core::Promise<ByteString>::rejected(Error::from_errno(ECANCELED));
 }

@@ -301,6 +301,9 @@ static NonnullRefPtr<Menu> create_image_context_menu(RemoteView& view, ContextMe
     menu->add_separator();
     menu->add_action(move(copy_image_action));
     menu->add_action(create_copy_url_action("Copy Image Address"sv, url));
+    menu->add_action(Action::create("Download Image"sv, ActionID::DownloadImage, on_view(view_id, [url, image_mime_type = request.image_mime_type](RemoteView& view) {
+        view.download_url(url, RemoteView::PromptForPath::No, image_mime_type);
+    })));
     menu->add_action(Action::create("Save Image As…"sv, ActionID::SaveImage, on_view(view_id, [url, image_mime_type = request.image_mime_type](RemoteView& view) {
         view.download_url(url, RemoteView::PromptForPath::Yes, image_mime_type);
     })));

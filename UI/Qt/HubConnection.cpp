@@ -513,9 +513,9 @@ void HubConnection::app_read_clipboard_item(u64 request_id)
     async_answer_clipboard_item(request_id, Application::the().clipboard_item());
 }
 
-void HubConnection::app_ask_user_for_download_path(u64 request_id, ByteString file)
+void HubConnection::app_ask_user_for_download_path(u64 request_id, ByteString file, Optional<ByteString> initial_directory)
 {
-    Application::the().ask_user_for_download_path(request_id, file);
+    Application::the().ask_user_for_download_path(request_id, file, initial_directory);
 }
 
 void HubConnection::download_added(Hub::DownloadState download)

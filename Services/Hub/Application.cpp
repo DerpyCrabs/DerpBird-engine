@@ -229,16 +229,16 @@ void Application::open_navigation_in_new_window(Web::HTML::PreparedNavigationDes
         ui->async_app_open_navigation_in_new_window(move(navigation), is_private);
 }
 
-NonnullRefPtr<Core::Promise<ByteString>> Application::ask_user_for_download_path(ByteString const& file) const
+NonnullRefPtr<Core::Promise<ByteString>> Application::ask_user_for_download_path(ByteString const& file, Optional<ByteString> initial_directory) const
 {
     auto* ui = ConnectionFromUI::the();
     if (!ui)
-        return WebView::Application::ask_user_for_download_path(file);
+        return WebView::Application::ask_user_for_download_path(file, move(initial_directory));
 
     auto promise = Core::Promise<ByteString>::construct();
     auto request_id = m_next_ui_request_id++;
     m_pending_download_paths.set(request_id, promise);
-    ui->async_app_ask_user_for_download_path(request_id, file);
+    ui->async_app_ask_user_for_download_path(request_id, file, move(initial_directory));
     return promise;
 }
 

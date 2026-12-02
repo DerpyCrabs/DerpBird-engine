@@ -2224,7 +2224,7 @@ void WindowToolbar::download_added(WebView::FileDownloader::Download const& down
     if (browser_window().is_app_window() || download.is_private != m_is_private)
         return;
     update_downloads_button();
-    if (browser_window().isActiveWindow()) {
+    if (!browser_window().derpbird_chrome() && browser_window().isActiveWindow()) {
         show_downloads_popover();
         return;
     }

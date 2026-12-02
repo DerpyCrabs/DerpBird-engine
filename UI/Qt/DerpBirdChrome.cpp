@@ -2072,7 +2072,7 @@ ErrorOr<void> DerpBirdChrome::command(JsonValue const& value)
                     }
                 });
                 QTimer::singleShot(10000, process, [process] { process->kill(); });
-                process->start("ffmpeg", { "-nostdin", "-loglevel", "error", "-protocol_whitelist", "file", "-format_whitelist", "png_pipe,jpeg_pipe,gif,webp_pipe,bmp_pipe,mov,matroska,avi", "-threads", "1", "-i", path, "-map", "0:v:0", "-frames:v", "1", "-vf", "scale=64:64:force_original_aspect_ratio=decrease", "-threads", "1", "-f", "image2pipe", "-c:v", "png", "pipe:1" });
+                process->start("ffmpeg", { "-nostdin", "-loglevel", "error", "-protocol_whitelist", "file", "-format_whitelist", "image2,png_pipe,jpeg_pipe,gif,webp_pipe,bmp_pipe,mov,matroska,avi", "-threads", "1", "-i", path, "-map", "0:v:0", "-frames:v", "1", "-vf", "scale=64:64:force_original_aspect_ratio=decrease", "-threads", "1", "-f", "image2pipe", "-c:v", "png", "pipe:1" });
             }
         } else return Error::from_string_literal("Unknown download action");
         return {};
@@ -2131,6 +2131,10 @@ ErrorOr<void> DerpBirdChrome::command(JsonValue const& value)
     }
     if (type == "window.close"sv) {
         QTimer::singleShot(0, &m_window, &QWidget::close);
+        return {};
+    }
+    if (type == "app.quit"sv) {
+        QTimer::singleShot(0, [] { Application::the().quit(); });
         return {};
     }
     auto id = data.get_string("tabId"sv);

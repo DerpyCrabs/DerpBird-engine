@@ -168,9 +168,11 @@ static ErrorOr<Vector<DevTools::DevToolsDelegate::StorageItem>> parse_storage_it
     return items;
 }
 
-static Optional<LexicalPath> choose_download_destination_or_report_error(URL::URL const& url, ByteString const& suggested_filename)
+static Optional<LexicalPath> choose_download_destination_or_report_error(URL::URL const& url, ByteString const& suggested_filename, Optional<StringView> site = {})
 {
-    auto destination = Application::the().default_path_for_downloaded_file(suggested_filename);
+    auto destination = site.has_value()
+        ? Application::the().default_path_for_downloaded_file_for_site(suggested_filename, site)
+        : Application::the().default_path_for_downloaded_file(suggested_filename);
     if (destination.is_error()) {
         if (!destination.error().is_errno() || destination.error().code() != ECANCELED)
             Application::the().display_error_dialog(ByteString::formatted("Unable to download {}: {}", url, destination.error()));
@@ -178,6 +180,21 @@ static Optional<LexicalPath> choose_download_destination_or_report_error(URL::UR
     }
 
     return destination.release_value();
+}
+
+static Optional<ByteString> download_site_for_page(IsPrivate is_private, URL::URL const& page_url, URL::URL const& download_url, Optional<URL::Origin> const& initiator_origin = {})
+{
+    if (is_private == IsPrivate::Yes)
+        return {};
+    if (page_url.scheme().is_one_of("http"sv, "https"sv) && !page_url.serialized_host().is_empty())
+        return ByteString { page_url.serialized_host() };
+    if (initiator_origin.has_value() && !initiator_origin->is_opaque() && (initiator_origin->scheme() == "http"sv || initiator_origin->scheme() == "https"sv)) {
+        if (auto serialized = initiator_origin->host().serialize(); !serialized.is_empty())
+            return serialized.to_byte_string();
+    }
+    if (download_url.scheme().is_one_of("http"sv, "https"sv) && !download_url.serialized_host().is_empty())
+        return ByteString { download_url.serialized_host() };
+    return {};
 }
 
 static bool is_download_in_progress(FileDownloader const& file_downloader, u64 download_id)
@@ -3688,7 +3705,8 @@ void WebContentPage::did_destroy_child_frame(Web::HTML::CrossProcessId frame_id)
 
 Messages::WebContentClient::DidStartDownloadWithoutRequestResponse WebContentPage::did_start_download_without_request(URL::URL url, ByteString suggested_filename, Optional<u64> total_size)
 {
-    auto destination = choose_download_destination_or_report_error(url, suggested_filename);
+    auto site = download_site_for_page(client().is_private(), view().url(), url);
+    auto destination = choose_download_destination_or_report_error(url, suggested_filename, site.has_value() ? Optional<StringView> { site->view() } : Optional<StringView> {});
     if (!destination.has_value())
         return { Optional<u64> {} };
 
@@ -3753,7 +3771,8 @@ bool WebContentPage::handle_navigation_response_as_a_download(NavigationLoader& 
     //          1. Handle as a download navigationParams's response with navigable and navigationId.
     auto const& interface_origin = loader.request().history_entry.document_state.initiator_origin;
     auto suggested_filename = Web::suggested_download_filename(response_url, *header_list, {}, interface_origin);
-    auto destination = choose_download_destination_or_report_error(response_url, suggested_filename);
+    auto site = download_site_for_page(client().is_private(), view().url(), response_url, interface_origin);
+    auto destination = choose_download_destination_or_report_error(response_url, suggested_filename, site.has_value() ? Optional<StringView> { site->view() } : Optional<StringView> {});
     if (!destination.has_value()) {
         report_download_finished(0, nullptr, "Download destination was not selected"sv);
         return true;
@@ -3826,7 +3845,8 @@ Messages::WebContentClient::DidStartDownloadResponse WebContentPage::did_start_d
         return { Optional<u64> {} };
     }
 
-    auto destination = choose_download_destination_or_report_error(url, suggested_filename);
+    auto site = download_site_for_page(client().is_private(), view().url(), url);
+    auto destination = choose_download_destination_or_report_error(url, suggested_filename, site.has_value() ? Optional<StringView> { site->view() } : Optional<StringView> {});
     if (!destination.has_value()) {
         if (on_response_finished)
             on_response_finished(0, nullptr,
