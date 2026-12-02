@@ -291,9 +291,10 @@ ErrorOr<void> WebSocket::connect(NonnullRefPtr<Fetch::Infrastructure::Request> c
     if (!request_client)
         return Error::from_string_literal("RequestServer is currently unavailable");
 
+    auto& page = Bindings::principal_host_defined_page(client.realm());
     auto originating_page_id = page.has_top_level_traversable() ? page.client().id().value() : 0;
     auto source = request->client_snapshot()->content_blocker_source_url;
-    auto top_level = request->client_snapshot()->top_level_creation_url;
+    auto top_level = request->client_snapshot()->environment.top_level_creation_url;
     bool blocking = page.content_blocking_enabled_for_url(top_level);
     if (blocking) {
         auto decision = ContentBlocker::the().check(connection_url, source, ContentBlocker::ResourceType::WebSocket, "GET"sv, top_level);

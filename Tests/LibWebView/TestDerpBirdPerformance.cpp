@@ -81,7 +81,7 @@ TEST_CASE(derpbird_page_performance)
         bool initial=false;
         view->on_web_content_crashed=[&](auto) { crashed=true; };
         view->on_load_finish=[&](auto const&) { initial=true; };
-        view->load(URL::Parser::basic_parse("about:blank"sv).release_value());
+        view->load_from_browser_ui(URL::Parser::basic_parse("about:blank"sv).release_value());
         Core::EventLoop::current().spin_until([&] {return initial||crashed;});
         VERIFY(!crashed);
         auto startup_ms=ms(started);
@@ -106,7 +106,7 @@ TEST_CASE(derpbird_page_performance)
         view->on_load_finish=[&](auto const& url) {loaded=url==address;};
         started=Clock::now();
         for(u32 cycle=0;cycle<config.get_u32("cycles"sv).value_or(1);++cycle) {
-            loaded=false;view->load(address);
+            loaded=false;view->load_from_browser_ui(address);
             Core::EventLoop::current().spin_until([&] {return loaded||crashed;});
             VERIFY(!crashed);
         }
@@ -118,7 +118,7 @@ TEST_CASE(derpbird_page_performance)
             bool ready=false;
             tab->on_web_content_crashed=[&](auto) {crashed=true;};
             tab->on_load_finish=[&](auto const& url) {ready=url==address;};
-            tab->load(address);
+            tab->load_from_browser_ui(address);
             Core::EventLoop::current().spin_until([&] {return ready||crashed;});
             VERIFY(!crashed);tab->on_load_finish=nullptr;
             tab->set_system_visibility_state(Web::HTML::VisibilityState::Hidden);

@@ -83,7 +83,7 @@ TEST_CASE(derpbird_styles_reach_existing_and_future_renderer_processes)
         bool loaded = false;
         view.on_web_content_crashed = [&](auto) { crashed = true; };
         view.on_load_finish = [&](auto const& loaded_url) { loaded = loaded_url == url; };
-        view.load(url);
+        view.load_from_browser_ui(url);
         Core::EventLoop::current().spin_until([&] { return loaded || crashed; });
         VERIFY(!crashed);
         view.on_load_finish = nullptr;

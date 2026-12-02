@@ -26,7 +26,7 @@ TEST_CASE(bidi_attach_evaluate_input_screenshot_and_shared_devtools)
     view->on_load_finish = [&](auto const&) { loaded = true; };
     Core::EventLoop::current().spin_until([&] { return loaded; });
     loaded = false;
-    view->load(URL::Parser::basic_parse("data:text/html,<!doctype html><title>Agent fixture</title><input id=probe>"sv).release_value());
+    view->load_from_browser_ui(URL::Parser::basic_parse("data:text/html,<!doctype html><title>Agent fixture</title><input id=probe>"sv).release_value());
     Core::EventLoop::current().spin_until([&] { return loaded; });
 
     // Attach after a page already exists, while a human DevTools session owns its

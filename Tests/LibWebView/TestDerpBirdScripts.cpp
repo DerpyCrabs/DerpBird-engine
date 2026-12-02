@@ -108,7 +108,7 @@ TEST_CASE(derpbird_scripts_reach_renderer_and_run_at_document_phases)
         auto url = URL::Parser::basic_parse(MUST(String::formatted("{}{}", server.endpoint(), path)));
         VERIFY(url.has_value());
         deadline->start();
-        view.load(*url);
+        view.load_from_browser_ui(*url);
         Core::EventLoop::current().spin_until([&] { return loaded || crashed || expired; });
         deadline->stop();
         VERIFY(!crashed && !expired);
@@ -382,7 +382,7 @@ TEST_CASE(web_request_policies_follow_cross_process_frames_and_revoke)
     view->on_web_content_crashed = [&](auto) { crashed = true; };
     view->on_load_finish = [&](auto const&) { loaded = true; };
     deadline->start();
-    view->load(*URL::Parser::basic_parse(MUST(String::formatted("{}/top", endpoint))));
+    view->load_from_browser_ui(*URL::Parser::basic_parse(MUST(String::formatted("{}/top", endpoint))));
     Core::EventLoop::current().spin_until([&] {
         return (loaded && view->traversable().active_document().derpbird_web_requests.contains("cross-process-policy"sv)) || crashed || expired;
     });

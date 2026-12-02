@@ -15,7 +15,6 @@
 #include <LibCore/Socket.h>
 #include <LibCore/TCPServer.h>
 #include <LibCore/UDPServer.h>
-#include <LibDNS/Message.h>
 #include <LibWebView/Settings.h>
 #include <LibGfx/SystemTheme.h>
 #include <LibTest/TestCase.h>
@@ -129,7 +128,7 @@ TEST_CASE(derpbird_blocking_method_prevents_network_requests)
     auto url = URL::Parser::basic_parse(server.endpoint()).release_value();
     view->on_web_content_crashed = [&](auto) { crashed = true; };
     view->on_load_finish = [&](auto const& address) { loaded = address == url; };
-    view->load(url);
+    view->load_from_browser_ui(url);
     Core::EventLoop::current().spin_until([&] { return loaded || crashed || expired; });
     VERIFY(!crashed && !expired);
     auto patterns = "/method-post$method=post\n/method-get$method=get\n/method-head$method=head\n@@/method-post/allowed$method=post\n"_string;
@@ -292,7 +291,7 @@ TEST_CASE(derpbird_blocking_method_prevents_network_requests)
         auto target = URL::Parser::basic_parse(MUST(String::formatted("{}{}", server.endpoint(), path))).release_value();
         bool finished = false;
         view->on_load_finish = [&](auto const& address) { finished = address == target; };
-        view->load(target);
+        view->load_from_browser_ui(target);
         Core::EventLoop::current().spin_until([&] { return finished || crashed || expired; });
         VERIFY(!crashed && !expired);
         view->on_load_finish = nullptr;
@@ -559,7 +558,7 @@ TEST_CASE(derpbird_blocking_method_prevents_network_requests)
     auto delayed_url = URL::Parser::basic_parse(MUST(String::formatted("{}/csp-page/delayed", server.endpoint()))).release_value();
     bool delayed_loaded = false;
     view->on_load_finish = [&](auto const& address) { delayed_loaded = address == delayed_url; };
-    view->load(delayed_url);
+    view->load_from_browser_ui(delayed_url);
     Core::EventLoop::current().spin_until([&] { return server.delayed_response || crashed || expired; });
     VERIFY(!crashed && !expired);
     view->page().async_set_content_blocking_policy(false, {});
@@ -633,7 +632,7 @@ TEST_CASE(derpbird_blocking_method_prevents_network_requests)
         auto target = URL::Parser::basic_parse(MUST(String::formatted("{}/header-page/delayed-{}", server.endpoint(), scenario))).release_value();
         bool complete = false;
         view->on_load_finish = [&](auto const& address) { complete = address == target; };
-        view->load(target);
+        view->load_from_browser_ui(target);
         Core::EventLoop::current().spin_until([&] { return server.delayed_response || crashed || expired; });
         VERIFY(!crashed && !expired);
         if (scenario < 2) view->page().async_set_content_blocking_policy(scenario == 1, {});
@@ -824,25 +823,31 @@ TEST_CASE(derpbird_canonical_policy_covers_network_cache_and_websocket)
     VERIFY(dns->bind(IPv4Address { 127, 0, 0, 1 }, 0));
     size_t dns_queries = 0;
     dns->on_ready_to_receive = [&] {
-        using namespace DNS::Messages;
         sockaddr_in from {};
-        auto bytes = MUST(dns->receive(4096, from));
+        auto output = MUST(dns->receive(4096, from));
         ++dns_queries;
-        FixedMemoryStream stream { bytes.bytes() };
-        auto query = MUST(Message::from_raw(stream));
-        Message response;
-        response.header.id = query.header.id;
-        response.header.options.set_is_question(false);
-        response.header.question_count = query.questions.size();
-        response.questions = move(query.questions);
-        auto owner = response.questions.first().name;
-        auto target = DomainName::from_string("tracker.example"sv);
-        response.answers.append({ owner, ResourceType::CNAME, Class::IN, 60, Records::CNAME { target }, {} });
-        if (response.questions.first().type == ResourceType::A)
-            response.answers.append({ target, ResourceType::A, Class::IN, 60, Records::A { IPv4Address { 127, 0, 0, 1 } }, {} });
-        response.header.answer_count = response.answers.size();
-        ByteBuffer output;
-        MUST(response.to_raw(output));
+        // Echo the single local resolver question, dropping any EDNS trailer.
+        size_t offset = 12;
+        while (offset < output.size() && output[offset])
+            offset += 1 + output[offset];
+        VERIFY(offset + 5 <= output.size());
+        bool wants_ipv4 = output[offset + 1] == 0 && output[offset + 2] == 1;
+        output.trim(offset + 5, false);
+        output[2] |= 0x80;
+        output[3] |= 0x80;
+        output[6] = 0;
+        output[7] = wants_ipv4 ? 2 : 1;
+        output[8] = output[9] = output[10] = output[11] = 0;
+        // The CNAME owner points at the question. Its RDATA names tracker.example.
+        u8 const cname[] = { 0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, 17,
+            7, 't', 'r', 'a', 'c', 'k', 'e', 'r', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0 };
+        auto target_offset = output.size() + 12;
+        output.append(cname, sizeof(cname));
+        if (wants_ipv4) {
+            u8 const address[] = { static_cast<u8>(0xc0 | (target_offset >> 8)), static_cast<u8>(target_offset),
+                0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1 };
+            output.append(address, sizeof(address));
+        }
         MUST(dns->send(output.bytes(), from));
     };
     WebView::Application::settings().set_dns_settings(WebView::DNSOverUDP { "127.0.0.1"sv, *dns->local_port(), false });
@@ -855,7 +860,7 @@ TEST_CASE(derpbird_canonical_policy_covers_network_cache_and_websocket)
     url.set_host("visible.example"_string);
     view->on_web_content_crashed = [&](auto) { crashed = true; };
     view->on_load_finish = [&](auto const& address) { loaded = address == url; };
-    view->load(url);
+    view->load_from_browser_ui(url);
     Core::EventLoop::current().spin_until([&] { return loaded || crashed || expired; });
     VERIFY(!crashed && !expired);
     auto filters = [&](StringView patterns) {
@@ -965,7 +970,7 @@ TEST_CASE(derpbird_popup_rules_cover_named_windows_links_and_forms)
     auto url = URL::Parser::basic_parse(server.endpoint()).release_value();
     view->on_web_content_crashed = [&](auto) { crashed = true; };
     view->on_load_finish = [&](auto const& address) { loaded = address == url; };
-    view->load(url);
+    view->load_from_browser_ui(url);
     Core::EventLoop::current().spin_until([&] { return loaded || crashed || expired; });
     VERIFY(!crashed && !expired);
     auto patterns = "/popup-denied$popup\n/popup-post$popup,method=post\n"_string;

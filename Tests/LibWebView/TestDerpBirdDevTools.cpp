@@ -91,7 +91,7 @@ TEST_CASE(native_devtools_capture_and_shipped_ui)
         Core::EventLoop::current().spin_until([&]{return result.has_value();});return result.release_value();
     };
     ui->on_derpbird_request=[&](JsonValue const& value,auto done){session.request(value,move(done));};
-    target->load(URL::Parser::basic_parse(server.endpoint()).release_value());
+    target->load_from_browser_ui(URL::Parser::basic_parse(server.endpoint()).release_value());
     Core::EventLoop::current().spin_until([&]{return loads>=2;});
     warnln("Tools phase: HTTP page loaded");
     JsonValue snapshot;
@@ -119,7 +119,7 @@ TEST_CASE(native_devtools_capture_and_shipped_ui)
         if(auto* error=output.output.get_pointer<WebView::ConsoleError>())warnln("Tools UI: {}",error->message);
     };
     ui->start_sending_console_output(true,true);
-    ui->load(URL::Parser::basic_parse("about:derpbird"sv).release_value());
+    ui->load_from_browser_ui(URL::Parser::basic_parse("about:derpbird"sv).release_value());
     Core::EventLoop::current().spin_until([&]{return ui_loads>=1;});
     ui->run_javascript(R"JS((async()=>{
       const wait=async f=>{for(let i=0;i<300;i++){if(f())return;await new Promise(r=>setTimeout(r,20));}throw Error('timeout '+f)};

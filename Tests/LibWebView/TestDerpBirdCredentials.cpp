@@ -77,7 +77,7 @@ TEST_CASE(derpbird_credential_ipc_selects_fills_and_rejects_replay)
     auto url = URL::Parser::basic_parse(server.endpoint()).release_value();
     view->on_web_content_crashed = [&](auto) { crashed = true; };
     view->on_load_finish = [&](auto const& address) { loaded = address == url; };
-    view->load(url);
+    view->load_from_browser_ui(url);
     Core::EventLoop::current().spin_until([&] { return loaded || crashed; });
     VERIFY(!crashed);
     auto check = [&](String script, StringView expected) {
@@ -217,7 +217,7 @@ TEST_CASE(derpbird_credential_ipc_selects_fills_and_rejects_replay)
     auto old_document = document;
     loaded = false;
     url = URL::Parser::basic_parse(MUST(String::formatted("{}/next", server.endpoint()))).release_value();
-    view->load(url);
+    view->load_from_browser_ui(url);
     Core::EventLoop::current().spin_until([&] { return loaded || crashed; });
     VERIFY(!crashed);
     document = view->page().traversable().active_document().id();
