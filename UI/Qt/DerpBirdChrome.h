@@ -131,9 +131,13 @@ private:
     QHash<Tab*, QPair<qint64, String>> m_favicon_cache;
     JsonValue m_credential_autofill;
     u64 m_autofill_generation { 0 };
-    Function<bool()> m_autofill_valid;
+    bool m_autofill_active { false };
+    QPointer<Tab> m_autofill_tab;
     QPointer<WebContentView> m_autofill_view;
+    String m_autofill_document_id;
+    String m_autofill_origin;
     QRect m_autofill_anchor;
+    bool is_autofill_valid(u64 generation) const;
     void clear_autofill();
     JsonValue m_filter_proposal;
     QPointer<Tab> m_filter_tab;

@@ -451,8 +451,10 @@ DerpBirdChrome::DerpBirdChrome(BrowserWindow& window)
             if (type == "credentials.autofill"sv) {
                 auto token = data.as_object().get_string("token"sv);
                 auto id = data.as_object().get_string("id"sv);
-                if (!token.has_value() || !id.has_value() || *token != String::number(m_autofill_generation)
-                    || !m_autofill_valid || !m_autofill_valid() || !m_credential_autofill.is_object()) {
+                auto guard = QPointer(this);
+                auto valid = token.has_value() && id.has_value() && *token == String::number(m_autofill_generation) && is_autofill_valid(m_autofill_generation);
+                if (!guard) return;
+                if (!valid || !m_credential_autofill.is_object()) {
                     completion(Error::from_string_literal("Login suggestion expired; focus the field again")); return;
                 }
                 auto items = m_credential_autofill.as_object().get_array("items"sv);
@@ -823,17 +825,16 @@ void DerpBirdChrome::observe_tab(Tab& tab)
             auto generation = self->m_autofill_generation;
             auto document_id = document.id();
             auto origin = document.origin().serialize();
-            auto valid = [self, target, view, document_id, origin, generation] {
-                if (!self || !target || !view || !view->derpbird_page_open() || self->m_window.current_tab() != target
-                    || self->m_autofill_generation != generation || !target->is_loaded() || view->crash_overlay_active()) return false;
-                return view->derpbird_document_is_current(document_id, origin);
-            };
-            self->m_autofill_valid = [valid] { return valid(); }; self->m_autofill_view = view;
+            self->m_autofill_active = true;
+            self->m_autofill_tab = target;
+            self->m_autofill_view = view;
+            self->m_autofill_document_id = document_id;
+            self->m_autofill_origin = origin;
             JsonObject request; request.set("type"sv, "credentials.for-origin"sv); request.set("origin"sv, origin);
             request.set("id"sv, ""sv); request.set("revision"sv, "0"sv);
             Application::the().derpbird_credentials_request(JsonValue { AK::move(request) }, false,
-                [self, valid, generation, origin](ErrorOr<JsonValue> result) mutable {
-                    if (!valid() || result.is_error()) return;
+                [self, generation, origin](ErrorOr<JsonValue> result) mutable {
+                    if (!self || !self->is_autofill_valid(generation) || !self || result.is_error()) return;
                     auto value = result.release_value();
                     auto items = value.is_object() ? value.as_object().get_array("items"sv) : Optional<JsonArray const&> {};
                     if (!items.has_value() || items->is_empty()) return;
@@ -1568,7 +1569,10 @@ JsonValue DerpBirdChrome::snapshot()
         else { m_filter_proposal = JsonValue {}; m_filter_tab = nullptr; }
     }
     if (m_credential_autofill.is_object()) {
-        if (!m_autofill_valid || !m_autofill_valid() || !m_autofill_view) {
+        auto guard = QPointer(this);
+        bool valid = is_autofill_valid(m_autofill_generation);
+        if (!guard) return JsonValue { AK::move(state) };
+        if (!valid || !m_autofill_view) {
             m_credential_autofill = JsonValue {};
         } else {
             double scale = m_autofill_view->devicePixelRatioF();
@@ -1683,9 +1687,27 @@ void DerpBirdChrome::queue_snapshot()
     });
 }
 
+bool DerpBirdChrome::is_autofill_valid(u64 generation) const
+{
+    if (!m_autofill_active || m_autofill_generation != generation) return false;
+    auto target = m_autofill_tab;
+    auto view = m_autofill_view;
+    if (!target || !view || !view->derpbird_page_open() || m_window.current_tab() != target
+        || !target->is_loaded() || view->crash_overlay_active())
+        return false;
+    auto document_id = m_autofill_document_id;
+    auto origin = m_autofill_origin;
+    return view->derpbird_document_is_current(document_id, origin);
+}
+
 void DerpBirdChrome::clear_autofill()
 {
-    ++m_autofill_generation; m_autofill_valid = {}; m_autofill_view = nullptr;
+    ++m_autofill_generation;
+    m_autofill_active = false;
+    m_autofill_tab = nullptr;
+    m_autofill_view = nullptr;
+    m_autofill_document_id = {};
+    m_autofill_origin = {};
     if (!m_credential_autofill.is_null()) { m_credential_autofill = JsonValue {}; queue_snapshot(); }
 }
 
