@@ -312,9 +312,14 @@ TEST_CASE(derpbird_bundle_mounts_and_round_trips_through_webui)
             await openPageSources('Styles');
             await wait(()=>document.querySelector('.page-source-row input[aria-disabled="false"]'));
             if(document.querySelector('.page-sources-popup header button'))throw new Error('Redundant popup close button');
-            for (const dismiss of ['Escape', 'outside']) {
+            for (const dismiss of ['Escape', 'outside', 'toggle']) {
                 if(dismiss==='Escape')(document.activeElement ?? document).dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
-                else document.querySelector('.address').dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));
+                else if(dismiss==='outside')document.querySelector('.address').dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));
+                else {
+                    document.querySelector('button[aria-label="Menu"]').click();
+                    await wait(()=>document.querySelector('.browser-menu'));
+                    document.querySelector('button[aria-label="Menu"]').click();
+                }
                 await wait(()=>!document.querySelector('.page-sources-popup'));
                 await openPageSources('Styles');
                 await wait(()=>document.querySelector('.page-source-row input[aria-disabled="false"]'));

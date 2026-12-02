@@ -52,6 +52,7 @@
 #include <LibWebView/ViewImplementation.h>
 #include <LibWebView/WebContentClient.h>
 #include <LibWebView/WebContentPage.h>
+#include <LibWebCommon/Loader/ContentBlocking.h>
 #include <LibWebView/WebContentTestClient.h>
 #include <LibWebView/WebDriverBiDi.h>
 #include <LibWebView/WebUI.h>
@@ -3425,7 +3426,20 @@ RefPtr<NavigationParamsCreation> WebContentPage::start_creating_navigation_param
         network_loader->set_disk_cache_enabled_for_testing();
     if (auto const& data = client().site_compatibility_data_for_testing())
         network_loader->set_site_compatibility_data_for_testing(*data);
-    network_loader->set_sites_without_content_blocking(Application::the().sites_without_content_blocking());
+    network_loader->current_blocking_policy = [](Optional<URL::URL> const& top_level) {
+        if (!Application::the().content_blocking_enabled())
+            return false;
+        if (!top_level.has_value())
+            return true;
+        auto site = Web::content_blocking_site(*top_level);
+        return !site.has_value() || Application::settings().content_blocker_enabled_for_site(*site);
+    };
+    if (performance_view) {
+        network_loader->log_filter_action = [view = performance_view->make_weak_ptr()](auto const& url, StringView kind, auto const& rule) {
+            if (view)
+                view->did_block_resource({}, url, kind, rule);
+        };
+    }
     NavigationParamsCreation::OtherProcessSteps other_process_steps;
     if (source.has_value()) {
         other_process_steps.report_source_violation = [source_page = source->page, environment_id = fetch_client->id](auto directive, u64 policy_index, URL::URL const& url) {

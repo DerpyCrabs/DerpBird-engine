@@ -1,3 +1,4 @@
+#include <LibFetch/Loader/ContentBlocker.h>
 #include <LibRequests/Request.h>
 #include <LibRequests/RequestClient.h>
 #include <LibHTTP/Cache/CacheMode.h>
@@ -27,6 +28,20 @@
 #include <LibWebView/WebContentPage.h>
 
 namespace {
+
+void install_rules(WebView::WebContentPage& page, Core::AnonymousBuffer const& buffer)
+{
+    auto bytes = buffer.bytes();
+    MUST(Web::ContentBlocker::the().set_rules_from_bytes(bytes));
+    page.client().async_set_content_blockers(buffer);
+}
+
+void set_blocking_policy(bool enabled, bool disable_localhost = false)
+{
+    auto& settings = WebView::Application::settings();
+    settings.set_content_blocker_enabled(enabled);
+    MUST(settings.set_content_blocker_enabled_for_site("127.0.0.1"sv, !disable_localhost));
+}
 
 // Task-local HTTP server records requests that actually reach the network.
 class BlockingHTTPServer {
@@ -134,8 +149,8 @@ TEST_CASE(derpbird_blocking_method_prevents_network_requests)
     auto patterns = "/method-post$method=post\n/method-get$method=get\n/method-head$method=head\n@@/method-post/allowed$method=post\n"_string;
     auto buffer = TRY_OR_FAIL(Core::AnonymousBuffer::create_with_size(patterns.bytes().size()));
     memcpy(buffer.data<u8>(), patterns.bytes().data(), patterns.bytes().size());
-    view->page().client().async_set_content_blockers(buffer);
-    view->page().async_set_content_blocking_policy(true, {});
+    install_rules(view->page(), buffer);
+    set_blocking_policy(true);
     auto check = [&](String script, StringView expected) {
         Optional<String> actual;
         view->on_console_message = [&](WebView::ConsoleOutput message) {
@@ -172,14 +187,14 @@ TEST_CASE(derpbird_blocking_method_prevents_network_requests)
     EXPECT(!server.requests.contains_slow("POST /method-post HTTP/1.1"sv));
     EXPECT(!server.requests.contains_slow("GET /method-get HTTP/1.1"sv));
     EXPECT(!server.requests.contains_slow("HEAD /method-head HTTP/1.1"sv));
-    view->page().async_set_content_blocking_policy(false, {});
+    set_blocking_policy(false);
     check("fetch('/method-post',{method:'POST'}).then(()=>console.log('allowed'),()=>console.log('blocked'))"_string, "allowed"sv);
     EXPECT(server.requests.contains_slow("POST /method-post HTTP/1.1"sv));
     auto rewrite_patterns = "/rewrite$removeparam=tracking\n/rewrite-blocked\n"_string;
     auto rewrite_buffer = TRY_OR_FAIL(Core::AnonymousBuffer::create_with_size(rewrite_patterns.bytes().size()));
     memcpy(rewrite_buffer.data<u8>(), rewrite_patterns.bytes().data(), rewrite_patterns.bytes().size());
-    view->page().client().async_set_content_blockers(rewrite_buffer);
-    view->page().async_set_content_blocking_policy(true, {});
+    install_rules(view->page(), rewrite_buffer);
+    set_blocking_policy(true);
     check(R"JS(
 (async()=>{
  const get = await fetch('/rewrite?keep=%26&tracking=secret');
@@ -200,15 +215,15 @@ TEST_CASE(derpbird_blocking_method_prevents_network_requests)
         EXPECT(!request.contains("/rewrite-blocked"sv));
         EXPECT(!request.contains("mode=error"sv));
     }
-    view->page().async_set_content_blocking_policy(false, {});
+    set_blocking_policy(false);
     check("fetch('/rewrite?tracking=disabled').then(r=>console.log(new URL(r.url).search))"_string, "?tracking=disabled"sv);
     EXPECT(server.requests.contains_slow("GET /rewrite?tracking=disabled HTTP/1.1"sv));
 
     auto exception_patterns = "/exceptions$removeparam\n@@/exceptions$removeparam=keep\n@@/exceptions/allowed$removeparam\n/exceptions/blocked\n@@/exceptions/blocked$removeparam\n"_string;
     auto exception_buffer = TRY_OR_FAIL(Core::AnonymousBuffer::create_with_size(exception_patterns.bytes().size()));
     memcpy(exception_buffer.data<u8>(), exception_patterns.bytes().data(), exception_patterns.bytes().size());
-    view->page().client().async_set_content_blockers(exception_buffer);
-    view->page().async_set_content_blocking_policy(true, {});
+    install_rules(view->page(), exception_buffer);
+    set_blocking_policy(true);
     check(R"JS(
 (async()=>{
  const cleaned = await fetch('/exceptions?keep=&tracking=&bare&keep=yes');
@@ -226,7 +241,7 @@ TEST_CASE(derpbird_blocking_method_prevents_network_requests)
     auto inverted_patterns = "/inverted$removeparam=~keep\n@@/inverted$removeparam=protected\n"_string;
     auto inverted_buffer = TRY_OR_FAIL(Core::AnonymousBuffer::create_with_size(inverted_patterns.bytes().size()));
     memcpy(inverted_buffer.data<u8>(), inverted_patterns.bytes().data(), inverted_patterns.bytes().size());
-    view->page().client().async_set_content_blockers(inverted_buffer);
+    install_rules(view->page(), inverted_buffer);
     check("fetch('/inverted?%6Beep=yes&tracking=secret&protected=&bare').then(r=>console.log(new URL(r.url).search))"_string,
         "?%6Beep=yes&protected="sv);
     EXPECT(server.requests.contains_slow("GET /inverted?%6Beep=yes&protected= HTTP/1.1"sv));
@@ -235,7 +250,7 @@ TEST_CASE(derpbird_blocking_method_prevents_network_requests)
     auto regex_patterns = "/regex$removeparam=/^utm_[a-z]+=.*$/\n@@/regex$removeparam=/^utm_keep=/\n/regex$removeparam=/^event=one,two$/i\n"_string;
     auto regex_buffer = TRY_OR_FAIL(Core::AnonymousBuffer::create_with_size(regex_patterns.bytes().size()));
     memcpy(regex_buffer.data<u8>(), regex_patterns.bytes().data(), regex_patterns.bytes().size());
-    view->page().client().async_set_content_blockers(regex_buffer);
+    install_rules(view->page(), regex_buffer);
     check("fetch('/regex?%75tm_source=secret&utm_keep=yes&event=ONE%2Ctwo&keep=ok').then(r=>console.log(new URL(r.url).search))"_string,
         "?utm_keep=yes&keep=ok"sv);
     EXPECT(server.requests.contains_slow("GET /regex?utm_keep=yes&keep=ok HTTP/1.1"sv));
@@ -244,7 +259,7 @@ TEST_CASE(derpbird_blocking_method_prevents_network_requests)
     auto resource_patterns = "/redirect-json$redirect=noopjson\n/redirect-script$redirect=noop.js\n/redirect-missing$redirect=missing-resource\n/redirect-rule$redirect-rule=noop.json\n@@/redirect-json/allowed\n"_string;
     auto resource_buffer = TRY_OR_FAIL(Core::AnonymousBuffer::create_with_size(resource_patterns.bytes().size()));
     memcpy(resource_buffer.data<u8>(), resource_patterns.bytes().data(), resource_patterns.bytes().size());
-    view->page().client().async_set_content_blockers(resource_buffer);
+    install_rules(view->page(), resource_buffer);
     check(R"JS(
 (async()=>{
  const response = await fetch('/redirect-json');
@@ -277,7 +292,7 @@ TEST_CASE(derpbird_blocking_method_prevents_network_requests)
         EXPECT(request != "GET /redirect-script HTTP/1.1"sv);
         EXPECT(request != "GET /redirect-missing HTTP/1.1"sv);
     }
-    view->page().async_set_content_blocking_policy(false, {});
+    set_blocking_policy(false);
     check("fetch('/redirect-json').then(r=>r.text()).then(t=>console.log(t.includes('Blocking fixture')?'original':'wrong'))"_string,
         "original"sv);
     EXPECT(server.requests.contains_slow("GET /redirect-json HTTP/1.1"sv));
@@ -285,7 +300,7 @@ TEST_CASE(derpbird_blocking_method_prevents_network_requests)
     auto set_scriptlets = [&](StringView patterns) {
         auto scriptlet_buffer = MUST(Core::AnonymousBuffer::create_with_size(patterns.length()));
         memcpy(scriptlet_buffer.data<u8>(), patterns.characters_without_null_termination(), patterns.length());
-        view->page().client().async_set_content_blockers(scriptlet_buffer);
+        install_rules(view->page(), scriptlet_buffer);
     };
     auto navigate = [&](StringView path) {
         auto target = URL::Parser::basic_parse(MUST(String::formatted("{}{}", server.endpoint(), path))).release_value();
@@ -297,7 +312,7 @@ TEST_CASE(derpbird_blocking_method_prevents_network_requests)
         view->on_load_finish = nullptr;
     };
     set_scriptlets("/redirect-fallback$redirect=noop.json:1\n/redirect-fallback$redirect=unknown-resource:100\n/redirect-specific$redirect=noop.json:100\n@@/redirect-specific$redirect-rule=noop.json\n/redirect-generic$redirect=noop.json\n@@/redirect-generic$redirect-rule\n/redirect-none$redirect=noop.json:1\n/redirect-none$redirect-rule=none:100\n/redirect-priority$redirect=noop.txt:-10\n/redirect-priority$redirect=noop.json:10\n/redirect-ordinary$redirect=noop.json\n@@/redirect-ordinary\n"sv);
-    view->page().async_set_content_blocking_policy(true, {});
+    set_blocking_policy(true);
     check(R"JS(
         (async()=>{
             const results=[];
@@ -318,7 +333,7 @@ TEST_CASE(derpbird_blocking_method_prevents_network_requests)
     EXPECT(server.requests.contains_slow("GET /redirect-ordinary HTTP/1.1"sv));
 
     set_scriptlets("/clickframe$frame,redirect=click2load.html\n"sv);
-    view->page().async_set_content_blocking_policy(true, {});
+    set_blocking_policy(true);
     check(R"JS(
         (()=>{
             document.body.innerHTML='<iframe id="clickframe" style="width:400px;height:220px;border:0" src="/clickframe"></iframe>';
@@ -356,7 +371,7 @@ TEST_CASE(derpbird_blocking_method_prevents_network_requests)
     EXPECT_EQ(click_requests,1u);
 
     set_scriptlets("127.0.0.1##+js(set, derpProbe, true)\n127.0.0.1##+js(trusted-set-constant, derpTrustedValue, true)\n127.0.0.1##+js(no-fetch-if, /scriptlet-tracker)\n127.0.0.1##+js(json-prune, ad)\n"sv);
-    view->page().async_set_content_blocking_policy(true, {});
+    set_blocking_policy(true);
     navigate("/scriptlet-first"sv);
     check("console.log([derpAtStart,derpAfterWrite,typeof derpTrustedValue,typeof scriptletGlobals].join('|'))"_string,
         "true|true|undefined|undefined"sv);
@@ -369,15 +384,15 @@ TEST_CASE(derpbird_blocking_method_prevents_network_requests)
     navigate("/scriptlet-excepted"sv);
     check("console.log([typeof derpAtStart,derpAfterWrite].join('|'))"_string, "undefined|false"sv);
     set_scriptlets("127.0.0.1##+js(set, derpProbe, true)\n"sv);
-    view->page().async_set_content_blocking_policy(false, {});
+    set_blocking_policy(false);
     navigate("/scriptlet-disabled"sv);
     check("console.log([typeof derpAtStart,derpAfterWrite].join('|'))"_string, "undefined|false"sv);
-    view->page().async_set_content_blocking_policy(true, Vector<String> { "127.0.0.1"_string });
+    set_blocking_policy(true, true);
     navigate("/scriptlet-site-disabled"sv);
     check("console.log([typeof derpAtStart,derpAfterWrite].join('|'))"_string, "undefined|false"sv);
 
     set_scriptlets("127.0.0.1##+js(set-attr, #isolated-target, data-probe, 1)\n127.0.0.1##+js(remove-class, admarker, #isolated-target, stay)\n"sv);
-    view->page().async_set_content_blocking_policy(true, {});
+    set_blocking_policy(true);
     navigate("/isolated-first"sv);
     check(R"JS(
         let isolatedAttempts=0;
@@ -400,15 +415,15 @@ TEST_CASE(derpbird_blocking_method_prevents_network_requests)
     navigate("/isolated-excepted"sv);
     check("console.log(document.getElementById('isolated-target').getAttribute('data-probe'))"_string, "0"sv);
     set_scriptlets("127.0.0.1##+js(set-attr, #isolated-target, data-probe, 1)\n"sv);
-    view->page().async_set_content_blocking_policy(false, {});
+    set_blocking_policy(false);
     navigate("/isolated-disabled"sv);
     check("console.log(document.getElementById('isolated-target').getAttribute('data-probe'))"_string, "0"sv);
-    view->page().async_set_content_blocking_policy(true, Vector<String> { "127.0.0.1"_string });
+    set_blocking_policy(true, true);
     navigate("/isolated-site-disabled"sv);
     check("console.log(document.getElementById('isolated-target').getAttribute('data-probe'))"_string, "0"sv);
 
     set_scriptlets("127.0.0.1##.card:has-text(Sponsored)\n127.0.0.1###remove:remove()\n127.0.0.1###attr:remove-attr(data-ad)\n127.0.0.1###attr:remove-class(advert)\n"sv);
-    view->page().async_set_content_blocking_policy(true, {});
+    set_blocking_policy(true);
     navigate("/procedural-first"sv);
     check(R"JS(
         let attempts=0;
@@ -430,12 +445,12 @@ TEST_CASE(derpbird_blocking_method_prevents_network_requests)
     navigate("/procedural-excepted"sv);
     check("setTimeout(()=>console.log(getComputedStyle(document.getElementById('ad')).display),40)"_string, "block"sv);
     set_scriptlets("127.0.0.1##.card:has-text(Sponsored)\n127.0.0.1###remove:remove()\n"sv);
-    view->page().async_set_content_blocking_policy(false, {});
+    set_blocking_policy(false);
     navigate("/procedural-disabled"sv);
     check("setTimeout(()=>console.log([getComputedStyle(document.getElementById('ad')).display,!!document.getElementById('remove'),typeof __derpbirdAddCSS].join('|')),40)"_string, "block|true|undefined"sv);
 
     set_scriptlets("127.0.0.1###ad:matches-media((min-width: 0px)):watch-attr(data-status):matches-attr(data-status=ad)\n127.0.0.1###attr:matches-media(not all)\n"sv);
-    view->page().async_set_content_blocking_policy(true, {});
+    set_blocking_policy(true);
     navigate("/procedural-media-watch"sv);
     check(R"JS(
         (()=>{
@@ -515,7 +530,7 @@ TEST_CASE(derpbird_blocking_method_prevents_network_requests)
     )JS"_string, "is-where-subject-applied"sv);
 
     set_scriptlets("/csp-page$csp=script-src 'none'\n/csp-frame$csp=script-src 'none'\n@@/csp-page/exact$csp=script-src 'none'\n@@/csp-page/all$csp\n@@/csp-page/site-policy-excepted$csp\n"sv);
-    view->page().async_set_content_blocking_policy(true, {});
+    set_blocking_policy(true);
     view->set_request_logging(true);
     view->clear_blocking_log();
     navigate("/csp-page/blocked"sv);
@@ -538,30 +553,30 @@ TEST_CASE(derpbird_blocking_method_prevents_network_requests)
     EXPECT(!server.requests.contains_slow("GET /csp-site-policy-image HTTP/1.1"sv));
     navigate("/csp-parent"sv);
     check(R"JS(new Promise(resolve=>{const f=document.createElement('iframe');f.onload=()=>resolve(f.contentDocument.documentElement.dataset.inline||'blocked');f.src='/csp-frame';document.body.append(f)}).then(console.log))JS"_string, "blocked"sv);
-    view->page().async_set_content_blocking_policy(false, {});
+    set_blocking_policy(false);
     navigate("/csp-page/disabled"sv);
     check("console.log(document.documentElement.dataset.inline||'blocked')"_string, "ran"sv);
-    view->page().async_set_content_blocking_policy(true, Vector<String> { "127.0.0.1"_string });
+    set_blocking_policy(true, true);
     navigate("/csp-page/site-disabled"sv);
     check("console.log(document.documentElement.dataset.inline||'blocked')"_string, "ran"sv);
-    view->page().async_set_content_blocking_policy(true, {});
+    set_blocking_policy(true);
     navigate("/csp-page/cache"sv);
     check("console.log(document.documentElement.dataset.inline||'blocked')"_string, "blocked"sv);
     EXPECT(server.requests.contains_slow("GET /csp-page/cache HTTP/1.1"sv));
     server.requests.clear();
-    view->page().async_set_content_blocking_policy(false, {});
+    set_blocking_policy(false);
     navigate("/csp-page/cache"sv);
     check("console.log(document.documentElement.dataset.inline||'blocked')"_string, "ran"sv);
     EXPECT(!server.requests.contains_slow("GET /csp-page/cache HTTP/1.1"sv));
 
-    view->page().async_set_content_blocking_policy(true, {});
+    set_blocking_policy(true);
     auto delayed_url = URL::Parser::basic_parse(MUST(String::formatted("{}/csp-page/delayed", server.endpoint()))).release_value();
     bool delayed_loaded = false;
     view->on_load_finish = [&](auto const& address) { delayed_loaded = address == delayed_url; };
     view->load_from_browser_ui(delayed_url);
     Core::EventLoop::current().spin_until([&] { return server.delayed_response || crashed || expired; });
     VERIFY(!crashed && !expired);
-    view->page().async_set_content_blocking_policy(false, {});
+    set_blocking_policy(false);
     // The console reply establishes IPC ordering before releasing HTTP headers.
     check("console.log('policy-switch-delivered')"_string, "policy-switch-delivered"sv);
     auto release_response = move(server.delayed_response);
@@ -572,7 +587,7 @@ TEST_CASE(derpbird_blocking_method_prevents_network_requests)
     check("console.log(document.documentElement.dataset.inline||'blocked')"_string, "ran"sv);
 
     set_scriptlets("/permissions-page$permissions=camera=()\n/parameter-probe$xhr,removeparam=drop"sv);
-    view->page().async_set_content_blocking_policy(true, {});
+    set_blocking_policy(true);
     view->set_request_logging(true);
     view->clear_blocking_log();
     navigate("/permissions-page"sv);
@@ -591,8 +606,9 @@ TEST_CASE(derpbird_blocking_method_prevents_network_requests)
     // Header removal must run before redirect/refresh and cookie storage, without
     // stripping security headers or suppressing existing outbound cookies.
     set_scriptlets("127.0.0.1##^responseheader(location)\n127.0.0.1##^responseheader(refresh)\n127.0.0.1##^responseheader(report-to)\n127.0.0.1##^responseheader(set-cookie)\n127.0.0.1##^responseheader(content-security-policy)\n"sv);
-    view->page().async_set_content_blocking_policy(true, {});
+    set_blocking_policy(true);
     check("document.cookie='derpExisting=sent; Path=/';document.cookie='derpResponse=; Max-Age=0; Path=/';console.log('ready')"_string,"ready"sv);
+    view->did_connect_devtools_client();
     Vector<HTTP::Header> observed;
     view->on_network_response_headers_received = [&](auto, auto, auto const&, auto const& headers, auto) { observed = headers; };
     auto has_header = [&](StringView name) { for (auto const& header : observed) if (header.name.equals_ignoring_ascii_case(name)) return true; return false; };
@@ -610,11 +626,11 @@ TEST_CASE(derpbird_blocking_method_prevents_network_requests)
     EXPECT(has_header("content-security-policy"sv));
     EXPECT(server.request_headers.last().contains("derpExisting=sent"sv));
     check("console.log(document.cookie.includes('derpResponse=')?'stored':'absent')"_string, "absent"sv);
-    view->page().async_set_content_blocking_policy(false, {});
+    set_blocking_policy(false);
     navigate("/header-page/disabled"sv);
     for (auto name : { "location"sv, "refresh"sv, "report-to"sv, "set-cookie"sv }) EXPECT(has_header(name));
     check("console.log(document.cookie.includes('derpResponse=stored')?'stored':'absent')"_string, "stored"sv);
-    view->page().async_set_content_blocking_policy(true, {});
+    set_blocking_policy(true);
     check("document.cookie='derpResponse=; Max-Age=0; Path=/';console.log('ready')"_string,"ready"sv);
     set_scriptlets("127.0.0.1##^responseheader(set-cookie)\n127.0.0.1#@#^responseheader(set-cookie)\n"sv);
     navigate("/header-page/exception"sv);
@@ -627,7 +643,7 @@ TEST_CASE(derpbird_blocking_method_prevents_network_requests)
     for (int scenario = 0; scenario < 4; ++scenario) {
         bool expect_stored = scenario == 0 || scenario == 2;
         set_scriptlets(scenario == 3 ? "! empty\n"sv : "127.0.0.1##^responseheader(set-cookie)\n"sv);
-        view->page().async_set_content_blocking_policy(scenario != 1, {});
+        set_blocking_policy(scenario != 1);
         check("document.cookie='derpResponse=; Max-Age=0; Path=/';console.log('cleared')"_string,"cleared"sv);
         auto target = URL::Parser::basic_parse(MUST(String::formatted("{}/header-page/delayed-{}", server.endpoint(), scenario))).release_value();
         bool complete = false;
@@ -635,7 +651,7 @@ TEST_CASE(derpbird_blocking_method_prevents_network_requests)
         view->load_from_browser_ui(target);
         Core::EventLoop::current().spin_until([&] { return server.delayed_response || crashed || expired; });
         VERIFY(!crashed && !expired);
-        if (scenario < 2) view->page().async_set_content_blocking_policy(scenario == 1, {});
+        if (scenario < 2) set_blocking_policy(scenario == 1);
         else set_scriptlets(scenario == 2 ? "! empty\n"sv : "127.0.0.1##^responseheader(set-cookie)\n"sv);
         check("console.log('response-policy-updated')"_string,"response-policy-updated"sv);
         auto send = move(server.delayed_response);
@@ -705,7 +721,7 @@ TEST_CASE(derpbird_blocking_method_prevents_network_requests)
             for (size_t sample = 0; sample < 3; ++sample) {
                 for (bool first : { false, true }) {
                     bool enabled = first != (sample % 2 == 1);
-                    view->page().async_set_content_blocking_policy(enabled, {});
+                    set_blocking_policy(enabled);
                     navigate("/procedural-performance"sv);
                     auto script = MUST(String::formatted("globalThis.perfEnabled={};\n{}", enabled ? "true"sv : "false"sv, R"JS(
 (async()=>{
@@ -761,7 +777,7 @@ TEST_CASE(derpbird_blocking_method_prevents_network_requests)
     // A third-party iframe must inherit the top site's dynamic firewall, while
     // its own hostname remains the static domain= matching context.
     navigate("/top-context-parent"sv);
-    view->page().async_set_content_blocking_policy(true, {});
+    set_blocking_policy(true);
     // Configure the profile service so newly created cross-origin renderer
     // processes receive the same rules and enabled policy as the parent.
     auto& global_settings = WebView::Application::settings();
@@ -810,8 +826,7 @@ TEST_CASE(derpbird_blocking_method_prevents_network_requests)
     check("fetch('/canonical-cache-cookie-policy',{credentials:'omit'}).then(r=>r.text()).then(()=>console.log('cookie-cache-omit'))"_string, "cookie-cache-omit"sv);
     EXPECT_EQ(server.requests.size(), cached_request_count);
     check("document.cookie='transport_probe=;Max-Age=0;path=/';console.log('cleared')"_string, "cleared"sv);
-
-
+    view->did_disconnect_devtools_client();
 }
 
 TEST_CASE(derpbird_canonical_policy_covers_network_cache_and_websocket)
@@ -866,8 +881,8 @@ TEST_CASE(derpbird_canonical_policy_covers_network_cache_and_websocket)
     auto filters = [&](StringView patterns) {
         auto buffer = MUST(Core::AnonymousBuffer::create_with_size(patterns.length()));
         memcpy(buffer.data<u8>(), patterns.characters_without_null_termination(), patterns.length());
-        view->page().client().async_set_content_blockers(buffer);
-        view->page().async_set_content_blocking_policy(true, {});
+        install_rules(view->page(), buffer);
+        set_blocking_policy(true);
     };
     auto check = [&](String script, StringView expected) {
         Optional<String> actual;
@@ -902,7 +917,7 @@ TEST_CASE(derpbird_canonical_policy_covers_network_cache_and_websocket)
     EXPECT(!server.requests.contains_slow("GET /blocked-ws HTTP/1.1"sv));
     EXPECT(server.requests.contains_slow("GET /except-ws HTTP/1.1"sv));
     EXPECT(!server.requests.contains_slow("GET /direct-ws HTTP/1.1"sv));
-    view->page().async_set_content_blocking_policy(false, {});
+    set_blocking_policy(false);
     auto before_disabled = server.requests.size();
     check("fetch('/canonical-cache').then(r=>r.text()).then(()=>console.log('disabled-cache'),()=>console.log('disabled-cache-failed'))"_string, "disabled-cache"sv);
     EXPECT_EQ(server.requests.size(), before_disabled);
@@ -976,8 +991,8 @@ TEST_CASE(derpbird_popup_rules_cover_named_windows_links_and_forms)
     auto patterns = "/popup-denied$popup\n/popup-post$popup,method=post\n"_string;
     auto buffer = TRY_OR_FAIL(Core::AnonymousBuffer::create_with_size(patterns.bytes().size()));
     memcpy(buffer.data<u8>(), patterns.bytes().data(), patterns.bytes().size());
-    view->page().client().async_set_content_blockers(buffer);
-    view->page().async_set_content_blocking_policy(true, {});
+    install_rules(view->page(), buffer);
+    set_blocking_policy(true);
     view->set_request_logging(true);
     size_t created = 0;
     view->on_new_web_view = [&](auto, auto, auto&) { ++created; return String {}; };

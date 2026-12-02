@@ -24,6 +24,7 @@
 #include <LibFetch/Fetch/Infrastructure/FetchTimingInfo.h>
 #include <LibFetch/Fetch/Infrastructure/PreflightCache.h>
 #include <LibFetch/Loader/ContentBlocker.h>
+#include <LibFetch/Loader/DerpBirdResponsePolicy.h>
 #include <LibFetch/Loader/LoaderConfig.h>
 #include <LibFetch/Loader/LocalResources.h>
 #include <LibHTTP/Cache/Utilities.h>
@@ -117,6 +118,8 @@ NavigationNetworkLoader::ClientProvider NavigationNetworkLoader::client_provider
 
 bool NavigationNetworkLoader::content_blocking_enabled_for_url(Optional<URL::URL> const& top_level_creation_url) const
 {
+    if (current_blocking_policy)
+        return current_blocking_policy(top_level_creation_url);
     if (m_content_blocking != ContentBlocking::Enabled)
         return false;
     if (!top_level_creation_url.has_value())
@@ -215,17 +218,37 @@ RefPtr<Web::Fetch::Engine::NetworkTransportHandle> NavigationNetworkLoader::load
         headers_for_testing->set({ HTTP::TEST_CACHE_ENABLED_HEADER, "1"sv });
         headers = headers_for_testing;
     }
-    auto protocol_request = client->client().start_request(request.method(), request.url().value(), request.same_site_context(), *headers, request.body(), request.cache_mode(), request.include_credentials(), transfer_lease, {}, Requests::RequestClient::CacheMissNotification::No, originating_page_id, request.network_isolation_key());
+    auto type = request.derpbird_subframe_navigation ? Web::ContentBlocker::ResourceType::Subdocument : Web::ContentBlocker::resource_type_from_fetch_metadata(request.destination(), request.initiator_type(), request.request_mode());
+    // RequestServer asks again when the headers arrive, before storing cookies.
+    bool suppress_cookies = content_blocking_enabled_for_url(request.top_level_creation_url()) && (Web::ContentBlocker::the().response_header_removals(*request.url(), type) & 8);
+    auto protocol_request = client->client().start_request(request.method(), request.url().value(), request.same_site_context(), *headers, request.body(), request.cache_mode(), request.include_credentials(), transfer_lease, {}, Requests::RequestClient::CacheMissNotification::No, originating_page_id, request.network_isolation_key(), suppress_cookies, 1);
     if (!protocol_request) {
         on_complete(false, {}, "Failed to start network request"sv, {});
         return nullptr;
     }
 
+    protocol_request->set_response_header_policy([loader = NonnullRefPtr { *this }, request, type](HTTP::HeaderList const& headers, StringView addresses) -> u8 {
+        if (!loader->content_blocking_enabled_for_url(request.top_level_creation_url()))
+            return 0;
+        auto& blocker = Web::ContentBlocker::the();
+        auto mask = blocker.response_header_removals(*request.url(), type);
+        auto decision = blocker.check_response(*request.url(), request.source_url().value_or(*request.url()), type, request.method(), headers, request.top_level_creation_url(), addresses);
+        if (decision.blocked) {
+            mask |= 16;
+            if (loader->log_filter_action)
+                loader->log_filter_action(*request.url(), "Response header"sv, decision.matched_rule);
+        }
+        return mask;
+    });
     auto network_transport = Web::Fetch::Engine::NetworkTransportHandle::create(*protocol_request);
 
     // NB: The request's callbacks keep its client, which its RequestServer counts while they live.
-    auto protocol_headers_received = [on_headers_received = move(on_headers_received), network_transport](auto const& response_headers, auto status_code, auto const& reason_phrase, auto cache_state) {
-        on_headers_received(network_transport.ptr(), response_headers, move(status_code), reason_phrase, cache_state);
+    auto protocol_headers_received = [on_headers_received = move(on_headers_received), network_transport, loader = NonnullRefPtr { *this }, request, &transport = *protocol_request](auto const& response_headers, auto status_code, auto const& reason_phrase, auto cache_state) {
+        auto effective_headers = Web::derpbird_response_headers(request, transport, response_headers, loader->content_blocking_enabled_for_url(request.top_level_creation_url()), [&](auto const& url, auto kind, auto const& rule) {
+            if (loader->log_filter_action)
+                loader->log_filter_action(url, kind, rule);
+        });
+        on_headers_received(network_transport.ptr(), effective_headers, move(status_code), reason_phrase, cache_state);
     };
     auto protocol_data_received = [on_data_received = move(on_data_received), network_transport](auto data) {
         on_data_received(network_transport.ptr(), move(data));

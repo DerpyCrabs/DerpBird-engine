@@ -493,6 +493,8 @@ void NavigationLoader::set_document(CanonicalDocument const& document, Canonical
 {
     VERIFY(m_result.has_value());
     m_result->document_id = document.id();
+    if (m_result->navigation_params.has<Web::HTML::NavigationParamsNullOrError>())
+        m_result->inline_environment_id = document.relevant_global_object().relevant_settings_object().id();
     // NB: The process that created the navigation params has no say in the PDF viewer's origin.
     m_result->pdf_viewer_origin = response_may_be_shown_in_the_pdf_viewer() ? URL::Origin::create_opaque() : Optional<URL::Origin> {};
     if (auto top_level_origin = document.top_level_origin(); top_level_origin.has_value())

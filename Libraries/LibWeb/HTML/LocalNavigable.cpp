@@ -2017,9 +2017,11 @@ static GC::Ref<DOM::Document> create_navigation_error_document(NavigationParams 
     return document;
 }
 
-static GC::Ref<DocumentToCreate> navigation_error_document(LocalNavigable& navigable, Optional<Utf16String> const& navigation_id, Bindings::NavigationTimingType navigation_timing_type, UserNavigationInvolvement user_involvement, URL::Origin const& origin, Optional<CrossProcessId> document_id, URL::URL const& url, Utf16String const& error_message, bool click_to_load = false)
+static GC::Ref<DocumentToCreate> navigation_error_document(LocalNavigable& navigable, Optional<Utf16String> const& navigation_id, Bindings::NavigationTimingType navigation_timing_type, UserNavigationInvolvement user_involvement, URL::Origin const& origin, Optional<CrossProcessId> document_id, URL::URL const& url, Utf16String const& error_message, bool click_to_load = false, Optional<EnvironmentId> environment_id = {})
 {
     auto navigation_params = create_navigation_params_for_inline_content(&navigable, navigation_id, navigation_timing_type, user_involvement, origin, document_id);
+    if (environment_id.has_value())
+        navigation_params->environment_id = environment_id;
     return DocumentToCreate::create(navigation_params, GC::create_function(GC::Heap::the(), GC::captures(url, error_message, click_to_load), [](auto& url, auto& error_message, auto& click_to_load, NavigationParams const& navigation_params) -> GC::Ref<DOM::Document> {
         return create_navigation_error_document(navigation_params, url, error_message, click_to_load);
     }));
@@ -2074,6 +2076,7 @@ ErrorOr<void> LocalNavigable::queue_navigation_and_traversal_task_for_session_hi
     output->resource_cleared = result.resource_cleared;
     output->navigation_same_site_status = result.navigation_same_site_status;
     output->inline_content_origin = move(result.inline_content_origin);
+    auto inline_environment_id = result.inline_environment_id;
     output->derpbird_click_to_load_placeholder = result.derpbird_click_to_load_placeholder;
     output->pdf_viewer_origin = move(result.pdf_viewer_origin);
     output->document_id = result.document_id;
@@ -2093,7 +2096,7 @@ ErrorOr<void> LocalNavigable::queue_navigation_and_traversal_task_for_session_hi
     auto navigation_timing_type = request.navigation_timing_type;
 
     // 5. Queue a global task on the navigation and traversal task source, given navigable's active window, to run these steps:
-    queue_global_task(Task::Source::NavigationAndTraversal, HTML::relevant_global_object(*active_window()), GC::create_function<void()>(heap(), GC::captures(*this, url, source_allows_downloading, source_interface_origin, user_involvement, navigation_id, navigation_params, navigation_timing_type, output, completion_steps), [](LocalNavigable& self, auto& url, auto& source_allows_downloading, auto& source_interface_origin, auto& user_involvement, auto& navigation_id, NavigationParamsVariant& navigation_params, auto& navigation_timing_type, auto& output, auto& completion_steps) {
+    queue_global_task(Task::Source::NavigationAndTraversal, HTML::relevant_global_object(*active_window()), GC::create_function<void()>(heap(), GC::captures(*this, url, source_allows_downloading, source_interface_origin, user_involvement, navigation_id, navigation_params, navigation_timing_type, output, completion_steps, inline_environment_id), [](LocalNavigable& self, auto& url, auto& source_allows_downloading, auto& source_interface_origin, auto& user_involvement, auto& navigation_id, NavigationParamsVariant& navigation_params, auto& navigation_timing_type, auto& output, auto& completion_steps, auto& inline_environment_id) {
         // 1. If navigable's ongoing navigation no longer equals navigationId, then run completionSteps and abort these steps.
         // NB: A reload history job keeps the traversal marker while its document is populated.
         auto is_reload_traversal = navigation_timing_type == Bindings::NavigationTimingType::Reload && self.ongoing_navigation().has<Traversal>();
@@ -2137,7 +2140,7 @@ ErrorOr<void> LocalNavigable::queue_navigation_and_traversal_task_for_session_hi
             // AD-HOC: Name the URL that actually failed to load: The last URL the navigation was redirected to, if
             //         any — rather than the URL it started at.
             auto error_url = output->redirected_url.value_or(url);
-            output->document_to_create = navigation_error_document(self, navigation_id, navigation_timing_type, user_involvement, output->inline_content_origin.value(), output->document_id, error_url, error_message, output->derpbird_click_to_load_placeholder);
+            output->document_to_create = navigation_error_document(self, navigation_id, navigation_timing_type, user_involvement, output->inline_content_origin.value(), output->document_id, error_url, error_message, output->derpbird_click_to_load_placeholder, inline_environment_id);
 
             // 2. Make document unsalvageable given entry's document state's document and "navigation-failure".
             // AD-HOC: That happens when the document is created.

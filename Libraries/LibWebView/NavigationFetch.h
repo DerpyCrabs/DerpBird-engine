@@ -57,6 +57,9 @@ public:
 
     static ClientProvider client_provider_for(BrowsingSession&, Optional<u64> performance_owner);
 
+    Function<bool(Optional<URL::URL> const&)> current_blocking_policy;
+    Function<void(URL::URL const&, StringView, String const&)> log_filter_action;
+
     void set_disk_cache_enabled_for_testing() { m_disk_cache_enabled_for_testing = true; }
 
     void set_uses_proxy_autoconfig() { m_uses_proxy_autoconfig = true; }

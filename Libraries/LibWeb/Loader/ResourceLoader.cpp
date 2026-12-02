@@ -16,6 +16,7 @@
 #include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibFetch/Fetch/Infrastructure/NetworkPartitionKey.h>
 #include <LibFetch/Loader/ContentBlocker.h>
+#include <LibFetch/Loader/DerpBirdResponsePolicy.h>
 #include <LibFetch/Loader/GeneratedPagesLoader.h>
 #include <LibFetch/Loader/LocalResources.h>
 #include <LibGC/Function.h>
@@ -675,42 +676,10 @@ RefPtr<Fetch::Engine::NetworkTransportHandle> ResourceLoader::load(Fetch::Engine
     auto protocol_headers_received = [on_headers_received = move(on_headers_received), request, page = GC::Root { page }, &protocol_request = *protocol_request, network_transport](auto const& response_headers, auto status_code, auto const& reason_phrase, auto cache_state) {
         // Never mutate transport/cache-owned headers or replace the site's CSP.
         // Recheck policy at response time, including the top-level site switch.
-        NonnullRefPtr<HTTP::HeaderList const> effective_headers = response_headers;
-        bool enabled = !page || page->content_blocking_enabled_for_url(request.top_level_creation_url());
-        auto type = ContentBlocker::resource_type_from_fetch_metadata(request.destination(), request.initiator_type(), request.request_mode());
-        if (request.derpbird_subframe_navigation) type = ContentBlocker::ResourceType::Subdocument;
-        auto const& ip_addresses = protocol_request.response_policy_ip_addresses();
-        auto policy = enabled ? ContentBlocker::the().csp_for_response(*request.url(), request.source_url().value_or(*request.url()), type, request.method(), request.top_level_creation_url(), ip_addresses) : String {};
-        auto removals = protocol_request.response_header_policy().value_or_lazy_evaluated([&] {
-            return enabled ? ContentBlocker::the().response_header_removals(*request.url(), type) : u8 { 0 };
+        auto effective_headers = derpbird_response_headers(request, protocol_request, response_headers, !page || page->content_blocking_enabled_for_url(request.top_level_creation_url()), [&](auto const& url, auto kind, auto const& rule) {
+            if (page)
+                page->client().page_did_block_resource(url, kind, rule);
         });
-        auto permissions = enabled ? ContentBlocker::the().response_modifiers(*request.url(), request.source_url().value_or(*request.url()), type, request.method(), true, request.top_level_creation_url(), ip_addresses) : String {};
-        if (!policy.is_empty() || !permissions.is_empty() || removals) {
-            auto headers = HTTP::HeaderList::create(response_headers->headers());
-            headers->set_canonical_host_names(response_headers->canonical_host_names());
-            // Derived policy must not survive a later rule change in Fetch cache.
-            headers->set({ "Cache-Control"sv, "no-store"sv });
-            Array names { "location"sv, "refresh"sv, "report-to"sv, "set-cookie"sv };
-            for (size_t i = 0; i < names.size(); ++i)
-                if (removals & (1 << i)) headers->delete_(names[i]);
-            if (!policy.is_empty()) headers->append({ "Content-Security-Policy"sv, policy.bytes_as_string_view() });
-            if (!permissions.is_empty()) headers->append({ "Permissions-Policy"sv, permissions.bytes_as_string_view() });
-            effective_headers = move(headers);
-            if (page) {
-                auto log_rules = [&](u8 action, StringView label, String const& fallback) {
-                    auto rules = ContentBlocker::the().action_rules(*request.url(), request.source_url().value_or(*request.url()), type, request.method(), request.top_level_creation_url(), action, ip_addresses);
-                    if (rules.is_empty()) page->client().page_did_block_resource(*request.url(), label, fallback);
-                    else for (auto const& rule : rules) page->client().page_did_block_resource(*request.url(), label, rule);
-                };
-                if (!policy.is_empty()) log_rules(0, "Filter: CSP"sv, policy);
-                if (!permissions.is_empty()) log_rules(1, "Filter: permissions"sv, permissions);
-                for (size_t i = 0; i < names.size(); ++i) {
-                    if ((removals & (1 << i)) && response_headers->contains(names[i]))
-                        log_rules(i + 2, "Filter: response"sv, MUST(String::formatted("Removed response header: {}", names[i])));
-                }
-            }
-        }
-
         on_headers_received(network_transport.ptr(), effective_headers, move(status_code), reason_phrase, cache_state);
     };
 
