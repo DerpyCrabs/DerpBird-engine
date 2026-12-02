@@ -1021,7 +1021,6 @@ public:
     virtual void page_did_simulate_worker_request_server_connection_loss() { }
     virtual void page_did_store_hsts_policy_for_testing(String const&, HTTP::HSTS::ParsedHSTSPolicy const&) { }
     virtual void page_did_request_clear_storage_for_testing(StorageAPI::StorageEndpointType, HTML::EnvironmentSettingsObject const&) { }
-    virtual bool page_did_is_known_hsts_host(String const&) { return false; }
     virtual i64 indexed_db_catalog(HTML::EnvironmentId const&, Vector<ByteBuffer>&) { return -2; }
     virtual i64 read_indexed_db(HTML::EnvironmentId const&, ByteBuffer const&, ByteBuffer&) { return -2; }
     virtual bool commit_indexed_db(HTML::EnvironmentId const&, ByteBuffer const&, i64, ByteBuffer const&) { return false; }

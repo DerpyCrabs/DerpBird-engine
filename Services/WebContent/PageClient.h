@@ -342,7 +342,6 @@ private:
     virtual void page_did_simulate_worker_request_server_connection_loss() override;
     virtual void page_did_store_hsts_policy_for_testing(String const&, HTTP::HSTS::ParsedHSTSPolicy const&) override;
     virtual void page_did_request_clear_storage_for_testing(Web::StorageAPI::StorageEndpointType, Web::HTML::EnvironmentSettingsObject const&) override;
-    virtual bool page_did_is_known_hsts_host(String const&) override;
     virtual i64 indexed_db_catalog(Web::HTML::EnvironmentId const&, Vector<ByteBuffer>&) override;
     virtual i64 read_indexed_db(Web::HTML::EnvironmentId const&, ByteBuffer const&, ByteBuffer&) override;
     virtual bool commit_indexed_db(Web::HTML::EnvironmentId const&, ByteBuffer const&, i64, ByteBuffer const&) override;
