@@ -297,48 +297,58 @@ TEST_CASE(derpbird_bundle_mounts_and_round_trips_through_webui)
             await shot('05-profile-menu');
             (document.activeElement ?? document).dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
             await wait(()=>!document.querySelector('.proxy-popup'));
-            const sourceButton = text => Array.from(document.querySelectorAll('.source-manager button')).find(b=>b.textContent===text);
-            document.querySelector('button[aria-label="Styles on this page"]').click();
+            const library = selector => document.querySelector('.tool-library ' + selector);
+            const editItem = async () => {
+                await wait(()=>library('.tool-edit'));
+                library('.tool-edit').click();
+                await wait(()=>library('[name="source"]:not(:disabled)'));
+            };
+            const openPageSources = async label => {
+                document.querySelector('button[aria-label="Menu"]').click();
+                const selector = `.browser-menu button[aria-label="${label} on this page"]`;
+                await wait(()=>document.querySelector(selector));
+                document.querySelector(selector).click();
+            };
+            await openPageSources('Styles');
             await wait(()=>document.querySelector('.page-source-row input[aria-disabled="false"]'));
             if(document.querySelector('.page-sources-popup header button'))throw new Error('Redundant popup close button');
-            for (const dismiss of ['Escape', 'outside', 'toggle']) {
+            for (const dismiss of ['Escape', 'outside']) {
                 if(dismiss==='Escape')(document.activeElement ?? document).dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
-                else if(dismiss==='outside')document.querySelector('.address').dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));
-                else document.querySelector('button[aria-label="Styles on this page"]').click();
+                else document.querySelector('.address').dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));
                 await wait(()=>!document.querySelector('.page-sources-popup'));
-                document.querySelector('button[aria-label="Styles on this page"]').click();
+                await openPageSources('Styles');
                 await wait(()=>document.querySelector('.page-source-row input[aria-disabled="false"]'));
             }
             await shot('06-page-styles');
             document.querySelector('.page-source-row input').click();
             await wait(()=>document.querySelector('.page-source-row input')?.checked===false && document.querySelector('.page-source-row input').getAttribute('aria-disabled')==='false');
             Array.from(document.querySelectorAll('.page-sources-popup:not(.shell-overlay-exit) button')).find(b=>b.textContent==='Manage styles').click();
-            await wait(()=>document.querySelector('[aria-label="Style name"]:not(:disabled)'));
-            const styleName=document.querySelector('[aria-label="Style name"]');styleName.value='Readable website';styleName.dispatchEvent(new Event('input',{bubbles:true}));
-            document.querySelector('[aria-label="Close styles"]').click();
-            await wait(()=>document.querySelector('.source-close-confirm'));
-            sourceButton('Keep editing').click();
-            if(document.querySelector('[aria-label="Style name"]').value!=='Readable website')throw new Error('Close discarded a style draft');
-            sourceButton('Discard changes').click();
-            await wait(()=>sourceButton('Save')?.disabled);
-            const manager=document.querySelector('.source-manager').getBoundingClientRect();
-            const code=document.querySelector('[aria-label="CSS style"]').getBoundingClientRect();
+            await editItem();
+            const styleName=library('[name="name"]');styleName.value='Readable website';styleName.dispatchEvent(new Event('input',{bubbles:true}));
+            library('.tool-close').click();
+            await wait(()=>library('.leave-confirm[open]'));
+            library('[data-do=stay]').click();
+            if(library('[name="name"]').value!=='Readable website')throw new Error('Close discarded a style draft');
+            library('[data-do=discard]').click();
+            await wait(()=>library('[data-do=save]')?.disabled && library('[name="name"]').value==='Readable pages');
+            const manager=document.querySelector('.tool-library').getBoundingClientRect();
+            const code=library('[name="source"]').getBoundingClientRect();
             if(manager.width>1101 || code.height<150 || code.right>manager.right || code.bottom>manager.bottom)throw new Error('Style editor layout');
             await shot('07-style-editor');
-            document.querySelector('[aria-label="Close styles"]').click();
-            await wait(()=>!document.querySelector('.source-manager'));
-            document.querySelector('button[aria-label="Scripts on this page"]').click();
+            library('.tool-close').click();
+            await wait(()=>!document.querySelector('.tool-library'));
+            await openPageSources('Scripts');
             await wait(()=>document.querySelector('.page-source-row input[aria-disabled="false"]'));
             await shot('08-page-scripts');
             document.querySelector('.page-source-row input').click();
             await wait(()=>document.querySelector('.page-sources-reload') && document.querySelector('.page-source-row input').getAttribute('aria-disabled')==='false');
             Array.from(document.querySelectorAll('.page-sources-popup:not(.shell-overlay-exit) button')).find(b=>b.textContent==='Manage scripts').click();
-            await wait(()=>document.querySelector('[aria-label="Script source"]:not(:disabled)'));
+            await editItem();
             await shot('09-script-editor');
-            document.querySelector('[aria-label="Close scripts"]').click();
-            await wait(()=>!document.querySelector('.source-manager'));
+            library('.tool-close').click();
+            await wait(()=>!document.querySelector('.tool-library'));
             console.log('PROXY:PASS');
-        } catch(error) {console.log('PROXY:FAIL:'+error.message+': '+document.querySelector('.proxy-popup')?.textContent+' MANAGER: '+document.querySelector('.source-manager')?.textContent)}
+        } catch(error) {console.log('PROXY:FAIL:'+error.message+': '+document.querySelector('.proxy-popup')?.textContent+' MANAGER: '+document.querySelector('.tool-library')?.textContent)}
     })())JS"_string);
     Core::EventLoop::current().spin_until([&] { return !proxy_result.is_empty() || crashed; });
     VERIFY(!crashed);
