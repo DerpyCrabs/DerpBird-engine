@@ -380,7 +380,7 @@ ErrorOr<SessionStore::PersistedStorage> SessionStore::PersistedStorage::create(D
     statements.select_restore_at_launch_session = TRY(database.prepare_statement("SELECT id, active_tab_index, activation_sequence, x, y, width, height, maximized FROM Sessions WHERE kind = :closed_window_kind AND restore_at_launch != 0 ORDER BY close_sequence DESC, id DESC LIMIT 1;"sv));
     statements.clear_restore_at_launch = TRY(database.prepare_statement("UPDATE Sessions SET restore_at_launch = 0 WHERE restore_at_launch != 0;"sv));
     statements.clear_startup_recovery_origin = TRY(database.prepare_statement("UPDATE Sessions SET origin = :close_action_origin WHERE origin = :startup_recovery_origin;"sv));
-    statements.reopen_closed_session = TRY(database.prepare_statement("UPDATE Sessions SET kind = :open_window_kind, closed_time = 0, close_sequence = 0, source_window_id = NULL, source_tab_index = NULL, origin = :origin WHERE id = :id;"sv));
+    statements.reopen_closed_session = TRY(database.prepare_statement("UPDATE Sessions SET kind = :open_window_kind, restore_at_launch = 0, closed_time = 0, close_sequence = 0, source_window_id = NULL, source_tab_index = NULL, origin = :origin WHERE id = :id;"sv));
     statements.recover_open_session = TRY(database.prepare_statement("UPDATE Sessions SET kind = :closed_window_kind, closed_time = :closed_time, close_sequence = :close_sequence, source_window_id = NULL, source_tab_index = NULL, origin = :origin WHERE id = :id;"sv));
     statements.delete_empty_open_sessions = TRY(database.prepare_statement("DELETE FROM Sessions WHERE kind = :open_window_kind AND NOT EXISTS (SELECT 1 FROM SessionTabs WHERE session_id = Sessions.id);"sv));
     statements.delete_closed_units_left_closed = TRY(database.prepare_statement("DELETE FROM Sessions WHERE kind != :open_window_kind AND restore_at_launch = 0;"sv));
@@ -1426,6 +1426,7 @@ ErrorOr<Vector<ClosedSessionTab>> SessionStore::PersistedStorage::take_closed_un
         for (auto const& tab_row : tab_rows) {
             auto history = load_session_history_snapshot(database, statements.snapshot_statements, tab_row.tab_id, tab_row.current_used_step_index);
             tabs.append({
+                .previous_id = tab_row.tab_id,
                 .active_url = tab_row.active_url,
                 .history = history.is_error() ? Optional<WebView::SessionHistorySnapshot> {} : Optional<WebView::SessionHistorySnapshot> { history.release_value() },
                 .pinned = tab_row.pinned,
@@ -1761,6 +1762,7 @@ ErrorOr<SessionWindowId> SessionStore::window_opened()
     }
     for (auto& pending : m_pending_window_closes)
         pending.restore_at_launch = false;
+    m_last_window_to_resume.clear();
     m_transient_storage.open_window(window_id);
     return window_id;
 }
@@ -2059,7 +2061,7 @@ ErrorOr<void> SessionStore::finish_window_close(PendingWindowClose const& pendin
             any_tab_worth_keeping |= TRY(tab_tree_parent(member.tab_id)).has_value();
     }
 
-    if (pending.members.is_empty() || !any_tab_worth_keeping) {
+    if (pending.members.is_empty() || (!any_tab_worth_keeping && !pending.restore_at_launch)) {
         if (m_persisted_storage.has_value())
             TRY(m_persisted_storage->delete_session_rows(pending.window_id));
         return {};
@@ -2086,6 +2088,8 @@ ErrorOr<void> SessionStore::finish_window_close(PendingWindowClose const& pendin
         TRY(m_persisted_storage->close_window(write));
     }
     append_closed_window_unit(pending);
+    if (pending.restore_at_launch)
+        m_last_window_to_resume = pending.window_id;
     m_transient_storage.prune_closed_units(UnitKind::ClosedWindow, max_closed_units(UnitKind::ClosedWindow));
     return {};
 }
@@ -2380,6 +2384,33 @@ bool SessionStore::has_closed_units() const
     return m_transient_storage.has_closed_units();
 }
 
+ErrorOr<Optional<RestoredSessionWindow>> SessionStore::resume_last_window()
+{
+    if (!m_last_window_to_resume.has_value() || m_transient_storage.window_count())
+        return Optional<RestoredSessionWindow> {};
+    auto id = *m_last_window_to_resume;
+    auto const& closed = m_transient_storage.closed_units();
+    if (!closed.find_first_index_if([&](auto const& unit) { return unit.session_id == id; }).has_value())
+        return Optional<RestoredSessionWindow> {};
+    if (m_persisted_storage.has_value())
+        TRY(m_persisted_storage->reopen_session(id));
+    auto unit = m_transient_storage.take_closed_unit(id).release_value();
+    m_last_window_to_resume.clear();
+    RestoredSessionWindow restored { .window_id = id, .tabs = {}, .active_tab_index = unit.active_tab_index, .geometry = unit.geometry };
+    m_transient_storage.open_window(id);
+    for (auto& tab : unit.tabs) {
+        restored.tabs.append({ .tab_id = tab.tab_id, .url = tab.active_url, .pinned = tab.pinned });
+        (void)m_transient_storage.open_tab(id, tab.tab_id, OpenTab { .window_id = id, .url = move(tab.active_url), .current_used_step_index = tab.current_used_step_index, .history = move(tab.history), .dirty = false, .pinned = tab.pinned });
+    }
+    if (auto index = index_as_size(unit.active_tab_index); index.has_value() && *index < restored.tabs.size())
+        m_transient_storage.set_active_tab(restored.tabs[*index].tab_id);
+    if (unit.geometry.has_value())
+        m_transient_storage.set_geometry(id, *unit.geometry);
+    if (on_closed_units_changed)
+        on_closed_units_changed();
+    return Optional<RestoredSessionWindow> { move(restored) };
+}
+
 Vector<RestoredSessionWindow> SessionStore::take_launch_plan()
 {
     return move(m_launch_plan);
@@ -2453,7 +2484,7 @@ ErrorOr<Optional<ClosedSessionUnit>> SessionStore::take_closed_unit(SessionWindo
     } else {
         auto taken = m_transient_storage.take_closed_unit(unit_id).release_value();
         for (auto& tab : taken.tabs)
-            result.tabs.append({ .active_url = move(tab.active_url), .history = move(tab.history), .pinned = tab.pinned });
+            result.tabs.append({ .previous_id = tab.tab_id, .active_url = move(tab.active_url), .history = move(tab.history), .pinned = tab.pinned });
     }
 
     if (result.tabs.is_empty())

@@ -2741,6 +2741,10 @@ QPoint WebContentView::map_point_to_global_position(Gfx::IntPoint position) cons
 
 void WebContentView::show_context_menu(Menu& menu, Gfx::IntPoint widget_position)
 {
+    auto const& document_url = url();
+    if (document_url.scheme() == "about"sv && document_url != URL::about_blank() && document_url != URL::about_srcdoc())
+        return;
+
     auto& context_menu = replace_context_menu(m_context_menu, *this, menu);
     auto clicked_document = derpbird_context_document();
     auto commands = Application::the().derpbird_script_commands(*this, clicked_document);

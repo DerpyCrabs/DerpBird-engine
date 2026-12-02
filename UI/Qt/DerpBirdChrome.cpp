@@ -29,6 +29,7 @@
 #include <UI/Qt/Application.h>
 #include <UI/Qt/BrowserWindow.h>
 #include <UI/Qt/DerpBirdChrome.h>
+#include <UI/Qt/DerpBirdTabPolicy.h>
 #include <UI/Qt/DerpBirdDialog.h>
 #include <UI/Qt/DerpBirdAutomation.h>
 #include <UI/Qt/DerpBirdWindowScreenshot.h>
@@ -766,7 +767,13 @@ void DerpBirdChrome::observe_tab(Tab& tab)
         workspace = m_shell_preferences->value(QString("workspaceTabs/%1").arg(*tab.session_tab_id()), workspace).toString();
     if (std::none_of(m_workspaces.begin(), m_workspaces.end(), [&](auto const& w) { return w.id == workspace; })) workspace = "default";
     assign_workspace(tab, workspace);
-    if (m_window.current_tab() == &tab) workspace_tab_changed();
+    if (m_window.current_tab() == &tab) {
+        if (m_pending_new_tab_opener && m_pending_new_tab_opener != &tab) {
+            record_return_opener(tab, m_pending_new_tab_opener.data(), true);
+            m_pending_new_tab_opener = nullptr;
+        }
+        workspace_tab_changed(true);
+    }
     auto* scope = new QObject(this);
     m_observed_tabs.insert(&tab, Observation { .scope = scope });
     if (tab.property("derpbirdId").isNull())
@@ -940,11 +947,71 @@ void DerpBirdChrome::release_observation(Tab* tab)
     }
 }
 
+void DerpBirdChrome::forget_return_opener(Tab* tab)
+{
+    if (!tab) return;
+    auto replacement = m_return_openers.take(tab);
+    for (auto it = m_return_openers.begin(); it != m_return_openers.end();) {
+        if (it.value().opener == tab) {
+            if (replacement.opener && replacement.opener != it.key())
+                it.value().opener = replacement.opener;
+            else
+                it = m_return_openers.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (m_child_batch_owner == tab) {
+        m_child_batch_owner = nullptr;
+        m_child_batch.clear();
+    } else {
+        m_child_batch.removeAll(tab);
+    }
+}
+
+void DerpBirdChrome::did_replace_tab(Tab& old_tab, Tab& new_tab)
+{
+    if (auto id = old_tab.property("derpbirdId"); !id.isNull())
+        new_tab.setProperty("derpbirdId", id);
+    if (auto workspace = old_tab.property("derpbirdWorkspace"); !workspace.isNull())
+        new_tab.setProperty("derpbirdWorkspace", workspace);
+    if (auto parent = old_tab.property("derpbirdTreeParent"); !parent.isNull())
+        new_tab.setProperty("derpbirdTreeParent", parent);
+    for (auto& split : m_splits) {
+        if (split.first == &old_tab) split.first = &new_tab;
+        if (split.second == &old_tab) split.second = &new_tab;
+    }
+    for (auto& workspace : m_workspaces) {
+        if (workspace.last_tab == &old_tab) workspace.last_tab = &new_tab;
+    }
+    for (auto& placement : m_closed_placements) {
+        if (placement.prev_sibling == &old_tab) placement.prev_sibling = &new_tab;
+        for (auto& child : placement.children) {
+            if (child == &old_tab) child = &new_tab;
+        }
+    }
+    if (m_return_openers.contains(&old_tab)) {
+        auto link = m_return_openers.take(&old_tab);
+        m_return_openers.insert(&new_tab, link);
+    }
+    for (auto& link : m_return_openers) {
+        if (link.opener == &old_tab) link.opener = &new_tab;
+    }
+    if (m_child_batch_owner == &old_tab) m_child_batch_owner = &new_tab;
+    for (auto& entry : m_child_batch) {
+        if (entry == &old_tab) entry = &new_tab;
+    }
+    if (old_tab.session_tab_id().has_value())
+        m_tree_tabs.insert(*old_tab.session_tab_id(), &new_tab);
+}
+
 void DerpBirdChrome::unobserve_tab(Tab& tab)
 {
     auto overlay = m_activity_overlays.take(qstring_from_ak_string(tab_id(tab)));
     if (overlay) delete overlay;
-    if (tab.session_tab_id().has_value()) m_tree_tabs.remove(*tab.session_tab_id());
+    if (tab.session_tab_id().has_value() && m_tree_tabs.value(*tab.session_tab_id()).data() == &tab)
+        m_tree_tabs.remove(*tab.session_tab_id());
+    forget_return_opener(&tab);
     remove_split(&tab);
     m_favicon_cache.remove(&tab);
     release_observation(&tab);
@@ -959,6 +1026,14 @@ Tab* DerpBirdChrome::tree_parent(Tab& tab) const
     if (candidate && candidate != &tab && !candidate->is_pinned()
         && !candidate->property("derpbirdTreeParent").toLongLong()) return candidate;
     return nullptr;
+}
+
+bool DerpBirdChrome::has_tree_children(Tab const& tab) const
+{
+    for (int i = 0; i < m_window.tab_count(); ++i) {
+        if (tree_parent(*m_window.tab_at(i)) == &tab) return true;
+    }
+    return false;
 }
 
 ErrorOr<void> DerpBirdChrome::set_tree_parent(Tab& tab, Tab* parent)
@@ -977,7 +1052,7 @@ ErrorOr<void> DerpBirdChrome::detach_tree_tab(Tab& tab)
     // Closing or extracting a half leaves its partner selected as an ordinary tab.
     if (auto* split = split_for(&tab)) {
         auto* survivor = split->first == &tab ? split->second.data() : split->first.data();
-        if (m_window.current_tab() == &tab && survivor) m_window.activate_tab(m_window.tab_index(survivor));
+        if (m_window.current_tab() == &tab && survivor) activate_close_successor(*survivor);
         remove_split(&tab);
         place_content();
     }
@@ -987,6 +1062,7 @@ ErrorOr<void> DerpBirdChrome::detach_tree_tab(Tab& tab)
         if (tree_parent(*child) == &tab) TRY(set_tree_parent(*child, nullptr));
     }
     if (tab.property("derpbirdTreeParent").toLongLong()) TRY(set_tree_parent(tab, nullptr));
+    forget_return_opener(&tab);
     return {};
 }
 
@@ -1004,13 +1080,14 @@ void DerpBirdChrome::normalize_tree_order()
         auto* tab = m_window.tab_at(i);
         if (tree_parent(*tab) || paired.contains(tab)) continue;
         if (auto* split = split_for(tab)) {
-            // Keep the pair and its children together even when the source tabs
-            // originally occupied different positions in the strip.
-            for (auto* member : { split->first.data(), split->second.data() }) {
-                ordered.append(member);
-                ordered.append(children.value(member));
-                paired.insert(member);
-            }
+            // Keep the split halves adjacent first, followed by their group's children,
+            // so native tab order matches visual order (for Ctrl+Tab, close-right, etc.).
+            ordered.append(split->first.data());
+            ordered.append(split->second.data());
+            ordered.append(children.value(split->first.data()));
+            ordered.append(children.value(split->second.data()));
+            paired.insert(split->first.data());
+            paired.insert(split->second.data());
         } else {
             ordered.append(tab);
             ordered.append(children.value(tab));
@@ -1022,74 +1099,310 @@ void DerpBirdChrome::normalize_tree_order()
     m_reordering_tree = false;
 }
 
-Tab* DerpBirdChrome::successor_for_close(Tab& closing) const
+QVector<Tab*> DerpBirdChrome::workspace_tabs_ordered(QString const& workspace)
 {
-    auto workspace = tab_workspace(closing);
-    auto* script_parent = closing.derpbird_script_parent();
-    if (script_parent && m_window.tab_index(script_parent) >= 0 && tab_workspace(*script_parent) == workspace)
-        return script_parent;
-
-    auto opener_of = [this](Tab& tab) -> Tab* {
-        auto id = tab.property("derpbirdOpener").toLongLong();
-        if (auto* opener = m_tree_tabs.value(id).data())
-            return opener;
-        return tree_parent(tab);
-    };
-    auto* opener = opener_of(closing);
-    auto opener_id = closing.property("derpbirdOpener").toLongLong();
-    auto index = m_window.tab_index(&closing);
-    Tab* best = nullptr;
-    int best_rank = 5;
-    // Within each preference, search right first, then left.
-    auto consider = [&](Tab* candidate) {
-        if (tab_workspace(*candidate) != workspace) return;
-        auto* source = opener_of(*candidate);
-        int rank = 4;
-        if (source == &closing) rank = 0;
-        else if ((opener && source == opener) || (opener_id && candidate->property("derpbirdOpener").toLongLong() == opener_id)) rank = 1;
-        else if (candidate == opener) rank = 2;
-        else if (tree_parent(*candidate) == &closing || tree_parent(closing) == candidate) rank = 3;
-        // Session IDs follow creation order, even after a drag or the opener closing.
-        bool earlier_relative = rank == best_rank && rank <= 1 && candidate->session_tab_id().has_value() && best->session_tab_id().has_value()
-            && *candidate->session_tab_id() < *best->session_tab_id();
-        if (rank < best_rank || earlier_relative) {
-            best = candidate;
-            best_rank = rank;
-        }
-    };
-    for (int i = index + 1; i < m_window.tab_count(); ++i) consider(m_window.tab_at(i));
-    for (int i = index - 1; i >= 0; --i) consider(m_window.tab_at(i));
-    return best;
+    normalize_tree_order();
+    QVector<Tab*> tabs;
+    for (int i = 0; i < m_window.tab_count(); ++i) {
+        auto* tab = m_window.tab_at(i);
+        if (tab_workspace(*tab) == workspace) tabs.append(tab);
+    }
+    return tabs;
 }
 
-void DerpBirdChrome::group_tab_from_view(Tab& child, Optional<u64> source_view_id)
+void DerpBirdChrome::remember_closed_tab(Tab& tab)
+{
+    if (!tab.session_tab_id().has_value()) return;
+    normalize_tree_order();
+    QPointer<Tab> prev_sibling;
+    if (auto* parent = tree_parent(tab)) {
+        for (int i = m_window.tab_index(&tab) - 1; i >= 0; --i) {
+            auto* candidate = m_window.tab_at(i);
+            if (tree_parent(*candidate) == parent) { prev_sibling = candidate; break; }
+            if (candidate == parent) break;
+        }
+    }
+    ClosedPlacement placement { *tab.session_tab_id(), tab.property("derpbirdTreeParent").toLongLong(), prev_sibling, tab_workspace(tab), {} };
+    for (int i = 0; i < m_window.tab_count(); ++i) {
+        auto* child = m_window.tab_at(i);
+        if (tree_parent(*child) == &tab) placement.children.append(child);
+    }
+    m_closed_placements.append(placement);
+    if (m_closed_placements.size() > 100) m_closed_placements.removeFirst();
+}
+
+void DerpBirdChrome::restore_closed_tab(Tab& tab, qlonglong old_id)
+{
+    auto it = std::find_if(m_closed_placements.begin(), m_closed_placements.end(), [&](auto const& item) { return item.id == old_id; });
+    if (it == m_closed_placements.end() || !tab.session_tab_id().has_value()) return;
+    auto placement = *it;
+    m_closed_placements.erase(it);
+    auto new_id = *tab.session_tab_id();
+    for (auto& saved : m_closed_placements) {
+        if (saved.parent == old_id) saved.parent = new_id;
+    }
+    if (std::any_of(m_workspaces.begin(), m_workspaces.end(), [&](auto const& w) { return w.id == placement.workspace; }))
+        assign_workspace(tab, placement.workspace);
+    auto can_attach = [&](Tab& child, Tab& parent) {
+        return !child.is_pinned() && !parent.is_pinned() && !tree_parent(child) && !tree_parent(parent)
+            && !has_tree_children(child) && !split_for(&child) && tab_workspace(child) == tab_workspace(parent);
+    };
+    if (auto* parent = m_tree_tabs.value(placement.parent).data(); parent && can_attach(tab, *parent)) {
+        if (placement.prev_sibling && tree_parent(*placement.prev_sibling) == parent) {
+            if (auto result = move_tree_tab(tab, *placement.prev_sibling, "after"sv); result.is_error())
+                warnln("Cannot restore tab group position: {}", result.error());
+        } else {
+            if (auto result = place_as_first_child(tab, *parent); result.is_error())
+                warnln("Cannot restore tab group: {}", result.error());
+        }
+    }
+    for (auto& child : placement.children) {
+        if (child && can_attach(*child, tab)) {
+            if (auto result = set_tree_parent(*child, &tab); result.is_error())
+                warnln("Cannot restore tab group: {}", result.error());
+        }
+    }
+    normalize_tree_order();
+    queue_snapshot();
+}
+
+int DerpBirdChrome::end_of_workspace_index(QString const& workspace) const
+{
+    auto target_workspace = workspace.isEmpty() ? m_workspace : workspace;
+    int last = -1;
+    for (int i = 0; i < m_window.tab_count(); ++i) {
+        if (tab_workspace(*m_window.tab_at(i)) == target_workspace) last = i;
+    }
+    int index = last >= 0 ? last + 1 : m_window.tab_count();
+    return max(index, m_window.pinned_tab_count());
+}
+
+int DerpBirdChrome::new_tab_index() const
+{
+    m_pending_new_tab_opener = m_window.current_tab();
+    return end_of_workspace_index(m_workspace);
+}
+
+void DerpBirdChrome::record_return_opener(Tab& tab, Tab* opener, bool activated_on_open)
+{
+    if (!opener || opener == &tab || tab_workspace(*opener) != tab_workspace(tab)) return;
+    m_return_openers[&tab] = { opener, activated_on_open };
+}
+
+void DerpBirdChrome::activate_close_successor(Tab& successor)
+{
+    auto index = m_window.tab_index(&successor);
+    if (index < 0) return;
+    QScopedValueRollback internal(m_internal_tab_switch, true);
+    m_window.activate_tab(index);
+}
+
+Tab* DerpBirdChrome::create_workspace_replacement_tab(Tab& closing)
+{
+    auto workspace = tab_workspace(closing);
+    auto location = BrowserWindow::TabLocation::at_index(end_of_workspace_index(workspace));
+    auto& replacement = m_window.new_tab_from_url(Application::settings().new_tab_page_url(), Web::HTML::ActivateTab::No, location);
+    if (tab_workspace(replacement) != workspace) assign_workspace(replacement, workspace);
+    replacement.set_url_is_hidden(true);
+    return &replacement;
+}
+
+Tab* DerpBirdChrome::successor_for_close(Tab& closing)
+{
+    auto workspace = tab_workspace(closing);
+    auto tabs = workspace_tabs_ordered(workspace);
+    int closing_index = tabs.indexOf(&closing);
+    if (closing_index < 0) return nullptr;
+    if (tabs.size() <= 1) {
+        if (m_window.tab_count() > 1) {
+            auto* replacement = create_workspace_replacement_tab(closing);
+            m_pending_close_successor = replacement;
+            return replacement;
+        }
+        return nullptr;
+    }
+
+    QHash<Tab*, int> local_ids;
+    local_ids.reserve(tabs.size());
+    for (int i = 0; i < tabs.size(); ++i) local_ids.insert(tabs[i], i + 1);
+
+    QVector<TabPolicy::TabNode> nodes;
+    nodes.reserve(tabs.size());
+    for (int i = 0; i < tabs.size(); ++i) {
+        auto* tab = tabs[i];
+        Tab* partner = nullptr;
+        if (auto* split = split_for(tab))
+            partner = split->first == tab ? split->second.data() : split->first.data();
+        auto opener_link = m_return_openers.value(tab);
+        nodes.append({
+            .id = i + 1,
+            .tree_parent = local_ids.value(tree_parent(*tab), 0),
+            .split_partner = local_ids.value(partner, 0),
+            .script_parent = local_ids.value(tab->derpbird_script_parent(), 0),
+            .return_opener = local_ids.value(opener_link.opener.data(), 0),
+            .activated_on_open = opener_link.activated_on_open,
+            .pinned = tab->is_pinned(),
+        });
+    }
+
+    QVector<int> batch_ids;
+    if (m_child_batch_owner == &closing) {
+        for (auto const& entry : m_child_batch) {
+            if (auto id = local_ids.value(entry.data(), 0)) batch_ids.append(id);
+        }
+    }
+
+    int target = TabPolicy::successor_index_for_close(nodes, closing_index, batch_ids);
+    auto* next = target >= 0 ? tabs[target] : nullptr;
+    m_pending_close_successor = next;
+    return next;
+}
+
+ErrorOr<void> DerpBirdChrome::place_as_first_child(Tab& child, Tab& target)
+{
+    if (tab_workspace(child) != tab_workspace(target)) return Error::from_string_literal("Tabs belong to different workspaces");
+    if (&child == &target) return {};
+    if (child.is_pinned() || target.is_pinned()) return Error::from_string_literal("Unpin the tab before grouping it");
+    auto* split = split_for(&target);
+    auto* parent = split ? split->first.data() : tree_parent(target) ? tree_parent(target) : &target;
+    if (parent == &child) return Error::from_string_literal("A group cannot be moved into itself");
+    if (has_tree_children(child)) return Error::from_string_literal("Tab groups support two levels only");
+
+    normalize_tree_order();
+    QVector<Tab*> remaining;
+    for (int i = 0; i < m_window.tab_count(); ++i) {
+        auto* tab = m_window.tab_at(i);
+        if (tab != &child) remaining.append(tab);
+    }
+    int destination = remaining.indexOf(parent) + 1;
+    if (split && destination < remaining.size() && remaining[destination] == split->second.data())
+        ++destination;
+    if (parent->property("derpbirdTreeParent").toLongLong()) TRY(set_tree_parent(*parent, nullptr));
+    TRY(set_tree_parent(child, parent));
+    remove_split(&child);
+    remaining.insert(destination, &child);
+    m_reordering_tree = true;
+    for (int i = 0; i < remaining.size(); ++i)
+        if (m_window.tab_at(i) != remaining[i]) m_window.move_tab(m_window.tab_index(remaining[i]), i);
+    m_reordering_tree = false;
+    place_content();
+    queue_snapshot();
+    return {};
+}
+
+void DerpBirdChrome::group_tab_from_view(Tab& child, Optional<u64> source_view_id, bool activated_on_open)
 {
     if (!source_view_id.has_value()) return;
     for (int i = 0; i < m_window.tab_count(); ++i) {
         auto* source = m_window.tab_at(i);
         if (source == &child || !source->is_loaded() || source->view().view_id() != *source_view_id) continue;
-        child.setProperty("derpbirdOpener", static_cast<qlonglong>(source->session_tab_id().value_or(0)));
+        auto source_workspace = tab_workspace(*source);
+        if (!source_workspace.isEmpty() && tab_workspace(child) != source_workspace)
+            assign_workspace(child, source_workspace);
+        record_return_opener(child, source, activated_on_open);
+
+        if (m_child_batch_owner != source) {
+            m_child_batch_owner = source;
+            m_child_batch.clear();
+        }
         if (source->is_pinned()) {
-            // Pinned tabs cannot be tree parents. Keep their reading queue at the
-            // start of the unpinned strip, moving past each sibling's whole group.
-            int destination = m_window.pinned_tab_count();
-            for (int j = destination; j < m_window.tab_count(); ++j) {
-                auto* candidate = m_window.tab_at(j);
-                if (candidate == &child) continue;
-                if (!tree_parent(*candidate) && candidate->property("derpbirdOpener") != child.property("derpbirdOpener"))
+            normalize_tree_order();
+            Tab* anchor = nullptr;
+            for (int j = m_child_batch.size() - 1; j >= 0; --j) {
+                auto* candidate = m_child_batch[j].data();
+                if (candidate && candidate != &child && !candidate->is_pinned() && !tree_parent(*candidate) && tab_workspace(*candidate) == source_workspace) {
+                    anchor = candidate;
                     break;
-                destination = j + 1;
+                }
             }
-            int from = m_window.tab_index(&child);
-            m_reordering_tree = true;
-            m_window.move_tab(from, from < destination ? destination - 1 : destination);
-            m_reordering_tree = false;
+            if (anchor) {
+                if (auto result = move_tree_tab(child, *anchor, "after"sv); result.is_error())
+                    warnln("Cannot place tab opened from pinned page: {}", result.error());
+            } else {
+                int destination = -1;
+                for (int j = m_window.pinned_tab_count(); j < m_window.tab_count(); ++j) {
+                    auto* candidate = m_window.tab_at(j);
+                    if (candidate == &child) continue;
+                    if (tab_workspace(*candidate) == source_workspace) { destination = j; break; }
+                }
+                if (destination < 0) destination = end_of_workspace_index(source_workspace);
+                int from = m_window.tab_index(&child);
+                int target_index = from < destination ? destination - 1 : destination;
+                m_reordering_tree = true;
+                m_window.move_tab(from, target_index);
+                m_reordering_tree = false;
+                queue_snapshot();
+            }
+            if (activated_on_open) {
+                m_child_batch_owner = nullptr;
+                m_child_batch.clear();
+            } else {
+                m_child_batch.append(&child);
+            }
             return;
         }
-        if (auto result = move_tree_tab(child, *source, "inside"sv); result.is_error())
+        if (auto result = place_new_child(child, *source); result.is_error())
             warnln("Cannot group tab opened from page: {}", result.error());
+        if (activated_on_open) {
+            m_child_batch_owner = nullptr;
+            m_child_batch.clear();
+        }
         return;
     }
+}
+
+void DerpBirdChrome::place_duplicated_tab(Tab& duplicate, Tab& source, bool activated_on_open)
+{
+    auto source_workspace = tab_workspace(source);
+    if (!source_workspace.isEmpty() && tab_workspace(duplicate) != source_workspace)
+        assign_workspace(duplicate, source_workspace);
+    record_return_opener(duplicate, &source, activated_on_open);
+    if (source.is_pinned()) {
+        int destination = -1;
+        for (int j = m_window.pinned_tab_count(); j < m_window.tab_count(); ++j) {
+            auto* candidate = m_window.tab_at(j);
+            if (candidate == &duplicate) continue;
+            if (tab_workspace(*candidate) == source_workspace) { destination = j; break; }
+        }
+        if (destination < 0) destination = end_of_workspace_index(source_workspace);
+        int from = m_window.tab_index(&duplicate);
+        int target_index = from < destination ? destination - 1 : destination;
+        m_reordering_tree = true;
+        m_window.move_tab(from, target_index);
+        m_reordering_tree = false;
+        queue_snapshot();
+        return;
+    }
+    if (auto result = move_tree_tab(duplicate, source, "after"sv); result.is_error())
+        warnln("Cannot place duplicated tab: {}", result.error());
+}
+
+ErrorOr<void> DerpBirdChrome::place_new_child(Tab& child, Tab& opener)
+{
+    normalize_tree_order();
+    auto* split = split_for(&opener);
+    auto* expected_parent = split ? split->first.data() : tree_parent(opener) ? tree_parent(opener) : &opener;
+    if (m_child_batch_owner != &opener) {
+        m_child_batch_owner = &opener;
+        m_child_batch.clear();
+    }
+    Tab* anchor = nullptr;
+    for (int i = m_child_batch.size() - 1; i >= 0; --i) {
+        auto* candidate = m_child_batch[i].data();
+        if (candidate && candidate != &child && tree_parent(*candidate) == expected_parent && tab_workspace(*candidate) == tab_workspace(opener)) {
+            anchor = candidate;
+            break;
+        }
+    }
+    if (anchor) {
+        TRY(move_tree_tab(child, *anchor, "after"sv));
+    } else if (!tree_parent(opener) || split) {
+        TRY(place_as_first_child(child, opener));
+    } else {
+        TRY(move_tree_tab(child, opener, "after"sv));
+    }
+    m_child_batch.append(&child);
+    return {};
 }
 
 ErrorOr<void> DerpBirdChrome::move_tree_tab(Tab& source, Tab& target, StringView placement)
@@ -1098,6 +1411,7 @@ ErrorOr<void> DerpBirdChrome::move_tree_tab(Tab& source, Tab& target, StringView
     if (&source == &target) return {};
     if (!placement.is_one_of("before"sv, "after"sv, "inside"sv)) return Error::from_string_literal("Invalid drop position");
     if (source.is_pinned() != target.is_pinned()) return Error::from_string_literal("Unpin the tab before grouping it");
+    normalize_tree_order();
     QVector<Tab*> block { &source };
     QVector<Tab*> remaining;
     for (int i = 0; i < m_window.tab_count(); ++i) {
@@ -1106,21 +1420,33 @@ ErrorOr<void> DerpBirdChrome::move_tree_tab(Tab& source, Tab& target, StringView
         else if (tab != &source) remaining.append(tab);
     }
     if (block.contains(&target)) return Error::from_string_literal("A group cannot be moved into itself");
+    auto* target_split = split_for(&target);
     auto* parent = tree_parent(target);
     if (placement == "inside"sv) {
         // Either half opens children under the same split-tab item.
-        auto* split = split_for(&target);
-        parent = split ? split->first.data() : parent ? parent : &target;
+        parent = target_split ? target_split->first.data() : parent ? parent : &target;
     }
     if (parent == &source) return Error::from_string_literal("A group cannot be moved into itself");
     if (parent && (source.is_pinned() || block.size() > 1)) return Error::from_string_literal("Tab groups support two levels only");
     int destination = remaining.indexOf(&target);
     if (placement == "inside"sv) {
         destination = remaining.indexOf(parent) + 1;
+        if (auto* parent_split = split_for(parent); parent_split && destination < remaining.size() && remaining[destination] == parent_split->second.data())
+            ++destination;
         while (destination < remaining.size() && tree_parent(*remaining[destination]) == parent) ++destination;
+    } else if (placement == "before"sv) {
+        if (target_split && target_split->second == &target) {
+            if (auto first_index = remaining.indexOf(target_split->first.data()); first_index >= 0)
+                destination = first_index;
+        }
     } else if (placement == "after"sv) {
         ++destination;
-        if (!parent) while (destination < remaining.size() && tree_parent(*remaining[destination]) == &target) ++destination;
+        if (!parent) {
+            if (target_split && target_split->first == &target && destination < remaining.size() && remaining[destination] == target_split->second.data())
+                ++destination;
+            auto* group_root = target_split ? target_split->first.data() : &target;
+            while (destination < remaining.size() && tree_parent(*remaining[destination]) == group_root) ++destination;
+        }
     }
     if (parent && parent->property("derpbirdTreeParent").toLongLong()) TRY(set_tree_parent(*parent, nullptr));
     TRY(set_tree_parent(source, parent));
@@ -1365,12 +1691,23 @@ void DerpBirdChrome::clear_autofill()
 
 void DerpBirdChrome::cycle_workspace_tab(int direction)
 {
-    auto count = m_window.tab_count();
-    auto current = m_window.tab_index(m_window.current_tab());
-    for (int offset = 1; offset <= count; ++offset) {
-        auto index = (current + direction * offset + count) % count;
-        if (tab_workspace(*m_window.tab_at(index)) == m_workspace) { m_window.activate_tab(index); break; }
-    }
+    auto tabs = workspace_tabs_ordered(m_workspace);
+    auto count = tabs.size();
+    if (count <= 1) return;
+    auto current = tabs.indexOf(m_window.current_tab());
+    if (current < 0) current = 0;
+    auto next = (current + (direction < 0 ? -1 : 1) + count) % count;
+    auto index = m_window.tab_index(tabs[next]);
+    if (index >= 0) m_window.activate_tab(index);
+}
+
+void DerpBirdChrome::activate_workspace_tab_shortcut(int slot)
+{
+    auto tabs = workspace_tabs_ordered(m_workspace);
+    auto target = TabPolicy::shortcut_target_index(tabs.size(), slot);
+    if (target < 0) return;
+    auto index = m_window.tab_index(tabs[target]);
+    if (index >= 0) m_window.activate_tab(index);
 }
 
 bool DerpBirdChrome::eventFilter(QObject* watched, QEvent* event)
@@ -1379,11 +1716,21 @@ bool DerpBirdChrome::eventFilter(QObject* watched, QEvent* event)
     // inside the set shown by the web shell, including when page content owns focus.
     if (event->type() == QEvent::ShortcutOverride || event->type() == QEvent::KeyPress) {
         auto* key = static_cast<QKeyEvent*>(event);
+        auto const& settings = Application::settings().tab_settings();
+        if (settings.vertical_tabs_enabled && settings.everything_in_sidebar && key->modifiers() == Qt::ControlModifier && key->key() == Qt::Key_T) {
+            key->accept();
+            if (event->type() == QEvent::KeyPress) {
+                m_shell->setFocus();
+                m_shell->send_derpbird_shell_message("derpbird.new-tab"_string, JsonObject {});
+            }
+            return true;
+        }
         if (key->modifiers().testFlag(Qt::ControlModifier) && !key->modifiers().testFlag(Qt::AltModifier)
             && (key->key() == Qt::Key_Tab || key->key() == Qt::Key_Backtab || key->key() == Qt::Key_PageUp || key->key() == Qt::Key_PageDown)) {
             key->accept();
             if (event->type() == QEvent::ShortcutOverride) return true;
-            int direction = key->key() == Qt::Key_PageUp || key->key() == Qt::Key_Backtab || key->modifiers().testFlag(Qt::ShiftModifier) ? -1 : 1;
+            int direction = (key->key() == Qt::Key_PageUp || key->key() == Qt::Key_Backtab
+                || (key->key() == Qt::Key_Tab && key->modifiers().testFlag(Qt::ShiftModifier))) ? -1 : 1;
             cycle_workspace_tab(direction);
             return true;
         }
@@ -1691,11 +2038,16 @@ ErrorOr<void> DerpBirdChrome::command(JsonValue const& value)
                     if (status == QProcess::NormalExit && !code && !png.isEmpty() && m_download_thumbnails.contains(id)) {
                         m_download_thumbnails[id] = ak_string_from_qstring("data:image/png;base64," + QString::fromLatin1(png.toBase64()));
                         queue_snapshot();
+                    } else {
+                        m_download_thumbnails.remove(id);
                     }
                     process->deleteLater();
                 });
-                connect(process, &QProcess::errorOccurred, process, [process](QProcess::ProcessError error) {
-                    if (error == QProcess::FailedToStart) process->deleteLater();
+                connect(process, &QProcess::errorOccurred, this, [this, process, id = *id](QProcess::ProcessError error) {
+                    if (error == QProcess::FailedToStart) {
+                        m_download_thumbnails.remove(id);
+                        process->deleteLater();
+                    }
                 });
                 QTimer::singleShot(10000, process, [process] { process->kill(); });
                 process->start("ffmpeg", { "-nostdin", "-loglevel", "error", "-protocol_whitelist", "file", "-format_whitelist", "png_pipe,jpeg_pipe,gif,webp_pipe,bmp_pipe,mov,matroska,avi", "-threads", "1", "-i", path, "-map", "0:v:0", "-frames:v", "1", "-vf", "scale=64:64:force_original_aspect_ratio=decrease", "-threads", "1", "-f", "image2pipe", "-c:v", "png", "pipe:1" });
@@ -1714,15 +2066,18 @@ ErrorOr<void> DerpBirdChrome::command(JsonValue const& value)
             auto* candidate = m_window.tab_at(i);
             if (tab_workspace(*candidate) == m_workspace && candidate->url() == url) { m_window.activate_tab(i); return {}; }
         }
-        m_window.new_tab_from_url(url, Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::end());
+        m_window.new_tab_from_url(url, Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::at_index(new_tab_index()));
         return {};
     }
-    if (type == "tab.create"sv || type == "window.new"sv) {
+    if (type == "tab.create-input"sv || type == "tab.create"sv || type == "window.new"sv) {
         auto url = data.get_string("url"sv);
         auto is_private = data.get_bool("private"sv);
         if ((data.has("url"sv) && !url.has_value()) || !is_private.has_value())
             return Error::from_string_literal("Invalid new tab");
-        auto parsed = url.has_value() ? URL::Parser::basic_parse(*url) : Optional<URL::URL> { Application::settings().new_tab_page_url() };
+        if (type == "tab.create-input"sv && (!url.has_value() || url->is_empty()))
+            return Error::from_string_literal("Missing address input");
+        auto parsed = type == "tab.create-input"sv ? WebView::sanitize_url(*url, Application::settings().search_engine_settings().engine)
+            : url.has_value() ? URL::Parser::basic_parse(*url) : Optional<URL::URL> { Application::settings().new_tab_page_url() };
         if (!parsed.has_value() || !is_public_navigation_url(*parsed))
             return Error::from_string_literal("Unsupported navigation URL");
         if (type == "window.new"sv || *is_private != (m_window.is_private() == WebView::IsPrivate::Yes)) {
@@ -1733,8 +2088,10 @@ ErrorOr<void> DerpBirdChrome::command(JsonValue const& value)
         } else if (!url.has_value()) {
             m_window.open_new_tab();
         } else {
-            m_window.new_tab_from_url(*parsed, Web::HTML::ActivateTab::Yes,
-                BrowserWindow::TabLocation::end());
+            auto* previous = m_window.current_tab();
+            auto& created = m_window.new_tab_from_url(*parsed, Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::at_index(new_tab_index()));
+            if (type == "tab.create-input"sv)
+                record_return_opener(created, previous, true);
         }
         return {};
     }
@@ -1802,8 +2159,11 @@ ErrorOr<void> DerpBirdChrome::command(JsonValue const& value)
             if (tab_id(*m_window.tab_at(i)) == *id)
                 tab = m_window.tab_at(i);
     }
-    if (!tab)
+    if (!tab) {
+        // Rapid Ctrl+W or double-clicking close can race with the asynchronous snapshot.
+        if (type == "tab.close"sv) return {};
         return Error::from_string_literal("Unknown tab");
+    }
     if (type == "blocking.refresh"sv || type == "blocking.clear"sv) {
         if (tab != m_window.current_tab()) return Error::from_string_literal("Log target changed");
         if (type == "blocking.clear"sv && tab->is_loaded()) tab->view().clear_blocking_log();
@@ -1931,29 +2291,62 @@ ErrorOr<void> DerpBirdChrome::command(JsonValue const& value)
         auto target_id = data.get_string("targetId"sv);
         auto placement = data.get_string("placement"sv);
         if (!target_id.has_value() || !placement.has_value()) return Error::from_string_literal("Missing drop target");
-        for (int i = 0; i < m_window.tab_count(); ++i)
-            if (tab_id(*m_window.tab_at(i)) == *target_id) return move_tree_tab(*tab, *m_window.tab_at(i), *placement);
+        for (int i = 0; i < m_window.tab_count(); ++i) {
+            if (tab_id(*m_window.tab_at(i)) == *target_id) {
+                forget_return_opener(tab);
+                return move_tree_tab(*tab, *m_window.tab_at(i), *placement);
+            }
+        }
         return Error::from_string_literal("Drop target no longer exists");
     }
     if (type == "tab.ungroup"sv) {
+        forget_return_opener(tab);
         if (auto* parent = tree_parent(*tab)) return move_tree_tab(*tab, *parent, "after"sv);
         return detach_tree_tab(*tab);
     }
     if (type == "tab.new-child"sv) {
         if (tab->is_pinned()) return Error::from_string_literal("Unpin the tab before creating a group");
-        auto* parent = tree_parent(*tab);
-        if (!parent) parent = tab;
-        auto& child = m_window.new_tab_from_url(Application::settings().new_tab_page_url(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::end());
-        child.setProperty("derpbirdOpener", static_cast<qlonglong>(tab->session_tab_id().value_or(0)));
-        return move_tree_tab(child, *parent, "inside"sv);
+        auto& child = m_window.new_tab_from_url(Application::settings().new_tab_page_url(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::at_index(new_tab_index()));
+        record_return_opener(child, tab, true);
+        TRY(place_new_child(child, *tab));
+        m_child_batch_owner = nullptr;
+        m_child_batch.clear();
+        return {};
     }
     if (type == "tab.close-group"sv) {
         if (tree_parent(*tab)) return Error::from_string_literal("Close group is available on its parent tab");
+        normalize_tree_order();
+        auto workspace = tab_workspace(*tab);
         QVector<QPointer<Tab>> members;
-        for (int i = m_window.tab_count() - 1; i >= 0; --i)
-            if (tree_parent(*m_window.tab_at(i)) == tab) members.append(m_window.tab_at(i));
+        QSet<Tab*> member_set;
+        for (int i = m_window.tab_count() - 1; i >= 0; --i) {
+            auto* candidate = m_window.tab_at(i);
+            if (tree_parent(*candidate) == tab) {
+                members.append(candidate);
+                member_set.insert(candidate);
+            }
+        }
         members.append(tab);
-        QTimer::singleShot(0, &m_window, [window = QPointer(&m_window), members] {
+        member_set.insert(tab);
+        QTimer::singleShot(0, &m_window, [self = QPointer(this), window = QPointer(&m_window), members, member_set, workspace, root = QPointer(tab)] {
+            if (!self || !window) return;
+            auto* current = window->current_tab();
+            if (current && member_set.contains(current)) {
+                auto tabs = self->workspace_tabs_ordered(workspace);
+                int root_pos = root ? tabs.indexOf(root.data()) : -1;
+                Tab* survivor = nullptr;
+                for (int i = max(root_pos, 0); i < tabs.size(); ++i) {
+                    if (!member_set.contains(tabs[i])) { survivor = tabs[i]; break; }
+                }
+                if (!survivor) {
+                    for (int i = (root_pos >= 0 ? root_pos : tabs.size()) - 1; i >= 0; --i) {
+                        if (!member_set.contains(tabs[i])) { survivor = tabs[i]; break; }
+                    }
+                }
+                if (!survivor && window->tab_count() > members.size() && root)
+                    survivor = self->create_workspace_replacement_tab(*root);
+                if (survivor) self->activate_close_successor(*survivor);
+            }
             for (auto member : members) {
                 if (!window) break;
                 if (!member) continue;
@@ -1964,6 +2357,10 @@ ErrorOr<void> DerpBirdChrome::command(JsonValue const& value)
         return {};
     }
     if (type == "tab.close"sv) {
+        if (m_window.tab_count() > 1) {
+            m_window.request_to_close_tab(index);
+            return {};
+        }
         // Closing the final tab can delete the window. Reply before dispatching.
         QTimer::singleShot(
             0, &m_window, [window = QPointer(&m_window), target = QPointer(tab)] {
@@ -1981,19 +2378,23 @@ ErrorOr<void> DerpBirdChrome::command(JsonValue const& value)
     }
     if (type == "tab.close-others"sv || type == "tab.close-right"sv) {
         bool right_only = type == "tab.close-right"sv;
-        QTimer::singleShot(0, &m_window, [window = QPointer(&m_window), target = QPointer(tab), right_only] {
-            if (!window || !target) return;
+        QTimer::singleShot(0, &m_window, [self = QPointer(this), window = QPointer(&m_window), target = QPointer(tab), right_only] {
+            if (!self || !window || !target) return;
+            self->normalize_tree_order();
             auto target_index = window->tab_index(target);
             if (target_index < 0) return;
+            auto* split = self->split_for(target);
+            Tab* split_partner = (right_only && split && split->first == target) ? split->second.data() : nullptr;
             // Select the survivor first, avoiding lazy loads of tabs about to close.
             auto* current = window->current_tab();
-            if (current && current != target && current->property("derpbirdWorkspace") == target->property("derpbirdWorkspace") && !current->is_pinned()
+            if (current && current != target && current != split_partner && current->property("derpbirdWorkspace") == target->property("derpbirdWorkspace") && !current->is_pinned()
                 && (!right_only || window->tab_index(current) > target_index))
                 window->activate_tab(target_index);
             for (int i = window->tab_count() - 1; window && target && i >= 0; --i) {
                 if (right_only && i <= window->tab_index(target)) break;
                 auto* candidate = window->tab_at(i);
-                if (candidate != target && !candidate->is_pinned() && candidate->property("derpbirdWorkspace") == target->property("derpbirdWorkspace")) window->request_to_close_tab(i);
+                if (candidate != target && candidate != split_partner && !candidate->is_pinned() && candidate->property("derpbirdWorkspace") == target->property("derpbirdWorkspace"))
+                    window->request_to_close_tab(i);
             }
         });
         return {};
@@ -2008,10 +2409,16 @@ ErrorOr<void> DerpBirdChrome::command(JsonValue const& value)
     }
     if (type == "tab.move"sv) {
         auto position = data.get_integer<int>("index"sv);
-        if (!position.has_value() || *position < 0 || *position >= m_window.tab_count())
+        auto workspace_tabs = workspace_tabs_ordered(tab_workspace(*tab));
+        if (!position.has_value() || *position < 0 || *position >= workspace_tabs.size())
             return Error::from_string_literal("Invalid tab position");
-        m_window.move_tab(index, *position);
-        return {};
+        auto* target = workspace_tabs[*position];
+        if (!target || target == tab) return {};
+        if (auto* split = split_for(tab); split && (split->first == target || split->second == target))
+            return {};
+        auto from = workspace_tabs.indexOf(tab);
+        forget_return_opener(tab);
+        return move_tree_tab(*tab, *target, from < *position ? "after"sv : "before"sv);
     }
     tab->ensure_loaded();
     if (type == "tab.navigate"sv || type == "tab.navigate-input"sv) {
@@ -2208,11 +2615,24 @@ void DerpBirdChrome::assign_workspace(Tab& tab, QString const& id)
     if (m_window.is_private() == WebView::IsPrivate::No && tab.session_tab_id().has_value())
         m_shell_preferences->setValue(QString("workspaceTabs/%1").arg(*tab.session_tab_id()), id);
 }
-void DerpBirdChrome::workspace_tab_changed()
+void DerpBirdChrome::workspace_tab_changed(bool from_tab_open)
 {
     auto* tab = m_window.current_tab();
     if (!tab) return;
-    if (tab_workspace(*tab).isEmpty()) assign_workspace(*tab, m_workspace);
+    // The first restored tab becomes current before observe_tab loads its saved workspace.
+    if (tab_workspace(*tab).isEmpty()) return;
+    bool is_close_successor = (m_pending_close_successor == tab);
+    m_pending_close_successor = nullptr;
+    if (!from_tab_open && !m_internal_tab_switch && !is_close_successor) {
+        // Chrome/Firefox rule: manually switching tabs ends opener-return chains
+        // and resets the active child-opening batch.
+        m_return_openers.clear();
+        m_child_batch_owner = nullptr;
+        m_child_batch.clear();
+    } else if ((m_internal_tab_switch || is_close_successor) && m_child_batch_owner != tab) {
+        m_child_batch_owner = nullptr;
+        m_child_batch.clear();
+    }
     if (tab_workspace(*tab) != m_workspace) {
         auto previous = std::find_if(m_workspaces.begin(), m_workspaces.end(), [&](auto const& w) { return w.id == m_workspace; });
         if (previous != m_workspaces.end() && previous->last_tab && m_window.tab_index(previous->last_tab) < 0) {
@@ -2220,7 +2640,7 @@ void DerpBirdChrome::workspace_tab_changed()
             for (int i = 0; i < m_window.tab_count(); ++i) {
                 if (tab_workspace(*m_window.tab_at(i)) == m_workspace) { m_window.activate_tab(i); return; }
             }
-            m_window.new_tab_from_url(Application::settings().new_tab_page_url(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::end());
+            m_window.new_tab_from_url(Application::settings().new_tab_page_url(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::at_index(end_of_workspace_index(m_workspace)));
             return;
         }
     }
@@ -2232,12 +2652,33 @@ void DerpBirdChrome::workspace_tab_changed()
 }
 ErrorOr<void> DerpBirdChrome::workspace_command(JsonObject const& data, StringView type)
 {
-    if (type == "workspace.switch"sv) {
+    if (type.is_one_of("workspace.switch"sv, "workspace.move-tab"sv)) {
         auto id = data.get_string("id"sv);
         if (!id.has_value()) return Error::from_string_literal("Missing workspace");
         auto found = std::find_if(m_workspaces.begin(), m_workspaces.end(), [&](auto const& w) { return ak_string_from_qstring(w.id) == *id; });
         if (found == m_workspaces.end()) return Error::from_string_literal("Unknown workspace");
         if (found->id == m_workspace) return {};
+        if (type == "workspace.move-tab"sv) {
+            auto source_id = data.get_string("tabId"sv);
+            Tab* source = nullptr;
+            Tab* replacement = nullptr;
+            for (int i = 0; i < m_window.tab_count(); ++i) {
+                auto* tab = m_window.tab_at(i);
+                if (tab_workspace(*tab) != m_workspace) continue;
+                if (source_id == tab_id(*tab)) source = tab;
+                else if (!replacement) replacement = tab;
+            }
+            if (!source) return Error::from_string_literal("Unknown workspace tab");
+            TRY(detach_tree_tab(*source));
+            if (source == m_window.current_tab()) {
+                if (replacement) m_window.activate_tab(m_window.tab_index(replacement));
+                else m_window.new_tab_from_url(Application::settings().new_tab_page_url(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::end());
+            }
+            assign_workspace(*source, found->id);
+            if (!found->last_tab) found->last_tab = source;
+            queue_snapshot();
+            return {};
+        }
         m_workspace = found->id;
         auto* target = found->last_tab.data();
         if (!target) for (int i = 0; i < m_window.tab_count(); ++i) if (tab_workspace(*m_window.tab_at(i)) == m_workspace) { target = m_window.tab_at(i); break; }

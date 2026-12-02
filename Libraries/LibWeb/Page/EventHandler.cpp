@@ -4346,7 +4346,8 @@ void EventHandler::show_context_menu(GC::Ref<DOM::Node> target, CSSPixelPoint vi
         if (auto request = image_element->current_request().shared_resource_request())
             image_mime_type = request->image_mime_type();
 
-        auto navigation = HTML::prepare_navigation_from_document(image_element->document(), image_url.release_value(), ReferrerPolicy::ReferrerPolicy::EmptyString);
+        auto policy = ReferrerPolicy::from_string(image_element->attribute(HTML::AttributeNames::referrerpolicy).value_or({})).value_or(ReferrerPolicy::ReferrerPolicy::EmptyString);
+        auto navigation = HTML::prepare_navigation_from_document(image_element->document(), image_url.release_value(), policy);
         m_navigable->page().record_context_menu_request({}, { .kind = Page::ContextMenuRequest::Kind::Image, .target = *image_element, .position = page_viewport_position, .link_url = move(link_url), .image_mime_type = image_mime_type });
         m_navigable->page().client().page_did_request_image_context_menu(local_root_id, page_viewport_position, move(navigation), "", modifiers, bitmap, move(link_navigation), move(image_mime_type));
     } else if (link) {

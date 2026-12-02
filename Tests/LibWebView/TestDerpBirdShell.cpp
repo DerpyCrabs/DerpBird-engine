@@ -137,7 +137,7 @@ TEST_CASE(derpbird_bundle_mounts_and_round_trips_through_webui)
     };
     auto url = URL::Parser::basic_parse("about:derpbird"sv).release_value();
     warnln("Loading shell document");
-    view->load(url);
+    view->load_from_browser_ui(url);
     Core::EventLoop::current().spin_until([&] { return viewports > 0 || crashed; });
     VERIFY(!crashed);
     EXPECT_EQ(snapshots, 1u);
@@ -354,7 +354,7 @@ TEST_CASE(derpbird_bundle_mounts_and_round_trips_through_webui)
     // A fresh document must reacquire the channel and publish its geometry.
     auto old_viewports = viewports;
     warnln("Loading shell document");
-    view->load(url);
+    view->load_from_browser_ui(url);
     Core::EventLoop::current().spin_until([&] { return (snapshots > 1 && viewports > old_viewports) || crashed; });
     VERIFY(!crashed);
     EXPECT_EQ(snapshots, 2u);
@@ -383,7 +383,7 @@ TEST_CASE(derpbird_bundle_mounts_and_round_trips_through_webui)
     EXPECT_EQ(replies[1], "RPC:10000:true"sv);
     auto prior_snapshots = snapshots;
     old_viewports = viewports;
-    view->load(url);
+    view->load_from_browser_ui(url);
     Core::EventLoop::current().spin_until([&] { return (snapshots > prior_snapshots && viewports > old_viewports) || crashed; });
     VERIFY(!crashed);
     view->run_javascript(watch);
@@ -405,7 +405,7 @@ TEST_CASE(derpbird_bundle_mounts_and_round_trips_through_webui)
     bool content_loaded_shell = false;
     content->on_load_finish = [&](auto const& loaded_url) { content_loaded_shell = loaded_url == url; };
     content->on_web_content_crashed = [&](auto) { crashed = true; };
-    content->load(url);
+    content->load_from_browser_ui(url);
     Core::EventLoop::current().spin_until([&] { return content_loaded_shell || crashed; });
     VERIFY(!crashed);
     EXPECT(!content->page().web_ui());

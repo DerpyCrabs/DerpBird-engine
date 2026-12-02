@@ -408,7 +408,7 @@ static BrowserProcess::Handover hand_over(UIProcessClient& client, Vector<ByteSt
         done = client.send_sync_until<Messages::UIProcessServer::CreateNewWindow>(deadline, raw_urls, new_window == NewWindow::Private ? IsPrivate::Yes : IsPrivate::No);
         break;
     case NewWindow::No:
-        done = client.send_sync_until<Messages::UIProcessServer::CreateNewTab>(deadline, raw_urls);
+        done = client.send_sync_until<Messages::UIProcessServer::CreateNewTab>(deadline, raw_urls, ByteString { getenv("XDG_ACTIVATION_TOKEN") ?: "" });
         break;
     }
     if (done)
@@ -502,9 +502,9 @@ ErrorOr<void> BrowserProcess::connect_as_server(ByteString const& socket_path)
 void BrowserProcess::accept_transport(NonnullOwnPtr<IPC::Transport> transport)
 {
     auto client = UIProcessConnectionFromClient::construct(move(transport), ++m_next_client_id);
-    client->on_new_tab = [this](auto raw_urls) {
+    client->on_new_tab = [this](auto raw_urls, auto const& activation_token) {
         if (this->on_new_tab)
-            this->on_new_tab(raw_urls);
+            this->on_new_tab(raw_urls, activation_token);
     };
 
     client->on_new_window = [this](auto raw_urls, IsPrivate is_private, bool app_window) {
@@ -580,10 +580,10 @@ void UIProcessConnectionFromClient::die()
     connections().remove(client_id());
 }
 
-void UIProcessConnectionFromClient::create_new_tab(Vector<ByteString> urls)
+void UIProcessConnectionFromClient::create_new_tab(Vector<ByteString> urls, ByteString activation_token)
 {
     if (on_new_tab)
-        on_new_tab(sanitize_urls(urls));
+        on_new_tab(sanitize_urls(urls), activation_token);
 }
 
 void UIProcessConnectionFromClient::create_new_window(Vector<ByteString> urls, IsPrivate is_private)

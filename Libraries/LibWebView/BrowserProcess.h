@@ -32,13 +32,13 @@ public:
 
     virtual void die() override;
 
-    Function<void(Vector<URL::URL> const&)> on_new_tab;
+    Function<void(Vector<URL::URL> const&, ByteString const&)> on_new_tab;
     Function<void(Vector<URL::URL> const&, IsPrivate, bool app_window)> on_new_window;
 
 private:
     UIProcessConnectionFromClient(NonnullOwnPtr<IPC::Transport>, int client_id);
 
-    virtual void create_new_tab(Vector<ByteString> urls) override;
+    virtual void create_new_tab(Vector<ByteString> urls, ByteString activation_token) override;
     virtual void create_app_window(Vector<ByteString> urls) override;
     virtual void create_new_window(Vector<ByteString> urls, IsPrivate is_private) override;
 };
@@ -79,7 +79,7 @@ public:
     //     at which the user was asked about a browser, so one that started after it is not the one they agreed to end.
     ErrorOr<ProcessDisposition> connect(Vector<ByteString> const& raw_urls, NewWindow new_window, StringView runtime_directory, StringView profile_identity, Optional<pid_t> ui_pid, Optional<UnixDateTime> replace_browser_from_before);
 
-    Function<void(Vector<URL::URL> const&)> on_new_tab;
+    Function<void(Vector<URL::URL> const&, ByteString const&)> on_new_tab;
     Function<void(Vector<URL::URL> const&, IsPrivate, bool app_window)> on_new_window;
 
 private:

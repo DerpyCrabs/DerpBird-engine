@@ -49,12 +49,23 @@ public:
     void show_downloads();
 
     void cycle_workspace_tab(int direction);
+    void activate_workspace_tab_shortcut(int slot);
     ErrorOr<void> inspect_tab(Tab&, Optional<Web::UniqueNodeID> = {});
     void update_display_metadata(double device_pixel_ratio, Optional<u64> display_id, double refresh_rate);
-    Tab* successor_for_close(Tab&) const;
+    void remember_closed_tab(Tab&);
+    void restore_closed_tab(Tab&, qlonglong);
+    void did_replace_tab(Tab& old_tab, Tab& new_tab);
+    int new_tab_index() const;
+    int end_of_workspace_index(QString const& workspace = {}) const;
+    Tab* successor_for_close(Tab&);
+    Tab* create_workspace_replacement_tab(Tab& closing);
+    void activate_close_successor(Tab& successor);
     Tab* tree_parent(Tab&) const;
-    void group_tab_from_view(Tab& child, Optional<u64> source_view_id);
+    void record_return_opener(Tab& tab, Tab* opener, bool activated_on_open);
+    void place_duplicated_tab(Tab& duplicate, Tab& source, bool activated_on_open);
+    void group_tab_from_view(Tab& child, Optional<u64> source_view_id, bool activated_on_open = false);
     ErrorOr<void> detach_tree_tab(Tab&);
+    ErrorOr<void> place_new_child(Tab&, Tab& opener);
     ErrorOr<void> move_tree_tab(Tab&, Tab& target, StringView placement);
     bool reordering_tree() const { return m_reordering_tree; }
 
@@ -77,13 +88,35 @@ private:
     void save_workspaces();
     void assign_workspace(Tab&, QString const&);
     QString tab_workspace(Tab const&) const;
-    void workspace_tab_changed();
+    void workspace_tab_changed(bool from_tab_open = false);
+    QVector<Tab*> workspace_tabs_ordered(QString const& workspace);
+    bool has_tree_children(Tab const&) const;
+    ErrorOr<void> place_as_first_child(Tab& child, Tab& parent);
     ErrorOr<void> workspace_command(JsonObject const&, StringView);
     QPointer<DerpBirdImport> m_import;
     bool m_password_import { false };
     ErrorOr<void> set_tree_parent(Tab&, Tab*);
     void normalize_tree_order();
     bool m_reordering_tree { false };
+    bool m_internal_tab_switch { false };
+    mutable QPointer<Tab> m_pending_new_tab_opener;
+    QPointer<Tab> m_pending_close_successor;
+    struct OpenerLink {
+        QPointer<Tab> opener;
+        bool activated_on_open { false };
+    };
+    QHash<Tab*, OpenerLink> m_return_openers;
+    QPointer<Tab> m_child_batch_owner;
+    QVector<QPointer<Tab>> m_child_batch;
+    void forget_return_opener(Tab*);
+    struct ClosedPlacement {
+        qlonglong id { 0 };
+        qlonglong parent { 0 };
+        QPointer<Tab> prev_sibling;
+        QString workspace;
+        QVector<QPointer<Tab>> children;
+    };
+    QVector<ClosedPlacement> m_closed_placements;
     QHash<qlonglong, QPointer<Tab>> m_tree_tabs;
     void tab_settings_changed() override { queue_snapshot(); }
     void resizeEvent(QResizeEvent*) override;

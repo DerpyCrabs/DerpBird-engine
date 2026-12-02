@@ -561,12 +561,20 @@ void BrowserWindow::initialize_application_actions()
     for (auto modifier : tab_selection_modifiers) {
         for (int i = 0; i < 8; ++i) {
             new QShortcut(QKeySequence(modifier | static_cast<Qt::Key>(Qt::Key_1 + i)), this, [this, i]() {
+                if (m_derpbird_chrome) {
+                    m_derpbird_chrome->activate_workspace_tab_shortcut(i);
+                    return;
+                }
                 if (m_tabs_container->count() > 1)
                     m_tabs_container->set_current_index(min(i, m_tabs_container->count() - 1));
             });
         }
 
         new QShortcut(QKeySequence(modifier | Qt::Key_9), this, [this]() {
+            if (m_derpbird_chrome) {
+                m_derpbird_chrome->activate_workspace_tab_shortcut(-1);
+                return;
+            }
             if (m_tabs_container->count() > 1)
                 m_tabs_container->set_current_index(m_tabs_container->count() - 1);
         });
@@ -765,7 +773,8 @@ void BrowserWindow::open_new_tab()
     // NB: With the focus already in the selected tab's address field, its focus ring moves to the new tab's field as it
     //     is, rather than fading in again.
     auto focus_ring_transition = focus_is_in_location_edit_of(*this) ? Tab::FocusRingTransition::Immediate : Tab::FocusRingTransition::FadeIn;
-    auto& tab = new_tab_from_url(Application::settings().new_tab_page_url(), Web::HTML::ActivateTab::Yes, TabLocation::end());
+    auto location = m_derpbird_chrome ? TabLocation::at_index(m_derpbird_chrome->new_tab_index()) : TabLocation::end();
+    auto& tab = new_tab_from_url(Application::settings().new_tab_page_url(), Web::HTML::ActivateTab::Yes, location);
     tab.set_url_is_hidden(true);
     tab.focus_location_editor(focus_ring_transition);
 }
@@ -791,7 +800,9 @@ void BrowserWindow::duplicate_tab(Tab& source_tab, Web::HTML::ActivateTab activa
             fallback_url = WebView::display_url_for_session_history_entry(*top_level_entry);
     }
 
-    auto& duplicate = create_new_tab(activate_tab, TabLocation::after_tab(source_tab));
+    auto& duplicate = create_new_tab(activate_tab, m_derpbird_chrome ? TabLocation::end() : TabLocation::after_tab(source_tab));
+    if (m_derpbird_chrome)
+        m_derpbird_chrome->place_duplicated_tab(duplicate, source_tab, activate_tab == Web::HTML::ActivateTab::Yes);
     if (!history.has_value() || duplicate.view().restore_session_history_from_snapshot(history.release_value()).is_error())
         duplicate.navigate(fallback_url);
 }
@@ -1015,12 +1026,9 @@ void BrowserWindow::initialize_tab_view(Tab* tab)
             Application::the().open_view_in_new_tab(hub_view_id, tab->view().view_id(), m_is_private, activate_tab);
             return;
         }
-        bool defer_activation = m_derpbird_chrome && hints.wait_for_navigation_commit && activate_tab == Web::HTML::ActivateTab::Yes;
-        auto& new_tab = create_new_tab(defer_activation ? Web::HTML::ActivateTab::No : activate_tab, hub_view_id);
+        auto& new_tab = create_new_tab(activate_tab, hub_view_id);
         if (m_derpbird_chrome)
-            m_derpbird_chrome->group_tab_from_view(new_tab, tab->view().view_id());
-        if (defer_activation && current_tab() == tab)
-            m_tab_to_activate_on_commit = &new_tab;
+            m_derpbird_chrome->group_tab_from_view(new_tab, tab->view().view_id(), activate_tab == Web::HTML::ActivateTab::Yes);
     };
 }
 
@@ -1279,6 +1287,7 @@ bool BrowserWindow::close_tab(int index, SessionStore::KeepForReopening keep_for
         if (parent_index >= 0) activate_tab(parent_index);
     }
     if (m_derpbird_chrome) {
+        if (keep_for_reopening == SessionStore::KeepForReopening::Yes) m_derpbird_chrome->remember_closed_tab(*tab);
         auto detached = m_derpbird_chrome->detach_tree_tab(*tab);
         if (detached.is_error()) { dbgln("Cannot update tab tree: {}", detached.error()); return false; }
     }
@@ -1350,6 +1359,8 @@ void BrowserWindow::discard_tab(Tab& tab)
             other_tab->did_replace_tab(tab, *discarded_tab);
     }
 
+    if (m_derpbird_chrome)
+        m_derpbird_chrome->did_replace_tab(tab, *discarded_tab);
     uninitialize_tab(&tab);
     m_tabs_container->replace_tab(index, discarded_tab);
     initialize_tab(discarded_tab);

@@ -289,7 +289,10 @@ void FileDownloader::follow_download_redirect(u64 download_id, HTTP::HeaderList 
 
     // Fetch-style credential stripping is permanent across this redirect chain.
     if (active->custom_request_headers && !active->effective_url.origin().is_same_origin(redirect_url->origin()))
+    {
         active->custom_request_headers->delete_("Authorization"sv);
+        active->custom_request_headers->delete_("Referer"sv);
+    }
     stop_segment_request(*active, 0);
 
     start_download_request(download_id, redirect_url.release_value());

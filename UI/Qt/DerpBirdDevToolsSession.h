@@ -1,5 +1,6 @@
 #pragma once
 
+#include "DerpBirdJSONPreview.h"
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
 #include <LibURL/Parser.h>
@@ -104,23 +105,42 @@ public:
         };
         target.on_network_response_body_received = [this](u64 id, ByteBuffer bytes) {
             auto key = QString::number(id); if (!m_requests.contains(key)) return;
-            if (bytes.size() > 8 * 1024 * 1024 || m_body_bytes + bytes.size() > 64 * 1024 * 1024) { m_body_errors.insert(key); return; }
-            auto mime = m_requests[key].value("headers").toObject().value("content-type").toString().section(';', 0, 0).trimmed().toLower();
-            if (mime.startsWith("image/")) {
-                auto encoded = QByteArray(reinterpret_cast<char const*>(bytes.data()), bytes.size()).toBase64();
-                m_body_bytes += bytes.size();
-                m_images[key] = QJsonObject { {"encoding", "base64"}, {"mimeType", mime}, {"data", QString::fromLatin1(encoded)}, {"bytes", static_cast<double>(bytes.size())} };
+            if (m_body_errors.contains(key)) return;
+            auto& body = m_pending_bodies[key];
+            auto image = response_mime(key).startsWith("image/");
+            StringView error;
+            if (bytes.size() > 64 * 1024 * 1024 - m_body_bytes)
+                error = "Network capture exceeds 64 MiB. Clear the log and retry."sv;
+            else if (image && bytes.size() > 8 * 1024 * 1024 - static_cast<size_t>(body.size()))
+                error = "Image exceeds 8 MiB capture limit"sv;
+            if (!error.is_empty()) {
+                m_body_bytes -= body.size();
+                m_pending_bodies.remove(key);
+                m_body_errors[key] = error;
                 return;
             }
-            auto text = String::from_utf8(StringView(bytes.bytes()));
-            if (text.is_error()) { m_body_errors.insert(key); return; }
-            m_body_bytes += bytes.size(); m_bodies[key] = to_qstring(text.release_value());
+            body.append(reinterpret_cast<char const*>(bytes.data()), bytes.size());
+            m_body_bytes += bytes.size();
         };
         target.on_network_request_finished = [this](u64 id, u64 size, Requests::RequestTimingInfo const& timing, auto const& error) {
             auto key = QString::number(id); if (!m_requests.contains(key)) return;
             auto& request = m_requests[key]; request["bytes"] = static_cast<double>(size); request["complete"] = true;
             request["duration"] = timing.response_end_microseconds > timing.request_start_microseconds ? (timing.response_end_microseconds - timing.request_start_microseconds) / 1000.0 : m_clock.elapsed() - request["start"].toDouble();
-            if (error.has_value()) { request["failed"] = true; m_body_errors.insert(key); }
+            auto body = m_pending_bodies.take(key);
+            auto mime = response_mime(key);
+            if (error.has_value()) {
+                request["failed"] = true;
+                m_body_errors[key] = "Network request failed"sv;
+            } else if (!m_body_errors.contains(key)) {
+                if (mime.startsWith("image/"))
+                    m_images[key] = QJsonObject { {"encoding", "base64"}, {"mimeType", mime}, {"data", QString::fromLatin1(body.toBase64())}, {"bytes", static_cast<double>(body.size())} };
+                else if (body.isValidUtf8())
+                    m_bodies[key] = QString::fromUtf8(body);
+                else
+                    m_body_errors[key] = "Response is not UTF-8 text"sv;
+            }
+            if (m_body_errors.contains(key)) m_body_bytes -= body.size();
+            else request["capturedBytes"] = static_cast<double>(body.size());
             m_dirty.insert(key); schedule();
         };
         target.on_devtools_source_available = [this](auto source) { add_source(source); schedule(); };
@@ -158,15 +178,48 @@ public:
                 refresh();
             } else if (type == "devtools.bootstrap"sv) {
                 m_ready = true;
-                completion(to_ak(snapshot()));
+                auto initial = snapshot(); initial["pagedPreview"] = true;
+                completion(to_ak(initial));
                 m_new_messages = {}; m_dirty.clear();
                 refresh();
+            } else if (type == "devtools.preview"sv) {
+                auto id = to_qstring(request.get_string("id"sv).value_or(String {}));
+                if (m_body_errors.contains(id)) { completion(Error::from_string_view(m_body_errors.value(id))); return; }
+                auto raw = request.get_bool("raw"sv).value_or(false);
+                if (m_preview_id != id || raw != m_preview_raw || !m_preview) {
+                    m_preview.reset();
+                    if (!m_bodies.contains(id)) { completion(JsonValue {}); return; }
+                    auto body = m_bodies.value(id);
+                    if (!raw) {
+                        auto utf8 = body.toUtf8();
+                        auto parsed = JsonValue::from_string(StringView(utf8.constData(), utf8.size()));
+                        if (!parsed.is_error())
+                            m_preview = std::make_unique<DerpBirdJSONPreview>(parsed.value());
+                    }
+                    if (!m_preview) m_preview = std::make_unique<DerpBirdJSONPreview>(body);
+                    m_preview_raw = raw;
+                    m_preview_id = id;
+                }
+                completion(to_ak(m_preview->page(to_qstring(request.get_string("query"sv).value_or(String {})),
+                    request.get_bool("sensitive"sv).value_or(false), request.get_integer<int>("match"sv).value_or(0),
+                    request.get_integer<int>("start"sv).value_or(0), request.get_integer<int>("count"sv).value_or(64),
+                    request.get_integer<int>("toggle"sv).value_or(-1), request.get_bool("locate"sv).value_or(false))));
             } else if (type == "devtools.response"sv) {
                 auto id = to_qstring(request.get_string("id"sv).value_or(String {}));
                 if (!m_requests.contains(id) || !m_requests[id].value("complete").toBool()) { completion(Error::from_string_literal("Response is not complete")); return; }
-                if (m_body_errors.contains(id)) { completion(Error::from_string_view("Response unavailable: unsupported binary data, invalid UTF-8, or capture limit exceeded"sv)); return; }
+                if (m_body_errors.contains(id)) { completion(Error::from_string_view(m_body_errors.value(id))); return; }
                 if (m_images.contains(id)) completion(to_ak(m_images.value(id)));
-                else completion(JsonValue(to_string(m_bodies.value(id))));
+                else if (request.has("offset"sv)) {
+                    auto offset = request.get_integer<i64>("offset"sv);
+                    auto body = m_bodies.value(id);
+                    if (!offset.has_value() || *offset < 0 || *offset > body.size()) { completion(Error::from_string_literal("Invalid response offset")); return; }
+                    auto end = qMin<qsizetype>(body.size(), *offset + 1024 * 1024);
+                    if (end < body.size() && body.at(end - 1).isHighSurrogate()) --end;
+                    JsonObject chunk;
+                    chunk.set("text"sv, to_string(body.mid(*offset, end - *offset)));
+                    chunk.set("complete"sv, end == body.size());
+                    completion(JsonValue(AK::move(chunk)));
+                } else completion(JsonValue(to_string(m_bodies.value(id))));
             } else if (type == "devtools.evaluate"sv) {
                 auto expression = request.get_string("expression"sv);
                 if (!expression.has_value() || expression->bytes().size() > 65536 || m_evaluation_waiting) { completion(Error::from_string_literal("Invalid or concurrent console evaluation")); return; }
@@ -175,6 +228,9 @@ public:
                 m_target->js_console_input(*expression);
                 auto pending = m_evaluation;
                 QTimer::singleShot(10000, this, [this, pending] { if (m_evaluation == pending) { m_evaluation.reset(); (*pending)(Error::from_string_literal("Console evaluation timed out")); } });
+            } else if (type == "devtools.clearHighlight"sv) {
+                m_target->clear_highlighted_dom_node();
+                completion(JsonValue {});
             } else if (type == "devtools.select"sv) {
                 auto id = request.get_string("id"sv);
                 auto number = id.has_value() ? id->to_number<i64>() : Optional<i64> {};
@@ -194,7 +250,7 @@ public:
                 });
                 m_target->request_devtools_source(id);
             } else if (type == "devtools.clear"sv) {
-                m_requests.clear(); m_bodies.clear(); m_images.clear(); m_body_errors.clear(); m_dirty.clear(); m_body_bytes = 0; m_limit_reported = false;
+                m_preview.reset(); m_requests.clear(); m_pending_bodies.clear(); m_bodies.clear(); m_images.clear(); m_body_errors.clear(); m_dirty.clear(); m_body_bytes = 0; m_limit_reported = false;
                 completion(JsonValue {});
             } else if (type == "devtools.refresh"sv) {
                 refresh(); completion(JsonValue {});
@@ -226,7 +282,6 @@ public:
             m_node = QString::number(node->value());
             m_reveal_node |= reveal;
             m_styles = {}; m_styles_dirty = true;
-            if (reveal) m_target->highlight_dom_node(*node, {});
             if (m_style_loading) return;
             m_style_loading = true; m_style_node = m_node;
             m_target->inspect_dom_node(*node, WebView::DOMNodeProperties::Type::ComputedStyle, {});
@@ -342,9 +397,18 @@ private:
     QTimer m_flush, m_dom_refresh;
     QElapsedTimer m_clock;
     QHash<QString, QJsonObject> m_requests;
+    QString response_mime(QString const& key) const
+    {
+        return m_requests.value(key).value("headers").toObject().value("content-type").toString().section(';', 0, 0).trimmed().toLower();
+    }
+    QString m_preview_id;
+    bool m_preview_raw { false };
+    std::unique_ptr<DerpBirdJSONPreview> m_preview;
+    QHash<QString, QByteArray> m_pending_bodies;
     QHash<QString, QString> m_bodies;
     QHash<QString, QJsonObject> m_images;
-    QSet<QString> m_body_errors, m_dirty;
+    QHash<QString, StringView> m_body_errors;
+    QSet<QString> m_dirty;
     QHash<QString, Web::HTML::ScriptRegistryIdentifier> m_source_ids;
     Vector<Web::HTML::ScriptRegistryIdentifier> m_pending_sources;
     QJsonArray m_messages, m_new_messages, m_sources;

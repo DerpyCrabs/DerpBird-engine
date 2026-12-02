@@ -85,6 +85,14 @@ static xdg_activation_v1* wayland_activation()
 
     return activation;
 }
+
+void activate_external_url_window(QWindow& window, ByteString const& token)
+{
+    if (auto* surface = wayland_surface_for_window(window)) {
+        if (auto* activation = wayland_activation())
+            xdg_activation_v1_activate(activation, token.characters(), surface);
+    }
+}
 #endif
 
 void request_external_url_activation_token([[maybe_unused]] StringView desktop_id, Function<void(Optional<String>)> callback)

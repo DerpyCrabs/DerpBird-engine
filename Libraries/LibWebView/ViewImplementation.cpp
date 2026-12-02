@@ -45,6 +45,7 @@
 #include <LibWebView/TabPerformanceMonitor.h>
 #include <LibWebView/URL.h>
 #include <LibWebView/UserAgent.h>
+#include <LibHTTP/HeaderList.h>
 #include <LibWebView/ViewImplementation.h>
 #include <LibWebView/WebContentClient.h>
 #include <LibWebView/WebDriverBiDi.h>
@@ -6309,18 +6310,24 @@ void ViewImplementation::download_url(URL::URL const& url, PromptForPath prompt_
     if (image_mime_type.has_value())
         suggested_filename = image_filename_with_extension(move(suggested_filename), *image_mime_type);
 
+    auto headers = HTTP::HeaderList::create();
+    if (m_context_image_url == url) {
+        headers->set({ "Accept"sv, "image/avif,image/webp,image/*,*/*;q=0.8"sv });
+        if (!m_context_image_referrer.is_empty())
+            headers->set({ "Referer"sv, m_context_image_referrer });
+    }
     if (prompt_for_path == PromptForPath::No) {
         if (auto download_path = Application::the().default_path_for_downloaded_file(suggested_filename); !download_path.is_error())
-            Application::the().file_downloader().download_file(is_private(), url, download_path.release_value(), FileDownloader::MayReplaceDestination::No, {}, view_id());
+            Application::the().file_downloader().download_file(is_private(), url, download_path.release_value(), FileDownloader::MayReplaceDestination::No, headers, view_id());
         return;
     }
 
-    Application::the().path_for_downloaded_file(suggested_filename)->when_resolved([is_private = is_private(), url, source_view_id = view_id()](auto const& download_path) {
+    Application::the().path_for_downloaded_file(suggested_filename)->when_resolved([is_private = is_private(), url, headers, source_view_id = view_id()](auto const& download_path) {
         // NB: A file at a path the user chose was there when the user chose to replace it, as saving asks before replacing.
         auto may_replace_destination = FileSystem::exists(download_path.string())
             ? FileDownloader::MayReplaceDestination::Yes
             : FileDownloader::MayReplaceDestination::No;
-        Application::the().file_downloader().download_file(is_private, url, download_path, may_replace_destination, {}, source_view_id);
+        Application::the().file_downloader().download_file(is_private, url, download_path, may_replace_destination, headers, source_view_id);
     });
 }
 
@@ -6330,6 +6337,15 @@ void ViewImplementation::did_request_image_context_menu(Badge<WebContentPage>, G
     ++m_context_menu_request_id;
 
     ContextMenuRequest request;
+    m_context_image_url = navigation.url;
+    m_context_image_referrer = ByteString {};
+    using Policy = Web::ReferrerPolicy::ReferrerPolicy;
+    auto policy = navigation.referrer_policy == Policy::EmptyString ? navigation.source_snapshot_params.source_policy_container.referrer_policy : navigation.referrer_policy;
+    auto const& origin = navigation.initiator_origin_snapshot;
+    if (!origin.is_opaque() && (origin.scheme() == "https"sv || origin.scheme() == "http"sv) && (navigation.url.scheme() == "http"sv || navigation.url.scheme() == "https"sv)
+        && !(origin.scheme() == "https"sv && navigation.url.scheme() == "http"sv)
+        && policy != Policy::NoReferrer && (policy != Policy::SameOrigin || origin.is_same_origin(navigation.url.origin())))
+        m_context_image_referrer = ByteString::formatted("{}/", origin.serialize());
     request.kind = ContextMenuKind::Image;
     request.navigation = move(navigation);
     request.image_bitmap = move(bitmap);

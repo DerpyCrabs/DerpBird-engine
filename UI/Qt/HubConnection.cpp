@@ -22,6 +22,7 @@
 #include <UI/Qt/ApplicationActions.h>
 #include <UI/Qt/Bookmarks.h>
 #include <UI/Qt/HubConnection.h>
+#include <UI/Qt/ExternalURLActivationToken.h>
 #include <UI/Qt/RemoteDownloads.h>
 #include <UI/Qt/RemoteView.h>
 #include <UI/Qt/Tab.h>
@@ -910,10 +911,18 @@ void HubConnection::platform_features_description(u64 request_id, ByteString des
         (*callback)(move(description));
 }
 
-void HubConnection::app_open_new_tab(Vector<URL::URL> urls)
+void HubConnection::app_open_new_tab(Vector<URL::URL> urls, ByteString activation_token)
 {
-    if (auto& application = Application::the(); application.on_new_tab)
+    auto& application = Application::the();
+    if (application.on_new_tab) {
         application.on_new_tab(urls);
+#if defined(LADYBIRD_HAS_WAYLAND_ACTIVATION)
+        if (auto* window = application.non_private_window_if_any(); window && window->windowHandle() && !activation_token.is_empty())
+            activate_external_url_window(*window->windowHandle(), activation_token);
+#else
+        (void)activation_token;
+#endif
+    }
 }
 
 void HubConnection::app_open_new_window(Vector<URL::URL> urls, WebView::IsPrivate is_private, bool app_window)

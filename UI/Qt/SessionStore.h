@@ -37,6 +37,7 @@ struct SessionWindowGeometry {
 };
 
 struct ClosedSessionTab {
+    SessionTabId previous_id { 0 };
     URL::URL active_url;
     Optional<WebView::SessionHistorySnapshot> history;
     bool pinned { false };
@@ -201,6 +202,7 @@ public:
 
     // The windows startup recovery kept open, in activation order with the frontmost last. It's handed over once.
     Vector<RestoredSessionWindow> take_launch_plan();
+    ErrorOr<Optional<RestoredSessionWindow>> resume_last_window();
 
     // A tab's history: the store's own copy if it holds a newer one than the tab's rows, and otherwise the rows'.
     Optional<WebView::SessionHistorySnapshot> load_tab_history(SessionTabId);
@@ -431,6 +433,7 @@ private:
         static ErrorOr<Database::MigrationOutcome> migrate_schema(Database::Database&, Database::MigrationMode);
         static ErrorOr<PersistedStorage> create(Database::Database&);
 
+        ErrorOr<void> reopen_session(SessionWindowId);
         ErrorOr<void> insert_open_window(SessionWindowId);
         ErrorOr<void> open_tab(OpenTabWrite const&);
         ErrorOr<void> flush_tab(TabWrite const&);
@@ -470,7 +473,7 @@ private:
         ErrorOr<void> write_session_metadata(SessionWindowId, i64 active_tab_index, i64 activation_sequence);
         ErrorOr<void> write_session_geometry(SessionWindowId, SessionWindowGeometry const&);
         ErrorOr<void> demote_to_startup_recovery_unit(SessionWindowId, UnixDateTime recovered_at, IdAllocator& close_sequence_allocator);
-        ErrorOr<void> reopen_session(SessionWindowId);
+
     };
 
     // A close whose database write failed; the frontend tab or window is already gone, so the
@@ -581,6 +584,7 @@ private:
     bool m_quitting { false };
     u32 m_consecutive_unclean_exits { 0 };
     bool m_follows_restart { false };
+    Optional<SessionWindowId> m_last_window_to_resume;
     Vector<RestoredSessionWindow> m_launch_plan;
 
     IdAllocator m_session_id_allocator;

@@ -30,7 +30,7 @@ protected:
 class DerpBirdDevTools final : public QWidget {
 public:
     DerpBirdDevTools(WebContentView& target, QWidget* parent, QSettings& settings)
-        : QWidget(parent), m_target(&target), m_tab(target.parentWidget()), m_window(parent), m_settings(settings), m_page_minimum(target.minimumSize())
+        : QWidget(parent), m_target(&target), m_tab(target.parentWidget()), m_tab_layout(target.parentWidget()->layout()), m_window(parent), m_settings(settings), m_page_minimum(target.minimumSize())
     {
         setAttribute(Qt::WA_DeleteOnClose);
         setWindowTitle("Developer tools");
@@ -95,17 +95,19 @@ public:
     ~DerpBirdDevTools() override
     {
         save_geometry(); m_settings.sync();
+        // QWidget destroys the tab layout before emitting destroyed(). Its
+        // children are still alive then, but the page must stay owned by the tab.
+        if (!m_tab_layout || !m_target) return;
         stop_picker();
         // Restore the page before disposing the splitter, which owns its widgets.
         if (m_splitter && m_tab && m_target) {
             m_target->setParent(m_tab);
             m_target->setMinimumSize(m_page_minimum);
-            delete m_tab->layout()->replaceWidget(m_splitter, m_target);
+            delete m_tab_layout->replaceWidget(m_splitter, m_target);
             m_target->show();
             setParent(m_window);
             delete m_splitter;
         }
-        if (!m_target) return;
         m_target->on_derpbird_devtools = nullptr;
         JsonObject payload; payload.set("type"sv, "devtools.close"sv);
         m_target->derpbird_command("devtools"_string, AK::move(payload), [](auto) {});
@@ -145,7 +147,7 @@ private:
     }
     void set_dock(QString const& position)
     {
-        if (!m_target || !m_tab || position == m_dock) return;
+        if (!m_target || !m_tab || !m_tab_layout || position == m_dock) return;
         save_geometry();
         m_dock = position;
         if (!m_splitter) {
@@ -160,7 +162,7 @@ private:
                 m_ui->push_viewport_size(); m_target->push_viewport_size();
             });
             m_splitter->setStyleSheet("QSplitter::handle { background: #383c40; }");
-            delete m_tab->layout()->replaceWidget(m_target, m_splitter);
+            delete m_tab_layout->replaceWidget(m_target, m_splitter);
             m_splitter->addWidget(m_target);
         }
         if (position == "window") {
@@ -183,6 +185,7 @@ private:
     }
     QPointer<WebContentView> m_target;
     QPointer<QWidget> m_tab;
+    QPointer<QLayout> m_tab_layout;
     QPointer<QWidget> m_window;
     QPointer<DerpBirdDevToolsSplitter> m_splitter;
     QTimer m_save_preferences;

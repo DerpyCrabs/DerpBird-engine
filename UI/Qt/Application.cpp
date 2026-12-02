@@ -137,6 +137,7 @@
 #include <QSaveFile>
 #include <QScreen>
 #include <QShortcut>
+#include <QSettings>
 #include <QStandardPaths>
 #include <QStringDecoder>
 #include <QTimer>
@@ -1517,7 +1518,7 @@ void Application::will_create_event_loop(Main::Arguments& arguments)
 #if defined(AK_OS_LINUX)
     QGuiApplication::setDesktopFileName(qEnvironmentVariable("DERPBIRD_AGENT") == "1"
             ? QStringLiteral("org.derpbird.Agent")
-            : QStringLiteral("org.ladybird.Ladybird"));
+            : QStringLiteral("derpbird"));
     Ladybird::clip_translucent_windows_that_cannot_blend();
 #endif
 #if !defined(Q_OS_MACOS) && !defined(Q_OS_WIN)
@@ -1911,7 +1912,15 @@ BrowserWindow* Application::restore_previous_session(WindowConfiguration const& 
 {
     if (m_deferred_session_directory.has_value())
         create_session_store(m_deferred_session_directory.release_value(), true);
-    auto plan = session_store(WebView::IsPrivate::No).take_launch_plan();
+    auto& store = session_store(WebView::IsPrivate::No);
+    auto plan = store.take_launch_plan();
+    if (plan.is_empty() && settings().restore_previous_session()) {
+        auto resumed = store.resume_last_window();
+        if (resumed.is_error())
+            dbgln("Unable to resume the last browser window: {}", resumed.error());
+        else if (resumed.value().has_value())
+            plan.append(resumed.value().release_value());
+    }
 
     BrowserWindow* frontmost_window = nullptr;
     for (size_t i = 0; i < plan.size(); ++i) {
@@ -2214,6 +2223,8 @@ void Application::reopen_recently_closed_tab(BrowserWindow* target_window, Optio
                 pinned_index = static_cast<int>(*unit.source_tab_index);
             window->pin_tab(tab, pinned_index);
         }
+        if (restoring_to_source_window && window->derpbird_chrome())
+            window->derpbird_chrome()->restore_closed_tab(tab, closed_tab.previous_id);
         ++restored_tab_index;
     }
 
@@ -2640,7 +2651,7 @@ void Application::open_view_in_new_tab(u64 view_id, Optional<u64> source_view_id
 {
     if (auto* window = window_for_new_tab(source_view_id, is_private)) {
         auto& tab = window->create_new_tab(activate_tab, view_id);
-        if (auto* chrome = window->derpbird_chrome()) chrome->group_tab_from_view(tab, source_view_id);
+        if (auto* chrome = window->derpbird_chrome()) chrome->group_tab_from_view(tab, source_view_id, activate_tab == Web::HTML::ActivateTab::Yes);
     } else
         new_window({}, configuration_for_new_window(), BrowserWindow::IsPopupWindow::No, is_private, view_id);
 }
@@ -2653,8 +2664,12 @@ void Application::open_url_in_new_tab(URL::URL const& url, Web::HTML::ActivateTa
         return;
     }
 
-    auto& tab = window->new_tab_from_url(url, activate_tab, BrowserWindow::TabLocation::after_current_tab());
-    if (auto* chrome = window->derpbird_chrome()) chrome->group_tab_from_view(tab, source_view_id);
+    auto* chrome = window->derpbird_chrome();
+    auto location = chrome && !source_view_id.has_value()
+        ? BrowserWindow::TabLocation::at_index(chrome->end_of_workspace_index())
+        : BrowserWindow::TabLocation::after_current_tab();
+    auto& tab = window->new_tab_from_url(url, activate_tab, location);
+    if (chrome) chrome->group_tab_from_view(tab, source_view_id, activate_tab == Web::HTML::ActivateTab::Yes);
 }
 
 void Application::open_urls_in_new_tabs(ReadonlySpan<URL::URL> urls) const
@@ -2678,7 +2693,9 @@ void Application::open_urls_in_new_tabs(ReadonlySpan<URL::URL> urls) const
     auto deferred_tab_updates = window.tab_widget().defer_tab_updates();
     auto* previous_tab = window.current_tab();
     for (auto const& url : urls) {
-        auto location = previous_tab
+        auto location = window.derpbird_chrome()
+            ? BrowserWindow::TabLocation::at_index(window.derpbird_chrome()->end_of_workspace_index())
+            : previous_tab
             ? BrowserWindow::TabLocation::after_tab(*previous_tab)
             : BrowserWindow::TabLocation::end();
         auto& tab = window.new_tab_from_url(url, Web::HTML::ActivateTab::No, location);
@@ -2701,7 +2718,7 @@ void Application::open_navigation_in_new_tab(Web::HTML::PreparedNavigationDescri
     }
 
     auto& tab = window->create_new_tab(activate_tab, BrowserWindow::TabLocation::after_current_tab());
-    if (auto* chrome = window->derpbird_chrome()) chrome->group_tab_from_view(tab, source_view_id);
+    if (auto* chrome = window->derpbird_chrome()) chrome->group_tab_from_view(tab, source_view_id, activate_tab == Web::HTML::ActivateTab::Yes);
     tab.view().load(move(navigation));
 }
 
@@ -2713,15 +2730,23 @@ void Application::open_navigation_in_new_window(Web::HTML::PreparedNavigationDes
 
 void Application::ask_user_for_download_path(u64 request_id, ByteString const& file) const
 {
-    auto* dialog = new QFileDialog(nullptr, "Select save location", QStandardPaths::writableLocation(QStandardPaths::DownloadLocation));
+    auto settings_path = QString::fromUtf8(Application::the().derpbird_profile_paths().config.characters()) + "/DerpBirdChrome.ini";
+    QSettings settings(settings_path, QSettings::IniFormat);
+    auto directory = settings.value("downloads/lastDirectory").toString();
+    if (directory.isEmpty() || !QFileInfo(directory).isDir())
+        directory = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
+    auto* dialog = new QFileDialog(nullptr, "Select save location", directory);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
     dialog->setAcceptMode(QFileDialog::AcceptSave);
     dialog->selectFile(qstring_from_ak_string(file.view()));
 
-    QObject::connect(dialog, &QDialog::finished, [request_id, dialog = QPointer { dialog }](auto result) {
+    QObject::connect(dialog, &QDialog::finished, [request_id, settings_path, dialog = QPointer { dialog }](auto result) {
         Optional<ByteString> path;
-        if (result == QDialog::Accepted && dialog && !dialog->selectedFiles().isEmpty())
-            path = ak_byte_string_from_qstring(dialog->selectedFiles().first());
+        if (result == QDialog::Accepted && dialog && !dialog->selectedFiles().isEmpty()) {
+            auto selected = dialog->selectedFiles().first();
+            path = ak_byte_string_from_qstring(selected);
+            QSettings(settings_path, QSettings::IniFormat).setValue("downloads/lastDirectory", QFileInfo(selected).absolutePath());
+        }
         if (auto* hub = HubConnection::the_if_connected())
             hub->async_answer_download_path(request_id, move(path));
     });

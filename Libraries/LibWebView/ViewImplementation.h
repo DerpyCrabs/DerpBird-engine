@@ -1120,6 +1120,8 @@ protected:
     bool m_scales_frames_to_fit { false };
 
     Optional<Web::HTML::CrossProcessId> m_derpbird_context_document;
+    Optional<URL::URL> m_context_image_url;
+    ByteString m_context_image_referrer;
     u64 m_context_menu_request_id { 0 };
     RefPtr<WebContentPage> m_media_context_menu_page;
 

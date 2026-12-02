@@ -52,7 +52,7 @@ ConnectionFromUI::ConnectionFromUI(NonnullOwnPtr<IPC::Transport> transport)
     (void)WebView::TabPerformanceMonitor::the();
 
     auto& browser_process = Application::the().browser_process();
-    browser_process.on_new_tab = [this](auto const& urls) { async_app_open_new_tab(urls); };
+    browser_process.on_new_tab = [this](auto const& urls, auto const& activation_token) { async_app_open_new_tab(urls, activation_token); };
     browser_process.on_new_window = [this](auto const& urls, WebView::IsPrivate is_private, bool app_window) { async_app_open_new_window(urls, is_private, app_window); };
 }
 
