@@ -410,8 +410,14 @@ void ViewImplementation::did_change_active_document(Badge<CanonicalTraversable>)
 void ViewImplementation::update_displayed_url()
 {
     auto displayed_url = url();
-    if (auto browser_ui_load_url = this->browser_ui_load_url(); browser_ui_load_url.has_value())
+    if (auto browser_ui_load_url = this->browser_ui_load_url(); browser_ui_load_url.has_value()) {
         displayed_url = *browser_ui_load_url;
+    } else if (displayed_url == URL::about_blank() && m_top_level_traversable) {
+        if (auto ongoing = navigation_to_retry_for_ongoing_navigation(); ongoing.has_value() && ongoing->url != URL::about_blank())
+            displayed_url = ongoing->url;
+        else if (m_last_stopped_navigation.has_value() && m_last_stopped_navigation->url != URL::about_blank())
+            displayed_url = m_last_stopped_navigation->url;
+    }
     auto displayed_url_without_fragment_directive = displayed_url;
     if (auto const& raw_fragment = displayed_url_without_fragment_directive.fragment(); raw_fragment.has_value()) {
         if (auto position = raw_fragment->find(":~:"sv); position.has_value())

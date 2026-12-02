@@ -1625,9 +1625,10 @@ JsonValue DerpBirdChrome::snapshot(bool delta)
         auto& tab = *m_window.tab_at(i);
         if (tab_workspace(tab) != m_workspace) continue;
         JsonObject entry;
+        auto display_url = tab.is_loaded() ? tab.view().displayed_url() : tab.url();
         entry.set("id"sv, tab_id(tab));
-        entry.set("url"sv, tab.url().serialize());
-        if (tab.is_loaded() && tab.url() == URL::about_blank() && tab.url_is_hidden())
+        entry.set("url"sv, display_url.serialize());
+        if (tab.is_loaded() && display_url == URL::about_blank() && tab.url_is_hidden())
             entry.set("blankNewTab"sv, true);
         entry.set("title"sv, ak_string_from_qstring(tab.title()));
         auto icon_key = tab.favicon().cacheKey();
@@ -1752,7 +1753,7 @@ JsonValue DerpBirdChrome::snapshot(bool delta)
     }
     auto proxy_profile = "direct"_string;
     if (auto* tab = m_window.current_tab(); tab && tab->is_loaded()) {
-        auto const& url = tab->view().url();
+        auto const& url = tab->view().displayed_url();
         auto serialized = url.serialize();
         if (!m_proxy_url.has_value() || *m_proxy_url != serialized) {
             m_proxy_url.clear();
@@ -2698,8 +2699,10 @@ void DerpBirdChrome::restore_splits()
 
 static bool is_shell_new_tab_page(Tab const* tab)
 {
-    return tab && (tab->url() == WebView::Settings::default_new_tab_page_url()
-        || (tab->is_loaded() && tab->url_is_hidden() && (tab->url().scheme().is_empty() || tab->url() == URL::about_blank())));
+    if (!tab) return false;
+    auto url = tab->is_loaded() ? tab->view().displayed_url() : tab->url();
+    return url == WebView::Settings::default_new_tab_page_url()
+        || (tab->is_loaded() && tab->url_is_hidden() && (url.scheme().is_empty() || url == URL::about_blank()));
 }
 
 void DerpBirdChrome::schedule_prewarm()

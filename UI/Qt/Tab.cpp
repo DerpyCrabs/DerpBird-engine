@@ -408,6 +408,7 @@ void Tab::initialize(Optional<u64> hub_view_id)
 
     view().on_url_change = [this](auto const& url) {
         m_location_edit->set_url(url);
+        update_tab_title();
     };
 
     m_location_edit->on_navigation = [this](auto input, auto fallback_url, auto destination_kind) {
@@ -1343,9 +1344,24 @@ QIcon Tab::tab_icon() const
 QString Tab::title() const
 {
     auto title = m_fixed_title.value_or(m_title);
-    // A blank page is what a new tab shows, so it is called a new tab.
-    if (!m_fixed_title.has_value() && is_loaded() && view().url() == URL::about_blank() && (title.isEmpty() || title == QStringLiteral("about:blank")))
-        title = "New Tab";
+    auto display_url = is_loaded() ? view().displayed_url() : url();
+    bool title_is_placeholder = title.isEmpty() || title == QStringLiteral("about:blank") || title == QStringLiteral("New Tab");
+    if (!m_fixed_title.has_value() && title_is_placeholder) {
+        if (display_url != URL::about_blank() && display_url.serialize() != "about:newtab"sv) {
+            auto serialized = display_url.serialize();
+            auto view_str = serialized.bytes_as_string_view();
+            if (view_str.starts_with("https://"sv))
+                view_str = view_str.substring_view(8);
+            else if (view_str.starts_with("http://"sv))
+                view_str = view_str.substring_view(7);
+            if (view_str.ends_with('/') && view_str.count("/"sv) == 1)
+                view_str = view_str.substring_view(0, view_str.length() - 1);
+            title = qstring_from_ak_string(view_str);
+        } else if (is_loaded() && display_url == URL::about_blank()) {
+            // A blank page is what a new tab shows, so it is called a new tab.
+            title = "New Tab";
+        }
+    }
     if (!is_loaded() || !Application::settings().config_variable_as_bool(WebView::ConfigVariableID::ShowWebContentProcessIDInTabTitle))
         return title;
 
