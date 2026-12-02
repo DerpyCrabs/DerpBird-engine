@@ -914,7 +914,8 @@ public:
 
     Utf16String last_modified() const;
 
-    bool derpbird_click_to_load { false };
+    bool is_derpbird_click_to_load() const { return m_derpbird_click_to_load; }
+    void mark_derpbird_click_to_load() { m_derpbird_click_to_load = true; }
     [[nodiscard]] GC::Ptr<HTML::Window> window() const { return m_document_core.window; }
 
     void set_window(HTML::Window&);
@@ -2055,6 +2056,7 @@ private:
     mutable Optional<String> m_serialized_url;
     mutable Optional<String> m_serialized_base_url;
 
+    bool m_derpbird_click_to_load { false };
     GC::Ptr<Element> m_pointer_lock_element;
     GC::Ref<DOM::EventTarget> m_relevant_global_event_target;
 

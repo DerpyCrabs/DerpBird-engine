@@ -3068,7 +3068,7 @@ void LocalNavigable::reload(Optional<StorageSerializationRecord> navigation_api_
 
     auto approved_url = exchange(derpbird_click_to_load_url, {});
     Optional<CrossProcessId> approved_document;
-    if (approved_url.has_value() && active_document()->derpbird_click_to_load && approved_url == active_session_history_entry()->url())
+    if (approved_url.has_value() && active_document()->is_derpbird_click_to_load() && approved_url == active_session_history_entry()->url())
         approved_document = active_document()->id();
 
     // 1. If userInvolvement is not "browser UI", then:

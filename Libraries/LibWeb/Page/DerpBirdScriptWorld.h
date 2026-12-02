@@ -174,7 +174,7 @@ public:
                     auto qualified_name = Utf16FlyString::from_utf16(name.utf16_view());
                     if (element->namespace_uri() == Namespace::HTML && document->document_type() == DOM::Document::Type::HTML)
                         qualified_name = qualified_name.to_ascii_lowercase();
-                    element->set_attribute(FlyString { qualified_name.to_utf16_string().to_utf8() }, value);
+                    element->set_attribute_value(qualified_name, value);
                 }
                 return vm.argument(0);
             }), 3, "__derpbirdConfigureElement"_utf16_fly_string, GC::Ptr<JS::Realm> { &realm });

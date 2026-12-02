@@ -13,10 +13,10 @@
 namespace Web {
 inline void install_derpbird_click_to_load(DOM::Document& document, URL::URL const& blocked_url)
 {
-    document.derpbird_click_to_load = true;
+    document.mark_derpbird_click_to_load();
     auto& realm = document.relevant_settings_object().realm();
     auto listener = JS::NativeFunction::create(realm, GC::create_function(GC::Heap::the(), GC::captures(document, blocked_url), [](auto& document, auto& blocked_url, JS::VM& vm) -> JS::ThrowCompletionOr<JS::Value> {
-        if (!document.derpbird_click_to_load || !document.is_fully_active() || !vm.argument(0).is_object()) return JS::js_undefined();
+        if (!document.is_derpbird_click_to_load() || !document.is_fully_active() || !vm.argument(0).is_object()) return JS::js_undefined();
         auto* event = Bindings::impl_from<DOM::Event>(&vm.argument(0).as_object());
         if (!event || !event->is_trusted()) return JS::js_undefined();
         auto* element = as_if<DOM::Element>(event->target().ptr());
