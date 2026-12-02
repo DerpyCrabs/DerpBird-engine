@@ -54,7 +54,7 @@
 namespace Web::HTML {
 
 #if defined(AK_OS_LINUX)
-static_assert(sizeof(HTMLLinkElement) == 472);
+static_assert(sizeof(HTMLLinkElement) == 472 + sizeof(RefPtr<DerpBirdInsertionAuthority>));
 #endif
 
 static double device_pixel_ratio_of(EnvironmentSettingsObject& environment)

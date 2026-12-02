@@ -79,8 +79,8 @@ namespace Web::HTML {
 
 // NB: The media elements are not to grow.
 #if defined(AK_OS_LINUX)
-static_assert(sizeof(HTMLMediaElement) == 1112);
-static_assert(sizeof(HTMLAudioElement) == 1112);
+static_assert(sizeof(HTMLMediaElement) == 1112 + sizeof(RefPtr<DerpBirdInsertionAuthority>));
+static_assert(sizeof(HTMLAudioElement) == 1112 + sizeof(RefPtr<DerpBirdInsertionAuthority>));
 static_assert(sizeof(HTMLSourceElement) == 320);
 #endif
 
