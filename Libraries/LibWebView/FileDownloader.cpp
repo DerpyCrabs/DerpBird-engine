@@ -48,7 +48,7 @@ struct FileDownloader::Segment {
     // Request generations are download-wide so restarts cannot reuse an old generation.
     u64 request_generation { 0 };
     bool request_is_ranged { false };
-    bool response_validated { false };
+    bool headers_received { false };
     u8 retry_count { 0 };
 
     MonotonicTime last_activity;
@@ -356,8 +356,11 @@ void FileDownloader::attach_request_to_download(u64 download_id, size_t segment_
     auto request_generation = ++active->last_request_generation;
     segment.request_generation = request_generation;
     segment.request = request;
-    segment.response_validated = false;
+    segment.headers_received = false;
     segment.last_activity = MonotonicTime::now();
+
+    if (active->effective_url.scheme().is_one_of("http"sv, "https"sv))
+        start_stall_watchdog(download_id);
 
     // Response data does not arrive in lockstep with response headers - it comes over its own pipe, which can be
     // ready before the headers message has been dispatched. Hold the body back until the response has been checked
@@ -437,7 +440,7 @@ void FileDownloader::handle_segment_headers(u64 download_id, size_t segment_inde
 
     if (is_ranged) {
         if (validate_range_response(download_id, segment_index, response_headers, response_code)) {
-            segment.response_validated = true;
+            segment.headers_received = true;
             segment.request->resume_body_delivery();
             maybe_redistribute_segments(download_id);
         }
@@ -448,7 +451,7 @@ void FileDownloader::handle_segment_headers(u64 download_id, size_t segment_inde
         download->total_size = extracted_length.get<u64>();
 
     if (!active->can_issue_own_requests) {
-        segment.response_validated = true;
+        segment.headers_received = true;
         segment.request->resume_body_delivery();
         notify_download_updated(*download);
         return;
@@ -473,7 +476,7 @@ void FileDownloader::handle_segment_headers(u64 download_id, size_t segment_inde
         return;
 
     if (auto& current_segment = active->segments[segment_index]; current_segment.request) {
-        current_segment.response_validated = true;
+        current_segment.headers_received = true;
         current_segment.request->resume_body_delivery();
     }
     notify_download_updated(*download);
@@ -612,7 +615,6 @@ void FileDownloader::maybe_split_download(u64 download_id)
     for (size_t i = 1; i < plan.size(); ++i)
         start_segment_request(download_id, i);
 
-    start_stall_watchdog(download_id);
     refresh_download_progress(*download, *active);
 }
 
@@ -691,7 +693,7 @@ void FileDownloader::maybe_redistribute_segments(u64 download_id)
             continue;
 
         // Do not shrink a segment while its current Content-Range is still unvalidated.
-        if (segment.request && !segment.response_validated)
+        if (segment.request && !segment.headers_received)
             continue;
 
         if (segment.remaining_size() > donor_remaining) {
@@ -732,12 +734,15 @@ void FileDownloader::start_stall_watchdog(u64 download_id)
         });
     }
 
-    active->stall_timer->start();
+    if (!active->stall_timer->is_active())
+        active->stall_timer->start();
 }
 
 void FileDownloader::check_for_stalled_segments(u64 download_id)
 {
     static constexpr auto stalled_connection_timeout = AK::Duration::from_seconds(5);
+    static constexpr auto stalled_header_timeout = AK::Duration::from_seconds(20);
+    static constexpr auto single_stream_timeout = AK::Duration::from_seconds(30);
     static constexpr u8 maximum_stall_restarts = 4;
 
     auto* download = mutable_download_or_null(download_id);
@@ -745,7 +750,7 @@ void FileDownloader::check_for_stalled_segments(u64 download_id)
     if (!download || !active)
         return;
 
-    if (download->status != DownloadStatus::InProgress || active->stopped || active->segments.size() <= 1) {
+    if (download->status != DownloadStatus::InProgress || active->stopped || active->segments.is_empty()) {
         // Keep the timer alive when stopping from inside its callback.
         active->stall_timer->stop();
         return;
@@ -761,14 +766,22 @@ void FileDownloader::check_for_stalled_segments(u64 download_id)
 
         if (segment.is_complete() || !segment.request)
             continue;
-        if (now - segment.last_activity < stalled_connection_timeout)
+        bool single_stream = active->segments.size() == 1;
+        auto timeout = segment.headers_received ? stalled_connection_timeout : stalled_header_timeout;
+        if (single_stream)
+            timeout = single_stream_timeout;
+        if (now - segment.last_activity < timeout)
             continue;
 
-        if (segment.stall_restart_count >= maximum_stall_restarts) {
+        if (segment.stall_restart_count >= maximum_stall_restarts
+            || (single_stream && (!download->can_resume || !active->can_issue_own_requests || !active->range_support.can_resume()
+                || !download->total_size.has_value() || segment.next_offset >= *download->total_size))) {
             fail_or_pause_download(download_id, "The download stalled and could not be revived"_string);
             return;
         }
 
+        if (single_stream && segment.end_offset == NumericLimits<u64>::max())
+            segment.end_offset = *download->total_size - 1;
         restart_stalled_segment(download_id, segment_index);
 
         download = mutable_download_or_null(download_id);
@@ -1367,9 +1380,6 @@ void FileDownloader::resume_download(u64 id)
         segment.stall_restart_count = 0;
         start_segment_request(id, i);
     }
-
-    if (active->segments.size() > 1)
-        start_stall_watchdog(id);
 
     refresh_download_progress(*download, *active);
     persist_download_snapshot(id, PersistUrgency::Immediate);

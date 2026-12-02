@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/QuickSort.h>
 #include <LibGC/Heap.h>
 #include <LibWeb/HTML/DecodedImageData.h>
 #include <LibWeb/HTML/ListOfAvailableImages.h>
@@ -59,49 +60,33 @@ void ListOfAvailableImages::remove(Key const& key)
 
 void ListOfAvailableImages::prune_to_limits(size_t external_memory_limit, size_t count_limit)
 {
-    struct CacheSize {
-        size_t decoded_image_size { 0 };
-        size_t decoded_image_count { 0 };
+    struct Victim {
+        Key key;
+        u64 touch_serial;
+        size_t bytes;
     };
+    Vector<Victim> victims;
+    size_t bytes = 0;
+    // Entries with live clients are excluded from both budgets.
+    for (auto const& it : m_images) {
+        if (it.value->image_data->has_clients())
+            continue;
+        auto image_bytes = it.value->image_data->external_memory_size();
+        bytes += image_bytes;
+        victims.append({ it.key, it.value->cache_touch_serial, image_bytes });
+    }
 
-    // NB: Entries whose image data still has clients (e.g. a live element displaying it) are not counted or pruned.
-    //     Pruning them frees no memory, since the clients keep the decoded data alive, but it forces a refetch if
-    //     script recreates an element with the same URL, e.g. when a framework re-renders the page.
-    auto cache_size = [&] {
-        CacheSize cache_size;
-        for (auto const& it : m_images) {
-            if (it.value->image_data->has_clients())
-                continue;
-            cache_size.decoded_image_size += it.value->image_data->external_memory_size();
-            ++cache_size.decoded_image_count;
-        }
-        return cache_size;
-    };
+    size_t count = victims.size();
+    if (bytes <= external_memory_limit && count <= count_limit)
+        return;
 
-    auto size = cache_size();
-    while (size.decoded_image_size > external_memory_limit || size.decoded_image_count > count_limit) {
-        Optional<Key> least_recently_used_key;
-        u64 least_recently_used_serial = NumericLimits<u64>::max();
-
-        for (auto const& it : m_images) {
-            if (it.value->image_data->has_clients())
-                continue;
-            if (it.value->cache_touch_serial >= least_recently_used_serial)
-                continue;
-            least_recently_used_key = it.key;
-            least_recently_used_serial = it.value->cache_touch_serial;
-        }
-
-        if (!least_recently_used_key.has_value())
+    quick_sort(victims, [](auto const& a, auto const& b) { return a.touch_serial < b.touch_serial; });
+    for (auto const& victim : victims) {
+        m_images.remove(victim.key);
+        bytes -= victim.bytes;
+        --count;
+        if (bytes <= external_memory_limit && count <= count_limit)
             break;
-
-        m_images.remove(least_recently_used_key.value());
-
-        auto new_size = cache_size();
-        if (new_size.decoded_image_size == size.decoded_image_size
-            && new_size.decoded_image_count == size.decoded_image_count)
-            break;
-        size = new_size;
     }
 }
 

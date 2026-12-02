@@ -2471,6 +2471,7 @@ private:
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#latest-entry
     RefPtr<HTML::SessionHistoryEntry> m_latest_entry;
 
+    void prune_shared_resource_requests(size_t external_memory_limit, size_t count_limit);
     HashMap<HTML::SharedResourceRequest::Key, GC::Ptr<HTML::SharedResourceRequest>> m_shared_resource_requests;
 
     // The documents that use elements of this document refer to, by URL.

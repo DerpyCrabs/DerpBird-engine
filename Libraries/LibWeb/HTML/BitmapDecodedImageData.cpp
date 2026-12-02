@@ -244,6 +244,79 @@ size_t BitmapDecodedImageData::external_memory_size() const
     return size;
 }
 
+void BitmapDecodedImageData::request_async_frame_restore() const
+{
+    if (m_async_restore_in_flight || m_encoded_data.is_empty())
+        return;
+    if (m_retry_decoding_again_timer && m_retry_decoding_again_timer->is_active())
+        return;
+
+    m_async_restore_in_flight = true;
+    GC::Weak<BitmapDecodedImageData> weak_self { const_cast<BitmapDecodedImageData*>(this) };
+    (void)Platform::ImageCodecPlugin::the().decode_image(
+        m_encoded_data,
+        [weak_self](Platform::DecodedImage& decoded) -> ErrorOr<void> {
+            if (decoded.session_id != 0)
+                Platform::ImageCodecPlugin::the().stop_animation_decode(decoded.session_id);
+            auto self = weak_self.ptr();
+            if (!self)
+                return {};
+            self->m_async_restore_in_flight = false;
+            if (self->m_frame.has_value()) {
+                self->notify_clients_did_update();
+                return {};
+            }
+            if (decoded.frames.is_empty() || !decoded.frames[0].bitmap) {
+                self->did_fail_to_decode_again();
+                return {};
+            }
+            auto& bitmap = *decoded.frames[0].bitmap;
+            if (bitmap.size() != self->m_size) {
+                dbgln("BitmapDecodedImageData: Async restored frame has size {}, expected {}", bitmap.size(), self->m_size);
+                self->give_up_decoding_again();
+                return {};
+            }
+            auto frame_or_error = Gfx::DecodedImageFrame::create_with_id(self->m_frame_id, bitmap, move(decoded.color_space));
+            if (frame_or_error.is_error()) {
+                dbgln("BitmapDecodedImageData: Could not hold async restored frame: {}", frame_or_error.error());
+                self->did_fail_to_decode_again();
+                return {};
+            }
+            self->m_failed_attempts_to_decode_again = 0;
+            self->m_frame = frame_or_error.release_value();
+            self->did_decode_frame();
+            self->notify_clients_did_update();
+            return {};
+        },
+        [weak_self](Error& error) {
+            auto self = weak_self.ptr();
+            if (!self)
+                return;
+            self->m_async_restore_in_flight = false;
+            if (!self->m_frame.has_value()) {
+                dbgln("BitmapDecodedImageData: Async frame restore failed: {}", error);
+                self->did_fail_to_decode_again();
+            }
+        });
+}
+
+Optional<Gfx::DecodedImageFrame> BitmapDecodedImageData::current_frame_for_painting(Gfx::IntSize) const
+{
+    if (m_encoded_data.is_empty())
+        return m_frame;
+
+    m_last_used = MonotonicTime::now_coarse();
+    if (m_frame.has_value()) {
+        auto& self = const_cast<BitmapDecodedImageData&>(*this);
+        m_discardable_frame_list_node.remove();
+        discardable_frames().append(self);
+        return m_frame;
+    }
+
+    request_async_frame_restore();
+    return {};
+}
+
 Optional<Gfx::DecodedImageFrame> BitmapDecodedImageData::current_frame(Gfx::IntSize) const
 {
     return ensure_frame();

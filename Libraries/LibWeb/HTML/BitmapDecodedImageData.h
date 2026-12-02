@@ -33,6 +33,7 @@ public:
 
     virtual Optional<Gfx::DecodedImageFrame> default_frame(Gfx::IntSize = {}) const override;
     virtual Optional<Gfx::DecodedImageFrame> current_frame(Gfx::IntSize = {}) const override;
+    virtual Optional<Gfx::DecodedImageFrame> current_frame_for_painting(Gfx::IntSize = {}) const override;
 
     virtual Optional<CSSPixels> intrinsic_width() const override;
     virtual Optional<CSSPixels> intrinsic_height() const override;
@@ -53,6 +54,7 @@ private:
     virtual size_t external_memory_size() const override;
 
     Optional<Gfx::DecodedImageFrame> ensure_frame() const;
+    void request_async_frame_restore() const;
     void did_decode_frame() const;
     void discard_frame() const;
     void leave_discardable_frames() const;
@@ -68,6 +70,7 @@ private:
     u64 m_frame_id { 0 };
     mutable MonotonicTime m_last_used { MonotonicTime::now_coarse() };
     mutable u8 m_failed_attempts_to_decode_again { 0 };
+    mutable bool m_async_restore_in_flight { false };
     mutable RefPtr<Core::Timer> m_retry_decoding_again_timer;
     mutable IntrusiveListNode<BitmapDecodedImageData> m_discardable_frame_list_node;
 

@@ -7,6 +7,7 @@
 
 #include <AK/AnyOf.h>
 #include <AK/Debug.h>
+#include <AK/HashTable.h>
 #include <AK/JsonObject.h>
 #include <AK/TemporaryChange.h>
 #include <LibCore/EventLoop.h>
@@ -965,6 +966,12 @@ Vector<GC::Root<DOM::Document>> EventLoop::take_clock_lanes_and_input_events_in(
     // AD-HOC: A hover left stale between the tasks, as the style or layout it reads was pending, follows now. The
     //         update brings the style and layout up to date next, so the hover may bring them up to date first.
     update_hovers_that_may_be_stale(HoverUpdatePoint::RenderingUpdateBegins);
+    HashTable<DOM::Document const*> documents_with_stopped_lanes;
+    if (update_serial.has_value()) {
+        for (auto const& document : documents_with_lanes)
+            documents_with_stopped_lanes.set(document.ptr());
+    }
+
     // What the lanes reported has been taken in: the style node ids that left their nodes since name nothing of theirs.
     // A document with no lanes has none that report any.
     for (auto& document : documents_in_this_event_loop_matching([](auto const&) { return true; })) {
@@ -974,7 +981,7 @@ Vector<GC::Root<DOM::Document>> EventLoop::take_clock_lanes_and_input_events_in(
             continue;
         auto* arena = document->layout_node_arena_if_created();
         // NB: Lanes that tick on beside a task may still name them, and report that later.
-        bool const lanes_stopped = update_serial.has_value() && any_of(documents_with_lanes, [&](auto const& taken_in) { return taken_in.ptr() == document.ptr(); });
+        bool const lanes_stopped = documents_with_stopped_lanes.contains(document.ptr());
         if (lanes_stopped || !arena || !Layout::RustFFI::document_host_may_have_lanes(arena->host()))
             style_computer->forget_style_nodes_retired_beside_lanes();
     }

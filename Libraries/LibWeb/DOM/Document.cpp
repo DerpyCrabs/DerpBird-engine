@@ -17,6 +17,7 @@
 #include <AK/InsertionSort.h>
 #include <AK/JsonObjectSerializer.h>
 #include <AK/NeverDestroyed.h>
+#include <AK/QuickSort.h>
 #include <AK/ScopeGuard.h>
 #include <AK/StringBuilder.h>
 #include <AK/Time.h>
@@ -8608,72 +8609,57 @@ void Document::prune_image_resource_caches()
     static constexpr size_t decoded_image_resource_cache_limit = 8 * MiB;
     static constexpr size_t decoded_image_resource_cache_count_limit = 96;
 
-    auto is_used_by_css_image_resource = [&](URL::URL const& url, HTML::SharedResourceRequest const& request) {
-        auto uses_request = [&](CSS::ImageStyleValueResource const* css_image_resource) {
-            return css_image_resource && css_image_resource->decoded_image_data() == request.image_data();
-        };
-        if (uses_request(this->css_image_resource(url)))
-            return true;
-        for (auto const& it : m_css_image_resources_with_request_url_modifiers) {
-            if (it.key.url == url && uses_request(it.value.ptr()))
-                return true;
-        }
-        return false;
-    };
+    prune_shared_resource_requests(decoded_image_resource_cache_limit, decoded_image_resource_cache_count_limit);
+    m_list_of_available_images->prune_to_limits(decoded_image_resource_cache_limit, decoded_image_resource_cache_count_limit);
+}
 
-    struct CacheSize {
-        size_t decoded_image_size { 0 };
-        size_t decoded_image_count { 0 };
-    };
+void Document::prune_shared_resource_requests(size_t external_memory_limit, size_t count_limit)
+{
+    if (m_shared_resource_requests.is_empty())
+        return;
 
-    auto cache_size = [&] {
-        CacheSize cache_size;
-        size_t size = 0;
-        size_t count = 0;
-        for (auto const& it : m_shared_resource_requests) {
-            auto const& request = *it.value;
-            if (!request.can_be_pruned_from_memory_cache())
-                continue;
-            if (is_used_by_css_image_resource(it.key.url, request))
-                continue;
-            ++count;
-            if (auto image_data = request.image_data())
-                size += image_data->external_memory_size();
-        }
-        cache_size.decoded_image_size = size;
-        cache_size.decoded_image_count = count;
-        return cache_size;
-    };
-
-    auto size = cache_size();
-    while (size.decoded_image_size > decoded_image_resource_cache_limit || size.decoded_image_count > decoded_image_resource_cache_count_limit) {
-        Optional<HTML::SharedResourceRequest::Key> least_recently_used_key;
-        u64 least_recently_used_serial = NumericLimits<u64>::max();
-
-        for (auto const& it : m_shared_resource_requests) {
-            auto const& request = *it.value;
-            if (!request.can_be_pruned_from_memory_cache())
-                continue;
-            if (is_used_by_css_image_resource(it.key.url, request))
-                continue;
-            if (request.cache_touch_serial() >= least_recently_used_serial)
-                continue;
-            least_recently_used_key = it.key;
-            least_recently_used_serial = request.cache_touch_serial();
-        }
-
-        if (!least_recently_used_key.has_value())
-            break;
-
-        m_shared_resource_requests.remove(least_recently_used_key.value());
-
-        auto new_size = cache_size();
-        if (new_size.decoded_image_size == size.decoded_image_size && new_size.decoded_image_count == size.decoded_image_count)
-            break;
-        size = new_size;
+    HashMap<URL::URL, HashTable<HTML::DecodedImageData const*>> modifier_images_by_url;
+    for (auto const& it : m_css_image_resources_with_request_url_modifiers) {
+        if (auto image = it.value->decoded_image_data())
+            modifier_images_by_url.ensure(it.key.url).set(image.ptr());
     }
 
-    m_list_of_available_images->prune_to_limits(decoded_image_resource_cache_limit, decoded_image_resource_cache_count_limit);
+    struct Victim {
+        HTML::SharedResourceRequest::Key key;
+        u64 touch_serial;
+        size_t bytes;
+    };
+    Vector<Victim> victims;
+    size_t bytes = 0;
+    for (auto const& it : m_shared_resource_requests) {
+        auto const& request = *it.value;
+        if (!request.can_be_pruned_from_memory_cache())
+            continue;
+        auto image = request.image_data();
+        if (auto* resource = css_image_resource(it.key.url); resource && resource->decoded_image_data() == image)
+            continue;
+        if (image) {
+            auto modifier_images = modifier_images_by_url.find(it.key.url);
+            if (modifier_images != modifier_images_by_url.end() && modifier_images->value.contains(image.ptr()))
+                continue;
+        }
+        auto image_bytes = image ? image->external_memory_size() : 0;
+        bytes += image_bytes;
+        victims.append({ it.key, request.cache_touch_serial(), image_bytes });
+    }
+
+    size_t count = victims.size();
+    if (bytes <= external_memory_limit && count <= count_limit)
+        return;
+
+    quick_sort(victims, [](auto const& a, auto const& b) { return a.touch_serial < b.touch_serial; });
+    for (auto const& victim : victims) {
+        m_shared_resource_requests.remove(victim.key);
+        bytes -= victim.bytes;
+        --count;
+        if (bytes <= external_memory_limit && count <= count_limit)
+            break;
+    }
 }
 
 // https://www.w3.org/TR/web-animations-1/#dom-document-timeline

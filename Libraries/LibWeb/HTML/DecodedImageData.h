@@ -51,6 +51,7 @@ public:
 
     virtual Optional<Gfx::DecodedImageFrame> default_frame(Gfx::IntSize = {}) const = 0;
     virtual Optional<Gfx::DecodedImageFrame> current_frame(Gfx::IntSize = {}) const = 0;
+    virtual Optional<Gfx::DecodedImageFrame> current_frame_for_painting(Gfx::IntSize size = {}) const { return current_frame(size); }
 
     virtual void restart_animation() { }
 

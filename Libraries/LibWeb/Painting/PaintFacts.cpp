@@ -165,7 +165,7 @@ static Layout::RustFFI::FfiImageContent image_content_facts(GC::Ptr<HTML::Decode
         return content;
     }
     content.kind = Layout::RustFFI::FfiImageContentKind::Raster;
-    current_frame_storage = decoded_image_data->current_frame();
+    current_frame_storage = decoded_image_data->current_frame_for_painting();
     if (current_frame_storage.has_value())
         content.frame = &current_frame_storage.value();
     return content;

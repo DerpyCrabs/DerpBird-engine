@@ -645,16 +645,15 @@ pub extern "C" fn rust_content_blocker_csp(
         if matches!(engine.dynamic.check(&request, top_source), Some((adblock::dynamic_filtering::Action::Allow, _))) { return string_to_ffi(String::new()); }
         let mut policy = engine.engine.get_csp_directives(&request).unwrap_or_default();
         for (kind, directive) in [("inline-script", "script-src * blob: data: 'unsafe-eval'"), ("inline-font", "font-src *")] {
-            if let Ok(inline) = adblock::request::Request::new(url, source_url, kind, method).map(|request| request.with_top_url(top_source).with_ip_addresses(as_str(ip_addresses).unwrap_or_default())) {
-                let blocked = match engine.dynamic.check(&inline, top_source) {
-                    Some((adblock::dynamic_filtering::Action::Block, _)) => true,
-                    Some((adblock::dynamic_filtering::Action::Allow, _)) => false,
-                    _ => engine.engine.check_network_request(&inline).should_block(),
-                };
-                if blocked {
-                    if !policy.is_empty() { policy.push_str(", "); }
-                    policy.push_str(directive);
-                }
+            let inline = request.with_request_type(kind);
+            let blocked = match engine.dynamic.check(&inline, top_source) {
+                Some((adblock::dynamic_filtering::Action::Block, _)) => true,
+                Some((adblock::dynamic_filtering::Action::Allow, _)) => false,
+                _ => engine.engine.check_network_request(&inline).should_block(),
+            };
+            if blocked {
+                if !policy.is_empty() { policy.push_str(", "); }
+                policy.push_str(directive);
             }
         }
         string_to_ffi(policy)

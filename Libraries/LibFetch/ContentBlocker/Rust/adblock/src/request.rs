@@ -162,6 +162,16 @@ fn hostname_hashes(hostname: &str) -> Option<Vec<utils::Hash>> {
 }
 
 impl Request {
+    /// Reuse parsed request context while retaining the websocket scheme override.
+    pub fn with_request_type(&self, raw_type: &str) -> Self {
+        let request_type = if self.is_supported && !self.is_http && !self.is_https {
+            RequestType::Websocket
+        } else {
+            cpt_match_type(raw_type)
+        };
+        Self { request_type, ..self.clone() }
+    }
+
     pub fn with_ip_addresses(mut self, addresses: &str) -> Self {
         self.resolved_ip_addresses = addresses.lines().take(256)
             .filter_map(|value| value.parse::<std::net::IpAddr>().ok())
