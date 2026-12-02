@@ -253,6 +253,8 @@ private:
     virtual void complete_js_console_input(Web::PageId page_id, u64 request_id, String input) override;
 
     virtual void set_listen_for_dom_mutations(Web::PageId page_id, bool) override;
+    virtual void clear_pending_proxy_requests(Web::PageId page_id) override;
+    virtual void set_request_logging_enabled(Web::PageId page_id, bool enabled) override;
     virtual void set_has_devtools_client(Web::PageId page_id, bool has_devtools_client) override;
     virtual void save_session_history_entry_states(Web::PageId page_id) override;
     virtual void start_sending_console_output(Web::PageId page_id, bool messages, bool errors) override;

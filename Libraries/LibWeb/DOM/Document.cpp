@@ -1241,7 +1241,8 @@ Vector<Utf16String> const& Document::derpbird_user_styles()
 {
     if (!m_derpbird_user_styles.has_value()) {
         m_derpbird_user_styles = Vector<Utf16String> {};
-        if (!is_decoded_svg()) {
+        if (!is_decoded_svg() && !page().derpbird_user_styles().is_empty()) {
+            DerpBirdUrlMatchContext context(url());
             DerpBirdStyleMatchBudget budget;
             Utf16StringBuilder assembled;
             Vector<DerpBirdStyleSection::Wrapper> ancestors;
@@ -1266,7 +1267,7 @@ Vector<Utf16String> const& Document::derpbird_user_styles()
                 if (!section.wrappers.has_value() || (source_id.has_value() && *source_id != section.source_id))
                     flush();
                 auto skipped_before = budget.skipped_conditions;
-                if (section.matches(url(), budget)) {
+                if (section.matches(context, budget)) {
                     if (!section.wrappers.has_value()) {
                         m_derpbird_user_styles->append(section.css);
                     } else {

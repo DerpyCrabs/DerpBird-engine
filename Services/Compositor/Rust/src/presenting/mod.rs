@@ -775,11 +775,16 @@ impl ContextPresenting {
     }
 
     pub fn can_schedule_pending_present_frame_if_unblocked(&self) -> bool {
-        !self.is_present_blocked() && self.pending_present_frame.is_some() && !self.pending_present_frame_scheduled
+        (!self.is_present_blocked() || self.backing_stores.release_requires_polling())
+            && self.pending_present_frame.is_some()
+            && !self.pending_present_frame_scheduled
     }
 
     pub fn take_pending_present_frame_if_unblocked(&mut self) -> Option<PendingFrame> {
         if self.is_present_blocked() {
+            if !self.backing_stores.release_requires_polling() {
+                self.pending_present_frame_scheduled = false;
+            }
             return None;
         }
         self.pending_present_frame_scheduled = false;
@@ -794,6 +799,12 @@ impl ContextPresenting {
         self.pending_present_frame.is_some()
             || (self.presented_frame.is_some()
                 && (self.surface_drawn_by_parent.is_none() || self.painted_frame.is_none()))
+    }
+
+    pub fn needs_prewarm_frame(&self, display_list: &Rc<DisplayList>) -> bool {
+        self.backing_stores.is_valid()
+            && (self.has_pending_present_frame()
+                || self.painted_frame.as_ref().is_none_or(|frame| !Rc::ptr_eq(&frame.display_list, display_list)))
     }
 
     pub fn frame_rect_to_repaint(&self) -> Option<IntRect> {

@@ -29,11 +29,19 @@ public:
         setFocusPolicy(Qt::NoFocus);
         view.installEventFilter(this);
         m_clock.start();
+        m_timer.setSingleShot(true);
         connect(&m_timer, &QTimer::timeout, this, [this] {
             auto age = m_clock.elapsed() - m_last_activity;
             if (!m_view || !m_view->isVisible() || age > 1400) { hide(); m_timer.stop(); return; }
-            if (m_kind == "evaluate" && m_clock.elapsed() - m_started < 300) return;
-            sync_geometry(); record_picture(); show(); raise(); update();
+            auto elapsed = m_clock.elapsed() - m_started;
+            if (m_kind == "evaluate" && elapsed < 300) {
+                m_timer.start(static_cast<int>(300 - elapsed));
+                return;
+            }
+            sync_geometry();
+            present_picture();
+            auto animation_end = m_has_point && m_kind == "click" ? 650 : m_kind == "drag" ? 300 : 130;
+            m_timer.start(elapsed >= animation_end && age < 1100 ? static_cast<int>(1100 - age) : 16);
         });
         hide();
     }
@@ -45,6 +53,7 @@ public:
             if (m_kind == "evaluate") {
                 if (now - m_started < 300) { hide(); m_timer.stop(); return; }
                 m_last_activity = now - 1050;
+                m_timer.start(50);
             }
             return;
         }
@@ -61,7 +70,7 @@ public:
         if (!m_view || !m_view->isVisible()) return;
         sync_geometry(); m_timer.start(16);
         if (kind == "evaluate") { hide(); return; }
-        record_picture(); show(); raise(); update();
+        present_picture();
     }
 protected:
     bool eventFilter(QObject* object, QEvent* event) override
@@ -118,11 +127,18 @@ protected:
         p.setPen(colors.text);p.drawText(badge, Qt::AlignCenter, label);
     }
 private:
-    void record_picture()
+    void present_picture()
     {
         m_picture = QPicture {};
         QPainter painter(&m_picture); draw_activity(painter); painter.end();
-        setProperty("derpbirdOverlayBounds", m_picture.boundingRect().adjusted(-3, -3, 3, 3));
+        auto bounds = m_picture.boundingRect().adjusted(-3, -3, 3, 3);
+        if (property("derpbirdOverlayBounds").toRect() != bounds)
+            setProperty("derpbirdOverlayBounds", bounds);
+        if (!isVisible()) {
+            show();
+            raise();
+        }
+        update();
     }
     QPicture m_picture;
     void sync_geometry() { if (m_view) setGeometry(QRect(m_view->mapTo(parentWidget(), QPoint()), m_view->size())); }

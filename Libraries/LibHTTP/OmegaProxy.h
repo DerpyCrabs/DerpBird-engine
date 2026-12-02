@@ -23,6 +23,8 @@ struct OmegaMatchContext {
     ByteString lowered_host;
     StringView host;
     mutable Optional<String> address;
+    mutable Optional<Utf16String> host_utf16;
+    mutable Optional<Utf16String> address_utf16;
     mutable Optional<Optional<IPv4Address>> ipv4;
     mutable Optional<Optional<IPv6Address>> ipv6;
 
@@ -51,6 +53,20 @@ struct OmegaMatchContext {
         if (!address.has_value())
             address = url.serialize();
         return address->bytes_as_string_view();
+    }
+
+    Utf16String const& host_utf16_value() const
+    {
+        if (!host_utf16.has_value())
+            host_utf16 = Utf16String::from_utf8(host);
+        return *host_utf16;
+    }
+
+    Utf16String const& url_address_utf16() const
+    {
+        if (!address_utf16.has_value())
+            address_utf16 = Utf16String::from_utf8(url_address());
+        return *address_utf16;
     }
 
     Optional<IPv4Address> const& host_ipv4() const
@@ -102,9 +118,9 @@ struct CompiledOmegaCondition {
         case Type::Keyword:
             return ctx.url.scheme() == "http"sv && ctx.url_address().contains(pattern.view());
         case Type::HostRegex:
-            return regex.has_value() && regex->test(Utf16String::from_utf8(ctx.host), 0) == regex::MatchResult::Match;
+            return regex.has_value() && regex->test(ctx.host_utf16_value(), 0) == regex::MatchResult::Match;
         case Type::UrlRegex:
-            return regex.has_value() && regex->test(Utf16String::from_utf8(ctx.url_address()), 0) == regex::MatchResult::Match;
+            return regex.has_value() && regex->test(ctx.url_address_utf16(), 0) == regex::MatchResult::Match;
         case Type::Ip:
             if (auto const& v4 = ctx.host_ipv4(); v4.has_value())
                 return address_matches(*v4, pattern.view());

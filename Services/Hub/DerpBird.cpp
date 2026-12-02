@@ -219,7 +219,8 @@ DerpBird::DerpBird(ConnectionFromUI& connection)
         });
     };
     m_values->notifications.highlight = [this](auto& page) { m_connection.async_derpbird_ui_event(page.view().view_id(), "tab.highlight"_string, JsonValue {}); };
-    m_values->commands.on_change = [] {
+    m_values->commands.on_change = [this] {
+        m_cached_commands.clear();
         WebView::ViewImplementation::for_each_view([](auto& view) { static_cast<View&>(view).push_state_to_ui(); return IterationDecision::Continue; });
     };
 }
@@ -296,6 +297,7 @@ void DerpBird::shell_response(u64 id, JsonValue result, Optional<String> error)
 
 void DerpBird::release_devtools(u64 view_id)
 {
+    m_cached_commands.remove(view_id);
     if (auto session = m_devtools.take(view_id)) delete session;
 }
 
@@ -376,9 +378,25 @@ JsonValue DerpBird::view_state(View const& view) const
     result.set("document"sv, open ? document_token(view.traversable().active_document().id()) : String {});
     if (auto context = view.derpbird_context_document(); context.has_value())
         result.set("contextDocument"sv, document_token(*context));
-    if (open)
-        result.set("scriptCommands"sv, m_values->list_commands(view.page(), view.derpbird_context_document()));
-    else
+    if (open) {
+        auto document = view.page().traversable().active_document().id();
+        auto context = view.derpbird_context_document();
+        auto cached = m_cached_commands.find(view.view_id());
+        if (cached != m_cached_commands.end() && cached->value.document == document && cached->value.context == context
+            && cached->value.generation == m_values->commands_generation() && cached->value.selected
+            && cached->value.selected->active_session_history_entry()
+            && cached->value.selected->active_session_history_entry()->document_state->document
+            && cached->value.selected->active_document().id() == context.value_or(document)
+            && cached->value.url == cached->value.selected->active_document_url()) {
+            result.set("scriptCommands"sv, cached->value.commands);
+        } else {
+            WeakPtr<WebView::CanonicalNavigable> selected;
+            auto commands = m_values->list_commands(view.page(), context, &selected);
+            if (selected)
+                m_cached_commands.set(view.view_id(), { document, context, m_values->commands_generation(), selected, selected->active_document_url(), commands });
+            result.set("scriptCommands"sv, move(commands));
+        }
+    } else
         result.set("scriptCommands"sv, JsonArray {});
     return JsonValue { move(result) };
 }

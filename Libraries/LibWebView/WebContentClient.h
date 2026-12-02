@@ -83,6 +83,7 @@ class WEBVIEW_API WebContentClient final
     , public StorageAreaListener {
     C_OBJECT_ABSTRACT(WebContentClient);
 
+    friend class Application;
     friend class WebContentTestClient;
 
 public:
@@ -310,6 +311,8 @@ private:
     RefPtr<WebContentTestClient> m_test_connection;
 
     IsPrivate m_is_private { IsPrivate::No };
+    Optional<u64> m_synced_derpbird_scripts_generation;
+    Optional<bool> m_synced_derpbird_scripts_private;
     RefPtr<BrowsingSession> m_session;
     RequestServerSiteBindings m_request_server_site_bindings;
     bool m_requested_close { false };

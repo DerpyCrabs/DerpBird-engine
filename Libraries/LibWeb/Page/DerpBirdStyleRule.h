@@ -16,6 +16,22 @@ inline bool allows_derpbird_user_styles(URL::URL const& url)
     return url.scheme().is_one_of("http"sv, "https"sv, "file"sv);
 }
 
+struct DerpBirdUrlMatchContext {
+    explicit DerpBirdUrlMatchContext(URL::URL const& url)
+        : allowed(allows_derpbird_user_styles(url))
+        , serialized_url(url.serialize())
+        , url_without_fragment(url.fragment().has_value() ? url.serialize(URL::ExcludeFragment::Yes) : serialized_url)
+        , host(allowed ? url.serialized_host() : StringView {})
+    {
+    }
+
+    bool allowed;
+    String serialized_url;
+    String url_without_fragment;
+    StringView host;
+    Optional<Utf16String> utf16_url;
+};
+
 // Shared across all regular-expression conditions evaluated for one document.
 // Domain/exact/prefix rules still work if an expensive regexp exhausts it.
 struct DerpBirdStyleMatchBudget {
@@ -54,10 +70,29 @@ public:
             condition.m_value = TRY(String::from_utf8(parsed->serialized_host()));
         } else if (type == "regexp"sv) {
             condition.m_type = Type::RegExp;
-            // Validate before adding anchors: an unterminated character class
-            // could otherwise consume the wrapper's closing bracket.
-            auto original = Utf16String::from_utf8(condition.m_value);
-            if (regex::ECMAScriptRegex::compile(original.utf16_view(), {}).is_error())
+            // Keep the supplied pattern inside its wrapper. The compiler
+            // validates the remaining syntax in the single anchored compile.
+            size_t depth = 0;
+            bool in_class = false;
+            bool escaped = false;
+            for (auto ch : condition.m_value.bytes_as_string_view()) {
+                if (escaped) {
+                    escaped = false;
+                } else if (ch == '\\') {
+                    escaped = true;
+                } else if (in_class) {
+                    in_class = ch != ']';
+                } else if (ch == '[') {
+                    in_class = true;
+                } else if (ch == '(') {
+                    ++depth;
+                } else if (ch == ')') {
+                    if (depth == 0)
+                        return Error::from_string_literal("Invalid user style regular expression");
+                    --depth;
+                }
+            }
+            if (escaped || in_class || depth != 0)
                 return Error::from_string_literal("Invalid user style regular expression");
             // A noncapturing wrapper preserves backreference numbering. A
             // negative lookahead enforces the absolute end, including newlines.
@@ -80,17 +115,23 @@ public:
 
     bool matches(URL::URL const& url, DerpBirdStyleMatchBudget& budget) const
     {
-        if (!allows_derpbird_user_styles(url))
+        DerpBirdUrlMatchContext context(url);
+        return matches(context, budget);
+    }
+
+    bool matches(DerpBirdUrlMatchContext& context, DerpBirdStyleMatchBudget& budget) const
+    {
+        if (!context.allowed)
             return false;
         auto value = m_value.bytes_as_string_view();
         switch (m_type) {
         case Type::URL:
             // A target without a fragment also matches anchors on that page.
-            return url.serialize() == m_value || (!value.contains('#') && url.serialize(URL::ExcludeFragment::Yes) == m_value);
+            return context.serialized_url == m_value || (!value.contains('#') && context.url_without_fragment == m_value);
         case Type::Prefix:
-            return url.serialize().bytes_as_string_view().starts_with(value);
+            return context.serialized_url.bytes_as_string_view().starts_with(value);
         case Type::Domain: {
-            auto host = url.serialized_host();
+            auto host = context.host;
             return host == value || (host.length() > value.length() && host.ends_with(value) && host[host.length() - value.length() - 1] == '.');
         }
         case Type::RegExp: {
@@ -99,7 +140,7 @@ public:
                 ++budget.skipped_conditions;
                 return false;
             }
-            auto serialized = url.serialize();
+            auto const& serialized = context.serialized_url;
             // Bound conversion and input scans as well as VM dispatches.
             if (serialized.bytes().size() > 16384 || serialized.bytes().size() >= budget.remaining) {
                 budget.remaining = 0;
@@ -108,11 +149,12 @@ public:
                 return false;
             }
             budget.remaining -= serialized.bytes().size();
-            auto input = Utf16String::from_utf8(serialized);
+            if (!context.utf16_url.has_value())
+                context.utf16_url = Utf16String::from_utf8(serialized);
             // A per-pattern cap leaves room for other styles in the registry.
             u64 allowance = min(budget.remaining, static_cast<u64>(20000));
             auto before = allowance;
-            auto result = m_regex->test_anchored_budgeted(input.utf16_view(), 0, allowance);
+            auto result = m_regex->test_anchored_budgeted(context.utf16_url->utf16_view(), 0, allowance);
             budget.remaining -= before - allowance;
             budget.exceeded |= result == regex::MatchResult::LimitExceeded;
             if (result == regex::MatchResult::LimitExceeded) ++budget.skipped_conditions;
@@ -221,12 +263,18 @@ struct DerpBirdStyleSection {
 
     bool matches(URL::URL const& url, DerpBirdStyleMatchBudget& budget) const
     {
-        if (!allows_derpbird_user_styles(url))
+        DerpBirdUrlMatchContext context(url);
+        return matches(context, budget);
+    }
+
+    bool matches(DerpBirdUrlMatchContext& context, DerpBirdStyleMatchBudget& budget) const
+    {
+        if (!context.allowed)
             return false;
         auto matches_group = [&](Vector<DerpBirdStyleCondition> const& group) {
             if (group.is_empty()) return true;
             for (auto const& condition : group) {
-                if (condition.matches(url, budget)) return true;
+                if (condition.matches(context, budget)) return true;
             }
             return false;
         };

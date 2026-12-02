@@ -131,7 +131,12 @@ public:
     String const& handle() const { return m_state.handle; }
     void set_window_position(Gfx::IntPoint position) { HubConnection::the().async_view_set_window_position(view_id(), position); }
     void set_window_size(Gfx::IntSize size) { HubConnection::the().async_view_set_window_size(view_id(), size); }
-    void set_system_visibility_state(Web::HTML::VisibilityState visibility_state) { HubConnection::the().async_view_set_system_visibility_state(view_id(), move(visibility_state)); }
+    void set_system_visibility_state(Web::HTML::VisibilityState visibility_state) {
+        if (m_system_visibility_state == visibility_state)
+            return;
+        m_system_visibility_state = visibility_state;
+        HubConnection::the().async_view_set_system_visibility_state(view_id(), visibility_state);
+    }
     void prewarm_frame() { HubConnection::the().async_view_prewarm_frame(view_id()); }
     void set_presents_from_cpu_memory(bool presents_from_cpu_memory)
     {
@@ -401,6 +406,7 @@ private:
     Hub::ViewState m_state;
     JsonArray m_blocking_log;
     // Unknown initially: an attached Hub view may already have a presentation mode.
+    Optional<Web::HTML::VisibilityState> m_system_visibility_state;
     Optional<bool> m_presents_from_cpu_memory;
     bool m_derpbird_transparent { false };
     DevTools::DevToolsDelegate::OnNodePickerEvent m_derpbird_node_picker;

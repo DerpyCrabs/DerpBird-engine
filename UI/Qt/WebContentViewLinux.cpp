@@ -1379,6 +1379,7 @@ bool WebContentView::create_page_surface()
         auto store = m_backing_stores_waiting_for_release.take(*index);
         release_backing_store_to_page(store.page_id, store.bitmap_id);
     };
+    m_page_surface->on_deferred_overlay_commit = [this] { update(QRect(rect_shown_in_window().topLeft(), QSize(1, 1))); };
     m_page_surface->on_ready_to_present = [this] {
         if (isVisible()) {
             schedule_vulkan_window_update();
@@ -1492,7 +1493,8 @@ void WebContentView::update_page_surface(PageSurfaceContent content)
         .source = source,
         .position = view_position + QPoint { qRound(target.x() / device_pixel_ratio()), qRound(target.y() / device_pixel_ratio()) },
         .destination = { to_logical(target.width()), to_logical(target.height()) },
-        .has_new_content = content == PageSurfaceContent::MayHaveChanged,
+        .has_new_content = content == PageSurfaceContent::MayHaveChanged || m_pending_wayland_damage.has_value(),
+        .damage_rect = m_pending_wayland_damage,
         .is_opaque = !has_transparent_background(),
         .above = m_compositing_below && m_compositing_below->m_page_surface && m_compositing_below->m_page_surface->is_showing()
             ? m_compositing_below->m_page_surface->surface() : nullptr,
@@ -1512,6 +1514,8 @@ void WebContentView::update_page_surface(PageSurfaceContent content)
     m_page_surface->forget_buffers_except(backing_stores().shared_image_buffers());
     bool was_showing = m_page_surface->is_showing();
     auto result = m_page_surface->present(*parent, frame);
+    if (result == WaylandPageSurface::PresentResult::Presented)
+        m_pending_wayland_damage.clear();
     if (result == WaylandPageSurface::PresentResult::Failed) {
         give_up_on_page_surface();
         return;
@@ -1660,6 +1664,8 @@ void WebContentView::destroy_page_surface()
 
 void WebContentView::release_retired_backing_stores_no_longer_painted()
 {
+    if (m_retired_backing_stores.is_empty())
+        return;
     // NB: A completed lease must not intercept the release of a later presentation of the same backing store.
     m_retired_backing_stores.remove_all_matching([](auto const& store) { return store.release->is_released(); });
     // NB: A backup frame has no page/bitmap IDs in Paintable. Its dma-buf identity still identifies the old page's

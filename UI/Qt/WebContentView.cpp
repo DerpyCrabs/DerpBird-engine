@@ -437,6 +437,7 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
 
     on_enter_tooltip_area = [this](auto const& tooltip) {
         m_tooltip_text = tooltip;
+        m_tooltip_hover_timer.start(600);
     };
 
     on_leave_tooltip_area = [this]() {
@@ -1042,6 +1043,7 @@ void WebContentView::leaveEvent(QEvent* event)
 
 void WebContentView::handle_pointer_leave()
 {
+    flush_pending_mouse_move();
     if (m_compositor_layer_picker.has_value()) {
         m_compositor_layer_picker->on_leave();
         return;
@@ -1058,8 +1060,15 @@ void WebContentView::handle_pointer_leave()
 
 void WebContentView::cancel_mouse_press()
 {
+    flush_pending_mouse_move();
     static QMouseEvent mouse_event { QEvent::Type::MouseButtonRelease, {}, {}, Qt::MouseButton::NoButton, Qt::MouseButton::NoButton, Qt::KeyboardModifier::NoModifier };
     enqueue_native_event(Web::MouseEvent::Type::MouseCancel, mouse_event);
+}
+
+void WebContentView::flush_pending_mouse_move()
+{
+    if (m_pending_mouse_move.has_value())
+        enqueue_input_event(m_pending_mouse_move.release_value());
 }
 
 void WebContentView::mouseMoveEvent(QMouseEvent* event)
@@ -1078,7 +1087,8 @@ void WebContentView::mouseMoveEvent(QMouseEvent* event)
     }
 
     hide_tooltip();
-    m_tooltip_hover_timer.start(600);
+    if (m_tooltip_text.has_value())
+        m_tooltip_hover_timer.start(600);
 
     enqueue_native_event(Web::MouseEvent::Type::MouseMove, *event);
     WebContentViewBase::mouseMoveEvent(event);
@@ -1086,6 +1096,7 @@ void WebContentView::mouseMoveEvent(QMouseEvent* event)
 
 void WebContentView::mousePressEvent(QMouseEvent* event)
 {
+    flush_pending_mouse_move();
     if (m_compositor_layer_picker.has_value()) {
         if (event->button() == Qt::MouseButton::LeftButton) {
             auto position = node_picker_position_for(*event);
@@ -1128,6 +1139,7 @@ void WebContentView::mousePressEvent(QMouseEvent* event)
 
 void WebContentView::mouseReleaseEvent(QMouseEvent* event)
 {
+    flush_pending_mouse_move();
     if (m_swallows_mouse_release_after_compositor_layer_pick) {
         m_swallows_mouse_release_after_compositor_layer_pick = false;
         event->accept();
@@ -1144,6 +1156,7 @@ void WebContentView::mouseReleaseEvent(QMouseEvent* event)
 
 void WebContentView::wheelEvent(QWheelEvent* event)
 {
+    flush_pending_mouse_move();
     if (is_node_picker_active()) {
         event->accept();
         return;
@@ -1234,6 +1247,7 @@ void WebContentView::dragLeaveEvent(QDragLeaveEvent*)
     Web::DragEvent event {};
     event.type = Web::DragEvent::Type::DragEnd;
 
+    flush_pending_mouse_move();
     enqueue_input_event(AK::move(event));
 }
 
@@ -1339,6 +1353,10 @@ void WebContentView::schedule_frame_damage_repaint()
 
 void WebContentView::did_accept_presented_backing_store(i32, Gfx::IntRect damage_rect)
 {
+#ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
+    QRect damage(damage_rect.x(), damage_rect.y(), damage_rect.width(), damage_rect.height());
+    m_pending_wayland_damage = m_pending_wayland_damage.value_or(QRect()).united(damage);
+#endif
 #ifdef LADYBIRD_QT_USE_RHI_WIDGET
     if (m_has_pending_frame_damage)
         m_pending_frame_damage.unite(damage_rect);
@@ -1359,7 +1377,7 @@ void WebContentView::paintEvent(QPaintEvent*)
     //     the meantime, which only the browser window's next commit may show.
     if (m_page_surface && m_page_surface->is_synchronized()) {
         QTimer::singleShot(0, this, [this, commit_count = m_page_surface->commit_count()] {
-            if (m_page_surface && m_page_surface->commit_count() == commit_count)
+            if (m_page_surface && commit_count >= m_page_surface->sync_required_commit_count())
                 m_page_surface->set_synchronized(false);
         });
     }
@@ -2213,7 +2231,15 @@ void WebContentView::set_transparent_background(bool transparent)
 
 void WebContentView::set_compositing_above(WebContentView* view)
 {
+    if (m_compositing_below == view)
+        return;
     m_compositing_below = view;
+#ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
+    if (m_page_surface && m_page_surface->is_showing()) {
+        update_page_surface(PageSurfaceContent::Unchanged);
+        return;
+    }
+#endif
 #ifdef LADYBIRD_QT_USE_VULKAN_WINDOW
     schedule_vulkan_window_update();
 #else
@@ -2274,10 +2300,28 @@ void WebContentView::update_zoom()
     emit zoom_level_changed();
 }
 
+void WebContentView::set_system_visibility_state(Web::HTML::VisibilityState state)
+{
+    m_requested_visibility = state;
+    update_window_visibility();
+}
+
+void WebContentView::update_window_visibility()
+{
+    auto* top = window();
+    auto* handle = top->windowHandle();
+    static bool const wayland = QGuiApplication::platformName().startsWith("wayland");
+    auto hidden = top->isMinimized() || (wayland && (!handle || !handle->isExposed()));
+    RemoteView::set_system_visibility_state(hidden ? Web::HTML::VisibilityState::Hidden : m_requested_visibility);
+}
+
 void WebContentView::showEvent(QShowEvent* event)
 {
     WebContentViewBase::showEvent(event);
-    set_system_visibility_state(Web::HTML::VisibilityState::Visible);
+    if (event->spontaneous())
+        update_window_visibility();
+    else
+        set_system_visibility_state(Web::HTML::VisibilityState::Visible);
 #ifdef LADYBIRD_QT_USE_IOSURFACE_LAYER
     // A frame may have arrived before this view had a native view to attach its layer to.
     present_current_paintable_as_layer_contents();
@@ -2305,7 +2349,10 @@ void WebContentView::deregister_accessibility_interfaces()
 void WebContentView::hideEvent(QHideEvent* event)
 {
     WebContentViewBase::hideEvent(event);
-    set_system_visibility_state(Web::HTML::VisibilityState::Hidden);
+    if (event->spontaneous())
+        update_window_visibility();
+    else
+        set_system_visibility_state(Web::HTML::VisibilityState::Hidden);
 #ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
     if (m_page_surface)
         hide_page_surface();
@@ -2354,7 +2401,12 @@ static Core::AnonymousBuffer load_cached_system_theme(bool dark_theme)
     load_one("Default"sv, cached_default);
 
     auto& selected = dark_theme ? cached_dark : cached_default;
-    auto buffer = MUST(Core::AnonymousBuffer::create_with_size(sizeof(Gfx::SystemTheme)));
+    auto buffer_or_error = Core::AnonymousBuffer::create_with_size(sizeof(Gfx::SystemTheme));
+    if (buffer_or_error.is_error()) {
+        warnln("WebContentView: Failed to allocate system theme buffer: {}", buffer_or_error.error());
+        return {};
+    }
+    auto buffer = buffer_or_error.release_value();
     if (selected.has_value())
         *buffer.data<Gfx::SystemTheme>() = *selected;
     return buffer;
@@ -2366,6 +2418,8 @@ static Core::AnonymousBuffer make_system_theme_from_qt_palette(QWidget& widget, 
     auto dark = websites_prefer_dark();
 
     auto theme = load_cached_system_theme(mode == WebContentView::PaletteMode::Dark || dark);
+    if (!theme.is_valid())
+        return theme;
 
     auto palette_impl = Gfx::PaletteImpl::create_with_anonymous_buffer(theme);
     auto palette = Gfx::Palette(move(palette_impl));
@@ -2442,7 +2496,8 @@ void WebContentView::update_palette(PaletteMode mode)
 
     // NB: Every page hosting documents of this tab takes the palette, including the pages of out-of-process iframes.
     //     Their prefers-color-scheme and system colors resolve against it.
-    update_system_theme(make_system_theme_from_qt_palette(*this, mode));
+    if (auto theme = make_system_theme_from_qt_palette(*this, mode); theme.is_valid())
+        update_system_theme(AK::move(theme));
     update_interface_color_scheme();
 }
 
@@ -2957,6 +3012,7 @@ bool WebContentView::handle_native_gesture_event(QNativeGestureEvent const& even
         pinch_event.continues_gesture = m_native_gesture_state == NativeGestureState::Zooming;
         if (m_native_gesture_state == NativeGestureState::Began)
             m_native_gesture_state = NativeGestureState::Zooming;
+        flush_pending_mouse_move();
         enqueue_input_event(AK::move(pinch_event));
         return true;
     }
@@ -3008,7 +3064,22 @@ void WebContentView::enqueue_native_event(Web::MouseEvent::Type type, QSinglePoi
 #endif
     }
 
-    enqueue_input_event(Web::MouseEvent { type, position, screen_position.to_type<Web::DevicePixels>(), button, buttons, modifiers, wheel_delta_x, wheel_delta_y, wheel_tick_120ths_x, wheel_tick_120ths_y, wheel_delta_precision, scroll_gesture_phase, m_click_count, AK::move(browser_data) });
+    Web::MouseEvent mouse_event { type, position, screen_position.to_type<Web::DevicePixels>(), button, buttons, modifiers, wheel_delta_x, wheel_delta_y, wheel_tick_120ths_x, wheel_tick_120ths_y, wheel_delta_precision, scroll_gesture_phase, m_click_count, AK::move(browser_data) };
+    if (type != Web::MouseEvent::Type::MouseMove) {
+        flush_pending_mouse_move();
+        enqueue_input_event(AK::move(mouse_event));
+        return;
+    }
+    if (m_pending_mouse_move.has_value() && (m_pending_mouse_move->buttons != buttons || m_pending_mouse_move->modifiers != modifiers))
+        flush_pending_mouse_move();
+    m_pending_mouse_move = AK::move(mouse_event);
+    if (!m_mouse_move_flush_scheduled) {
+        m_mouse_move_flush_scheduled = true;
+        QTimer::singleShot(0, this, [this] {
+            m_mouse_move_flush_scheduled = false;
+            flush_pending_mouse_move();
+        });
+    }
 }
 
 struct DragData : Web::BrowserInputData {
@@ -3022,6 +3093,7 @@ struct DragData : Web::BrowserInputData {
 
 void WebContentView::enqueue_native_event(Web::DragEvent::Type type, QDropEvent const& event)
 {
+    flush_pending_mouse_move();
     Web::DevicePixelPoint position = { event.position().x() * device_pixel_ratio(), event.position().y() * device_pixel_ratio() };
 
     auto global_position = mapToGlobal(event.position());
@@ -3087,6 +3159,7 @@ static Web::UIEvents::KeyCode get_physical_key_from_qt_key_event(QKeyEvent const
 
 void WebContentView::enqueue_native_event(Web::KeyEvent::Type type, QKeyEvent const& event)
 {
+    flush_pending_mouse_move();
     auto keycode = get_keycode_from_qt_key_event(event);
     auto modifiers = get_modifiers_from_qt_key_event(event);
 

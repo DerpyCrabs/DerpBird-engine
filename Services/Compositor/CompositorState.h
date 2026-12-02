@@ -162,7 +162,7 @@ private:
     void hand_off_once_gpu_work_is_scheduled(u64 token);
     void release_store_later(Web::CompositorContextId, i32 bitmap_id);
     void gpu_work_finished(u64 token);
-    void schedule_gpu_completion_check();
+    void schedule_gpu_completion_check(int interval_ms);
     void check_gpu_completions();
 
     VSyncScheduler& vsync_scheduler_for_display(Optional<u64> display_id);

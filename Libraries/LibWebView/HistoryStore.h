@@ -77,6 +77,7 @@ private:
         Database::StatementID upsert_entry { 0 };
         Database::StatementID update_title { 0 };
         Database::StatementID update_favicon { 0 };
+        Database::StatementID get_visit_metadata { 0 };
         Database::StatementID get_entry { 0 };
         Database::StatementID search_entries { 0 };
         Database::StatementID list_entries { 0 };
@@ -173,6 +174,7 @@ private:
         virtual void remove_entries_accessed_since(UnixDateTime since) override;
 
     private:
+        Optional<HistoryEntry> read_entry(String const&, Database::StatementID);
         NonnullRefPtr<Database::Database> m_database;
         Statements m_statements;
     };

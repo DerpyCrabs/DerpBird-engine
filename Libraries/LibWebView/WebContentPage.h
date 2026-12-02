@@ -305,6 +305,7 @@ private:
     virtual void did_block_resource(URL::URL url, String kind, String rule) override;
     virtual void did_start_network_request(u64 request_id, URL::URL url, ByteString method, Vector<HTTP::Header> request_headers, ByteBuffer request_body, Optional<String> initiator_type, String referrer_policy, bool is_navigation_request, Web::Fetch::Infrastructure::RequestPriority priority) override;
     virtual void did_receive_network_response_body(u64 request_id, ByteBuffer data) override;
+    virtual void did_fail_proxy_request(URL::URL url, Requests::NetworkError error) override;
     virtual void did_finish_network_request(u64 request_id, u64 body_size, Requests::RequestTimingInfo timing_info, Optional<Requests::NetworkError> network_error) override;
     virtual void did_request_set_prompt_text(Utf16String message) override;
     virtual void did_request_accept_dialog() override;

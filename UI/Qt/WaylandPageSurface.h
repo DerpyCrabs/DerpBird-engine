@@ -14,6 +14,7 @@
 #include <LibGfx/Forward.h>
 #include <LibGfx/LinuxDmaBufHandle.h>
 
+#include <QImage>
 #include <QObject>
 #include <QPoint>
 #include <QPointer>
@@ -23,7 +24,6 @@
 
 #include <sys/types.h>
 
-class QImage;
 class QWindow;
 
 struct wl_buffer;
@@ -63,6 +63,7 @@ public:
         QSize destination;
         // Whether the backing store may hold different pixels than when it was last presented.
         bool has_new_content { true };
+        Optional<QRect> damage_rect {};
         bool is_opaque { true };
         wl_surface* above { nullptr };
     };
@@ -96,6 +97,7 @@ public:
     void set_synchronized(bool);
     bool is_synchronized() const { return m_is_synchronized; }
     // Counts what the page surface commits, so that a commit after the parent's last one can be told apart.
+    u64 sync_required_commit_count() const { return m_sync_required_commit_count; }
     u64 commit_count() const { return m_commit_count; }
 
     // Whether the compositor may still read the buffer that shows this backing store.
@@ -117,6 +119,7 @@ public:
 
     Function<void(u64 page_id, i32 bitmap_id)> on_backing_store_released;
     Function<void()> on_ready_to_present;
+    Function<void()> on_deferred_overlay_commit;
 
 private:
     struct Globals {
@@ -188,6 +191,8 @@ private:
     QSize m_presented_destination;
     bool m_is_synchronized { false };
     bool m_is_attached { false };
+    QSize m_presented_buffer_size;
+    u64 m_sync_required_commit_count { 0 };
     u64 m_commit_count { 0 };
 
     Vector<NonnullOwnPtr<Buffer>> m_buffers;
@@ -197,7 +202,17 @@ private:
     wl_subsurface* m_overlay_subsurface { nullptr };
     bool m_overlay_is_attached { false };
     // The compositor may read these until it releases them.
-    Vector<wl_buffer*> m_overlay_buffers;
+    struct OverlaySlot {
+        wl_buffer* buffer { nullptr };
+        bool busy { false };
+    };
+    void reset_overlay_buffers();
+    OverlaySlot m_overlay_slots[2];
+    void* m_overlay_memory { nullptr };
+    size_t m_overlay_slot_bytes { 0 };
+    QSize m_overlay_size;
+    QImage m_pending_overlay;
+    QPoint m_pending_overlay_position;
 };
 
 }

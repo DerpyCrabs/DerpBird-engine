@@ -133,6 +133,8 @@ public:
     void color_picker_update(Optional<Color> picked_color, Web::HTML::ColorPickerUpdateState state);
     void select_dropdown_closed(Optional<u32> const& selected_item_id);
 
+    void clear_pending_proxy_requests() { m_proxy_requests.clear(); }
+    void set_request_logging_enabled(bool enabled) { m_request_logging_enabled = enabled; }
     void set_has_devtools_client(bool);
     static void update_keeps_long_stack_traces();
     bool has_devtools_client() const { return m_has_devtools_client; }
@@ -564,6 +566,8 @@ private:
     RefPtr<Core::Timer> m_accessibility_focus_timer;
     Optional<i64> m_pending_accessibility_focus;
 
+    bool m_request_logging_enabled { false };
+    HashMap<u64, URL::URL> m_proxy_requests;
     bool m_has_devtools_client { false };
     NonnullRefPtr<Web::Fetch::Engine::NetworkActivityObservers> m_network_activity_observers;
     bool m_devtools_takes_console_messages { false };

@@ -221,7 +221,7 @@ StorageSetResult StorageJar::set_item(StorageEndpointType storage_endpoint, Stri
     StorageLocation storage_location { storage_endpoint, storage_key, bottle_key };
 
     auto result = m_persisted_storage.has_value()
-        ? m_persisted_storage->set_item(storage_location, bottle_value)
+        ? m_persisted_storage->set_item(storage_location, bottle_value, StorageAreaRegistry::the().usage_excluding_key({}, *this, storage_location))
         : m_transient_storage.set_item(storage_location, bottle_value);
 
     // A refused write and a write of the value already there change nothing, so neither is reported.
@@ -465,20 +465,22 @@ Vector<StorageItem> StorageJar::PersistedStorage::get_items(StorageEndpointType 
     return items;
 }
 
-StorageSetResult StorageJar::PersistedStorage::set_item(StorageLocation const& key, Utf16String const& value)
+StorageSetResult StorageJar::PersistedStorage::set_item(StorageLocation const& key, Utf16String const& value, Optional<u64> cached_size)
 {
     auto old_value = get_item(key);
 
-    size_t current_size = 0;
-    database->execute_statement(
-        statements.calculate_size_excluding_bottle_key,
-        [&](auto statement_id) -> ErrorOr<void> {
-            current_size = database->result_column<i64>(statement_id, 0);
-            return {};
-        },
-        to_underlying(key.storage_endpoint),
-        key.storage_key,
-        key.bottle_key);
+    u64 current_size = cached_size.value_or(0);
+    if (!cached_size.has_value()) {
+        database->execute_statement(
+            statements.calculate_size_excluding_bottle_key,
+            [&](auto statement_id) -> ErrorOr<void> {
+                current_size = database->result_column<i64>(statement_id, 0);
+                return {};
+            },
+            to_underlying(key.storage_endpoint),
+            key.storage_key,
+            key.bottle_key);
+    }
 
     auto new_size = storage_quota_size(key.bottle_key) + storage_quota_size(value);
     if (auto quota = quota_for(key.storage_endpoint); quota.has_value() && current_size + new_size > *quota)
@@ -525,10 +527,16 @@ Vector<StorageBottleLocation> StorageJar::PersistedStorage::delete_items_accesse
 
 void StorageJar::PersistedStorage::mark_accessed(StorageEndpointType storage_endpoint, String const& storage_key)
 {
+    auto now = UnixDateTime::now();
+    StorageBottleLocation location { storage_endpoint, storage_key };
+    if (auto last = last_access_updates.get(location); last.has_value() && now >= *last && now - *last < AK::Duration::from_seconds(300))
+        return;
+
+    last_access_updates.set(move(location), now);
     database->execute_statement(
         statements.mark_accessed,
         {},
-        UnixDateTime::now(),
+        now,
         to_underlying(storage_endpoint),
         storage_key);
 }

@@ -307,6 +307,15 @@ impl BackingStores {
         self.rendering_store_index.is_some()
     }
 
+    pub fn release_requires_polling(&self) -> bool {
+        self.stores.iter().any(|store| {
+            store.state == StoreState::Available
+                && store.was_shown_on_screen
+                && (store.window_server_surface.is_some()
+                    || (cfg!(target_os = "macos") && store.shared_image_buffer.is_some()))
+        })
+    }
+
     pub fn has_available_store(&self) -> bool {
         self.stores.iter().any(BackingStore::can_be_rendered_into)
     }
@@ -448,17 +457,19 @@ impl BackingStores {
         })
     }
 
-    // GPU stores shared with the presentation are only ever allocated together, as the presentation installs them.
     fn stores_can_be_added_one_at_a_time(&self) -> bool {
         let Some(first) = self.stores.first() else {
             return false;
         };
-        self.publication != StorePublication::Published || first.shared_image_buffer.is_some()
+        self.publication != StorePublication::Published
+            || first.shared_image_buffer.is_some()
+            || cfg!(target_os = "linux")
     }
 
     fn kind_of_added_stores(&self) -> StoreKind {
         match self.publication {
             StorePublication::Unpublished => StoreKind::Offscreen,
+            StorePublication::Published if self.stores[0].shared_image_buffer.is_none() => StoreKind::SharedGpuImage,
             StorePublication::Published => StoreKind::SharedBitmap,
             StorePublication::ShownInRemoteLayer => StoreKind::ShownByWindowServer,
         }

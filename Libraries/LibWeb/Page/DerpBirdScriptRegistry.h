@@ -28,7 +28,7 @@ inline u8 derpbird_script_contexts(JsonObject const& metadata)
     return specified ? contexts : 3;
 }
 
-inline JsonValue derpbird_scripts_for_context(JsonValue snapshot, bool is_private)
+inline JsonValue derpbird_scripts_for_context(JsonValue const& snapshot, bool is_private)
 {
     // Registry snapshots are arrays, just like DerpBirdScriptRegistry::replace.
     // Preserve invalid input for the decoder to reject rather than asserting here.

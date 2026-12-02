@@ -75,6 +75,7 @@ public:
     // Every change to every jar, whoever made it.
     Function<void(StorageJar&, StorageChange const&)> on_change_for_devtools;
 
+    Optional<u64> usage_excluding_key(Badge<StorageJar>, StorageJar&, StorageLocation const&);
     void did_change(Badge<StorageJar>, StorageJar&, StorageChange const&);
     void remove_areas_of(Badge<StorageJar>, StorageJar&);
 
@@ -83,6 +84,9 @@ private:
         StorageJar* jar { nullptr };
         StorageEndpointType storage_endpoint;
         String storage_key;
+        u64 usage { 0 };
+        HashMap<Utf16String, u64> item_sizes;
+        void load_sizes(Vector<StorageItem> const&);
         HashMap<StorageAreaListener*, Web::StorageAPI::StorageAreaId> listener_ids;
     };
 

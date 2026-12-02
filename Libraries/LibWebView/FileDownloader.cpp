@@ -1711,10 +1711,11 @@ void FileDownloader::set_cancel_callback(u64 id, Function<void()> on_cancel)
 
 void FileDownloader::discard_active_download(u64 id)
 {
-    auto* active = active_download(id);
-    if (!active)
+    auto discarded = m_active_downloads.take(id);
+    if (!discarded.has_value())
         return;
 
+    auto* active = discarded->ptr();
     active->stopped = true;
     for (size_t segment_index = 0; segment_index < active->segments.size(); ++segment_index)
         stop_segment_request(*active, segment_index);
@@ -1724,8 +1725,10 @@ void FileDownloader::discard_active_download(u64 id)
     active->file = nullptr;
     (void)FileSystem::remove(active->temporary_destination.string(), FileSystem::RecursionMode::Disallowed);
 
-    Core::deferred_invoke([this, id] {
-        m_active_downloads.remove(id);
+    // Keep the discarded ActiveDownload alive until the current callback stack unwinds,
+    // without risking erasing a newly retried transfer registered under the same download id.
+    Core::deferred_invoke([discarded = move(*discarded)]() mutable {
+        (void)discarded;
     });
 }
 
@@ -1753,6 +1756,7 @@ void FileDownloader::discard_private_downloads()
         auto id = download.id;
         if (status_is_active(download.status))
             cancel_download(id);
+        m_retry_contexts.remove(id);
 
         m_downloads.remove(i - 1);
         notify_download_removed(id, IsPrivate::Yes);

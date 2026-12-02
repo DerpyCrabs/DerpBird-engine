@@ -348,6 +348,12 @@ static QIcon const& app_icon(WebView::IsPrivate is_private)
     return cached_icon;
 }
 
+static bool client_side_decorations_requested()
+{
+    return !qEnvironmentVariableIsSet("DERPBIRD_UI") && !use_native_macos_window_controls()
+        && Application::settings().config_variable_as_bool(WebView::ConfigVariableID::UseClientSideWindowDecorations);
+}
+
 BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow is_popup_window, WebView::IsPrivate is_private, Optional<u64> hub_view_id, Optional<SessionWindowId> restored_session_window_id, QString agent_id, QString app_id)
     : WebView::SettingsObserver(Application::settings())
     , m_is_private(is_private)
@@ -374,7 +380,7 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
     setWindowFlag(Qt::NoTitleBarBackgroundHint);
     setAttribute(Qt::WA_ContentsMarginsRespectsSafeArea, false);
 #else
-    setWindowFlag(Qt::FramelessWindowHint, uses_client_side_decorations());
+    setWindowFlag(Qt::FramelessWindowHint, !is_app_window() && client_side_decorations_requested());
 
     // Wayland uses the window mask for input only, so the corners also need a transparent background.
     if (QGuiApplication::platformName().startsWith("wayland"))
@@ -901,14 +907,14 @@ FullscreenMode& BrowserWindow::fullscreen_mode()
     return *m_fullscreen_mode;
 }
 
-bool BrowserWindow::uses_client_side_decorations()
+bool BrowserWindow::uses_client_side_decorations() const
 {
-    return !use_native_macos_window_controls() && Application::settings().config_variable_as_bool(WebView::ConfigVariableID::UseClientSideWindowDecorations);
+    return !m_derpbird_chrome && windowFlags().testFlag(Qt::FramelessWindowHint) && !use_native_macos_window_controls();
 }
 
-bool BrowserWindow::has_chrome_in_titlebar()
+bool BrowserWindow::has_chrome_in_titlebar() const
 {
-    return use_native_macos_window_controls() || uses_client_side_decorations();
+    return !m_derpbird_chrome && (use_native_macos_window_controls() || uses_client_side_decorations());
 }
 
 Tab& BrowserWindow::create_new_tab(Web::HTML::ActivateTab activate_tab, TabLocation location, bool empty_start_page)
@@ -1803,7 +1809,7 @@ void BrowserWindow::update_window_decoration_state()
 {
     clear_resize_cursor();
 
-    auto should_be_frameless = uses_client_side_decorations();
+    auto should_be_frameless = !is_app_window() && client_side_decorations_requested();
     auto is_frameless = windowFlags().testFlag(Qt::FramelessWindowHint);
 
     if (is_frameless != should_be_frameless) {
@@ -2105,6 +2111,31 @@ bool BrowserWindow::event(QEvent* event)
 
 bool BrowserWindow::eventFilter(QObject* object, QEvent* event)
 {
+    switch (event->type()) {
+    case QEvent::Expose:
+    case QEvent::WindowStateChange:
+        if (object == this || object == windowHandle()) {
+            for (auto* view : findChildren<WebContentView*>())
+                view->update_window_visibility();
+        }
+        return QMainWindow::eventFilter(object, event);
+    case QEvent::MouseMove:
+    case QEvent::Enter:
+    case QEvent::Leave:
+    case QEvent::ContextMenu:
+        if (!has_chrome_in_titlebar())
+            return QMainWindow::eventFilter(object, event);
+        break;
+    case QEvent::KeyPress:
+    case QEvent::KeyRelease:
+    case QEvent::ShortcutOverride:
+    case QEvent::FocusOut:
+    case QEvent::MouseButtonPress:
+    case QEvent::MouseButtonDblClick:
+        break;
+    default:
+        return QMainWindow::eventFilter(object, event);
+    }
     auto* widget = as_if<QWidget>(object);
     if (!widget || widget->window() != this)
         return QMainWindow::eventFilter(object, event);

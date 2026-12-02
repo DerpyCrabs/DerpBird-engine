@@ -120,7 +120,7 @@ private:
     };
     QVector<ClosedPlacement> m_closed_placements;
     QHash<qlonglong, QPointer<Tab>> m_tree_tabs;
-    void tab_settings_changed() override { queue_snapshot(); }
+    void tab_settings_changed() override;
     void resizeEvent(QResizeEvent*) override;
     bool eventFilter(QObject*, QEvent*) override;
     std::unique_ptr<QSettings> m_shell_preferences;
@@ -130,6 +130,25 @@ private:
     QTimer* m_suggestion_timer { nullptr };
     u64 m_suggestion_query { 0 };
     bool m_suggestions_published { false };
+    bool m_always_close { true };
+    bool m_wrap_tabs { false };
+    QTimer m_preferences_timer;
+    QTimer m_download_timer;
+    QTimer m_tree_restore_timer;
+    bool m_restore_pending { false };
+    QHash<u64, WebView::FileDownloader::DownloadStatus> m_download_status;
+    String m_filter_source;
+    String m_dynamic_rules;
+    Optional<String> m_proxy_url;
+    String m_proxy_profile;
+    String m_delta_document;
+    String m_image_document;
+    QSet<qint64> m_sent_icons;
+    QSet<u64> m_sent_thumbnails;
+    QPointer<Tab> m_placed_active;
+    QPointer<Tab> m_placed_first;
+    QPointer<Tab> m_placed_second;
+    bool m_placed_capture { false };
     QHash<Tab*, QPair<qint64, String>> m_favicon_cache;
     JsonValue m_credential_autofill;
     u64 m_autofill_generation { 0 };
@@ -144,7 +163,7 @@ private:
     JsonValue m_filter_proposal;
     QPointer<Tab> m_filter_tab;
     JsonObject settings_snapshot() const;
-    JsonValue snapshot();
+    JsonValue snapshot(bool delta = false);
     ErrorOr<JsonValue> request(JsonValue const&);
     ErrorOr<void> command(JsonValue const&);
     void place_content();

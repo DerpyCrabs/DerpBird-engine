@@ -2235,11 +2235,13 @@ NonnullRefPtr<Engine::WholeBodyTransport> create_whole_body_transport(Engine::Fe
     return transport;
 }
 
-static Engine::Event::TransportActivity::RequestStarted network_request_started(Engine::NetworkLoadRequest const& load_request, Infrastructure::Request const& request)
+static Engine::Event::TransportActivity::RequestStarted network_request_started(Engine::NetworkLoadRequest const& load_request, Infrastructure::Request const& request, bool include_details)
 {
     Core::ImmutableBytes body;
-    if (auto const* fetch_body = request.body().get_pointer<Infrastructure::FetchBody>(); fetch_body && fetch_body->source().has_value())
-        body = *fetch_body->source();
+    if (include_details) {
+        if (auto const* fetch_body = request.body().get_pointer<Infrastructure::FetchBody>(); fetch_body && fetch_body->source().has_value())
+            body = *fetch_body->source();
+    }
 
     Optional<String> initiator_type;
     if (load_request.initiator_type().has_value())
@@ -2248,7 +2250,7 @@ static Engine::Event::TransportActivity::RequestStarted network_request_started(
     return {
         .url = load_request.url().value(),
         .method = load_request.method(),
-        .headers = load_request.headers().headers(),
+        .headers = include_details ? load_request.headers().headers() : Vector<HTTP::Header> {},
         .body = move(body),
         .initiator_type = move(initiator_type),
         .referrer_policy = load_request.referrer_policy(),
@@ -2351,7 +2353,7 @@ NonnullRefPtr<PendingResponse> nonstandard_resource_loader_file_or_http_network_
         if (network_transport && !fetch_params->control_block().is_ongoing())
             return;
 
-        if (network_transport) {
+        if (network_transport && (request->is_navigation_request() || engine_record->network_activity_observers().has_devtools_client())) {
             Engine::Event::TransportActivity::ResponseHeaders headers {
                 .status_code = status_code.value_or(0),
                 .reason_phrase = reason_phrase,
@@ -2527,7 +2529,7 @@ NonnullRefPtr<PendingResponse> nonstandard_resource_loader_file_or_http_network_
         : Requests::RequestClient::TransferLease::No;
     auto network_transport = network_loader.load(load_request, move(on_headers_received), move(on_data_received), move(on_cached_body_available), move(on_complete), transfer_lease);
     if (network_transport) {
-        engine_record->report_network_activity(network_transport->request_id(), network_transport->id(), network_request_started(load_request, *request));
+        engine_record->report_network_activity(network_transport->request_id(), network_transport->id(), network_request_started(load_request, *request, request->is_navigation_request() || engine_record->network_activity_observers().has_devtools_client()));
         body_pump->delivery_gate()->attach_transport(*network_transport);
         engine_record->add_network_transport(*network_transport, *body_pump->delivery_gate());
         network_transport->set_on_teardown([body_pump, load](Requests::Request::TeardownReason reason) {

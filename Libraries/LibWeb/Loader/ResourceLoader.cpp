@@ -743,7 +743,8 @@ RefPtr<Requests::Request> ResourceLoader::start_network_request(Fetch::Engine::N
     bool suppress_response_cookies = (removals & 8) != 0;
     u8 query_response_policy = 0;
     if (blocking_enabled) {
-        query_response_policy |= 2;
+        if (blocker.has_rules())
+            query_response_policy |= 2;
         if (removals != 0 || blocker.may_match_header_filter(*request.url(), source_url, response_type, request.method(), request.top_level_creation_url()))
             query_response_policy |= 1;
         if (blocker.may_match_ip_address_filter(*request.url(), source_url, response_type, request.method(), request.top_level_creation_url()))

@@ -63,6 +63,7 @@ public:
 
 private:
     struct Statements {
+        Database::StatementID has_expired { 0 };
         Database::StatementID insert_cookie { 0 };
         Database::StatementID expire_cookie { 0 };
         Database::StatementID select_all_cookies { 0 };
@@ -77,6 +78,8 @@ private:
         void set_cookies(Cookies);
         void set_cookie(CookieStorageKey, HTTP::Cookie::Cookie);
         Optional<HTTP::Cookie::Cookie const&> get_cookie(CookieStorageKey const&);
+
+        void for_each_candidate(StringView host, Function<void(HTTP::Cookie::Cookie&)> const&);
 
         size_t size() const { return m_cookies.size(); }
 
@@ -109,6 +112,7 @@ private:
 
         IsPrivate m_is_private { IsPrivate::No };
         Cookies m_cookies;
+        HashMap<String, HashTable<CookieStorageKey>> m_domain_keys;
         Cookies m_dirty_cookies;
     };
 
@@ -118,7 +122,6 @@ private:
 
         NonnullRefPtr<Database::Database> database;
         Statements statements;
-        RefPtr<Core::Timer> synchronization_timer {};
     };
 
     CookieJar(Optional<PersistedStorage>, IsPrivate);
@@ -135,6 +138,7 @@ private:
 
     Optional<PersistedStorage> m_persisted_storage;
     TransientStorage m_transient_storage;
+    RefPtr<Core::Timer> m_synchronization_timer;
 };
 
 }

@@ -225,7 +225,7 @@ public:
     FullscreenMode& fullscreen_mode();
 
     LadybirdButton& ladybird_button() const { return m_tabs_container->ladybird_button(); }
-    static bool has_chrome_in_titlebar();
+    bool has_chrome_in_titlebar() const;
     void window_control_buttons_changed();
 
     void show_window_context_menu(QPoint global_position);
@@ -347,7 +347,7 @@ private:
     void update_menu_bar_window_control_icons();
 
     void update_window_decoration_state();
-    static bool uses_client_side_decorations();
+    bool uses_client_side_decorations() const;
     void toggle_window_maximized();
     bool start_window_move();
     void set_always_on_top(bool);

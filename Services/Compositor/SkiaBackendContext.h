@@ -83,6 +83,7 @@ private:
     void perform_post_flush_cleanup();
 
     RefPtr<Core::Timer> m_idle_cleanup_timer;
+    RefPtr<Core::Timer> m_full_idle_cleanup_timer;
 };
 
 }

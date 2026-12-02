@@ -2649,6 +2649,18 @@ void ConnectionFromClient::set_listen_for_dom_mutations(Web::PageId page_id, boo
         page->clear_pending_dom_mutations();
 }
 
+void ConnectionFromClient::clear_pending_proxy_requests(Web::PageId page_id)
+{
+    if (auto page = this->page(page_id); page.has_value())
+        page->clear_pending_proxy_requests();
+}
+
+void ConnectionFromClient::set_request_logging_enabled(Web::PageId page_id, bool enabled)
+{
+    if (auto page = this->page(page_id); page.has_value())
+        page->set_request_logging_enabled(enabled);
+}
+
 void ConnectionFromClient::set_has_devtools_client(Web::PageId page_id, bool has_devtools_client)
 {
     if (auto page = this->page(page_id); page.has_value())

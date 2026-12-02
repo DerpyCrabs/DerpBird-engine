@@ -43,6 +43,7 @@ public:
             m_registry = registry;
             MUST(m_menu_registry.replace(registry));
             m_context_commands.clear();
+            ++m_commands_generation;
             for (auto& entry : m_entries)
                 MUST(entry->authority.replace_registry(registry));
             audio.prune();
@@ -66,7 +67,9 @@ public:
         m_entries.clear();
         m_closing.clear();
     }
-    JsonArray list_commands(WebView::WebContentPage const& page, Optional<Web::HTML::CrossProcessId> clicked_document = {})
+    u64 commands_generation() const { return m_commands_generation; }
+
+    JsonArray list_commands(WebView::WebContentPage const& page, Optional<Web::HTML::CrossProcessId> clicked_document = {}, WeakPtr<WebView::CanonicalNavigable>* selected_out = nullptr)
     {
         auto result = commands.list(page, clicked_document);
         WebView::CanonicalNavigable const* selected = &page.traversable();
@@ -78,13 +81,17 @@ public:
             });
             if (!selected) return JsonArray {};
         }
+        if (selected_out)
+            *selected_out = selected->make_weak_ptr();
         auto& document = selected->active_document();
-        m_context_commands.removeIf([](auto const& item) {
+        auto removed = m_context_commands.removeIf([](auto const& item) {
             auto const& command = item.value();
             auto* page = command.client ? command.client->page(command.page_id) : nullptr;
             return !command.document || !page || !page->is_open()
                 || !active_document(*page, *command.document).has_value();
         });
+        if (removed)
+            ++m_commands_generation;
         Web::DerpBirdScriptMatchBudget budget;
         for (auto const& definition : m_menu_registry.definitions()) {
             if (result.size() >= 256) break;
@@ -100,6 +107,7 @@ public:
             if (key.isEmpty()) {
                 if (m_context_commands.size() >= 4096) break;
                 key = QUuid::createUuid().toString(QUuid::WithoutBraces);
+                ++m_commands_generation;
                 m_context_commands.insert(key, ContextCommand { document.make_weak_ptr(), page.client().make_weak_ptr<WebView::WebContentClient>(), page.id(), definition.id, definition.generation, definition.configuration });
             }
             auto bytes = key.toUtf8();
@@ -169,6 +177,7 @@ private:
         String configuration;
     };
     Web::DerpBirdScriptRegistry m_menu_registry;
+    u64 m_commands_generation { 0 };
     QHash<QString, ContextCommand> m_context_commands;
     struct Entry {
         Entry(QString directory, bool is_private, u64 serial)

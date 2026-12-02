@@ -2,7 +2,10 @@
 
 #include <AK/Function.h>
 #include <AK/HashMap.h>
+#include <AK/JsonArray.h>
 #include <AK/JsonValue.h>
+#include <LibURL/URL.h>
+#include <LibWebCommon/HTML/CrossProcessId.h>
 #include <AK/OwnPtr.h>
 #include <AK/WeakPtr.h>
 #include <LibWebView/Forward.h>
@@ -46,6 +49,15 @@ private:
         WeakPtr<WebView::WebUI> channel;
         String token;
     };
+    struct CachedCommands {
+        Web::HTML::CrossProcessId document;
+        Optional<Web::HTML::CrossProcessId> context;
+        u64 generation;
+        WeakPtr<WebView::CanonicalNavigable> selected;
+        URL::URL url;
+        JsonArray commands;
+    };
+    mutable HashMap<u64, CachedCommands> m_cached_commands;
     mutable HashMap<u64, Channel> m_channels;
     mutable u64 m_next_channel { 1 };
     void request_ui(u64 view_id, String operation, JsonValue payload, Completion);

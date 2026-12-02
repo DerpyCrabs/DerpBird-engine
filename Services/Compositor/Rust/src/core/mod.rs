@@ -819,15 +819,26 @@ impl CompositorCore {
             self.finish_entry(now);
             return;
         };
-        if context.borrow().visibility() == ContextVisibility::Visible {
-            self.finish_entry(now);
-            return;
+        let was_pending = std::mem::take(&mut presenting.borrow_mut().prewarm_pending);
+        if context.borrow().visibility() == ContextVisibility::Hidden {
+            let frame_rect = presenting.borrow().frame_rect_to_repaint().filter(|rect| !rect.is_empty());
+            let display_list = context.borrow().display_list();
+            if let (Some(frame_rect), Some(display_list)) = (frame_rect, display_list)
+                && presenting.borrow().presents_to_client
+            {
+                self.restore_backing_stores_retired_while_hidden(context_id, now);
+                self.resize_backing_stores_if_needed(context_id, now);
+                if presenting.borrow().needs_prewarm_frame(&display_list) {
+                    presenting.borrow_mut().prewarm_pending = true;
+                    self.host.cancel_timer(context_id, ContextTimer::HiddenStoreRetirement);
+                    self.schedule_present_frame(context_id, PendingFrame::within(frame_rect), now);
+                } else {
+                    presenting.borrow().schedule_hidden_store_retirement(context_id, &self.host);
+                }
+            } else if was_pending {
+                presenting.borrow().schedule_hidden_store_retirement(context_id, &self.host);
+            }
         }
-        presenting.borrow_mut().prewarm_pending = true;
-        self.host.cancel_timer(context_id, ContextTimer::HiddenStoreRetirement);
-        self.restore_backing_stores_retired_while_hidden(context_id, now);
-        self.resize_backing_stores_if_needed(context_id, now);
-        self.resume_presentation_after_becoming_visible(context_id, now);
         self.finish_entry(now);
     }
 

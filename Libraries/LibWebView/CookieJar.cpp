@@ -7,11 +7,13 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/AnyOf.h>
 #include <AK/Array.h>
 #include <AK/IPv4Address.h>
 #include <AK/StringBuilder.h>
 #include <AK/Time.h>
 #include <AK/Vector.h>
+#include <LibCore/EventLoop.h>
 #include <LibDatabase/Database.h>
 #include <LibHTTP/Cookie/ParsedCookie.h>
 #include <LibURL/PublicSuffixData.h>
@@ -143,7 +145,9 @@ ErrorOr<Database::MigrationOutcome> CookieJar::migrate_schema(Database::Database
 
 ErrorOr<NonnullOwnPtr<CookieJar>> CookieJar::create(Database::Database& database)
 {
+    TRY(database.execute_raw("CREATE INDEX IF NOT EXISTS idx_cookies_expiry_time ON Cookies(expiry_time)"));
     Statements statements {};
+    statements.has_expired = TRY(database.prepare_statement("SELECT 1 FROM Cookies WHERE expiry_time < ? LIMIT 1"sv));
 
     statements.insert_cookie = TRY(database.prepare_statement("INSERT OR REPLACE INTO Cookies (name, value, same_site, creation_time, last_access_time, expiry_time, domain, path, secure, http_only, host_only, persistent, partition_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);"sv));
     statements.expire_cookie = TRY(database.prepare_statement("DELETE FROM Cookies WHERE (expiry_time < ?);"sv));
@@ -161,39 +165,54 @@ CookieJar::CookieJar(Optional<PersistedStorage> persisted_storage, IsPrivate is_
     : m_persisted_storage(move(persisted_storage))
     , m_transient_storage(is_private)
 {
-    if (!m_persisted_storage.has_value())
-        return;
+    if (m_persisted_storage.has_value()) {
+        // FIXME: Make cookie retrieval lazy so we don't need to retrieve all cookies up front.
+        auto cookies = m_persisted_storage->select_all_cookies();
+        m_transient_storage.set_cookies(move(cookies));
+    }
 
-    // FIXME: Make cookie retrieval lazy so we don't need to retrieve all cookies up front.
-    auto cookies = m_persisted_storage->select_all_cookies();
-    m_transient_storage.set_cookies(move(cookies));
-
-    m_persisted_storage->synchronization_timer = Core::Timer::create_repeating(
+    m_synchronization_timer = Core::Timer::create_repeating(
         DATABASE_SYNCHRONIZATION_TIMER,
         [this]() {
-            for (auto const& it : m_transient_storage.take_dirty_cookies())
-                m_persisted_storage->insert_cookie(it.value);
-
             auto now = m_transient_storage.purge_expired_cookies();
-            m_persisted_storage->database->execute_statement(m_persisted_storage->statements.expire_cookie, {}, now);
+            auto dirty = m_transient_storage.take_dirty_cookies();
+            if (!m_persisted_storage.has_value())
+                return;
+            auto& storage = *m_persisted_storage;
+            if (dirty.is_empty()) {
+                bool has_expired = false;
+                storage.database->execute_statement(storage.statements.has_expired, [&](auto) -> ErrorOr<void> {
+                    has_expired = true;
+                    return {};
+                }, now);
+                if (!has_expired)
+                    return;
+            }
+            if (auto result = storage.database->transaction([&]() -> ErrorOr<void> {
+                    for (auto const& it : dirty)
+                        storage.insert_cookie(it.value);
+                    return storage.database->try_execute_statement(storage.statements.expire_cookie, {}, now);
+                });
+                result.is_error()) {
+                warnln("CookieJar: Failed to flush dirty cookies: {}", result.error());
+            }
         });
-    m_persisted_storage->synchronization_timer->start();
+    if (m_persisted_storage.has_value() || Core::EventLoop::is_running())
+        m_synchronization_timer->start();
 }
 
 CookieJar::~CookieJar()
 {
+    if (m_synchronization_timer)
+        m_synchronization_timer->stop();
     if (!m_persisted_storage.has_value())
         return;
-
-    m_persisted_storage->synchronization_timer->stop();
-    m_persisted_storage->synchronization_timer->on_timeout();
+    m_synchronization_timer->on_timeout();
 }
 
 // https://datatracker.ietf.org/doc/html/draft-ietf-httpbis-rfc6265bis-22#section-5.8.3
 String CookieJar::get_cookie(URL::URL const& url, HTTP::Cookie::Source source, Optional<HTTP::Cookie::PartitionContext> const& context, HTTP::Cookie::SameSiteContext same_site_context)
 {
-    m_transient_storage.purge_expired_cookies();
-
     auto cookie_list = get_matching_cookies(url, source, partition_key_for(url, context), same_site_context);
 
     // 6. Serialize the cookie-list into a cookie-string by processing each cookie in the cookie-list in order:
@@ -376,7 +395,7 @@ void CookieJar::set_cookie(URL::URL const& url, HTTP::Cookie::ParsedCookie const
 
         m_transient_storage.for_each_cookie([&](HTTP::Cookie::Cookie const& old_cookie) {
             // NB: Cookies of other partitions are never sent along with this one, so it does not shadow them.
-            if (old_cookie.partition_key != cookie.partition_key)
+            if (old_cookie.expiry_time < cookie.last_access_time || old_cookie.partition_key != cookie.partition_key)
                 return IterationDecision::Continue;
 
             // 1. Their name matches the name of the newly-created cookie.
@@ -512,8 +531,6 @@ void CookieJar::set_cookie(URL::URL const& url, HTTP::Cookie::ParsedCookie const
 
     // 24. Insert the newly-created cookie into the cookie store.
     m_transient_storage.set_cookie(move(key), move(cookie));
-
-    m_transient_storage.purge_expired_cookies();
 }
 
 // This is based on store_cookie() below, however the whole ParsedCookie->Cookie conversion is skipped.
@@ -568,6 +585,7 @@ bool CookieJar::delete_cookie(CookieStorageKey const& key)
 
 void CookieJar::dump_cookies()
 {
+    m_transient_storage.purge_expired_cookies();
     StringBuilder builder;
 
     m_transient_storage.for_each_cookie([&](auto const& cookie) {
@@ -595,6 +613,7 @@ void CookieJar::dump_cookies()
 
 Vector<HTTP::Cookie::Cookie> CookieJar::get_all_cookies()
 {
+    m_transient_storage.purge_expired_cookies();
     Vector<HTTP::Cookie::Cookie> cookies;
     cookies.ensure_capacity(m_transient_storage.size());
 
@@ -668,8 +687,8 @@ Vector<HTTP::Cookie::Cookie> CookieJar::get_matching_cookies(URL::URL const& url
     // 3. Let cookie-list be the set of cookies from the cookie store that meets all of the following requirements:
     Vector<HTTP::Cookie::Cookie> cookie_list;
 
-    m_transient_storage.for_each_cookie([&](HTTP::Cookie::Cookie& cookie) {
-        if (cookie.partition_key != partition_key)
+    m_transient_storage.for_each_candidate(*retrieval_host_canonical, [&](HTTP::Cookie::Cookie& cookie) {
+        if (cookie.expiry_time < now || cookie.partition_key != partition_key)
             return;
         if (!HTTP::Cookie::cookie_matches_url(cookie, url, *retrieval_host_canonical, source, same_site_context))
             return;
@@ -705,9 +724,6 @@ Vector<HTTP::Cookie::Cookie> CookieJar::get_matching_cookies(URL::URL const& url
         });
     });
 
-    if (mode != MatchingCookiesSpecMode::WebDriver)
-        m_transient_storage.purge_expired_cookies();
-
     return cookie_list;
 }
 
@@ -716,9 +732,35 @@ CookieJar::TransientStorage::TransientStorage(IsPrivate is_private)
 {
 }
 
+static String domain_bucket(String const& domain)
+{
+    if (domain.starts_with_bytes("."sv))
+        return MUST(String::from_utf8(domain.bytes_as_string_view().substring_view(1)));
+    return domain;
+}
+
+void CookieJar::TransientStorage::for_each_candidate(StringView host, Function<void(HTTP::Cookie::Cookie&)> const& callback)
+{
+    while (true) {
+        if (auto keys = m_domain_keys.get(host); keys.has_value()) {
+            for (auto const& key : *keys) {
+                if (auto it = m_cookies.find(key); it != m_cookies.end())
+                    callback(it->value);
+            }
+        }
+        auto dot = host.find('.');
+        if (!dot.has_value())
+            break;
+        host = host.substring_view(*dot + 1);
+    }
+}
+
 void CookieJar::TransientStorage::set_cookies(Cookies cookies)
 {
     m_cookies = move(cookies);
+    m_domain_keys.clear();
+    for (auto const& entry : m_cookies)
+        m_domain_keys.ensure(domain_bucket(entry.key.domain)).set(entry.key);
     purge_expired_cookies();
 }
 
@@ -735,7 +777,7 @@ void CookieJar::TransientStorage::set_cookie(CookieStorageKey key, HTTP::Cookie:
     auto cookie_changed = true;
     auto cookie_value_changed = true;
     if (cookie.expiry_time >= now) {
-        if (auto old_cookie = m_cookies.get(key); old_cookie.has_value()) {
+        if (auto old_cookie = get_cookie(key); old_cookie.has_value()) {
             cookie_value_changed = old_cookie->value != cookie.value;
 
             // AD-HOC: Overwriting a cookie with an identical one is not a cookie change, as in other engines.
@@ -748,19 +790,30 @@ void CookieJar::TransientStorage::set_cookie(CookieStorageKey key, HTTP::Cookie:
         }
     }
 
-    auto cookie_for_notification = cookie;
-    m_cookies.set(key, cookie);
-    m_dirty_cookies.set(move(key), move(cookie));
+    m_dirty_cookies.set(key, cookie);
+    if (cookie.expiry_time < now) {
+        m_cookies.remove(key);
+        if (auto bucket = m_domain_keys.find(domain_bucket(key.domain)); bucket != m_domain_keys.end()) {
+            bucket->value.remove(key);
+            if (bucket->value.is_empty())
+                m_domain_keys.remove(bucket);
+        }
+        send_cookie_changed_notifications({ { CookieEntry { {}, move(cookie) } } });
+        return;
+    }
 
-    // We skip notifying about updating expired cookies, as they will be notified as being
-    // expired immediately after instead.
-    if (cookie_for_notification.expiry_time >= now && cookie_changed)
-        send_cookie_changed_notifications({ { CookieEntry { {}, move(cookie_for_notification) } } }, cookie_value_changed);
+    m_domain_keys.ensure(domain_bucket(key.domain)).set(key);
+    m_cookies.set(move(key), cookie);
+    if (cookie_changed)
+        send_cookie_changed_notifications({ { CookieEntry { {}, move(cookie) } } }, cookie_value_changed);
 }
 
 Optional<HTTP::Cookie::Cookie const&> CookieJar::TransientStorage::get_cookie(CookieStorageKey const& key)
 {
-    return m_cookies.get(key);
+    auto cookie = m_cookies.get(key);
+    if (!cookie.has_value() || cookie->expiry_time < UnixDateTime::now())
+        return {};
+    return *cookie;
 }
 
 UnixDateTime CookieJar::TransientStorage::purge_expired_cookies(Optional<AK::Duration> offset)
@@ -775,7 +828,15 @@ UnixDateTime CookieJar::TransientStorage::purge_expired_cookies(Optional<AK::Dur
 
     auto is_expired = [&](auto const&, auto const& cookie) { return cookie.expiry_time < now; };
 
-    if (auto removed_entries = m_cookies.take_all_matching(is_expired); !removed_entries.is_empty())
+    auto removed_entries = m_cookies.take_all_matching(is_expired);
+    for (auto const& entry : removed_entries) {
+        if (auto bucket = m_domain_keys.find(domain_bucket(entry.key.domain)); bucket != m_domain_keys.end()) {
+            bucket->value.remove(entry.key);
+            if (bucket->value.is_empty())
+                m_domain_keys.remove(bucket);
+        }
+    }
+    if (!removed_entries.is_empty())
         send_cookie_changed_notifications(removed_entries);
 
     return now;
@@ -812,6 +873,12 @@ Requests::CacheSizes CookieJar::TransientStorage::estimate_storage_size_accessed
 
 void CookieJar::TransientStorage::send_cookie_changed_notifications(ReadonlySpan<CookieEntry> cookies, bool inform_web_view_about_changed_domains)
 {
+    HashTable<String> changed_domains;
+    if (inform_web_view_about_changed_domains) {
+        for (auto const& cookie : cookies)
+            changed_domains.set(cookie.value.domain);
+    }
+
     ViewImplementation::for_each_view([&](ViewImplementation& view) {
         if (view.is_private() != m_is_private)
             return IterationDecision::Continue;
@@ -820,25 +887,26 @@ void CookieJar::TransientStorage::send_cookie_changed_notifications(ReadonlySpan
         if (!retrieval_host_canonical.has_value())
             return IterationDecision::Continue;
 
-        HashTable<String> changed_domains;
+        auto matches_host = [&](auto const& entry) {
+            return entry.value.host_only ? entry.value.domain == *retrieval_host_canonical : HTTP::Cookie::domain_matches(*retrieval_host_canonical, entry.value.domain);
+        };
+        if (!any_of(cookies, matches_host)) {
+            // Embedded documents can observe domains unrelated to the top-level host.
+            view.notify_cookies_changed(changed_domains, {}, {});
+            return IterationDecision::Continue;
+        }
+
         Vector<HTTP::Cookie::Cookie> page_cookies;
         Vector<HTTP::Cookie::Cookie> host_cookies;
 
         for (auto const& cookie : cookies) {
-            if (inform_web_view_about_changed_domains)
-                changed_domains.set(cookie.value.domain);
-
             // NB: Changes go to the view's top-level document, a first-party context for its URL, which never sees the
             //     cookies set in third-party contexts.
             if (cookie.value.partition_key.is_empty() && HTTP::Cookie::cookie_matches_url(cookie.value, view.url(), *retrieval_host_canonical, HTTP::Cookie::Source::NonHttp, HTTP::Cookie::SameSiteContext::same_site()))
                 page_cookies.append(cookie.value);
 
-            if (cookie.value.host_only) {
-                if (cookie.value.domain == *retrieval_host_canonical)
-                    host_cookies.append(cookie.value);
-            } else if (HTTP::Cookie::domain_matches(*retrieval_host_canonical, cookie.value.domain)) {
+            if (matches_host(cookie))
                 host_cookies.append(cookie.value);
-            }
         }
 
         view.notify_cookies_changed(changed_domains, page_cookies, host_cookies);

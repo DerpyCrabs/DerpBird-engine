@@ -43,7 +43,7 @@ Optional<StorageAreaRegistry::Connection> StorageAreaRegistry::connect(StorageAr
         return {};
 
     StorageBottleLocation location { storage_endpoint, storage_key };
-    auto& area = m_areas.ensure(&jar).ensure(location, [&] { return Area { &jar, storage_endpoint, storage_key, {} }; });
+    auto& area = m_areas.ensure(&jar).ensure(location, [&] { return Area { &jar, storage_endpoint, storage_key, 0, {}, {} }; });
 
     // A listener that connects again to an area it already mirrors has let its old mirror go; anything still
     // addressed to that one is dropped from here on.
@@ -56,7 +56,9 @@ Optional<StorageAreaRegistry::Connection> StorageAreaRegistry::connect(StorageAr
     m_issued_ids.ensure(&listener).set(id);
 
     jar.mark_accessed(storage_endpoint, storage_key);
-    return Connection { id, jar.get_all_items(storage_endpoint, storage_key), jar.bottle_usage(storage_endpoint, storage_key) };
+    auto items = jar.get_all_items(storage_endpoint, storage_key);
+    area.load_sizes(items);
+    return Connection { id, move(items), area.usage };
 }
 
 void StorageAreaRegistry::disconnect(StorageAreaListener& listener, Web::StorageAPI::StorageAreaId id)
@@ -147,6 +149,24 @@ void StorageAreaRegistry::clear(StorageAreaListener& listener, Web::StorageAPI::
     listener.storage_area_write_acknowledged(id);
 }
 
+void StorageAreaRegistry::Area::load_sizes(Vector<StorageItem> const& items)
+{
+    usage = 0;
+    item_sizes.clear();
+    for (auto const& item : items) {
+        auto size = Web::StorageAPI::storage_quota_size(item.key) + Web::StorageAPI::storage_quota_size(item.value);
+        item_sizes.set(item.key, size);
+        usage += size;
+    }
+}
+
+Optional<u64> StorageAreaRegistry::usage_excluding_key(Badge<StorageJar>, StorageJar& jar, StorageLocation const& key)
+{
+    if (auto* area = area_for(jar, { key.storage_endpoint, key.storage_key }))
+        return area->usage - area->item_sizes.get(key.bottle_key).value_or(0);
+    return {};
+}
+
 void StorageAreaRegistry::did_change(Badge<StorageJar>, StorageJar& jar, StorageChange const& change)
 {
     Optional<String> writer_url;
@@ -157,13 +177,29 @@ void StorageAreaRegistry::did_change(Badge<StorageJar>, StorageJar& jar, Storage
     }
 
     if (auto* area = area_for(jar, { change.storage_endpoint, change.storage_key })) {
+        Vector<StorageItem> reset_items;
+        if (change.type == StorageChange::Type::Reset) {
+            reset_items = jar.get_all_items(change.storage_endpoint, change.storage_key);
+            area->load_sizes(reset_items);
+        } else if (change.type == StorageChange::Type::Cleared) {
+            area->item_sizes.clear();
+            area->usage = 0;
+        } else {
+            area->usage -= area->item_sizes.take(*change.key).value_or(0);
+            if (change.new_value.has_value()) {
+                auto size = Web::StorageAPI::storage_quota_size(*change.key) + Web::StorageAPI::storage_quota_size(*change.new_value);
+                area->item_sizes.set(*change.key, size);
+                area->usage += size;
+            }
+        }
+
         // The writer already applied its own change; everyone else learns of it here, each under its own id.
         for (auto const& listener_id : area->listener_ids) {
             auto* listener = listener_id.key;
             if (listener == writer)
                 continue;
             if (change.type == StorageChange::Type::Reset)
-                listener->storage_area_reset(listener_id.value, jar.get_all_items(change.storage_endpoint, change.storage_key));
+                listener->storage_area_reset(listener_id.value, reset_items);
             else
                 listener->storage_area_changed(listener_id.value, change.key, change.old_value, change.new_value, writer_url.value_or(change.storage_key));
         }

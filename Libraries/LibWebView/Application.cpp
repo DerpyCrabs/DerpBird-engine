@@ -3466,8 +3466,7 @@ void Application::apply_view_options(Badge<ViewImplementation>, ViewImplementati
     page.async_debug_request("block-pop-ups"sv, m_blocks_pop_ups ? "on"sv : "off"sv);
     page.async_debug_request("spoof-user-agent"sv, m_user_agent_string);
     page.async_debug_request("navigator-compatibility-mode"sv, navigator_compatibility_mode_to_string(m_navigator_compatibility_mode));
-    if (m_derpbird_user_scripts.has_value())
-        page.client().async_set_derpbird_user_scripts(Web::derpbird_scripts_for_context(*m_derpbird_user_scripts, page.client().session().is_private() == IsPrivate::Yes));
+    sync_derpbird_user_scripts(page.client());
 }
 
 bool Application::sites_can_ask_for_location() const
@@ -4939,11 +4938,30 @@ bool Application::publish_derpbird_web_requests(WebContentPage& page, CanonicalD
     return true;
 }
 
+void Application::sync_derpbird_user_scripts(WebContentClient& client)
+{
+    if (!m_derpbird_user_scripts.has_value())
+        return;
+    bool is_private = client.session().is_private() == IsPrivate::Yes;
+    if (client.m_synced_derpbird_scripts_generation == m_derpbird_user_scripts_generation && client.m_synced_derpbird_scripts_private == is_private)
+        return;
+
+    auto& snapshot = is_private ? m_derpbird_private_user_scripts : m_derpbird_normal_user_scripts;
+    if (!snapshot.has_value())
+        snapshot = Web::derpbird_scripts_for_context(*m_derpbird_user_scripts, is_private);
+    client.async_set_derpbird_user_scripts(*snapshot);
+    client.m_synced_derpbird_scripts_generation = m_derpbird_user_scripts_generation;
+    client.m_synced_derpbird_scripts_private = is_private;
+}
+
 ErrorOr<void> Application::set_derpbird_user_scripts(JsonValue snapshot)
 {
     Web::DerpBirdScriptRegistry validated;
     TRY(validated.replace(snapshot));
     m_derpbird_user_scripts = move(snapshot);
+    ++m_derpbird_user_scripts_generation;
+    m_derpbird_normal_user_scripts.clear();
+    m_derpbird_private_user_scripts.clear();
     HashTable<CanonicalTraversable*> request_tabs;
     WebContentClient::for_each_client([&](WebContentClient& client) {
         client.for_each_page([&](WebContentPage& page) {
@@ -4977,7 +4995,7 @@ ErrorOr<void> Application::set_derpbird_user_scripts(JsonValue snapshot)
     if (on_derpbird_scripts_changed)
         on_derpbird_scripts_changed(*m_derpbird_user_scripts);
     WebContentClient::for_each_client([&](WebContentClient& client) {
-        client.async_set_derpbird_user_scripts(Web::derpbird_scripts_for_context(*m_derpbird_user_scripts, client.session().is_private() == IsPrivate::Yes));
+        sync_derpbird_user_scripts(client);
         return IterationDecision::Continue;
     });
     return {};

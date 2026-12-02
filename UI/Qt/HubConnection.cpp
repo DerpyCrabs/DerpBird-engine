@@ -69,6 +69,11 @@ u64 HubConnection::request_derpbird(u64 view_id, String command, JsonValue paylo
     return id;
 }
 
+void HubConnection::notify_derpbird(u64 view_id, String command, JsonValue payload)
+{
+    async_derpbird_command(m_next_request_id++, view_id, move(command), move(payload));
+}
+
 void HubConnection::cancel_derpbird_request(u64 id)
 {
     m_derpbird_requests.remove(id);

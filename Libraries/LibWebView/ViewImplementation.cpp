@@ -3389,22 +3389,26 @@ void ViewImplementation::append_request_log(URL::URL const& url, StringView kind
     if (on_blocking_log_change) on_blocking_log_change(false);
 }
 
-void ViewImplementation::did_start_proxy_request(u64 id, URL::URL const& url)
+void ViewImplementation::set_request_logging(bool enabled)
 {
-    if (m_proxy_requests.size() >= 4096 || !url.scheme().is_one_of("http"sv, "https"sv)) return;
-    m_proxy_requests.set(id, url);
+    if (m_request_logging == enabled)
+        return;
+    m_request_logging = enabled;
+    if (m_top_level_traversable) {
+        if (auto page = traversable().display_page(); page && page->is_open())
+            page->async_set_request_logging_enabled(enabled);
+    }
+    did_change_state();
 }
 
-void ViewImplementation::did_finish_proxy_request(u64 id, Optional<Requests::NetworkError> const& error)
+void ViewImplementation::did_fail_proxy_request(URL::URL const& url, Requests::NetworkError error)
 {
-    auto url = m_proxy_requests.take(id);
-    if (!url.has_value() || !error.has_value()) return;
-    auto host = MUST(String::from_utf8(url->serialized_host()));
+    auto host = MUST(String::from_utf8(url.serialized_host()));
     if (!m_proxy_failures.contains(host) && m_proxy_failures.size() >= 256) return;
     auto& failure = m_proxy_failures.ensure(host, [] { return ProxyFailure {}; });
     if (failure.count < 1000000) ++failure.count;
-    failure.error = MUST(String::from_utf8(Requests::network_error_to_string(*error)));
-    failure.url = url->serialize();
+    failure.error = MUST(String::from_utf8(Requests::network_error_to_string(error)));
+    failure.url = url.serialize();
 }
 
 void ViewImplementation::did_start_logged_request(Badge<WebContentPage>, URL::URL const& url, StringView kind)
@@ -4171,7 +4175,10 @@ void ViewImplementation::cancel_all_native_geolocation_requests()
 
 void ViewImplementation::did_start_navigation()
 {
-    m_proxy_requests.clear();
+    if (m_top_level_traversable) {
+        if (auto page = traversable().display_page(); page && page->is_open())
+            page->async_clear_pending_proxy_requests();
+    }
     m_proxy_failures.clear();
     reset_blocked_resources();
     set_loading_state(true);
@@ -4539,6 +4546,7 @@ void ViewImplementation::display_page_changed(RefPtr<WebContentPage> previous_pa
         if (previous_page->is_open()) {
             Application::the().update_compositor_context_visibility(previous_page->compositor_context_id(), Web::HTML::VisibilityState::Hidden);
             previous_page->async_set_has_devtools_client(false);
+            previous_page->async_set_request_logging_enabled(false);
         }
 
         auto pending_webdriver_commands = move(m_pending_webdriver_commands);
@@ -4584,6 +4592,7 @@ void ViewImplementation::display_page_changed(RefPtr<WebContentPage> previous_pa
     // DevTools inspects the page that displays the tab, and no other. A client that took the console's messages or
     // errors takes those of this page too.
     page.async_set_has_devtools_client(m_devtools_connected);
+    page.async_set_request_logging_enabled(m_request_logging);
     if (m_devtools_takes_console_messages || m_devtools_takes_console_errors)
         page.async_start_sending_console_output(m_devtools_takes_console_messages, m_devtools_takes_console_errors);
     handle_resize();

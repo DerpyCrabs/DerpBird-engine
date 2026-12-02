@@ -52,12 +52,13 @@ namespace Gfx {
 static constexpr size_t skia_resource_cache_limit = 96 * MiB;
 static constexpr auto skia_deferred_cleanup_interval = AK::Duration::from_seconds(1);
 static constexpr auto skia_aggressive_cleanup_interval = AK::Duration::from_seconds(2);
-#ifdef AK_OS_MACOS
+#if defined(AK_OS_MACOS) || defined(AK_OS_LINUX)
 static constexpr auto skia_deferred_cleanup_resource_age = std::chrono::seconds(5);
 #else
 static constexpr auto skia_deferred_cleanup_resource_age = std::chrono::seconds(1);
 #endif
-static constexpr auto skia_idle_cleanup_delay = AK::Duration::from_seconds(1);
+static constexpr auto skia_idle_cleanup_delay = AK::Duration::from_seconds(5);
+static constexpr auto skia_full_idle_cleanup_delay = AK::Duration::from_seconds(30);
 static constexpr auto skia_resource_cache_high_watermark = 144 * MiB;
 static constexpr auto skia_resource_cache_critical_watermark = 192 * MiB;
 
@@ -168,15 +169,21 @@ void SkiaBackendContext::perform_post_flush_cleanup()
     static thread_local Optional<MonotonicTime> s_last_deferred_cleanup;
     static thread_local Optional<MonotonicTime> s_last_aggressive_cleanup;
 
-    // NB: Every flush restarts the idle timer, before the throttle below, so that it only fires once rendering stops.
+    // NB: Every flush restarts both idle timers before the throttle below.
     if (!m_idle_cleanup_timer) {
         m_idle_cleanup_timer = Core::Timer::create_single_shot(skia_idle_cleanup_delay, [this] {
+            auto& context = *sk_context();
+            context.checkAsyncWorkCompletion();
+            context.purgeUnlockedResources(GrPurgeResourceOptions::kScratchResourcesOnly);
+        });
+        m_full_idle_cleanup_timer = Core::Timer::create_single_shot(skia_full_idle_cleanup_delay, [this] {
             auto& context = *sk_context();
             context.checkAsyncWorkCompletion();
             context.purgeUnlockedResources(GrPurgeResourceOptions::kAllResources);
         });
     }
     m_idle_cleanup_timer->restart();
+    m_full_idle_cleanup_timer->restart();
 
     auto const now = MonotonicTime::now();
     if (s_last_deferred_cleanup.has_value() && now - *s_last_deferred_cleanup < skia_deferred_cleanup_interval)

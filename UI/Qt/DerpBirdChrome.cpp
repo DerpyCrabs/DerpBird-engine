@@ -78,6 +78,8 @@ static String tab_id(Tab const& tab)
     return ak_string_from_qstring(tab.property("derpbirdId").toString());
 }
 
+static bool is_shell_new_tab_page(Tab const* tab);
+
 DerpBirdChrome::DerpBirdChrome(BrowserWindow& window)
     : QWidget(&window)
     , WebView::SettingsObserver(Application::settings())
@@ -88,6 +90,21 @@ DerpBirdChrome::DerpBirdChrome(BrowserWindow& window)
     if (auto result = Application::the().derpbird_script_store(); result.is_error())
         warnln("Unable to load userscripts: {}", result.error());
     m_shell_preferences = std::make_unique<QSettings>(QString::fromUtf8(Application::the().derpbird_profile_paths().config.characters()) + "/DerpBirdChrome.ini", QSettings::IniFormat);
+    m_always_close = m_shell_preferences->value("alwaysClose", true).toBool();
+    m_wrap_tabs = m_shell_preferences->value("wrapTabs", false).toBool();
+    m_preferences_timer.setSingleShot(true);
+    connect(&m_preferences_timer, &QTimer::timeout, this, [this] { m_shell_preferences->sync(); });
+    m_download_timer.setSingleShot(true);
+    connect(&m_download_timer, &QTimer::timeout, this, &DerpBirdChrome::queue_snapshot);
+    m_tree_restore_timer.setSingleShot(true);
+    connect(&m_tree_restore_timer, &QTimer::timeout, this, [this] {
+        if (m_restore_pending) {
+            m_restore_pending = false;
+            restore_splits();
+        }
+        normalize_tree_order();
+        queue_snapshot();
+    });
     // Upgrade the legacy shell-only theme to the browser-wide appearance setting once.
     if (m_shell_preferences->contains("theme")) {
         auto appearance = Application::settings().appearance();
@@ -133,10 +150,17 @@ DerpBirdChrome::DerpBirdChrome(BrowserWindow& window)
     };
     connect(m_shell, &WebContentView::ready_to_paint, this, [this] {
         // Apply the input region with the frame that shows the corresponding controls.
+        bool changed = false;
         if (m_pending_surface_state.has_value()) {
+            auto before = m_surface_state.placement(rect());
+            auto after = m_pending_surface_state->placement(rect());
+            changed = before.viewport != after.viewport || before.visible_region != after.visible_region
+                || m_surface_state.captures_input() != m_pending_surface_state->captures_input();
             m_surface_state = m_pending_surface_state.release_value();
         }
-        place_content();
+        if (changed || (m_content && m_content->isHidden() && m_surface_state.placement(rect()).visible()
+                && (split_for(m_window.current_tab()) || !is_shell_new_tab_page(m_window.current_tab()))))
+            place_content();
     });
     m_source_watcher = new QFileSystemWatcher(this);
     auto* source_timer = new QTimer(this);
@@ -235,8 +259,10 @@ DerpBirdChrome::DerpBirdChrome(BrowserWindow& window)
                     auto result = DerpBirdProxy::replace(data.as_object());
                     if (!result.is_error()) {
                         for (auto* widget : QApplication::topLevelWidgets())
-                            if (auto* window = as_if<BrowserWindow>(widget); window && window->derpbird_chrome())
+                            if (auto* window = as_if<BrowserWindow>(widget); window && window->derpbird_chrome()) {
+                                window->derpbird_chrome()->m_proxy_url.clear();
                                 window->derpbird_chrome()->queue_snapshot();
+                            }
                     }
                     completion(AK::move(result)); return;
                 }
@@ -588,6 +614,9 @@ DerpBirdChrome::DerpBirdChrome(BrowserWindow& window)
         completion(request(data));
     };
     m_shell->on_load_start = [this] {
+        m_delta_document = {};
+        m_sent_icons.clear();
+        m_sent_thumbnails.clear();
         m_file_picker->cancel();
         if (m_window_dialog.is_open()) m_window_dialog.dismiss();
         if (m_source_download) m_source_download->cancel();
@@ -621,7 +650,7 @@ DerpBirdChrome::DerpBirdChrome(BrowserWindow& window)
     connect(&window.tab_widget(), &TabWidget::current_tab_changed, this,
         [this] { workspace_tab_changed(); clear_autofill(); if (m_credential_fill) m_credential_fill->cancel(); m_credential_proposal.clear(); place_content(); queue_snapshot(); });
     connect(window.tab_widget().tab_bar(), &QTabBar::tabMoved, this,
-        [this] { queue_snapshot(); });
+        [this] { if (!m_reordering_tree) m_tree_restore_timer.start(0); });
     for (int i = 0; i < window.tab_count(); ++i)
         observe_tab(*window.tab_at(i));
     m_automation_window_id = QUuid::createUuid().toString(QUuid::WithoutBraces);
@@ -632,7 +661,7 @@ DerpBirdChrome::DerpBirdChrome(BrowserWindow& window)
             state.set("activityFeedback"sv, true);
             state.set("agentId"sv, ak_string_from_qstring(m_window.property("derpbirdAgentId").toString()));
             state.set("private"sv, m_window.is_private() == WebView::IsPrivate::Yes);
-            state.set("profile"sv, MUST(String::from_utf8(Application::the().derpbird_profile_paths().data.view())));
+            state.set("profile"sv, String::from_utf8_with_replacement_character(Application::the().derpbird_profile_paths().data.view(), String::WithBOMHandling::No));
             JsonArray tabs;
             for (int i = 0; i < m_window.tab_count(); ++i) {
                 auto& tab = *m_window.tab_at(i);
@@ -735,6 +764,7 @@ DerpBirdChrome::DerpBirdChrome(BrowserWindow& window)
 
 DerpBirdChrome::~DerpBirdChrome()
 {
+    if (m_preferences_timer.isActive()) m_shell_preferences->sync();
     for (auto* process : findChildren<QProcess*>()) {
         process->disconnect(this);
         if (process->state() != QProcess::NotRunning) {
@@ -787,6 +817,8 @@ void DerpBirdChrome::observe_tab(Tab& tab)
         auto parent = m_window.session().tab_tree_parent(*tab.session_tab_id());
         if (!parent.is_error()) tab.setProperty("derpbirdTreeParent", static_cast<qlonglong>(parent.value().value_or(0)));
     }
+    m_restore_pending = true;
+    m_tree_restore_timer.start(0);
     auto workspace = m_workspace;
     if (m_window.is_private() == WebView::IsPrivate::No && tab.session_tab_id().has_value())
         workspace = m_shell_preferences->value(QString("workspaceTabs/%1").arg(*tab.session_tab_id()), workspace).toString();
@@ -1085,6 +1117,7 @@ ErrorOr<void> DerpBirdChrome::set_tree_parent(Tab& tab, Tab* parent)
     Optional<SessionTabId> id = parent ? parent->session_tab_id() : Optional<SessionTabId> {};
     TRY(m_window.session().set_tab_tree_parent(*tab.session_tab_id(), id));
     tab.setProperty("derpbirdTreeParent", static_cast<qlonglong>(id.value_or(0)));
+    m_tree_restore_timer.start(0);
     queue_snapshot();
     return {};
 }
@@ -1516,11 +1549,21 @@ ErrorOr<void> DerpBirdChrome::move_tree_tab(Tab& source, Tab& target, StringView
 
 void DerpBirdChrome::download_updated(RemoteDownloads::Download const& download)
 {
-    if (download.is_private == m_window.is_private()) queue_snapshot();
+    if (download.is_private != m_window.is_private()) return;
+    auto previous = m_download_status.constFind(download.id);
+    if (previous == m_download_status.cend() || *previous != download.status) {
+        m_download_status.insert(download.id, download.status);
+        m_download_timer.stop();
+        queue_snapshot();
+    } else if (!m_download_timer.isActive()) {
+        m_download_timer.start(150);
+    }
 }
 
 void DerpBirdChrome::download_removed(u64 id, WebView::IsPrivate session)
 {
+    m_download_status.remove(id);
+    m_sent_thumbnails.remove(id);
     m_download_thumbnails.remove(id);
     if (session == m_window.is_private()) queue_snapshot();
 }
@@ -1528,6 +1571,13 @@ void DerpBirdChrome::download_removed(u64 id, WebView::IsPrivate session)
 void DerpBirdChrome::show_downloads()
 {
     m_shell->run_javascript("window.dispatchEvent(new Event('derpbird-open-downloads'))"_string);
+}
+
+void DerpBirdChrome::tab_settings_changed()
+{
+    m_always_close = m_shell_preferences->value("alwaysClose", true).toBool();
+    m_wrap_tabs = m_shell_preferences->value("wrapTabs", false).toBool();
+    queue_snapshot();
 }
 
 JsonObject DerpBirdChrome::settings_snapshot() const
@@ -1556,16 +1606,20 @@ JsonObject DerpBirdChrome::settings_snapshot() const
     preferences.set("chromeLayout"sv, AK::move(chrome_layout));
     preferences.set("sidebarWidth"sv, clamp<int>(settings.vertical_tabs_expanded_width.value_or(196), 120, 600));
     preferences.set("theme"sv, Theme::is_dark() ? "dark"sv : "light"sv);
-    preferences.set("alwaysClose"sv, m_shell_preferences->value("alwaysClose", true).toBool());
-    preferences.set("wrapTabs"sv, m_shell_preferences->value("wrapTabs", false).toBool());
+    preferences.set("alwaysClose"sv, m_always_close);
+    preferences.set("wrapTabs"sv, m_wrap_tabs);
     state.set("preferences"sv, AK::move(preferences));
     return state;
 }
 
-JsonValue DerpBirdChrome::snapshot()
+JsonValue DerpBirdChrome::snapshot(bool delta)
 {
-    restore_splits();
-    normalize_tree_order();
+    auto document = m_shell->derpbird_document();
+    if (!delta || document != m_image_document) {
+        m_sent_icons.clear();
+        m_sent_thumbnails.clear();
+        m_image_document = document;
+    }
     JsonArray tabs;
     for (int i = 0; i < m_window.tab_count(); ++i) {
         auto& tab = *m_window.tab_at(i);
@@ -1586,7 +1640,11 @@ JsonValue DerpBirdChrome::snapshot()
             auto value = png.isEmpty() ? String {} : ak_string_from_qstring("data:image/png;base64," + QString::fromLatin1(png.toBase64()));
             m_favicon_cache.insert(&tab, { icon_key, AK::move(value) });
         }
-        entry.set("favicon"sv, m_favicon_cache.value(&tab).second);
+        entry.set("faviconKey"sv, String::number(icon_key));
+        if (!delta || !m_sent_icons.contains(icon_key)) {
+            entry.set("favicon"sv, m_favicon_cache.value(&tab).second);
+            if (delta) m_sent_icons.insert(icon_key);
+        }
         entry.set("loading"sv, tab.is_loading());
         entry.set("canGoBack"sv,
             tab.is_loaded() && tab.view().navigate_back_action().enabled());
@@ -1607,11 +1665,19 @@ JsonValue DerpBirdChrome::snapshot()
     else if (auto* tab = m_window.current_tab(); tab && tab->shell_dialog() && tab->shell_dialog()->is_open())
         state.set("dialog"sv, tab->shell_dialog()->state());
     state.set("addressSuggestions"sv, m_address_suggestions);
-    StringBuilder dynamic_rules;
-    for (auto line : Application::settings().custom_content_blocker_filters().bytes_as_string_view().split_view('\n')) {
-        if (line.starts_with("!#derpbird-dynamic "sv)) { dynamic_rules.append(line.substring_view(19)); dynamic_rules.append('\n'); }
+    auto const& filters = Application::settings().custom_content_blocker_filters();
+    if (filters != m_filter_source) {
+        m_filter_source = filters;
+        StringBuilder rules;
+        for (auto line : filters.bytes_as_string_view().split_view('\n')) {
+            if (line.starts_with("!#derpbird-dynamic "sv)) {
+                rules.append(line.substring_view(19));
+                rules.append('\n');
+            }
+        }
+        m_dynamic_rules = MUST(rules.to_string());
     }
-    state.set("dynamicRules"sv, MUST(dynamic_rules.to_string()));
+    state.set("dynamicRules"sv, m_dynamic_rules);
     // Snapshots also occur while the picker is waiting for a click/selector.
     // Only invalidate an existing proposal, not the pending picker authority.
     if (m_filter_proposal.is_object()) {
@@ -1646,7 +1712,13 @@ JsonValue DerpBirdChrome::snapshot()
         entry.set("id"sv, String::number(file.id));
         entry.set("name"sv, String::from_utf8_with_replacement_character(file.destination.basename(), String::WithBOMHandling::No));
         entry.set("path"sv, String::from_utf8_with_replacement_character(file.destination.string().view(), String::WithBOMHandling::No));
-        if (auto thumbnail = m_download_thumbnails.value(file.id); !thumbnail.is_empty()) entry.set("thumbnail"sv, thumbnail);
+        if (auto thumbnail = m_download_thumbnails.value(file.id); !thumbnail.is_empty()) {
+            entry.set("thumbnailKey"sv, String::number(file.id));
+            if (!delta || !m_sent_thumbnails.contains(file.id)) {
+                entry.set("thumbnail"sv, thumbnail);
+                if (delta) m_sent_thumbnails.insert(file.id);
+            }
+        }
         if (file.created_time > UnixDateTime {})
             entry.set("startedAt"sv, file.created_time.milliseconds_since_epoch());
         if (file.finished_time != UnixDateTime {})
@@ -1680,8 +1752,17 @@ JsonValue DerpBirdChrome::snapshot()
     }
     auto proxy_profile = "direct"_string;
     if (auto* tab = m_window.current_tab(); tab && tab->is_loaded()) {
-        auto effective = DerpBirdProxy::profile_for(tab->view().url());
-        if (!effective.is_error()) proxy_profile = effective.release_value();
+        auto const& url = tab->view().url();
+        auto serialized = url.serialize();
+        if (!m_proxy_url.has_value() || *m_proxy_url != serialized) {
+            m_proxy_url.clear();
+            auto effective = DerpBirdProxy::profile_for(url);
+            if (!effective.is_error()) {
+                m_proxy_profile = effective.release_value();
+                m_proxy_url = serialized;
+            }
+        }
+        if (m_proxy_url.has_value()) proxy_profile = m_proxy_profile;
     }
     state.set("proxyProfile"sv, proxy_profile);
     JsonObject automation;
@@ -1715,7 +1796,8 @@ void DerpBirdChrome::queue_snapshot()
     m_snapshot_queued = true;
     QTimer::singleShot(0, this, [this] {
         m_snapshot_queued = false;
-        auto state = snapshot();
+        bool shell_ready = m_shell->derpbird_page_open() && m_shell->url().serialize() == "about:derpbird"sv;
+        auto state = snapshot(shell_ready && !m_delta_document.is_empty() && m_shell->derpbird_document() == m_delta_document);
         auto dialog = state.as_object().get_object("dialog"sv);
         auto id = dialog.has_value() ? dialog->get_string("id"sv).value_or(String {}) : String {};
         if (id != m_focused_dialog) {
@@ -1734,7 +1816,14 @@ void DerpBirdChrome::queue_snapshot()
             m_focus_address_pending = false;
             state.as_object().set("focusAddress"sv, true);
         }
-        m_shell->send_derpbird_shell_message("derpbird.snapshot"_string, state);
+        if (shell_ready) {
+            JsonObject payload;
+            payload.set("document"sv, m_shell->derpbird_document());
+            payload.set("channel"sv, m_shell->derpbird_shell_channel());
+            payload.set("name"sv, "derpbird.snapshot"sv);
+            payload.set("data"sv, AK::move(state));
+            HubConnection::the().notify_derpbird(m_shell->view_id(), "shell.message"_string, AK::move(payload));
+        }
     });
 }
 
@@ -2042,8 +2131,9 @@ ErrorOr<void> DerpBirdChrome::command(JsonValue const& value)
             appearance.interface_theme = *theme == "light"sv ? WebView::ThemePreference::Light : WebView::ThemePreference::Dark;
             Application::settings().set_appearance(appearance);
         }
+        m_always_close = *always_close;
         m_shell_preferences->setValue("alwaysClose", *always_close);
-        m_shell_preferences->sync();
+        m_preferences_timer.start(500);
         if (m_shell_preferences->status() != QSettings::NoError) return Error::from_string_literal("Cannot save appearance setting");
         Application::settings().set_tab_settings(Application::settings().tab_settings());
         return {};
@@ -2051,8 +2141,9 @@ ErrorOr<void> DerpBirdChrome::command(JsonValue const& value)
     if (type == "shell.set-wrap-tabs"sv) {
         auto value = data.get_bool("value"sv);
         if (!value.has_value()) return Error::from_string_literal("Invalid tab wrapping setting");
+        m_wrap_tabs = *value;
         m_shell_preferences->setValue("wrapTabs", *value);
-        m_shell_preferences->sync();
+        m_preferences_timer.start(500);
         if (m_shell_preferences->status() != QSettings::NoError) return Error::from_string_literal("Cannot save tab wrapping setting");
         // Notify all browser windows through the existing preference observer.
         Application::settings().set_tab_settings(Application::settings().tab_settings());
@@ -2072,6 +2163,7 @@ ErrorOr<void> DerpBirdChrome::command(JsonValue const& value)
         auto capture_input = data.get_bool("captureInput"sv);
         if (data.has("captureInput"sv) && !capture_input.has_value()) return Error::from_string_literal("Invalid input capture");
         pending.accept(viewport, AK::move(exclusions), capture_input.value_or(false));
+        if (data.get_bool("imageDeltas"sv).value_or(false)) m_delta_document = m_shell->derpbird_document();
         m_pending_surface_state = AK::move(pending);
         return {};
     }
@@ -2338,6 +2430,7 @@ ErrorOr<void> DerpBirdChrome::command(JsonValue const& value)
         bool before = edge->is_one_of("left"sv, "top"sv);
         m_splits.append({ before ? tab : target, before ? target : tab, edge->is_one_of("top"sv, "bottom"sv), .5 });
         save_split(m_splits.last());
+        normalize_tree_order();
         tab->ensure_loaded(); target->ensure_loaded();
         m_window.activate_tab(m_window.tab_index(tab)); place_content();
         return {};
@@ -2580,6 +2673,7 @@ void DerpBirdChrome::remove_split(Tab* tab)
         if (split.first && split.first->session_tab_id().has_value() && m_window.is_private() == WebView::IsPrivate::No)
             m_shell_preferences->remove(QString("splits/%1").arg(*split.first->session_tab_id()));
         m_splits.removeAt(i);
+        m_tree_restore_timer.start(0);
     }
 }
 
@@ -2813,11 +2907,19 @@ void DerpBirdChrome::place_content()
 
     auto* top = (hold_active && m_transition_hold_tab) ? m_transition_hold_tab.data() : (second ? second.data() : first.data());
     m_shell->set_compositing_above(top && top->is_loaded() ? &top->view() : nullptr);
+    bool changed = m_content->isHidden() || active != m_placed_active || first != m_placed_first
+        || second != m_placed_second || m_surface_state.captures_input() != m_placed_capture;
     m_content->show();
-    if (m_surface_state.captures_input()) m_shell->raise();
-    else m_content->raise();
+    if (changed) {
+        m_placed_active = active;
+        m_placed_first = first;
+        m_placed_second = second;
+        m_placed_capture = m_surface_state.captures_input();
+        if (m_placed_capture) m_shell->raise();
+        else m_content->raise();
+        schedule_prewarm();
+    }
     m_last_visible_tab = !split ? first : nullptr;
-    schedule_prewarm();
 }
 
 } // namespace Ladybird
@@ -2848,7 +2950,7 @@ void DerpBirdChrome::save_workspaces()
     QJsonArray rows;
     for (auto const& w : m_workspaces) rows.append(QJsonObject { { "id", w.id }, { "name", w.name }, { "icon", w.icon }, { "color", w.color } });
     m_shell_preferences->setValue(workspace_key(), QJsonDocument(rows).toJson(QJsonDocument::Compact));
-    m_shell_preferences->sync();
+    m_preferences_timer.start(500);
 }
 QString DerpBirdChrome::tab_workspace(Tab const& tab) const
 {

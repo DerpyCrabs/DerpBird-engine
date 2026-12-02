@@ -43,6 +43,7 @@ private:
     };
 
     struct Statements {
+        Database::StatementID has_expired { 0 };
         Database::StatementID insert_policy { 0 };
         Database::StatementID delete_expired { 0 };
         Database::StatementID select_all_policies { 0 };
@@ -54,7 +55,7 @@ private:
 
         void set_policies(Policies);
         void set_policy(String const& domain, StoredPolicy const& policy);
-        Optional<StoredPolicy const&> get_policy(StringView domain) const;
+        Optional<StoredPolicy const&> get_policy(StringView domain);
         void update_last_observed_time(StringView domain);
 
         UnixDateTime purge_expired_policies();
@@ -73,7 +74,6 @@ private:
 
         NonnullRefPtr<Database::Database> database;
         Statements statements;
-        RefPtr<Core::Timer> synchronization_timer {};
     };
 
     explicit HSTSStore(Optional<PersistedStorage>);
@@ -83,6 +83,7 @@ private:
 
     Optional<PersistedStorage> m_persisted_storage;
     TransientStorage m_transient_storage;
+    RefPtr<Core::Timer> m_synchronization_timer;
 };
 
 }

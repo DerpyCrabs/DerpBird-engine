@@ -165,7 +165,7 @@ private:
     struct PersistedStorage {
         Optional<Utf16String> get_item(StorageLocation const& key);
         Vector<StorageItem> get_items(StorageEndpointType storage_endpoint, String const& storage_key);
-        StorageSetResult set_item(StorageLocation const& key, Utf16String const& value);
+        StorageSetResult set_item(StorageLocation const& key, Utf16String const& value, Optional<u64> cached_size);
         void delete_item(StorageLocation const& key);
         // Returns the bottles that lost at least one item.
         Vector<StorageBottleLocation> delete_items_accessed_since(UnixDateTime);
@@ -178,6 +178,7 @@ private:
 
         NonnullRefPtr<Database::Database> database;
         Statements statements;
+        HashMap<StorageBottleLocation, UnixDateTime> last_access_updates {};
     };
 
     explicit StorageJar(Optional<PersistedStorage>);

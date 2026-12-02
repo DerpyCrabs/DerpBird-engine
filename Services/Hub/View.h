@@ -12,6 +12,8 @@
 
 namespace Hub {
 
+class ConnectionFromUI;
+
 // A tab's view. It holds the tab's pages and everything else about them, and leaves showing them to its ViewHost.
 class View final : public WebView::ViewImplementation {
 public:
@@ -43,6 +45,7 @@ public:
 
     // Tells the UI where the view has changed, which it must hear of before anything that makes it look.
     void push_state_to_ui();
+    void flush_state_to_ui();
     void push_blocking_log_to_ui(bool reset = false);
 
     void did_get_answer(u64 answer_id, bool answer);
@@ -98,6 +101,8 @@ private:
     Web::DevicePixelSize m_viewport_size;
     bool m_websites_prefer_dark { false };
     bool m_is_tab { true };
+    bool m_state_push_pending { false };
+    Vector<Function<void(ConnectionFromUI&)>> m_state_notifications;
     ByteBuffer m_last_state_pushed_to_ui;
     bool m_wants_frame_notifications { false };
     bool m_ui_hosts_remote_layer { false };

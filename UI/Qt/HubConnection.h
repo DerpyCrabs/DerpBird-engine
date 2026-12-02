@@ -36,6 +36,7 @@ public:
     void did_initialize();
     using DerpBirdCompletion = Function<void(ErrorOr<JsonValue>)>;
     u64 request_derpbird(u64 view_id, String command, JsonValue payload, DerpBirdCompletion);
+    void notify_derpbird(u64 view_id, String command, JsonValue payload);
     void cancel_derpbird_request(u64 request_id);
     ErrorOr<JsonValue> request_derpbird_sync(u64 view_id, String command, JsonValue payload = {});
 

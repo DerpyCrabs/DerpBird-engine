@@ -585,11 +585,10 @@ public:
     void did_block_resource(Badge<WebContentPage>, URL::URL const&, StringView kind, String const& rule);
     void reset_blocked_resources();
     struct ProxyFailure { u32 count { 0 }; String error; String url; };
-    void did_start_proxy_request(u64, URL::URL const&);
-    void did_finish_proxy_request(u64, Optional<Requests::NetworkError> const&);
+    void did_fail_proxy_request(URL::URL const&, Requests::NetworkError);
     auto const& proxy_failures() const { return m_proxy_failures; }
     bool request_logging_enabled() const { return m_request_logging; }
-    void set_request_logging(bool enabled) { if (m_request_logging == enabled) return; m_request_logging = enabled; did_change_state(); }
+    void set_request_logging(bool enabled);
     void did_start_logged_request(Badge<WebContentPage>, URL::URL const&, StringView kind);
     auto const& blocking_log() const { return m_blocking_log; }
     Function<void(bool reset)> on_blocking_log_change;
@@ -1457,7 +1456,6 @@ protected:
 
     Vector<BlockedResource> m_blocked_resources;
     void append_request_log(URL::URL const&, StringView kind, String const& rule);
-    HashMap<u64, URL::URL> m_proxy_requests;
     HashMap<String, ProxyFailure> m_proxy_failures;
     bool m_request_logging { false };
     CircularQueue<BlockingLogEntry, 128> m_blocking_log;

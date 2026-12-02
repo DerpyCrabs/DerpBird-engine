@@ -132,6 +132,8 @@ public:
     AK_ALLOC_WITH_KMALLOC;
 
     WebContentView(QWidget* window, Optional<u64> hub_view_id = {}, WebContentViewInitialState initial_state = {});
+    void set_system_visibility_state(Web::HTML::VisibilityState);
+    void update_window_visibility();
     virtual ~WebContentView() override;
 
 #ifdef LADYBIRD_QT_USE_VULKAN_WINDOW
@@ -332,12 +334,16 @@ private:
     bool m_report_accessibility_focus_with_next_tree { false };
 #endif
 
+    Web::HTML::VisibilityState m_requested_visibility { Web::HTML::VisibilityState::Hidden };
     bool m_follows_mouse_while_inactive { false };
 
     Optional<ByteString> m_tooltip_text;
 #ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
     std::unique_ptr<WaylandPointerLock> m_pointer_lock;
 #endif
+    void flush_pending_mouse_move();
+    Optional<Web::MouseEvent> m_pending_mouse_move;
+    bool m_mouse_move_flush_scheduled { false };
     QTimer m_tooltip_hover_timer;
 
     Gfx::IntSize m_viewport_size;
@@ -532,6 +538,7 @@ private:
     OwnPtr<WaylandPageSurface> m_page_surface;
     bool m_page_surface_failed { false };
     // Where the page surface shows a frame, in device pixels of the view.
+    Optional<QRect> m_pending_wayland_damage;
     QRect m_page_surface_rect;
     // Where the page surface last showed a frame, in the logical coordinates of the browser window's surface.
     QPoint m_page_surface_position;

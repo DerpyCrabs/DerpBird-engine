@@ -810,7 +810,11 @@ private:
     OwnPtr<DevTools::FirefoxClient> m_devtools_client;
 
     mutable HashMap<u64, u64> m_navigation_listener_ids;
+    void sync_derpbird_user_scripts(WebContentClient&);
     Optional<JsonValue> m_derpbird_user_scripts;
+    u64 m_derpbird_user_scripts_generation { 0 };
+    Optional<JsonValue> m_derpbird_normal_user_scripts;
+    Optional<JsonValue> m_derpbird_private_user_scripts;
     mutable HashMap<ByteString, ByteString> m_site_download_directories;
     mutable bool m_site_download_directories_loaded { false };
     void ensure_site_download_directories_loaded() const;

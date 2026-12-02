@@ -270,6 +270,21 @@ ErrorOr<NonnullOwnPtr<HistoryStore>> HistoryStore::create(Database::Database& da
         LEFT JOIN Favicons AS f ON f.hash = h.favicon_hash
         WHERE h.url = ?;
     )#"sv));
+    statements.get_visit_metadata = TRY(database.prepare_statement(R"#(
+        SELECT
+            h.title,
+            h.visit_count,
+            h.last_visited_time,
+            NULL,
+            h.direct_visit_count,
+            h.last_qualifying_visit_time,
+            h.last_direct_visit_time,
+            h.decayed_visit_score,
+            h.decayed_direct_score,
+            h.score_updated_at
+        FROM History AS h
+        WHERE h.url = ?;
+    )#"sv));
     statements.search_entries = TRY(database.prepare_statement(R"#(
         SELECT
             h.url,
@@ -990,7 +1005,7 @@ HistoryStore::PersistedStorage::~PersistedStorage() = default;
 
 void HistoryStore::PersistedStorage::record_visit(String const& url, Optional<String> const& title, UnixDateTime visited_at, HistoryVisitTransition transition)
 {
-    auto entry = entry_after_visit(entry_for_url(url), url, title, visited_at, transition);
+    auto entry = entry_after_visit(read_entry(url, m_statements.get_visit_metadata), url, title, visited_at, transition);
     m_database->execute_statement(
         m_statements.upsert_entry,
         {},
@@ -1026,10 +1041,15 @@ void HistoryStore::PersistedStorage::update_favicon(String const& url, String co
 
 Optional<HistoryEntry> HistoryStore::PersistedStorage::entry_for_url(String const& url)
 {
+    return read_entry(url, m_statements.get_entry);
+}
+
+Optional<HistoryEntry> HistoryStore::PersistedStorage::read_entry(String const& url, Database::StatementID query)
+{
     Optional<HistoryEntry> entry;
 
     m_database->execute_statement(
-        m_statements.get_entry,
+        query,
         [&](auto statement_id) -> ErrorOr<void> {
             auto title = m_database->result_column<String>(statement_id, 0);
             auto visit_count = m_database->result_column<i64>(statement_id, 1);

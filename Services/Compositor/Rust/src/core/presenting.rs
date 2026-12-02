@@ -187,12 +187,8 @@ impl CompositorCore {
 
     pub(super) fn context_is_effectively_visible_inner(&self, context_id: CompositorContextId) -> bool {
         let root_id = self.root_context_id_of(context_id);
-        self.context_if_present(root_id).is_some_and(|root| {
-            root.borrow().visibility() == ContextVisibility::Visible
-                || self
-                    .presenting_of(root_id)
-                    .is_some_and(|presenting| presenting.borrow().prewarm_pending)
-        })
+        self.context_if_present(root_id)
+            .is_some_and(|root| root.borrow().visibility() == ContextVisibility::Visible)
     }
 
     // The display a context is shown on and its refresh rate: its own, or those of the nearest context it is nested in
@@ -318,7 +314,7 @@ impl CompositorCore {
             self.schedule_animation_frames_if_needed(context_id, now);
             return;
         }
-        if !self.context_is_effectively_visible_inner(context_id) {
+        if !self.context_is_effectively_visible_inner(context_id) && !presenting.borrow().prewarm_pending {
             return;
         }
         let mut presenting = presenting.borrow_mut();
@@ -460,6 +456,10 @@ impl CompositorCore {
             self.host.request_display_ticks(context_id);
         }
         let Some(prepared_frame) = prepared_frame else {
+            if presenting.prewarm_pending && context.borrow().visibility() == ContextVisibility::Hidden {
+                presenting.prewarm_pending = false;
+                presenting.schedule_hidden_store_retirement(context_id, &self.host);
+            }
             return;
         };
 
@@ -600,17 +600,11 @@ impl CompositorCore {
                     device_pixel_ratio: delivery.device_pixel_ratio,
                 },
             );
-            if self
-                .context_if_present(context_id)
-                .is_some_and(|context| context.borrow().visibility() == ContextVisibility::Hidden)
-                && let Some(presenting) = self.presenting_of(context_id)
-            {
-                let mut presenting = presenting.borrow_mut();
-                if presenting.prewarm_pending {
-                    presenting.prewarm_pending = false;
-                    presenting.schedule_hidden_store_retirement(context_id, &self.host);
-                }
-            }
+        }
+        if context.borrow().visibility() == ContextVisibility::Hidden {
+            let mut presenting = presenting.borrow_mut();
+            presenting.prewarm_pending = false;
+            presenting.schedule_hidden_store_retirement(context_id, &self.host);
         }
         self.resize_backing_stores_if_needed(context_id, now);
         self.schedule_pending_present_frame_if_unblocked(context_id, now);
@@ -1191,7 +1185,22 @@ impl CompositorCore {
                 continue;
             };
             if !self.context_is_effectively_visible_inner(context_id) {
-                presenting.borrow_mut().unschedule_pending_present_frame();
+                let prewarm_on_this_display = {
+                    let presenting = presenting.borrow();
+                    presenting.prewarm_pending && presenting.display_id == display_id
+                        && presenting.pending_present_frame_scheduled()
+                };
+                if prewarm_on_this_display {
+                    self.add_backing_store_for_pending_frame_if_needed(context_id);
+                    let frame = presenting.borrow_mut().take_pending_present_frame_if_unblocked();
+                    if let Some(frame) = frame {
+                        self.present_frame(context_id, frame, now);
+                    } else if presenting.borrow().pending_present_frame_scheduled() {
+                        self.request_vsync_for(context_id);
+                    }
+                } else if !presenting.borrow().prewarm_pending {
+                    presenting.borrow_mut().unschedule_pending_present_frame();
+                }
                 continue;
             }
             let (context_display_id, display_refresh_rate) = self.display_of(context_id);

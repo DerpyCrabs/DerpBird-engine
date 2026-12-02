@@ -42,7 +42,8 @@
 
 namespace Compositor {
 
-static constexpr int gpu_completion_check_interval_ms = 1;
+static constexpr int initial_gpu_completion_check_interval_ms = 2;
+static constexpr int max_gpu_completion_check_interval_ms = 8;
 
 static_assert(IsTriviallyCopyable<Gfx::IntRect>);
 static_assert(IsTriviallyCopyable<Gfx::IntSize>);
@@ -1327,15 +1328,16 @@ u64 CompositorState::submit_frame(Gfx::PaintingSurface* surface)
     else
         did_finish();
     m_frame_being_submitted = {};
-    schedule_gpu_completion_check();
+    if (m_frame_submitted_with_no_gpu_work_in_flight == token)
+        m_gpu_work_in_flight.remove(token);
+    schedule_gpu_completion_check(initial_gpu_completion_check_interval_ms);
     return token;
 }
 
 void CompositorState::gpu_work_finished(u64 token)
 {
     m_gpu_work_in_flight.remove(token);
-    if (m_gpu_work_in_flight.is_empty() && m_gpu_completion_timer)
-        m_gpu_completion_timer->stop();
+    schedule_gpu_completion_check(initial_gpu_completion_check_interval_ms);
     RustFFI::compositor_core_gpu_work_finished(m_core, token, now_nanoseconds());
 }
 
@@ -1384,32 +1386,36 @@ static void log_presented_frame(u64 page_id, Gfx::IntRect damage)
     log->event("frame"sv, move(data));
 }
 
-void CompositorState::schedule_gpu_completion_check()
-{
-    if (!m_skia_backend_context || m_gpu_work_in_flight.is_empty())
-        return;
-    if (!m_gpu_completion_timer) {
-        m_gpu_completion_timer = Core::Timer::create_repeating(AK::Duration::from_milliseconds(gpu_completion_check_interval_ms), [this] {
-            check_gpu_completions();
-        });
-    }
-    if (!m_gpu_completion_timer->is_active())
-        m_gpu_completion_timer->start();
-}
-
-void CompositorState::check_gpu_completions()
+void CompositorState::schedule_gpu_completion_check(int interval_ms)
 {
     if (m_gpu_work_in_flight.is_empty()) {
         if (m_gpu_completion_timer)
             m_gpu_completion_timer->stop();
         return;
     }
+    if (!m_skia_backend_context)
+        return;
 
-    if (m_skia_backend_context)
-        m_skia_backend_context->check_async_work_completion();
+    auto interval = AK::Duration::from_milliseconds(interval_ms);
+    if (!m_gpu_completion_timer) {
+        m_gpu_completion_timer = Core::Timer::create_single_shot(interval, [this] {
+            check_gpu_completions();
+        });
+    }
+    if (!m_gpu_completion_timer->is_active() || m_gpu_completion_timer->interval() != interval)
+        m_gpu_completion_timer->restart(interval);
+}
 
-    if (m_gpu_work_in_flight.is_empty() && m_gpu_completion_timer)
-        m_gpu_completion_timer->stop();
+void CompositorState::check_gpu_completions()
+{
+    if (m_gpu_work_in_flight.is_empty())
+        return;
+
+    m_skia_backend_context->check_async_work_completion();
+    if (!m_gpu_completion_timer->is_active()) {
+        auto interval_ms = static_cast<int>(m_gpu_completion_timer->interval().to_milliseconds());
+        schedule_gpu_completion_check(min(interval_ms * 2, max_gpu_completion_check_interval_ms));
+    }
 }
 
 VSyncScheduler& CompositorState::vsync_scheduler_for_display(Optional<u64> display_id)

@@ -132,10 +132,8 @@ void ConnectionFromUI::view_enqueue_drag_event(u64 view_id, u64 input_id, Web::D
 
 void ConnectionFromUI::view_enqueue_pinch_event(u64 view_id, Web::PinchEvent event)
 {
-    if (auto* view = find_view(view_id)) {
+    if (auto* view = find_view(view_id))
         view->enqueue_input_event(move(event));
-        view->push_state_to_ui();
-    }
 }
 
 void ConnectionFromUI::release_backing_store(u64 page_id, i32 bitmap_id)
@@ -1431,10 +1429,8 @@ void ConnectionFromUI::view_clear_node_picker(u64 view_id)
 
 void ConnectionFromUI::view_node_picker_hover(u64 view_id, Web::DevicePixelPoint position)
 {
-    if (auto* view = find_view(view_id)) {
+    if (auto* view = find_view(view_id))
         view->node_picker_hover(position);
-        view->push_state_to_ui();
-    }
 }
 
 void ConnectionFromUI::view_node_picker_pick(u64 view_id, Web::DevicePixelPoint position)
