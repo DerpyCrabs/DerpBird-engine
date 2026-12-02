@@ -605,6 +605,7 @@ TEST_CASE(derpbird_script_world_isolates_globals_prototypes_and_dom_expandos)
 
 TEST_CASE(derpbird_script_world_revocation_releases_queued_web_lock)
 {
+    Core::EventLoop event_loop;
     install_test_fonts();
     Web::Bindings::create_a_principal_javascript_realm();
     auto& vm = Web::Bindings::main_thread_vm();
