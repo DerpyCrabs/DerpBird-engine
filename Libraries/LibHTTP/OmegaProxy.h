@@ -18,71 +18,276 @@ static bool omega_glob(StringView text, StringView pattern)
     return p == pattern.length();
 }
 
-static bool omega_condition(JsonObject const& condition, URL::URL const& url)
-{
-    auto type = condition.get_string("conditionType"sv).value_or(String {});
-    if (type == "TrueCondition"sv) return true;
-    if (type == "FalseCondition"sv) return false;
-    auto pattern_string = condition.get_string("pattern"sv).value_or(String {});
-    auto pattern = pattern_string.bytes_as_string_view();
-    auto host_string = url.serialized_host().to_byte_string().to_lowercase();
-    StringView host = host_string;
-    if (host.starts_with('[') && host.ends_with(']')) host = host.substring_view(1, host.length() - 2);
-    auto address = url.serialize();
-    if (type == "KeywordCondition"sv) return url.scheme() == "http"sv && address.bytes_as_string_view().contains(pattern);
-    if (type == "HostRegexCondition"sv || type == "UrlRegexCondition"sv) {
-        auto compiled = regex::ECMAScriptRegex::compile(Utf16String::from_utf8(pattern), {});
-        return !compiled.is_error() && compiled.value().test(Utf16String::from_utf8(type == "HostRegexCondition"sv ? host : address.bytes_as_string_view()), 0) == regex::MatchResult::Match;
+struct OmegaMatchContext {
+    URL::URL const& url;
+    ByteString lowered_host;
+    StringView host;
+    mutable Optional<String> address;
+    mutable Optional<Optional<IPv4Address>> ipv4;
+    mutable Optional<Optional<IPv6Address>> ipv6;
+
+    explicit OmegaMatchContext(URL::URL const& u)
+        : url(u)
+    {
+        auto view = u.serialized_host();
+        bool needs_lowercase = false;
+        for (char ch : view) {
+            if (ch >= 'A' && ch <= 'Z') {
+                needs_lowercase = true;
+                break;
+            }
+        }
+        if (needs_lowercase) {
+            lowered_host = view.to_byte_string().to_lowercase();
+            view = lowered_host.view();
+        }
+        if (view.starts_with('[') && view.ends_with(']'))
+            view = view.substring_view(1, view.length() - 2);
+        host = view;
     }
-    if (type == "IpCondition"sv) {
-        auto ip = condition.get_string("ip"sv).value_or(String {});
-        auto prefix = condition.get_u32("prefixLength"sv).value_or(0);
-        auto network = ByteString::formatted("{}/{}", ip, prefix);
-        if (auto v4 = IPv4Address::from_string(host); v4.has_value()) return address_matches(*v4, network);
-        if (auto v6 = IPv6Address::from_string(host); v6.has_value()) return address_matches(*v6, network);
+
+    StringView url_address() const
+    {
+        if (!address.has_value())
+            address = url.serialize();
+        return address->bytes_as_string_view();
+    }
+
+    Optional<IPv4Address> const& host_ipv4() const
+    {
+        if (!ipv4.has_value())
+            ipv4 = IPv4Address::from_string(host);
+        return *ipv4;
+    }
+
+    Optional<IPv6Address> const& host_ipv6() const
+    {
+        if (!ipv6.has_value())
+            ipv6 = IPv6Address::from_string(host);
+        return *ipv6;
+    }
+};
+
+struct CompiledOmegaCondition {
+    enum class Type : u8 {
+        True,
+        False,
+        Keyword,
+        HostRegex,
+        UrlRegex,
+        Ip,
+        Bypass,
+        HostWildcard,
+        UrlWildcard,
+    };
+
+    Type type { Type::False };
+    ByteString pattern;
+    Vector<ByteString> alternatives;
+    Optional<regex::ECMAScriptRegex> regex;
+    Optional<ByteString> bypass_scheme;
+    Optional<u16> bypass_port;
+    bool bypass_is_local { false };
+    bool bypass_is_cidr { false };
+    bool bypass_invalid_port { false };
+    bool bypass_leading_dot { false };
+
+    bool matches(OmegaMatchContext const& ctx) const
+    {
+        switch (type) {
+        case Type::True:
+            return true;
+        case Type::False:
+            return false;
+        case Type::Keyword:
+            return ctx.url.scheme() == "http"sv && ctx.url_address().contains(pattern.view());
+        case Type::HostRegex:
+            return regex.has_value() && regex->test(Utf16String::from_utf8(ctx.host), 0) == regex::MatchResult::Match;
+        case Type::UrlRegex:
+            return regex.has_value() && regex->test(Utf16String::from_utf8(ctx.url_address()), 0) == regex::MatchResult::Match;
+        case Type::Ip:
+            if (auto const& v4 = ctx.host_ipv4(); v4.has_value())
+                return address_matches(*v4, pattern.view());
+            if (auto const& v6 = ctx.host_ipv6(); v6.has_value())
+                return address_matches(*v6, pattern.view());
+            return false;
+        case Type::Bypass: {
+            if (bypass_is_local)
+                return !ctx.host.contains('.') || ctx.host == "127.0.0.1"sv;
+            if (bypass_scheme.has_value() && ctx.url.scheme() != bypass_scheme->view())
+                return false;
+            if (bypass_is_cidr) {
+                if (auto const& v4 = ctx.host_ipv4(); v4.has_value())
+                    return address_matches(*v4, pattern.view());
+                if (auto const& v6 = ctx.host_ipv6(); v6.has_value())
+                    return address_matches(*v6, pattern.view());
+                return false;
+            }
+            if (bypass_invalid_port)
+                return false;
+            if (bypass_port.has_value()) {
+                auto actual = ctx.url.port().value_or(ctx.url.scheme().is_one_of("https"sv, "wss"sv) ? 443 : 80);
+                if (*bypass_port != actual)
+                    return false;
+            }
+            if (bypass_leading_dot)
+                return ctx.host.ends_with(pattern.view());
+            return omega_glob(ctx.host, pattern.view());
+        }
+        case Type::UrlWildcard: {
+            auto address = ctx.url_address();
+            for (auto const& alternative : alternatives) {
+                if (omega_glob(address, alternative.view()))
+                    return true;
+            }
+            return false;
+        }
+        case Type::HostWildcard:
+            for (auto const& alt : alternatives) {
+                auto alternative = alt.view();
+                if (alternative.starts_with("**."sv)) {
+                    if (omega_glob(ctx.host, alternative.substring_view(1)))
+                        return true;
+                } else if (alternative.starts_with("*."sv) || alternative.starts_with('.')) {
+                    auto suffix = alternative.substring_view(alternative.starts_with('.') ? 1 : 2);
+                    if (omega_glob(ctx.host, suffix))
+                        return true;
+                    for (size_t i = 0; i < ctx.host.length(); ++i)
+                        if (ctx.host[i] == '.' && omega_glob(ctx.host.substring_view(i + 1), suffix))
+                            return true;
+                } else if (omega_glob(ctx.host, alternative)) {
+                    return true;
+                }
+            }
+            return false;
+        }
         return false;
     }
+};
+
+static CompiledOmegaCondition compile_omega_condition(JsonObject const& condition)
+{
+    CompiledOmegaCondition compiled;
+    auto type = condition.get_string("conditionType"sv).value_or(String {});
+    if (type == "TrueCondition"sv) {
+        compiled.type = CompiledOmegaCondition::Type::True;
+        return compiled;
+    }
+    if (type == "FalseCondition"sv) {
+        compiled.type = CompiledOmegaCondition::Type::False;
+        return compiled;
+    }
+    if (type == "IpCondition"sv) {
+        compiled.type = CompiledOmegaCondition::Type::Ip;
+        auto ip = condition.get_string("ip"sv).value_or(String {});
+        auto prefix = condition.get_u32("prefixLength"sv).value_or(0);
+        compiled.pattern = ByteString::formatted("{}/{}", ip, prefix);
+        return compiled;
+    }
+    auto pattern_string = condition.get_string("pattern"sv).value_or(String {});
+    auto pattern = pattern_string.bytes_as_string_view();
+    if (type == "KeywordCondition"sv) {
+        compiled.type = CompiledOmegaCondition::Type::Keyword;
+        compiled.pattern = pattern;
+        return compiled;
+    }
+    if (type == "HostRegexCondition"sv || type == "UrlRegexCondition"sv) {
+        compiled.type = type == "HostRegexCondition"sv ? CompiledOmegaCondition::Type::HostRegex : CompiledOmegaCondition::Type::UrlRegex;
+        auto maybe_regex = regex::ECMAScriptRegex::compile(Utf16String::from_utf8(pattern), {});
+        if (!maybe_regex.is_error())
+            compiled.regex = maybe_regex.release_value();
+        return compiled;
+    }
     if (type == "BypassCondition"sv) {
-        if (pattern == "<local>"sv) return !host.contains('.') || host == "127.0.0.1"sv;
+        compiled.type = CompiledOmegaCondition::Type::Bypass;
+        if (pattern == "<local>"sv) {
+            compiled.bypass_is_local = true;
+            return compiled;
+        }
         if (auto scheme = pattern.find("://"sv); scheme.has_value()) {
-            if (url.scheme() != pattern.substring_view(0, *scheme)) return false;
+            compiled.bypass_scheme = ByteString { pattern.substring_view(0, *scheme) };
             pattern = pattern.substring_view(*scheme + 3);
         }
         if (pattern.contains('/')) {
-            if (auto v4 = IPv4Address::from_string(host); v4.has_value()) return address_matches(*v4, pattern);
-            if (auto v6 = IPv6Address::from_string(host); v6.has_value()) return address_matches(*v6, pattern);
-            return false;
+            compiled.bypass_is_cidr = true;
+            compiled.pattern = pattern;
+            return compiled;
         }
         if (!IPv6Address::from_string(pattern).has_value()) {
             auto colon = pattern.find_last(':');
             auto bracket = pattern.find(']');
             if (colon.has_value() && (!bracket.has_value() || *colon > *bracket)) {
                 auto port = pattern.substring_view(*colon + 1).to_number<u16>();
-                auto actual = url.port().value_or(url.scheme().is_one_of("https"sv, "wss"sv) ? 443 : 80);
-                if (!port.has_value() || *port != actual) return false;
+                if (!port.has_value()) {
+                    compiled.bypass_invalid_port = true;
+                    return compiled;
+                }
+                compiled.bypass_port = *port;
                 pattern = pattern.substring_view(0, *colon);
             }
         }
-        if (pattern.starts_with('[') && pattern.ends_with(']')) pattern = pattern.substring_view(1, pattern.length() - 2);
-        if (pattern.starts_with('.')) return host.ends_with(pattern);
-        return omega_glob(host, pattern);
+        if (pattern.starts_with('[') && pattern.ends_with(']'))
+            pattern = pattern.substring_view(1, pattern.length() - 2);
+        compiled.bypass_leading_dot = pattern.starts_with('.');
+        compiled.pattern = pattern;
+        return compiled;
     }
-    for (auto alternative : pattern.split_view('|')) {
-        if (type == "UrlWildcardCondition"sv) {
-            if (omega_glob(address.bytes_as_string_view(), alternative)) return true;
-        } else {
-            if (alternative.starts_with("**."sv)) {
-                if (omega_glob(host, alternative.substring_view(1))) return true;
-            } else if (alternative.starts_with("*."sv) || alternative.starts_with('.')) {
-                auto suffix = alternative.substring_view(alternative.starts_with('.') ? 1 : 2);
-                if (omega_glob(host, suffix)) return true;
-                for (size_t i = 0; i < host.length(); ++i)
-                    if (host[i] == '.' && omega_glob(host.substring_view(i + 1), suffix)) return true;
-            } else if (omega_glob(host, alternative)) return true;
-        }
-    }
-    return false;
+    compiled.type = type == "UrlWildcardCondition"sv ? CompiledOmegaCondition::Type::UrlWildcard : CompiledOmegaCondition::Type::HostWildcard;
+    for (auto alternative : pattern.split_view('|'))
+        compiled.alternatives.append(ByteString { alternative });
+    return compiled;
 }
+
+struct CompiledOmegaProfile {
+    enum class Type : u8 {
+        Direct,
+        System,
+        Fixed,
+        Switch,
+    };
+
+    struct LinearRule {
+        size_t rule_index { 0 };
+        CompiledOmegaCondition condition;
+    };
+
+    String name;
+    Type type { Type::Direct };
+    size_t default_profile { 0 };
+    Vector<size_t> rule_targets;
+    HashMap<ByteString, size_t> exact_host_rules;
+    HashMap<ByteString, size_t> suffix_host_rules;
+    Vector<LinearRule> linear_rules;
+
+    Vector<CompiledOmegaCondition> bypass_list;
+    Optional<Proxy> proxy_for_http;
+    Optional<Proxy> proxy_for_https;
+    Optional<Proxy> fallback_proxy;
+    bool has_proxy_for_http { false };
+    bool has_proxy_for_https { false };
+};
+
+struct CompiledOmega : public RefCounted<CompiledOmega> {
+    static constexpr size_t DIRECT_PROFILE = NumericLimits<size_t>::max();
+    static constexpr size_t SYSTEM_PROFILE = NumericLimits<size_t>::max() - 1;
+
+    size_t active_profile_index { SYSTEM_PROFILE };
+    Vector<CompiledOmegaProfile> profiles;
+    HashMap<String, size_t> domain_rules;
+};
+
+ProxyConfiguration::ProxyConfiguration() = default;
+ProxyConfiguration::ProxyConfiguration(Optional<Proxy> http_proxy, Optional<Proxy> https_proxy, Vector<ByteString> no_proxy)
+    : m_http_proxy(move(http_proxy))
+    , m_https_proxy(move(https_proxy))
+    , m_no_proxy(move(no_proxy))
+{
+}
+ProxyConfiguration::ProxyConfiguration(ProxyConfiguration const&) = default;
+ProxyConfiguration::ProxyConfiguration(ProxyConfiguration&&) = default;
+ProxyConfiguration& ProxyConfiguration::operator=(ProxyConfiguration const&) = default;
+ProxyConfiguration& ProxyConfiguration::operator=(ProxyConfiguration&&) = default;
+ProxyConfiguration::~ProxyConfiguration() = default;
 
 static ErrorOr<void> validate_omega_condition(JsonValue const& value)
 {
@@ -220,65 +425,232 @@ ErrorOr<void> ProxyConfiguration::set_omega(JsonObject options, String active)
         });
         if (rule_error.has_value()) return rule_error.release_value();
     }
+
+    auto compiled = make_ref_counted<CompiledOmega>();
+    HashMap<String, size_t> profile_indices;
+    Vector<String> ordered_names;
+    ordered_names.ensure_capacity(names.size());
+    for (auto const& name : names) {
+        profile_indices.set(name, ordered_names.size());
+        ordered_names.append(name);
+    }
+    auto resolve_index = [&](String const& name) -> size_t {
+        if (name == "direct"sv) return CompiledOmega::DIRECT_PROFILE;
+        if (name == "system"sv) return CompiledOmega::SYSTEM_PROFILE;
+        return profile_indices.get(name).value_or(CompiledOmega::DIRECT_PROFILE);
+    };
+    compiled->active_profile_index = resolve_index(active);
+    compiled->profiles.ensure_capacity(ordered_names.size());
+    for (auto const& name : ordered_names) {
+        auto const& profile = options.get_object(TRY(String::formatted("+{}", name))).value();
+        auto type = profile.get_string("profileType"sv).value();
+        CompiledOmegaProfile entry;
+        entry.name = name;
+        if (type == "DirectProfile"sv) {
+            entry.type = CompiledOmegaProfile::Type::Direct;
+        } else if (type == "SystemProfile"sv) {
+            entry.type = CompiledOmegaProfile::Type::System;
+        } else if (type.is_one_of("SwitchProfile"sv, "VirtualProfile"sv)) {
+            entry.type = CompiledOmegaProfile::Type::Switch;
+            entry.default_profile = resolve_index(profile.get_string("defaultProfileName"sv).value());
+            if (auto rules = profile.get_array("rules"sv); rules.has_value()) {
+                entry.rule_targets.ensure_capacity(rules->size());
+                for (size_t rule_index = 0; rule_index < rules->size(); ++rule_index) {
+                    auto const& rule = rules->at(rule_index).as_object();
+                    entry.rule_targets.append(resolve_index(rule.get_string("profileName"sv).value()));
+                    auto const& condition = rule.get_object("condition"sv).value();
+                    auto cond_type = condition.get_string("conditionType"sv).value_or(String {});
+                    if (cond_type == "HostWildcardCondition"sv) {
+                        auto pattern = condition.get_string("pattern"sv).value_or(String {});
+                        Vector<ByteString> fallback_alternatives;
+                        for (auto alt : pattern.bytes_as_string_view().split_view('|')) {
+                            if (alt.starts_with("**."sv)) {
+                                fallback_alternatives.append(ByteString { alt });
+                            } else if (alt.starts_with("*."sv) || alt.starts_with('.')) {
+                                auto suffix = alt.substring_view(alt.starts_with('.') ? 1 : 2);
+                                if (!suffix.is_empty() && !suffix.contains('*') && !suffix.contains('?')) {
+                                    ByteString key { suffix };
+                                    if (!entry.suffix_host_rules.contains(key))
+                                        entry.suffix_host_rules.set(move(key), rule_index);
+                                } else {
+                                    fallback_alternatives.append(ByteString { alt });
+                                }
+                            } else if (!alt.is_empty() && !alt.contains('*') && !alt.contains('?')) {
+                                ByteString key { alt };
+                                if (!entry.exact_host_rules.contains(key))
+                                    entry.exact_host_rules.set(move(key), rule_index);
+                            } else {
+                                fallback_alternatives.append(ByteString { alt });
+                            }
+                        }
+                        if (!fallback_alternatives.is_empty()) {
+                            CompiledOmegaCondition cond;
+                            cond.type = CompiledOmegaCondition::Type::HostWildcard;
+                            cond.alternatives = move(fallback_alternatives);
+                            entry.linear_rules.append({ rule_index, move(cond) });
+                        }
+                    } else {
+                        entry.linear_rules.append({ rule_index, compile_omega_condition(condition) });
+                    }
+                }
+            }
+        } else {
+            entry.type = CompiledOmegaProfile::Type::Fixed;
+            if (auto bypass = profile.get_array("bypassList"sv); bypass.has_value()) {
+                entry.bypass_list.ensure_capacity(bypass->size());
+                for (auto const& condition : bypass->values())
+                    entry.bypass_list.append(compile_omega_condition(condition.as_object()));
+            }
+            entry.has_proxy_for_http = profile.has("proxyForHttp"sv);
+            entry.has_proxy_for_https = profile.has("proxyForHttps"sv);
+            if (auto p = endpoints.get(TRY(String::formatted("{}:proxyForHttp", name))); p.has_value())
+                entry.proxy_for_http = *p;
+            if (auto p = endpoints.get(TRY(String::formatted("{}:proxyForHttps", name))); p.has_value())
+                entry.proxy_for_https = *p;
+            if (auto p = endpoints.get(TRY(String::formatted("{}:fallbackProxy", name))); p.has_value())
+                entry.fallback_proxy = *p;
+        }
+        compiled->profiles.append(move(entry));
+    }
+    if (auto rules = options.get_object("-derpbirdDomainRules"sv); rules.has_value()) {
+        rules->for_each_member([&](auto const& host, auto const& target) {
+            compiled->domain_rules.set(host, resolve_index(target.as_string()));
+        });
+    }
+
     m_omega_options = move(options);
     m_active_profile = move(active);
-    m_omega_endpoints = move(endpoints);
+    m_compiled_omega = move(compiled);
     return {};
 }
 
-Optional<Proxy const&> ProxyConfiguration::omega_proxy_for(URL::URL const& url, String const& name, size_t depth) const
+ProxyConfiguration::OmegaResolution ProxyConfiguration::resolve_omega(URL::URL const& url, size_t current) const
 {
-    if (depth > 128 || name == "direct"sv || !url.scheme().is_one_of("http"sv, "https"sv, "ws"sv, "wss"sv)) return {};
-    if (name == "system"sv) {
-        if (is_excluded(url.serialized_host())) return {};
-        auto const& proxy = url.scheme().is_one_of("https"sv, "wss"sv) ? m_https_proxy : m_http_proxy;
-        if (proxy.has_value()) return *proxy;
+    if (!m_compiled_omega || !url.scheme().is_one_of("http"sv, "https"sv, "ws"sv, "wss"sv))
         return {};
-    }
-    auto profile = m_omega_options.get_object(MUST(String::formatted("+{}", name)));
-    if (!profile.has_value()) return {};
-    auto type = profile->get_string("profileType"sv).value_or(String {});
-    if (type == "DirectProfile"sv) return {};
-    if (type == "SystemProfile"sv) return omega_proxy_for(url, "system"_string, depth + 1);
-    if (type.is_one_of("SwitchProfile"sv, "VirtualProfile"sv)) {
-        if (auto rules = profile->get_array("rules"sv); rules.has_value()) for (auto const& rule : rules->values()) {
-            if (omega_condition(rule.as_object().get_object("condition"sv).value(), url))
-                return omega_proxy_for(url, rule.as_object().get_string("profileName"sv).value(), depth + 1);
+    Optional<OmegaMatchContext> match_context;
+    auto& compiled = *m_compiled_omega;
+    auto const& get_context = [&]() -> OmegaMatchContext const& {
+        if (!match_context.has_value())
+            match_context.emplace(url);
+        return *match_context;
+    };
+
+    for (size_t depth = 0; depth <= 128; ++depth) {
+        if (current == CompiledOmega::DIRECT_PROFILE)
+            return {};
+        if (current == CompiledOmega::SYSTEM_PROFILE) {
+            if (is_excluded(url.serialized_host()))
+                return {};
+            auto const& proxy = url.scheme().is_one_of("https"sv, "wss"sv) ? m_https_proxy : m_http_proxy;
+            if (proxy.has_value())
+                return { *proxy, "system"sv };
+            return {};
         }
-        return omega_proxy_for(url, profile->get_string("defaultProfileName"sv).value(), depth + 1);
+        if (current >= compiled.profiles.size())
+            return {};
+        auto const& profile = compiled.profiles[current];
+        switch (profile.type) {
+        case CompiledOmegaProfile::Type::Direct:
+            return {};
+        case CompiledOmegaProfile::Type::System:
+            current = CompiledOmega::SYSTEM_PROFILE;
+            continue;
+        case CompiledOmegaProfile::Type::Switch: {
+            size_t best_rule = profile.rule_targets.size();
+            if (!profile.exact_host_rules.is_empty() || !profile.suffix_host_rules.is_empty() || !profile.linear_rules.is_empty()) {
+                auto const& ctx = get_context();
+                if (!profile.exact_host_rules.is_empty()) {
+                    if (auto found = profile.exact_host_rules.get(ctx.host); found.has_value())
+                        best_rule = min(best_rule, *found);
+                }
+                if (!profile.suffix_host_rules.is_empty()) {
+                    if (auto found = profile.suffix_host_rules.get(ctx.host); found.has_value())
+                        best_rule = min(best_rule, *found);
+                    for (size_t i = 0; i < ctx.host.length(); ++i) {
+                        if (ctx.host[i] == '.') {
+                            if (auto found = profile.suffix_host_rules.get(ctx.host.substring_view(i + 1)); found.has_value())
+                                best_rule = min(best_rule, *found);
+                        }
+                    }
+                }
+                for (auto const& rule : profile.linear_rules) {
+                    if (rule.rule_index >= best_rule)
+                        break;
+                    if (rule.condition.matches(ctx)) {
+                        best_rule = rule.rule_index;
+                        break;
+                    }
+                }
+            }
+            current = best_rule < profile.rule_targets.size() ? profile.rule_targets[best_rule] : profile.default_profile;
+            continue;
+        }
+        case CompiledOmegaProfile::Type::Fixed: {
+            if (!profile.bypass_list.is_empty()) {
+                auto const& ctx = get_context();
+                for (auto const& condition : profile.bypass_list) {
+                    if (condition.matches(ctx))
+                        return {};
+                }
+            }
+            bool is_https = url.scheme().is_one_of("https"sv, "wss"sv);
+            Optional<Proxy> const* selected = nullptr;
+            if (is_https)
+                selected = profile.has_proxy_for_https ? &profile.proxy_for_https : &profile.fallback_proxy;
+            else
+                selected = profile.has_proxy_for_http ? &profile.proxy_for_http : &profile.fallback_proxy;
+            if (selected && selected->has_value())
+                return { **selected, profile.name.bytes_as_string_view() };
+            return {};
+        }
+        }
     }
-    if (auto bypass = profile->get_array("bypassList"sv); bypass.has_value()) for (auto const& condition : bypass->values())
-        if (omega_condition(condition.as_object(), url)) return {};
-    auto field = url.scheme().is_one_of("https"sv, "wss"sv) ? "proxyForHttps"sv : "proxyForHttp"sv;
-    if (!profile->has(field)) field = "fallbackProxy"sv;
-    return m_omega_endpoints.get(MUST(String::formatted("{}:{}", name, field)));
+    return {};
+}
+
+Optional<Proxy const&> ProxyConfiguration::proxy_for(URL::URL const& url) const
+{
+    if (m_compiled_omega) {
+        if (url.scheme().is_one_of("http"sv, "https"sv, "ws"sv, "wss"sv)) {
+            if (!m_compiled_omega->domain_rules.is_empty()) {
+                if (auto target = m_compiled_omega->domain_rules.get(url.serialized_host()); target.has_value())
+                    return resolve_omega(url, *target).proxy;
+            }
+        }
+        if (m_active_profile != "system"sv)
+            return resolve_omega(url, m_compiled_omega->active_profile_index).proxy;
+    }
+    Optional<Proxy> const* proxy = nullptr;
+    if (url.scheme().is_one_of("http"sv, "ws"sv))
+        proxy = &m_http_proxy;
+    else if (url.scheme().is_one_of("https"sv, "wss"sv))
+        proxy = &m_https_proxy;
+
+    if (!proxy || !proxy->has_value() || !url.host().has_value())
+        return {};
+    if (is_excluded(url.serialized_host()))
+        return {};
+    return **proxy;
 }
 
 String ProxyConfiguration::profile_for(URL::URL const& url) const
 {
-    if (!proxy_for(url).has_value()) return "direct"_string;
-    auto name = m_active_profile.is_empty() ? "system"_string : m_active_profile;
-    if (auto rules = m_omega_options.get_object("-derpbirdDomainRules"sv); rules.has_value())
-        name = rules->get_string(url.serialized_host()).value_or(name);
-    for (size_t depth = 0; depth < 129; ++depth) {
-        if (name.is_one_of("direct"sv, "system"sv)) return name;
-        auto profile = m_omega_options.get_object(MUST(String::formatted("+{}", name)));
-        if (!profile.has_value()) return "direct"_string;
-        auto type = profile->get_string("profileType"sv).value_or(String {});
-        if (type == "SystemProfile"sv) return "system"_string;
-        if (!type.is_one_of("SwitchProfile"sv, "VirtualProfile"sv)) return name;
-        auto next = profile->get_string("defaultProfileName"sv).value_or("direct"_string);
-        if (auto rules = profile->get_array("rules"sv); rules.has_value()) {
-            for (auto const& rule : rules->values()) {
-                if (omega_condition(rule.as_object().get_object("condition"sv).value(), url)) {
-                    next = rule.as_object().get_string("profileName"sv).value();
-                    break;
+    if (m_compiled_omega) {
+        if (url.scheme().is_one_of("http"sv, "https"sv, "ws"sv, "wss"sv)) {
+            if (!m_compiled_omega->domain_rules.is_empty()) {
+                if (auto target = m_compiled_omega->domain_rules.get(url.serialized_host()); target.has_value()) {
+                    auto resolved = resolve_omega(url, *target);
+                    return resolved.proxy.has_value() ? MUST(String::from_utf8(resolved.profile_name)) : "direct"_string;
                 }
             }
         }
-        name = move(next);
+        if (m_active_profile != "system"sv) {
+            auto resolved = resolve_omega(url, m_compiled_omega->active_profile_index);
+            return resolved.proxy.has_value() ? MUST(String::from_utf8(resolved.profile_name)) : "direct"_string;
+        }
     }
-    return "direct"_string;
+    return proxy_for(url).has_value() ? "system"_string : "direct"_string;
 }
 
 }

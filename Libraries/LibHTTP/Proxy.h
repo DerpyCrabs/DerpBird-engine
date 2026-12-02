@@ -11,11 +11,14 @@
 #include <AK/JsonObject.h>
 #include <AK/HashMap.h>
 #include <AK/Optional.h>
+#include <AK/RefPtr.h>
 #include <AK/Vector.h>
 #include <LibIPC/Forward.h>
 #include <LibURL/Forward.h>
 
 namespace HTTP {
+
+struct CompiledOmega;
 
 struct Proxy {
     enum class Type : u8 {
@@ -50,13 +53,13 @@ public:
     static ProxyConfiguration from_environment();
     static ProxyConfiguration from_environment(EnvironmentLookup const&);
 
-    ProxyConfiguration() = default;
-    ProxyConfiguration(Optional<Proxy> http_proxy, Optional<Proxy> https_proxy, Vector<ByteString> no_proxy)
-        : m_http_proxy(move(http_proxy))
-        , m_https_proxy(move(https_proxy))
-        , m_no_proxy(move(no_proxy))
-    {
-    }
+    ProxyConfiguration();
+    ProxyConfiguration(Optional<Proxy> http_proxy, Optional<Proxy> https_proxy, Vector<ByteString> no_proxy);
+    ProxyConfiguration(ProxyConfiguration const&);
+    ProxyConfiguration(ProxyConfiguration&&);
+    ProxyConfiguration& operator=(ProxyConfiguration const&);
+    ProxyConfiguration& operator=(ProxyConfiguration&&);
+    ~ProxyConfiguration();
 
     Optional<Proxy const&> proxy_for(URL::URL const&) const;
 
@@ -74,10 +77,14 @@ public:
 
 private:
     bool is_excluded(StringView host) const;
-    Optional<Proxy const&> omega_proxy_for(URL::URL const&, String const&, size_t depth = 0) const;
+    struct OmegaResolution {
+        Optional<Proxy const&> proxy;
+        StringView profile_name;
+    };
+    OmegaResolution resolve_omega(URL::URL const&, size_t start_profile) const;
     JsonObject m_omega_options;
     String m_active_profile;
-    HashMap<String, Proxy> m_omega_endpoints;
+    RefPtr<CompiledOmega> m_compiled_omega;
 
     Optional<Proxy> m_http_proxy;
     Optional<Proxy> m_https_proxy;

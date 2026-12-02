@@ -11,6 +11,8 @@
 #include <LibHTTP/Proxy.h>
 #include <AK/JsonArray.h>
 #include <AK/HashTable.h>
+#include <AK/NumericLimits.h>
+#include <AK/RefCounted.h>
 #include <LibRegex/ECMAScriptRegex.h>
 #include <AK/Utf16String.h>
 #include <LibIPC/Decoder.h>
@@ -186,29 +188,6 @@ ProxyConfiguration ProxyConfiguration::from_environment(EnvironmentLookup const&
         https_proxy.has_value() ? move(https_proxy) : all_proxy,
         move(no_proxy),
     };
-}
-
-Optional<Proxy const&> ProxyConfiguration::proxy_for(URL::URL const& url) const
-{
-    if (url.scheme().is_one_of("http"sv, "https"sv, "ws"sv, "wss"sv)) {
-        if (auto rules = m_omega_options.get_object("-derpbirdDomainRules"sv); rules.has_value()) {
-            if (auto target = rules->get_string(url.serialized_host()); target.has_value())
-                return omega_proxy_for(url, *target);
-        }
-    }
-    if (m_omega_options.size() && m_active_profile != "system"sv)
-        return omega_proxy_for(url, m_active_profile);
-    Optional<Proxy> const* proxy = nullptr;
-    if (url.scheme().is_one_of("http"sv, "ws"sv))
-        proxy = &m_http_proxy;
-    else if (url.scheme().is_one_of("https"sv, "wss"sv))
-        proxy = &m_https_proxy;
-
-    if (!proxy || !proxy->has_value() || !url.host().has_value())
-        return {};
-    if (is_excluded(url.serialized_host()))
-        return {};
-    return **proxy;
 }
 
 static bool address_matches(IPv4Address address, StringView entry)
