@@ -4,7 +4,7 @@ pub struct CosmeticPolicy { all: Engine, specific: Engine }
 fn select(rules: &str, names: &[&str]) -> Engine {
     let mut selected = String::new();
     for line in rules.lines().map(str::trim) {
-        if !line.starts_with("@@") { continue; }
+        if !line.starts_with("@@") || !names.iter().any(|name| line.contains(name)) { continue; }
         let Some(dollar) = crate::filters::network_filter_option_start(line) else { continue; };
         let pattern = &line[..dollar];
         let Ok(options) = crate::filters::split_filter_options(&line[dollar + 1..]) else { continue; };

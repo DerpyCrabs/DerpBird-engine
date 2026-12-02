@@ -10,6 +10,7 @@ impl UrlSkipEngine {
         let mut groups = BTreeMap::<String, Vec<String>>::new();
         for (text, trusted) in sources {
             for line in text.lines().map(str::trim) {
+                if !line.contains("urlskip") { continue; }
                 if !trusted && !line.starts_with("@@") { continue; }
                 if let Some((steps, rule)) = extract(line) {
                     groups.entry(steps.to_owned()).or_default().push(rule);

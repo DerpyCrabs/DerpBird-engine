@@ -30,7 +30,29 @@ impl Predicate {
 
 /// Header conditions share an indexed URL engine. Regexes compile once at list load,
 /// with the same bounded source, compiled-program and DFA budgets as removeparam.
-pub struct ResponseHeaderEngine { groups: Vec<(Option<Predicate>, Engine, Vec<String>)> }
+pub struct ResponseHeaderEngine {
+    groups: Vec<(Option<Predicate>, Engine, Vec<String>)>,
+    url_prefilter: Option<Engine>,
+    prefilter_always: bool,
+}
+fn strip_ipaddress_for_prefilter(rule: &str) -> String {
+    let Some(dollar) = crate::filters::network_filter_option_start(rule) else {
+        return rule.to_owned();
+    };
+    let rest = &rule[dollar + 1..];
+    if !rest.contains("ipaddress=") {
+        return rule.to_owned();
+    }
+    let Ok(options) = crate::filters::split_filter_options(rest) else {
+        return rule.to_owned();
+    };
+    let kept: Vec<&str> = options.into_iter().filter(|opt| !opt.starts_with("ipaddress=")).collect();
+    if kept.is_empty() {
+        rule[..dollar].to_owned()
+    } else {
+        format!("{}${}", &rule[..dollar], kept.join(","))
+    }
+}
 impl ResponseHeaderEngine {
     pub fn new(rules: &str) -> Self { Self::new_for_kind(rules, false) }
     pub fn new_for_kind(rules: &str, request: bool) -> Self {
@@ -39,27 +61,56 @@ impl ResponseHeaderEngine {
     pub fn new_for_sources<'a>(sources: impl Iterator<Item = (&'a str, &'a str)>, request: bool) -> Self {
         let mut groups = BTreeMap::<String, Vec<(String, String)>>::new();
         for (rules, name) in sources {
+            let clean_name = if name.is_empty() { String::new() } else { name.replace(['\r', '\n'], " ") };
             for (line_number, line) in rules.lines().map(str::trim).enumerate() {
                 if let Some((condition, rule)) = extract(line, request) {
-                    let original = if name.is_empty() { line.to_owned() } else {
-                        format!("{}\n! Source: {} · line {}", line, name.replace(['\r', '\n'], " "), line_number + 1)
+                    let original = if clean_name.is_empty() { line.to_owned() } else {
+                        format!("{}\n! Source: {} · line {}", line, clean_name, line_number + 1)
                     };
                     groups.entry(condition.to_owned()).or_default().push((rule, crate::sourcemap::bounded_rule_text(&original)));
                 }
             }
         }
-        Self { groups: groups.into_iter().filter_map(|(condition, rules)| {
+        let mut prefilter_rules = Vec::new();
+        let mut prefilter_always = false;
+        let built_groups: Vec<_> = groups.into_iter().filter_map(|(condition, rules)| {
             let predicate = if condition.is_empty() { None } else { Some(Predicate::parse(&condition)?) };
+            if predicate.is_some() {
+                for (rule, _) in &rules {
+                    if !rule.starts_with("@@") {
+                        let stripped = strip_ipaddress_for_prefilter(rule);
+                        if crate::filters::network::NetworkFilter::parse(&stripped, false, crate::lists::ParseOptions::default()).is_ok() {
+                            prefilter_rules.push(stripped);
+                        } else {
+                            prefilter_always = true;
+                        }
+                    }
+                }
+            }
             let mut filters = crate::FilterSet::new(true);
             filters.add_filter_list(rules.iter().map(|(rule, _)| rule.as_str()).collect::<Vec<_>>().join("\n"), crate::lists::ParseOptions::default());
             Some((predicate, Engine::new_with_filter_set_no_optimize(filters), rules.into_iter().map(|(_, original)| original).collect()))
-        }).collect() }
+        }).collect();
+        let url_prefilter = if !prefilter_always && !prefilter_rules.is_empty() {
+            let mut filters = crate::FilterSet::new(false);
+            filters.add_filter_list(prefilter_rules.join("\n"), crate::lists::ParseOptions::default());
+            Some(Engine::new_with_filter_set_no_optimize(filters))
+        } else {
+            None
+        };
+        Self { groups: built_groups, url_prefilter, prefilter_always }
     }
     pub fn is_empty(&self) -> bool { self.groups.is_empty() }
+    pub fn may_match_request(&self, request: &Request) -> bool {
+        if self.groups.is_empty() { return false; }
+        if self.prefilter_always { return true; }
+        self.url_prefilter.as_ref().is_some_and(|engine| engine.check_network_request_subset(request, false, true).filter.is_some())
+    }
     pub fn should_block(&self, request: &Request, headers: &[(String, String)], ordinary_exception: bool) -> bool {
         self.check(request, headers, ordinary_exception).0
     }
     pub fn check(&self, request: &Request, headers: &[(String, String)], ordinary_exception: bool) -> (bool, String) {
+        if !self.may_match_request(request) { return (false, String::new()); }
         let mut blocked = false;
         let mut matched_rule = String::new();
         let mut exempt = ordinary_exception;
@@ -80,7 +131,7 @@ impl ResponseHeaderEngine {
 }
 
 fn extract(line: &str, request: bool) -> Option<(&str, String)> {
-    if line.starts_with('!') || line.contains("##") || line.contains("#@#") { return None; }
+    if line.starts_with('!') || !line.contains(if request { "requestheader" } else { "header" }) || line.contains("##") || line.contains("#@#") { return None; }
     let dollar = crate::filters::network_filter_option_start(line)?;
     let mut rest = &line[dollar + 1..];
     let selected = |name: &str| if request { name == "requestheader" } else { name == "header" || name == "responseheader" };

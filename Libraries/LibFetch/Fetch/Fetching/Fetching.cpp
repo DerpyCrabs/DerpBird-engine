@@ -2038,8 +2038,7 @@ static NonnullRefPtr<PendingResponse> continue_http_network_or_cache_fetch(Infra
             if (auto const& reserved = http_request->reserved_client_snapshot()) top_level_url = reserved->environment.top_level_creation_url;
             else if (auto const& client = http_request->client_snapshot()) top_level_url = client->environment.top_level_creation_url;
             if (http_request->derpbird_popup_source.has_value()
-                || loader.has_userscript_request_rules()
-                || (loader.content_blocking_enabled_for_url(top_level_url) && ContentBlocker::the().has_request_header_filters())) stored_response = nullptr;
+                || loader.has_userscript_request_rules()) stored_response = nullptr;
             if (stored_response) {
                 // WebContent's optional memory cache bypasses ResourceLoader and
                 // RequestServer; apply the same response condition before using it.
@@ -2049,28 +2048,32 @@ static NonnullRefPtr<PendingResponse> continue_http_network_or_cache_fetch(Infra
                         source = client->content_blocker_source_url;
                     auto type = ContentBlocker::resource_type_from_fetch_metadata(http_request->destination(), http_request->initiator_type(), http_request->mode());
                     if (http_request->derpbird_subframe_navigation) type = ContentBlocker::ResourceType::Subdocument;
-                    auto direct = ContentBlocker::the().check(http_request->current_url(), source, type, http_request->method(), top_level_url);
-                    if (direct.blocked && !direct.substitute.has_value()) {
-                        loader.report_blocked_resource(http_request->current_url(), "Request (cache)"sv, direct.matched_rule);
-                        return PendingResponse::create(fetch_params, Infrastructure::Response::network_error("Cached request blocked by content filter"_string));
-                    }
-                    auto canonical = ContentBlocker::the().check_canonical_hosts(http_request->current_url(), source, type, http_request->method(), stored_response->header_list()->canonical_host_names(), top_level_url);
-                    if (direct.substitute.has_value() || direct.rewritten_url.has_value() || canonical.substitute.has_value() || canonical.rewritten_url.has_value()
-                        || !ContentBlocker::the().csp_for_response(http_request->current_url(), source, type, http_request->method(), top_level_url).is_empty()
-                        || !ContentBlocker::the().response_replacements(http_request->current_url(), source, type, http_request->method(), top_level_url).is_empty()
-                        || !ContentBlocker::the().response_modifiers(http_request->current_url(), source, type, http_request->method(), true, top_level_url).is_empty()) {
-                        // Re-enter the transport policy path so local replacements and
-                        // query redirects use Fetch's ordinary response machinery.
+                    if (ContentBlocker::the().may_match_request_header_filter(http_request->current_url(), source, type, http_request->method(), top_level_url)) {
                         stored_response = nullptr;
-                    } else if (direct.blocked || canonical.blocked) {
-                        loader.report_blocked_resource(http_request->current_url(), direct.blocked ? "Request (cache)"sv : "CNAME (cache)"sv, direct.blocked ? direct.matched_rule : canonical.matched_rule);
-                        return PendingResponse::create(fetch_params, Infrastructure::Response::network_error("Cached response blocked by canonical content filter"_string));
-                    }
-                    if (stored_response) {
-                        auto decision = ContentBlocker::the().check_response(http_request->current_url(), source, type, http_request->method(), *stored_response->header_list(), top_level_url);
-                        if (decision.blocked) {
-                            loader.report_blocked_resource(http_request->current_url(), "Response header (cache)"sv, decision.matched_rule);
-                            return PendingResponse::create(fetch_params, Infrastructure::Response::network_error("Response blocked by content filter"_string));
+                    } else {
+                        auto direct = ContentBlocker::the().check(http_request->current_url(), source, type, http_request->method(), top_level_url);
+                        if (direct.blocked && !direct.substitute.has_value()) {
+                            loader.report_blocked_resource(http_request->current_url(), "Request (cache)"sv, direct.matched_rule);
+                            return PendingResponse::create(fetch_params, Infrastructure::Response::network_error("Cached request blocked by content filter"_string));
+                        }
+                        auto canonical = ContentBlocker::the().check_canonical_hosts(http_request->current_url(), source, type, http_request->method(), stored_response->header_list()->canonical_host_names(), top_level_url);
+                        if (direct.substitute.has_value() || direct.rewritten_url.has_value() || canonical.substitute.has_value() || canonical.rewritten_url.has_value()
+                            || !ContentBlocker::the().csp_for_response(http_request->current_url(), source, type, http_request->method(), top_level_url).is_empty()
+                            || !ContentBlocker::the().response_replacements(http_request->current_url(), source, type, http_request->method(), top_level_url).is_empty()
+                            || !ContentBlocker::the().response_modifiers(http_request->current_url(), source, type, http_request->method(), true, top_level_url).is_empty()) {
+                            // Re-enter the transport policy path so local replacements and
+                            // query redirects use Fetch's ordinary response machinery.
+                            stored_response = nullptr;
+                        } else if (direct.blocked || canonical.blocked) {
+                            loader.report_blocked_resource(http_request->current_url(), direct.blocked ? "Request (cache)"sv : "CNAME (cache)"sv, direct.blocked ? direct.matched_rule : canonical.matched_rule);
+                            return PendingResponse::create(fetch_params, Infrastructure::Response::network_error("Cached response blocked by canonical content filter"_string));
+                        }
+                        if (stored_response && ContentBlocker::the().may_match_header_filter(http_request->current_url(), source, type, http_request->method(), top_level_url)) {
+                            auto decision = ContentBlocker::the().check_response(http_request->current_url(), source, type, http_request->method(), *stored_response->header_list(), top_level_url);
+                            if (decision.blocked) {
+                                loader.report_blocked_resource(http_request->current_url(), "Response header (cache)"sv, decision.matched_rule);
+                                return PendingResponse::create(fetch_params, Infrastructure::Response::network_error("Response blocked by content filter"_string));
+                            }
                         }
                     }
                 }

@@ -203,7 +203,7 @@ impl AbstractNetworkFilter<'_> {
 
 /// A slash-leading URL path is not necessarily a regex. A closing slash
 /// starts an option boundary only when followed immediately by `$`.
-pub(crate) fn network_filter_option_start(line: &str) -> Option<usize> {
+pub fn network_filter_option_start(line: &str) -> Option<usize> {
     let pattern = line.strip_prefix("@@").unwrap_or(line);
     let prefix = line.len() - pattern.len();
     if let Some(end) = regex_literal_end(pattern) {
@@ -213,7 +213,7 @@ pub(crate) fn network_filter_option_start(line: &str) -> Option<usize> {
     pattern.find('$').map(|index| prefix + index)
 }
 
-pub(crate) fn split_filter_options(raw_options: &str) -> Result<Vec<&str>, NetworkFilterError> {
+pub fn split_filter_options(raw_options: &str) -> Result<Vec<&str>, NetworkFilterError> {
     let mut result = Vec::new();
     if raw_options.is_empty() || raw_options.ends_with(',') {
         return Err(NetworkFilterError::FilterParseError);

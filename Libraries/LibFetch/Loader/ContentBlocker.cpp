@@ -225,63 +225,6 @@ static ErrorOr<String> join_lines(ReadonlySpan<Utf16FlyString> lines)
     return builder.to_string();
 }
 
-static bool line_looks_like_supported_cosmetic_rule(StringView line)
-{
-    auto trimmed_line = line.trim_whitespace();
-    if (trimmed_line.is_empty() || trimmed_line.starts_with('!') || trimmed_line.starts_with('['))
-        return false;
-
-    auto sharp_index = trimmed_line.find('#');
-    if (!sharp_index.has_value())
-        return false;
-
-    auto after_sharp_index = *sharp_index + 1;
-    if (after_sharp_index >= trimmed_line.length())
-        return false;
-
-    auto second_sharp_index = trimmed_line.find('#', after_sharp_index);
-    if (!second_sharp_index.has_value())
-        return false;
-
-    auto between_sharps = trimmed_line.substring_view(after_sharp_index, *second_sharp_index - after_sharp_index);
-    if (between_sharps.starts_with('@')) {
-        if (*sharp_index == 0)
-            return false;
-        between_sharps = between_sharps.substring_view(1);
-    }
-    if (between_sharps.starts_with('?'))
-        between_sharps = between_sharps.substring_view(1);
-
-    return between_sharps.is_empty();
-}
-
-static bool rules_contain_cosmetic_rules(ReadonlyBytes rules_bytes)
-{
-    if (StringView { rules_bytes }.trim_whitespace().starts_with('{')) {
-        auto bundle = JsonValue::from_string(StringView { rules_bytes });
-        if (bundle.is_error() || !bundle.value().is_object()) return false;
-        auto lists = bundle.value().as_object().get_array("lists"sv);
-        if (!lists.has_value()) return false;
-        for (auto const& list : lists->values()) {
-            if (!list.is_object()) continue;
-            auto text = list.as_object().get_string("text"sv);
-            if (!text.has_value()) continue;
-            bool found = false;
-            text->bytes_as_string_view().for_each_split_view('\n', SplitBehavior::Nothing, [&](StringView line) {
-                if (line_looks_like_supported_cosmetic_rule(line)) found = true;
-            });
-            if (found) return true;
-        }
-        return false;
-    }
-    bool has_cosmetic_rules = false;
-    StringView { rules_bytes }.for_each_split_view('\n', SplitBehavior::Nothing, [&](StringView line) {
-        if (line_looks_like_supported_cosmetic_rule(line))
-            has_cosmetic_rules = true;
-    });
-    return has_cosmetic_rules;
-}
-
 ErrorOr<void> ContentBlocker::set_patterns(ReadonlySpan<String> patterns)
 {
     StringBuilder builder;
@@ -306,12 +249,22 @@ ErrorOr<void> ContentBlocker::set_rules_from_bytes(ReadonlyBytes rules_bytes)
         MutexLocker locker(m_mutex);
         ContentBlocking::FFI::rust_content_blocker_free(m_engine.exchange(nullptr));
         m_has_cosmetic_rules = false;
+        m_has_header_filters = false;
+        m_has_request_header_filters = false;
+        m_has_ip_address_filters = false;
+        m_has_permissions_filters = false;
+        m_has_replacement_filters = false;
+        m_has_response_header_removals = false;
         return {};
     }
 
     String prepared;
     auto input = StringView { rules_bytes };
-    if (input.trim_whitespace().starts_with('{')) {
+    // Fast-path bundles already preprocessed once by the browser process, avoiding
+    // two 6+ MiB JSON parse/reserialize round-trips in every renderer process.
+    if (input.starts_with(R"({"derpbirdFilterBundle":1,"preprocessed":true,)"sv)) {
+        // Use rules_bytes directly.
+    } else if (input.trim_whitespace().starts_with('{')) {
         auto bundle = TRY(JsonValue::from_string(input));
         if (!bundle.is_object()) return Error::from_string_literal("Invalid filter bundle");
         auto lists = bundle.as_object().get_array("lists"sv);
@@ -327,19 +280,32 @@ ErrorOr<void> ContentBlocker::set_rules_from_bytes(ReadonlyBytes rules_bytes)
         }
         bundle.as_object().set("lists"sv, move(processed));
         prepared = bundle.serialized();
+        rules_bytes = prepared.bytes();
     } else {
         prepared = TRY(preprocess_derpbird_filter_list(input));
+        rules_bytes = prepared.bytes();
     }
-    rules_bytes = prepared.bytes();
     auto* engine = ContentBlocking::FFI::rust_content_blocker_create(rules_bytes);
     if (!engine)
         return Error::from_string_literal("Failed to create content blocker");
 
-    auto has_cosmetic_rules = rules_contain_cosmetic_rules(rules_bytes);
+    auto has_cosmetic_rules = ContentBlocking::FFI::rust_content_blocker_has_cosmetic_rules(engine);
+    auto has_header_filters = ContentBlocking::FFI::rust_content_blocker_has_header_filters(engine);
+    auto has_request_header_filters = ContentBlocking::FFI::rust_content_blocker_has_request_header_filters(engine);
+    auto has_ip_address_filters = ContentBlocking::FFI::rust_content_blocker_has_ip_address_filters(engine);
+    auto has_permissions_filters = ContentBlocking::FFI::rust_content_blocker_has_permissions_filters(engine);
+    auto has_replacement_filters = ContentBlocking::FFI::rust_content_blocker_has_replacement_filters(engine);
+    auto has_response_header_removals = ContentBlocking::FFI::rust_content_blocker_has_response_header_removals(engine);
 
     MutexLocker locker(m_mutex);
     ContentBlocking::FFI::rust_content_blocker_free(m_engine.exchange(engine));
     m_has_cosmetic_rules = has_cosmetic_rules;
+    m_has_header_filters = has_header_filters;
+    m_has_request_header_filters = has_request_header_filters;
+    m_has_ip_address_filters = has_ip_address_filters;
+    m_has_permissions_filters = has_permissions_filters;
+    m_has_replacement_filters = has_replacement_filters;
+    m_has_response_header_removals = has_response_header_removals;
     return {};
 }
 
@@ -516,16 +482,54 @@ Utf16String ContentBlocker::html_filter_runtime()
 
 bool ContentBlocker::has_request_header_filters() const
 {
-    MutexLocker locker(m_mutex);
-    auto* engine = m_engine.load();
-    return engine && ContentBlocking::FFI::rust_content_blocker_has_request_header_filters(engine);
+    return m_has_request_header_filters.load(AK::MemoryOrder::memory_order_relaxed);
 }
 
 bool ContentBlocker::has_header_filters() const
 {
+    return m_has_header_filters.load(AK::MemoryOrder::memory_order_relaxed);
+}
+
+bool ContentBlocker::may_match_header_filter(URL::URL const& url, URL::URL const& source, ResourceType type, StringView method, Optional<URL::URL> const& top_url) const
+{
+    if (!has_header_filters() || !url.scheme().is_one_of("http"sv, "https"sv))
+        return false;
     MutexLocker locker(m_mutex);
     auto* engine = m_engine.load();
-    return engine && ContentBlocking::FFI::rust_content_blocker_has_header_filters(engine);
+    if (!engine)
+        return false;
+    auto address = serialized_url_for_matching(url);
+    auto origin = serialized_url_for_matching(source_url_for_matching(source));
+    auto top_context = serialized_top_context(url, source, type, top_url);
+    return ContentBlocking::FFI::rust_content_blocker_may_match_header_filter(engine, address.bytes(), origin.bytes(), resource_type_to_adblock_request_type(type).bytes(), method.bytes(), top_context.bytes());
+}
+
+bool ContentBlocker::may_match_request_header_filter(URL::URL const& url, URL::URL const& source, ResourceType type, StringView method, Optional<URL::URL> const& top_url) const
+{
+    if (!has_request_header_filters() || !url.scheme().is_one_of("http"sv, "https"sv))
+        return false;
+    MutexLocker locker(m_mutex);
+    auto* engine = m_engine.load();
+    if (!engine)
+        return false;
+    auto address = serialized_url_for_matching(url);
+    auto origin = serialized_url_for_matching(source_url_for_matching(source));
+    auto top_context = serialized_top_context(url, source, type, top_url);
+    return ContentBlocking::FFI::rust_content_blocker_may_match_request_header_filter(engine, address.bytes(), origin.bytes(), resource_type_to_adblock_request_type(type).bytes(), method.bytes(), top_context.bytes());
+}
+
+bool ContentBlocker::may_match_ip_address_filter(URL::URL const& url, URL::URL const& source, ResourceType type, StringView method, Optional<URL::URL> const& top_url) const
+{
+    if (!has_ip_address_filters() || !url.scheme().is_one_of("http"sv, "https"sv))
+        return false;
+    MutexLocker locker(m_mutex);
+    auto* engine = m_engine.load();
+    if (!engine)
+        return false;
+    auto address = serialized_url_for_matching(url);
+    auto origin = serialized_url_for_matching(source_url_for_matching(source));
+    auto top_context = serialized_top_context(url, source, type, top_url);
+    return ContentBlocking::FFI::rust_content_blocker_may_match_ip_address_filter(engine, address.bytes(), origin.bytes(), resource_type_to_adblock_request_type(type).bytes(), method.bytes(), top_context.bytes());
 }
 
 ContentBlocker::Decision ContentBlocker::check_response(URL::URL const& url, URL::URL const& source, ResourceType type, StringView method, HTTP::HeaderList const& headers, Optional<URL::URL> const& top_url, StringView ip_addresses) const
@@ -586,9 +590,7 @@ ContentBlocker::Decision ContentBlocker::check_request_headers(URL::URL const& u
 
 bool ContentBlocker::has_ip_address_filters() const
 {
-    MutexLocker locker(m_mutex);
-    auto* engine = m_engine.load();
-    return engine && ContentBlocking::FFI::rust_content_blocker_has_ip_address_filters(engine);
+    return m_has_ip_address_filters.load(AK::MemoryOrder::memory_order_relaxed);
 }
 
 ContentBlocker::Decision ContentBlocker::check_ip_address(URL::URL const& url, URL::URL const& source, ResourceType type, StringView method, StringView ip_address, Optional<URL::URL> const& top_url) const
@@ -634,19 +636,23 @@ Vector<String> ContentBlocker::action_rules(URL::URL const& url, URL::URL const&
 
 u8 ContentBlocker::response_header_removals(URL::URL const& url, ResourceType type) const
 {
+    if (!m_has_response_header_removals.load(AK::MemoryOrder::memory_order_relaxed)
+        || !url.scheme().is_one_of("http"sv, "https"sv)
+        || (type != ResourceType::Document && type != ResourceType::Subdocument)) return 0;
     MutexLocker locker(m_mutex);
     auto* engine = m_engine.load();
-    if (!engine || !url.scheme().is_one_of("http"sv, "https"sv)
-        || (type != ResourceType::Document && type != ResourceType::Subdocument)) return 0;
+    if (!engine) return 0;
     auto address = serialized_url_for_matching(url);
     return ContentBlocking::FFI::rust_content_blocker_response_headers(engine, address.bytes()) & 15;
 }
 
 String ContentBlocker::response_modifiers(URL::URL const& url, URL::URL const& source, ResourceType type, StringView method, bool permissions, Optional<URL::URL> const& top_url, StringView ip_addresses) const
 {
+    if (!(permissions ? m_has_permissions_filters.load(AK::MemoryOrder::memory_order_relaxed) : m_has_replacement_filters.load(AK::MemoryOrder::memory_order_relaxed))
+        || !url.scheme().is_one_of("http"sv, "https"sv)) return {};
     MutexLocker locker(m_mutex);
     auto* engine = m_engine.load();
-    if (!engine || !url.scheme().is_one_of("http"sv, "https"sv)) return {};
+    if (!engine) return {};
     auto address = serialized_url_for_matching(url);
     auto initiator = serialized_url_for_matching(source_url_for_matching(source));
     auto kind = resource_type_to_adblock_request_type(type);

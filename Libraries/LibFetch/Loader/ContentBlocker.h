@@ -79,6 +79,9 @@ public:
     bool has_header_filters() const;
     bool has_request_header_filters() const;
     bool has_ip_address_filters() const;
+    bool may_match_header_filter(URL::URL const&, URL::URL const& source, ResourceType, StringView method, Optional<URL::URL> const& top_url = {}) const;
+    bool may_match_request_header_filter(URL::URL const&, URL::URL const& source, ResourceType, StringView method, Optional<URL::URL> const& top_url = {}) const;
+    bool may_match_ip_address_filter(URL::URL const&, URL::URL const& source, ResourceType, StringView method, Optional<URL::URL> const& top_url = {}) const;
     Decision check_ip_address(URL::URL const&, URL::URL const& source, ResourceType, StringView method, StringView address, Optional<URL::URL> const& top_url = {}) const;
     Decision check_request_headers(URL::URL const&, URL::URL const& source, ResourceType, StringView method, HTTP::HeaderList const&, Optional<URL::URL> const& top_url = {}, StringView ip_addresses = {}) const;
     Decision check_response(URL::URL const&, URL::URL const& source, ResourceType, StringView method, HTTP::HeaderList const&, Optional<URL::URL> const& top_url = {}, StringView ip_addresses = {}) const;
@@ -104,6 +107,12 @@ private:
     // for no rules at all skip the lock.
     mutable Mutex m_mutex;
     Atomic<bool> m_has_cosmetic_rules { false };
+    Atomic<bool> m_has_header_filters { false };
+    Atomic<bool> m_has_request_header_filters { false };
+    Atomic<bool> m_has_ip_address_filters { false };
+    Atomic<bool> m_has_permissions_filters { false };
+    Atomic<bool> m_has_replacement_filters { false };
+    Atomic<bool> m_has_response_header_removals { false };
     Atomic<void*> m_engine { nullptr };
 };
 

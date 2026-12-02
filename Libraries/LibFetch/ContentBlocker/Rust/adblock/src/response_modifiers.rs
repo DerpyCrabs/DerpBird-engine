@@ -58,7 +58,7 @@ fn json_option_end(value: &str) -> usize {
     value.len()
 }
 fn extract<'a>(line: &'a str, key: &str) -> Option<(String, String)> {
-    if line.starts_with('!') || line.contains("##") || line.contains("#@#") { return None; }
+    if line.starts_with('!') || !line.contains(key) || line.contains("##") || line.contains("#@#") { return None; }
     let dollar = crate::filters::network_filter_option_start(line)?;
     let mut rest = &line[dollar+1..];
     let mut value = None;
@@ -127,18 +127,31 @@ fn ordered_operations(mut operations: Vec<(bool, Replacement)>) -> Vec<Replaceme
     operations.into_iter().map(|(_, operation)| operation).collect()
 }
 impl ResponseModifiers {
+    pub fn has_permissions(&self) -> bool { !self.permissions.is_empty() }
+    pub fn has_replacements(&self) -> bool { !self.replacements.is_empty() }
+    pub fn has_transforms(&self) -> bool { !self.transforms.is_empty() }
     pub fn new<'a>(sources: impl Iterator<Item = (&'a str, bool, &'a str)>) -> Self {
         let mut permissions: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
         let mut transforms: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
         let mut replacements: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
         for (text, trusted, name) in sources {
+            let clean_name = name.replace(['\r', '\n'], " ");
             for (line_number, line) in text.lines().map(str::trim).enumerate() {
-                let original = crate::sourcemap::bounded_rule_text(&format!("{}\n! Source: {} · line {}", line, name.replace(['\r', '\n'], " "), line_number + 1));
-                if let Some((value, filter)) = extract(line, "permissions") { permissions.entry(value).or_default().push((filter, original.clone())); }
-                if trusted || line.starts_with("@@") {
-                    if let Some((value, filter)) = extract(line, "uritransform") { transforms.entry(value).or_default().push((filter, original.clone())); }
-                    if let Some((value, filter)) = extract(line, "replace") { replacements.entry(value).or_default().push((filter, original.clone())); }
-                }
+                if line.starts_with('!') || line.is_empty() { continue; }
+                let has_perm = line.contains("permissions");
+                let allow_trusted = trusted || line.starts_with("@@");
+                let has_trans = allow_trusted && line.contains("uritransform");
+                let has_repl = allow_trusted && line.contains("replace");
+                if !has_perm && !has_trans && !has_repl { continue; }
+                let mut original_cache: Option<String> = None;
+                let mut original = || {
+                    original_cache.get_or_insert_with(|| {
+                        crate::sourcemap::bounded_rule_text(&format!("{}\n! Source: {} · line {}", line, clean_name, line_number + 1))
+                    }).clone()
+                };
+                if has_perm { if let Some((value, filter)) = extract(line, "permissions") { permissions.entry(value).or_default().push((filter, original())); } }
+                if has_trans { if let Some((value, filter)) = extract(line, "uritransform") { transforms.entry(value).or_default().push((filter, original())); } }
+                if has_repl { if let Some((value, filter)) = extract(line, "replace") { replacements.entry(value).or_default().push((filter, original())); } }
             }
         }
         Self { transforms: transforms.into_iter().filter_map(|(value, rules)| {

@@ -736,14 +736,20 @@ RefPtr<Requests::Request> ResourceLoader::start_network_request(Fetch::Engine::N
     auto headers = request.headers().with_normalized_values();
     auto response_type = ContentBlocker::resource_type_from_fetch_metadata(request.destination(), request.initiator_type(), request.request_mode());
     if (request.derpbird_subframe_navigation) response_type = ContentBlocker::ResourceType::Subdocument;
-    u8 query_response_policy = (ContentBlocker::the().has_header_filters() || response_type == ContentBlocker::ResourceType::Document || response_type == ContentBlocker::ResourceType::Subdocument) ? 1 : 0;
-    if (!page || page->content_blocking_enabled_for_url(request.top_level_creation_url())) query_response_policy |= 2;
-    if (ContentBlocker::the().has_ip_address_filters() && (query_response_policy & 2)) query_response_policy |= 9;
-    if (ContentBlocker::the().has_request_header_filters() && (!page || page->content_blocking_enabled_for_url(request.top_level_creation_url()))) query_response_policy |= 4;
-    bool suppress_response_cookies = false;
-    if (!page || page->content_blocking_enabled_for_url(request.top_level_creation_url())) {
-        auto type = ContentBlocker::resource_type_from_fetch_metadata(request.destination(), request.initiator_type(), request.request_mode());
-        suppress_response_cookies = ContentBlocker::the().response_header_removals(*request.url(), type) & 8;
+    auto& blocker = ContentBlocker::the();
+    bool blocking_enabled = !page || page->content_blocking_enabled_for_url(request.top_level_creation_url());
+    auto source_url = request.source_url().value_or(*request.url());
+    u8 removals = blocking_enabled ? blocker.response_header_removals(*request.url(), response_type) : 0;
+    bool suppress_response_cookies = (removals & 8) != 0;
+    u8 query_response_policy = 0;
+    if (blocking_enabled) {
+        query_response_policy |= 2;
+        if (removals != 0 || blocker.may_match_header_filter(*request.url(), source_url, response_type, request.method(), request.top_level_creation_url()))
+            query_response_policy |= 1;
+        if (blocker.may_match_ip_address_filter(*request.url(), source_url, response_type, request.method(), request.top_level_creation_url()))
+            query_response_policy |= 9;
+        if (blocker.may_match_request_header_filter(*request.url(), source_url, response_type, request.method(), request.top_level_creation_url()))
+            query_response_policy |= 4;
     }
     auto protocol_request = request_client->start_request(request.method(), request.url().value(), request.same_site_context(), *headers, request.body(), request.cache_mode(), request.include_credentials(), transfer_lease, {}, cache_miss_notification, originating_page_id, request.network_isolation_key(), suppress_response_cookies, query_response_policy);
     if (!protocol_request) {

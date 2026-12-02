@@ -1,7 +1,7 @@
 //! Contains representations and standalone behaviors of individual filter rules.
 
 mod abstract_network;
-pub(crate) use abstract_network::{split_filter_options, network_filter_option_start};
+pub use abstract_network::{split_filter_options, network_filter_option_start};
 mod network_matchers;
 
 pub mod cosmetic;

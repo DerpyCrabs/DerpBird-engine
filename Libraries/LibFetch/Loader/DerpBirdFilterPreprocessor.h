@@ -70,9 +70,11 @@ private:
 
 inline ErrorOr<String> preprocess_derpbird_filter_list(StringView input)
 {
+    if (!input.contains("!#"sv))
+        return String::from_utf8(input);
     struct Branch { bool parent; Optional<bool> condition; bool alternate { false }; };
     Vector<Branch> stack;
-    StringBuilder output;
+    StringBuilder output(input.length() + 1);
     bool active = true;
     // Preserve physical line numbers so source attribution still points to the file.
     for (auto line : input.split_view('\n', SplitBehavior::KeepEmpty)) {

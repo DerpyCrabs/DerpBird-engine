@@ -32,6 +32,7 @@
 #include <LibDevTools/FirefoxClient.h>
 #include <LibDevTools/StorageHelpers.h>
 #include <LibFetch/Loader/ContentBlocker.h>
+#include <LibFetch/Loader/DerpBirdFilterPreprocessor.h>
 #include <LibFetch/Loader/LoaderConfig.h>
 #include <LibFileSystem/FileSystem.h>
 #include <LibGfx/SystemTheme.h>
@@ -1028,7 +1029,8 @@ static ErrorOr<ContentBlockerLoadResult> prepare_content_blocker_lists(Vector<By
         JsonObject item;
         item.set("name"sv, move(label));
         item.set("trusted"sv, trusted);
-        item.set("text"sv, TRY(String::from_utf8(StringView { content.bytes() })));
+        auto raw_text = TRY(String::from_utf8(StringView { content.bytes() }));
+        item.set("text"sv, TRY(Web::preprocess_derpbird_filter_list(raw_text.bytes_as_string_view())));
         TRY(lists.append(move(item)));
     }
     if (!custom_filters.is_empty()) {
@@ -1036,11 +1038,12 @@ static ErrorOr<ContentBlockerLoadResult> prepare_content_blocker_lists(Vector<By
         item.set("name"sv, "My filters"sv);
         item.set("user_owned"sv, true);
         item.set("trusted"sv, true);
-        item.set("text"sv, custom_filters);
+        item.set("text"sv, TRY(Web::preprocess_derpbird_filter_list(custom_filters.bytes_as_string_view())));
         TRY(lists.append(move(item)));
     }
     JsonObject bundle;
     bundle.set("derpbirdFilterBundle"sv, 1);
+    bundle.set("preprocessed"sv, true);
     bundle.set("lists"sv, move(lists));
     auto serialized = bundle.serialized();
     // JSON escaping can expand the bounded raw lists by up to six times.

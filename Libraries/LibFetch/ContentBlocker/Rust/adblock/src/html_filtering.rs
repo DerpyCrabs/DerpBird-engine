@@ -8,6 +8,7 @@ impl HtmlFilterEngine {
     pub fn new(rules: &str) -> Self {
         let mut transformed = String::new();
         for line in rules.lines().map(str::trim) {
+            if !line.contains("#^") { continue; }
             let Some((domains, selector, exception)) = split_cosmetic_rule(line) else { continue; };
             let Some(selector) = selector.strip_prefix('^') else { continue; };
             // Response header removal is a distinct stage. HTML filtering is

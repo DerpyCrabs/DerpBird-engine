@@ -303,7 +303,8 @@ ErrorOr<void> WebSocket::connect(NonnullRefPtr<Fetch::Infrastructure::Request> c
             return Error::from_string_literal("WebSocket blocked by content filter");
         }
     }
-    m_websocket = request_client->websocket_connect(connection_url, move(network_isolation_key), origin_string, protocol_byte_strings, {}, *request->header_list(), originating_page_id, { .status = request->same_site_status(), .is_safe_method = true }, HTTP::Cookie::IncludeCredentials::Yes, blocking ? (2 | (ContentBlocker::the().has_ip_address_filters() ? 8 : 0)) : 0);
+    u8 websocket_policy = blocking ? (2 | (ContentBlocker::the().may_match_ip_address_filter(connection_url, source, ContentBlocker::ResourceType::WebSocket, "GET"sv, top_level) ? 8 : 0)) : 0;
+    m_websocket = request_client->websocket_connect(connection_url, move(network_isolation_key), origin_string, protocol_byte_strings, {}, *request->header_list(), originating_page_id, { .status = request->same_site_status(), .is_safe_method = true }, HTTP::Cookie::IncludeCredentials::Yes, websocket_policy);
     m_websocket->canonical_url_policy = [page = GC::Weak<Page> { &page }, source, top_level, connection_url](Vector<URL::URL> const& aliases, Vector<String> const& addresses) {
         if (!page) return false;
         if (!page->content_blocking_enabled_for_url(top_level)) return true;

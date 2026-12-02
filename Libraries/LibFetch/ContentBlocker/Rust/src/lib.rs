@@ -48,11 +48,17 @@ struct FilterSource { name: String, trusted: bool, text: String, #[serde(default
 struct FilterBundle {
     #[serde(rename = "derpbirdFilterBundle")]
     version: u32,
+    #[serde(default)]
+    #[allow(dead_code)]
+    preprocessed: bool,
     lists: Vec<FilterSource>,
 }
 
 pub struct ContentBlockerEngine {
+    has_cosmetic_rules: bool,
     has_ip_addresses: bool,
+    ip_address_prefilter: Option<adblock::engine::Engine>,
+    ip_address_prefilter_always: bool,
     request_headers: adblock::response_headers::ResponseHeaderEngine,
     cosmetic_policy: adblock::cosmetic_policy::CosmeticPolicy,
     modifiers: adblock::response_modifiers::ResponseModifiers,
@@ -188,7 +194,7 @@ impl GenericSelectorListRules {
 
         for line in rules.lines() {
             let trimmed_line = line.trim();
-            if trimmed_line.is_empty() || trimmed_line.starts_with('!') || trimmed_line.starts_with('[') {
+            if trimmed_line.is_empty() || trimmed_line.starts_with('!') || trimmed_line.starts_with('[') || !trimmed_line.contains("##") || !trimmed_line.contains(',') {
                 continue;
             }
 
@@ -391,6 +397,83 @@ fn has_generic_cosmetic_selectors_for_url(
         )
 }
 
+fn line_looks_like_supported_cosmetic_rule(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('!') || trimmed.starts_with('[') {
+        return false;
+    }
+    let Some(sharp_index) = trimmed.find('#') else { return false; };
+    let rest = &trimmed[sharp_index + 1..];
+    let Some(second_offset) = rest.find('#') else { return false; };
+    let mut between = &rest[..second_offset];
+    if let Some(after_at) = between.strip_prefix('@') {
+        if sharp_index == 0 { return false; }
+        between = after_at;
+    }
+    if let Some(after_q) = between.strip_prefix('?') {
+        between = after_q;
+    }
+    between.is_empty()
+}
+
+fn build_ip_address_prefilter(sources: &[FilterSource]) -> (bool, Option<adblock::engine::Engine>, bool) {
+    let mut has_ip_addresses = false;
+    let mut prefilter_rules = Vec::new();
+    let mut always = false;
+    for source in sources {
+        for raw_line in source.text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('!') || (!line.contains("$ipaddress=") && !line.contains(",ipaddress=")) {
+                continue;
+            }
+            if line.contains("##") || line.contains("#@#") {
+                continue;
+            }
+            let stripped_exc = line.strip_prefix("@@").unwrap_or(line);
+            let Some(dollar) = adblock::filters::network_filter_option_start(stripped_exc) else {
+                continue;
+            };
+            let Ok(options) = adblock::filters::split_filter_options(&stripped_exc[dollar + 1..]) else {
+                continue;
+            };
+            if !options.iter().any(|opt| opt.starts_with("ipaddress=")) {
+                continue;
+            }
+            has_ip_addresses = true;
+            if always {
+                continue;
+            }
+            let mut kept = Vec::new();
+            for opt in options {
+                let key = opt.split('=').next().unwrap_or(opt);
+                if matches!(key, "ipaddress" | "header" | "responseheader" | "requestheader" | "csp" | "permissions" | "replace" | "uritransform" | "urlskip" | "redirect" | "redirect-rule" | "removeparam" | "important" | "badfilter") {
+                    continue;
+                }
+                kept.push(opt);
+            }
+            let pattern = &stripped_exc[..dollar];
+            if pattern.is_empty() && kept.is_empty() {
+                always = true;
+                continue;
+            }
+            let candidate = if kept.is_empty() {
+                pattern.to_owned()
+            } else {
+                format!("{}${}", pattern, kept.join(","))
+            };
+            if adblock::filters::network::NetworkFilter::parse(&candidate, false, adblock::lists::ParseOptions::default()).is_ok() {
+                prefilter_rules.push(candidate);
+            }
+        }
+    }
+    if !has_ip_addresses || always || prefilter_rules.is_empty() {
+        return (has_ip_addresses, None, always);
+    }
+    let mut filters = adblock::lists::FilterSet::new(false);
+    filters.add_filter_list(prefilter_rules.join("\n"), adblock::lists::ParseOptions::default());
+    (true, Some(adblock::engine::Engine::new_with_filter_set_no_optimize(filters)), false)
+}
+
 /// An engine for `rules`, which C++ frees with `rust_content_blocker_free`, or null where the rules are not UTF-8.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_content_blocker_create(rules: ak::Span<'_, u8>) -> *mut ContentBlockerEngine {
@@ -411,8 +494,8 @@ pub extern "C" fn rust_content_blocker_create(rules: ak::Span<'_, u8>) -> *mut C
             // authority to use trusted scriptlets.
             vec![FilterSource { name: String::new(), trusted: false, text: rules.to_owned(), user_owned: false }]
         };
-        let combined = sources.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join("\n");
-        let rules = combined.as_str();
+        let has_cosmetic_rules = sources.iter().any(|source| source.text.lines().any(line_looks_like_supported_cosmetic_rule));
+        let (has_ip_addresses, ip_address_prefilter, ip_address_prefilter_always) = build_ip_address_prefilter(&sources);
         let mut filter_set = adblock::lists::FilterSet::new(true);
         for source in &sources {
             filter_set.add_filter_list(source.text.clone(), adblock::lists::ParseOptions {
@@ -425,11 +508,16 @@ pub extern "C" fn rust_content_blocker_create(rules: ak::Span<'_, u8>) -> *mut C
             return std::ptr::null_mut();
         };
         engine.use_resources(resources);
+        let combined = sources.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join("\n");
+        let rules = combined.as_str();
         let generic_selector_list_rules = GenericSelectorListRules::from_rules(rules);
         let dynamic_text = sources.iter().filter(|s| s.trusted && s.user_owned)
             .flat_map(|s| s.text.lines().filter_map(|line| line.strip_prefix("!#derpbird-dynamic "))).collect::<Vec<_>>().join("\n");
         let engine = ContentBlockerEngine {
-            has_ip_addresses: sources.iter().any(|source| source.text.lines().any(|line| !line.starts_with('!') && (line.contains("$ipaddress=") || line.contains(",ipaddress=")))),
+            has_cosmetic_rules,
+            has_ip_addresses,
+            ip_address_prefilter,
+            ip_address_prefilter_always,
             request_headers: adblock::response_headers::ResponseHeaderEngine::new_for_sources(sources.iter().map(|s| (s.text.as_str(), s.name.as_str())), true),
             cosmetic_policy: adblock::cosmetic_policy::CosmeticPolicy::new(rules),
             modifiers: adblock::response_modifiers::ResponseModifiers::new(sources.iter().map(|s| (s.text.as_str(), s.trusted, s.name.as_str()))),
@@ -686,6 +774,7 @@ const RESPONSE_CLASSES: [&str; 4] = ["derpbird-rh-0", "derpbird-rh-1", "derpbird
 fn response_header_engine(rules: &str) -> Option<adblock::engine::Engine> {
     let mut selected = String::new();
     for line in rules.lines().map(str::trim) {
+        if !line.contains("^responseheader(") { continue; }
         let Some((scope, selector, exception)) = adblock::filters::cosmetic::split_cosmetic_rule(line) else { continue; };
         let Some(selector) = selector.strip_prefix("^responseheader(") else { continue; };
         let separator = if exception { "#@#" } else { "##" };
@@ -760,7 +849,7 @@ pub extern "C" fn rust_content_blocker_html_runtime() -> ContentBlockerString {
 fn canonical_exception_engine(rules: &str) -> adblock::engine::Engine {
     let mut exceptions = String::new();
     for line in rules.lines().map(str::trim) {
-        if !line.starts_with("@@") { continue; }
+        if !line.starts_with("@@") || !line.contains("cname") { continue; }
         let Some((pattern, options)) = line.rsplit_once('$') else { continue; };
         if !options.split(',').any(|option| option == "cname") { continue; }
         let remaining = options.split(',').filter(|option| *option != "cname").collect::<Vec<_>>();
@@ -868,13 +957,15 @@ impl HeaderAttribution {
         let mut rules = Vec::new();
         let mut transformed = String::new();
         for source in sources {
+            let clean_name = source.name.replace(['\r', '\n'], " ");
             for (line_number, line) in source.text.lines().map(str::trim).enumerate() {
+                if !line.contains("^responseheader(") { continue; }
                 let Some((scope, selector, false)) = adblock::filters::cosmetic::split_cosmetic_rule(line) else { continue; };
                 let Some(selector) = selector.strip_prefix("^responseheader(") else { continue; };
                 let Some(header) = selector.strip_suffix(')') else { continue; };
                 let Some(index) = RESPONSE_HEADERS.iter().position(|name| *name == header) else { continue; };
                 transformed.push_str(&format!("{scope}##.derpbird-header-source-{}\n", rules.len()));
-                rules.push((index, adblock::sourcemap::bounded_rule_text(&format!("{line}\n! Source: {} · line {}", source.name.replace(['\r', '\n'], " "), line_number + 1))));
+                rules.push((index, adblock::sourcemap::bounded_rule_text(&format!("{line}\n! Source: {} · line {}", clean_name, line_number + 1))));
             }
         }
         filters.add_filter_list(transformed, adblock::lists::ParseOptions::default());
@@ -931,6 +1022,82 @@ pub extern "C" fn rust_content_blocker_action_rules(
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_content_blocker_has_ip_address_filters(engine: Option<&ContentBlockerEngine>) -> bool {
     abort_on_panic(|| engine.is_some_and(|engine| engine.has_ip_addresses))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_content_blocker_has_cosmetic_rules(engine: Option<&ContentBlockerEngine>) -> bool {
+    abort_on_panic(|| engine.is_some_and(|engine| engine.has_cosmetic_rules))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_content_blocker_has_permissions_filters(engine: Option<&ContentBlockerEngine>) -> bool {
+    abort_on_panic(|| engine.is_some_and(|engine| engine.modifiers.has_permissions()))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_content_blocker_has_replacement_filters(engine: Option<&ContentBlockerEngine>) -> bool {
+    abort_on_panic(|| engine.is_some_and(|engine| engine.modifiers.has_replacements()))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_content_blocker_has_response_header_removals(engine: Option<&ContentBlockerEngine>) -> bool {
+    abort_on_panic(|| engine.is_some_and(|engine| engine.response_headers.is_some()))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_content_blocker_may_match_header_filter(
+    engine: Option<&ContentBlockerEngine>, url: ak::Span<'_, u8>, source: ak::Span<'_, u8>,
+    request_type: ak::Span<'_, u8>, method: ak::Span<'_, u8>, top_context: ak::Span<'_, u8>,
+) -> bool {
+    abort_on_panic(|| {
+        adblock::regex_manager::reset_host_regex_budget();
+        let (Some(engine), Some(url), Some(source), Some(request_type), Some(method)) =
+            (engine, as_str(url), as_str(source), as_str(request_type), as_str(method))
+        else { return false; };
+        if engine.conditional_headers.is_empty() { return false; }
+        let top_source = as_str(top_context).filter(|value| !value.is_empty()).unwrap_or(source);
+        let Ok(request) = adblock::request::Request::new(url, source, request_type, method).map(|r| r.with_top_url(top_source)) else { return false; };
+        if matches!(engine.dynamic.check(&request, top_source), Some((adblock::dynamic_filtering::Action::Allow, _))) { return false; }
+        engine.conditional_headers.may_match_request(&request)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_content_blocker_may_match_request_header_filter(
+    engine: Option<&ContentBlockerEngine>, url: ak::Span<'_, u8>, source: ak::Span<'_, u8>,
+    request_type: ak::Span<'_, u8>, method: ak::Span<'_, u8>, top_context: ak::Span<'_, u8>,
+) -> bool {
+    abort_on_panic(|| {
+        adblock::regex_manager::reset_host_regex_budget();
+        let (Some(engine), Some(url), Some(source), Some(request_type), Some(method)) =
+            (engine, as_str(url), as_str(source), as_str(request_type), as_str(method))
+        else { return false; };
+        if engine.request_headers.is_empty() { return false; }
+        let top_source = as_str(top_context).filter(|value| !value.is_empty()).unwrap_or(source);
+        let Ok(request) = adblock::request::Request::new(url, source, request_type, method).map(|r| r.with_top_url(top_source)) else { return false; };
+        if matches!(engine.dynamic.check(&request, top_source), Some((adblock::dynamic_filtering::Action::Allow, _))) { return false; }
+        engine.request_headers.may_match_request(&request)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_content_blocker_may_match_ip_address_filter(
+    engine: Option<&ContentBlockerEngine>, url: ak::Span<'_, u8>, source: ak::Span<'_, u8>,
+    request_type: ak::Span<'_, u8>, method: ak::Span<'_, u8>, top_context: ak::Span<'_, u8>,
+) -> bool {
+    abort_on_panic(|| {
+        adblock::regex_manager::reset_host_regex_budget();
+        let (Some(engine), Some(url), Some(source), Some(request_type), Some(method)) =
+            (engine, as_str(url), as_str(source), as_str(request_type), as_str(method))
+        else { return false; };
+        if !engine.has_ip_addresses { return false; }
+        if engine.ip_address_prefilter_always { return true; }
+        let Some(prefilter) = &engine.ip_address_prefilter else { return false; };
+        let top_source = as_str(top_context).filter(|value| !value.is_empty()).unwrap_or(source);
+        let Ok(request) = adblock::request::Request::new(url, source, request_type, method).map(|r| r.with_top_url(top_source)) else { return false; };
+        if matches!(engine.dynamic.check(&request, top_source), Some((adblock::dynamic_filtering::Action::Allow, _))) { return false; }
+        prefilter.check_network_request_subset(&request, false, true).filter.is_some()
+    })
 }
 
 #[unsafe(no_mangle)]
