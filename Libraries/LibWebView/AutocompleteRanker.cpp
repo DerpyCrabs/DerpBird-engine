@@ -124,12 +124,14 @@ static i32 page_quality(HistoryEntry const& entry, UnixDateTime now)
 {
     auto age = now - entry.last_qualifying_visit_time;
     auto age_in_days = max(0.0, static_cast<double>(age.to_seconds()) / 86'400.0);
+    auto direct_half_life_days = 60.0 * (1.0 + 0.5 * AK::log(1.0 + static_cast<double>(max<i64>(0, entry.direct_visit_count))));
     auto decayed_visit_score = decayed_score_at(entry.decayed_visit_score, entry.score_updated_at, now, 30.0);
-    auto decayed_direct_score = decayed_score_at(entry.decayed_direct_score, entry.score_updated_at, now, 60.0);
+    auto decayed_direct_score = decayed_score_at(entry.decayed_direct_score, entry.score_updated_at, now, direct_half_life_days);
     auto visit_strength = 1.0 - AK::exp(-decayed_visit_score / 8.0);
     auto direct_strength = 1.0 - AK::exp(-decayed_direct_score / 3.0);
+    auto direct_frequency_bonus = min(100.0, 25.0 * AK::log(1.0 + decayed_direct_score));
     auto recent_strength = AK::pow(0.5, age_in_days / 14.0);
-    return static_cast<i32>(150.0 * direct_strength + 75.0 * visit_strength + 25.0 * recent_strength);
+    return static_cast<i32>(150.0 * direct_strength + direct_frequency_bonus + 75.0 * visit_strength + 25.0 * recent_strength);
 }
 
 static bool query_contains_url_suffix(StringView query)
@@ -437,11 +439,14 @@ Vector<AutocompleteSuggestion> rank_engagement_suggestions(StringView query, Vec
         auto prefix_strength = AK::sqrt(static_cast<double>(current_length) / static_cast<double>(stored_length));
         auto weighted_uses = 2.0 * static_cast<double>(engagement.explicit_use_count) + static_cast<double>(engagement.default_use_count);
         auto use_strength = 1.0 - AK::exp(-weighted_uses / 2.0);
+        auto frequency_bonus = 95.0 * AK::log(1.0 + weighted_uses);
         auto age = now - engagement.last_used_time;
         auto age_in_days = max(0.0, static_cast<double>(age.to_seconds()) / 86'400.0);
-        auto recency = AK::pow(0.5, age_in_days / 30.0);
+        // Frequently chosen destinations decay slower so habitual picks stay on top longer.
+        auto half_life_days = 30.0 * (1.0 + 0.75 * AK::log(1.0 + weighted_uses));
+        auto recency = AK::pow(0.5, age_in_days / half_life_days);
         auto exact_bonus = exact_association ? 1.15 : 1.0;
-        auto adaptive_relevance = static_cast<i32>(min(500.0, 500.0 * use_strength * prefix_strength * recency * exact_bonus));
+        auto adaptive_relevance = static_cast<i32>(min(950.0, (500.0 * use_strength + frequency_bonus) * prefix_strength * recency * exact_bonus));
 
         auto match_class = exact_association ? AutocompleteMatchClass::AdaptiveExact : AutocompleteMatchClass::AdaptivePrefix;
         auto adjusted_match_relevance = exact_association
@@ -478,9 +483,14 @@ Vector<AutocompleteSuggestion> rank_engagement_suggestions(StringView query, Vec
                 can_be_automatically_selected = engagement.explicit_use_count >= explicit_threshold
                     || (query_length >= 2 && weighted_uses >= 3.0);
             } else {
-                can_be_automatically_selected = query_length >= 2
-                    && syntactic_url_prefix
-                    && (short_deep_prefix_has_evidence || weighted_uses >= 3.0);
+                can_be_automatically_selected = syntactic_url_prefix
+                    && ((query_length >= 2
+                            && (short_deep_prefix_has_evidence
+                                || weighted_uses >= 3.0
+                                || (!is_deep_page_without_path_input && engagement.explicit_use_count >= 1)))
+                        || (query_length == 1
+                            && !is_deep_page_without_path_input
+                            && engagement.explicit_use_count >= 3));
             }
 
             auto deep_page_has_inline_intent = !is_deep_page_without_path_input

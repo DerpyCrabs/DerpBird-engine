@@ -126,10 +126,7 @@ private:
     std::unique_ptr<QSettings> m_shell_preferences;
     std::unique_ptr<WebView::Autocomplete> m_autocomplete;
     JsonValue m_address_suggestions;
-    JsonValue m_pending_suggestions;
-    QTimer* m_suggestion_timer { nullptr };
     u64 m_suggestion_query { 0 };
-    bool m_suggestions_published { false };
     bool m_always_close { true };
     bool m_wrap_tabs { false };
     QTimer m_preferences_timer;

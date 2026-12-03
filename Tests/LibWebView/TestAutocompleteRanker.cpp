@@ -466,3 +466,34 @@ TEST_CASE(previous_searches_never_become_automatic_completions)
     EXPECT(!suggestions[0].can_be_automatically_selected);
     EXPECT(!suggestions[0].can_be_inline_completed);
 }
+
+TEST_CASE(frequently_chosen_engagement_outranks_and_persists_longer)
+{
+    auto habitual = engagement("gi"sv, WebView::OmniboxDestinationKind::URL, "https://github.com/"sv, 20);
+    habitual.last_used_time = UnixDateTime::from_seconds_since_epoch(now_seconds - 45 * 86'400);
+
+    auto recent_one_off = engagement("gi"sv, WebView::OmniboxDestinationKind::URL, "https://gist.github.com/"sv, 1);
+    recent_one_off.last_used_time = UnixDateTime::from_seconds_since_epoch(now_seconds - 1 * 86'400);
+
+    auto suggestions = WebView::rank_engagement_suggestions("gi"sv, { move(recent_one_off), move(habitual) },
+        8, UnixDateTime::from_seconds_since_epoch(now_seconds));
+
+    EXPECT_EQ(suggestions.size(), 2u);
+    EXPECT_EQ(suggestions[0].text, "https://github.com/"sv);
+    EXPECT(suggestions[0].adaptive_relevance > suggestions[1].adaptive_relevance);
+    EXPECT(suggestions[0].can_be_automatically_selected);
+    EXPECT(suggestions[0].can_be_inline_completed);
+}
+
+TEST_CASE(habitual_origin_engagement_completes_on_single_character_prefix)
+{
+    auto suggestions = WebView::rank_engagement_suggestions("g"sv, {
+                                                                       engagement("git"sv, WebView::OmniboxDestinationKind::URL, "https://github.com/"sv, 3),
+                                                                   },
+        8, UnixDateTime::from_seconds_since_epoch(now_seconds));
+
+    EXPECT_EQ(suggestions.size(), 1u);
+    EXPECT_EQ(suggestions[0].text, "https://github.com/"sv);
+    EXPECT(suggestions[0].can_be_automatically_selected);
+    EXPECT(suggestions[0].can_be_inline_completed);
+}

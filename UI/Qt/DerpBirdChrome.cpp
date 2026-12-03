@@ -78,6 +78,32 @@ static String tab_id(Tab const& tab)
     return ak_string_from_qstring(tab.property("derpbirdId").toString());
 }
 
+static void record_address_engagement(WebView::Autocomplete& autocomplete, JsonObject const& data, String const& committed_text, URL::URL const& parsed)
+{
+    auto destination_url = parsed.serialize();
+    if (destination_url == "about:settings#search"sv || destination_url == "about:derpbird"sv)
+        return;
+    auto kind_str = data.get_string("destinationKind"sv);
+    WebView::OmniboxDestinationKind destination_kind;
+    if (kind_str == "search"sv)
+        destination_kind = WebView::OmniboxDestinationKind::Search;
+    else if (kind_str == "url"sv)
+        destination_kind = WebView::OmniboxDestinationKind::URL;
+    else
+        destination_kind = WebView::classify_user_input(committed_text).classification == WebView::UserInputClassification::Search
+            ? WebView::OmniboxDestinationKind::Search
+            : WebView::OmniboxDestinationKind::URL;
+    auto query = data.get_string("query"sv);
+    auto input = (query.has_value() && !query->bytes_as_string_view().trim_whitespace().is_empty()) ? *query : committed_text;
+    auto destination = destination_kind == WebView::OmniboxDestinationKind::URL ? destination_url : committed_text;
+    autocomplete.record_engagement({
+        .input = AK::move(input),
+        .destination_kind = destination_kind,
+        .destination = AK::move(destination),
+        .was_explicit = data.get_bool("explicit"sv).value_or(false),
+    });
+}
+
 static bool is_shell_new_tab_page(Tab const* tab);
 
 DerpBirdChrome::DerpBirdChrome(BrowserWindow& window)
@@ -172,21 +198,8 @@ DerpBirdChrome::DerpBirdChrome(BrowserWindow& window)
         m_shell->send_derpbird_shell_message("derpbird.sources-changed"_string, JsonValue {});
     });
     m_autocomplete = std::make_unique<WebView::Autocomplete>(Application::the(), window.is_private());
-    m_suggestion_timer = new QTimer(this);
-    m_suggestion_timer->setSingleShot(true);
-    m_suggestion_timer->setInterval(250);
-    auto publish_suggestions = [this] {
-        m_suggestion_timer->stop();
-        if (m_pending_suggestions.is_null())
-            return;
-        m_address_suggestions = AK::move(m_pending_suggestions);
-        m_pending_suggestions = JsonValue {};
-        m_suggestions_published = true;
-        queue_snapshot();
-    };
-    connect(m_suggestion_timer, &QTimer::timeout, this, publish_suggestions);
-    m_autocomplete->on_autocomplete_query_complete = [this, publish_suggestions](u64 query, auto suggestions, auto kind) {
-        if (query != m_suggestion_query || m_suggestions_published)
+    m_autocomplete->on_autocomplete_query_complete = [this](u64 query, auto suggestions, auto) {
+        if (query != m_suggestion_query)
             return;
         JsonArray items;
         for (auto const& suggestion : suggestions) {
@@ -207,6 +220,9 @@ DerpBirdChrome::DerpBirdChrome(BrowserWindow& window)
                 }
             }
             if (suggestion.subtitle.has_value()) item.set("subtitle"sv, *suggestion.subtitle);
+            if (suggestion.can_be_automatically_selected) item.set("autoSelect"sv, true);
+            if (suggestion.can_be_inline_completed) item.set("inlineComplete"sv, true);
+            if (suggestion.is_verbatim) item.set("verbatim"sv, true);
             using Source = WebView::AutocompleteSuggestionSource;
             switch (suggestion.source) {
             case Source::Search: item.set("source"sv, "search"sv); break;
@@ -221,11 +237,8 @@ DerpBirdChrome::DerpBirdChrome(BrowserWindow& window)
         JsonObject result;
         result.set("query"sv, query);
         result.set("items"sv, AK::move(items));
-        m_pending_suggestions = AK::move(result);
-        if (kind == WebView::AutocompleteResultKind::Final)
-            publish_suggestions();
-        else if (!m_suggestion_timer->isActive())
-            m_suggestion_timer->start();
+        m_address_suggestions = AK::move(result);
+        queue_snapshot();
     };
     m_credential_proposal.on_change = [this] { queue_snapshot(); };
     m_shell->on_derpbird_request = [this](auto const& data, auto completion) {
@@ -2248,6 +2261,8 @@ ErrorOr<void> DerpBirdChrome::command(JsonValue const& value)
             : url.has_value() ? URL::Parser::basic_parse(*url) : Optional<URL::URL> { Application::settings().new_tab_page_url() };
         if (!parsed.has_value() || !is_public_navigation_url(*parsed))
             return Error::from_string_literal("Unsupported navigation URL");
+        if (type == "tab.create-input"sv && !*is_private)
+            record_address_engagement(*m_autocomplete, data, *url, *parsed);
         if (type == "window.new"sv || *is_private != (m_window.is_private() == WebView::IsPrivate::Yes)) {
             Application::the().new_window(
                 { *parsed }, {}, BrowserWindow::IsPopupWindow::No,
@@ -2317,10 +2332,7 @@ ErrorOr<void> DerpBirdChrome::command(JsonValue const& value)
         auto input = data.get_string("input"sv);
         auto query = data.get_integer<u64>("query"sv);
         if (!input.has_value() || input->bytes().size() > 4096 || !query.has_value()) return Error::from_string_literal("Invalid address query");
-        m_suggestion_timer->stop();
-        m_pending_suggestions = JsonValue {};
         m_suggestion_query = *query;
-        m_suggestions_published = false;
         if (input->is_empty()) { m_autocomplete->cancel_pending_query(); m_address_suggestions = JsonValue {}; }
         else m_autocomplete->query_autocomplete_engine(*query, *input, 8);
         return {};
@@ -2605,6 +2617,8 @@ ErrorOr<void> DerpBirdChrome::command(JsonValue const& value)
         auto parsed = type == "tab.navigate-input"sv ? WebView::sanitize_url(*url, Application::settings().search_engine_settings().engine) : URL::Parser::basic_parse(*url);
         if (!parsed.has_value() || !is_public_navigation_url(*parsed))
             return Error::from_string_literal("Unsupported navigation URL");
+        if (type == "tab.navigate-input"sv)
+            record_address_engagement(*m_autocomplete, data, *url, *parsed);
         tab->view().set_next_history_visit_transition(WebView::HistoryVisitTransition::Omnibox);
         tab->navigate(*parsed);
     } else if (type == "tab.back"sv)
@@ -2997,7 +3011,6 @@ void DerpBirdChrome::workspace_tab_changed(bool from_tab_open)
     m_workspace = tab_workspace(*tab);
     for (auto& w : m_workspaces) if (w.id == m_workspace) w.last_tab = tab;
     m_address_suggestions = JsonValue {};
-    m_pending_suggestions = JsonValue {};
     ++m_suggestion_query;
 }
 ErrorOr<void> DerpBirdChrome::workspace_command(JsonObject const& data, StringView type)
