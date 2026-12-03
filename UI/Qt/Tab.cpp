@@ -1229,7 +1229,13 @@ URL::URL Tab::url() const
 {
     if (!is_loaded())
         return m_deferred_tab->url;
-    return view().url();
+    auto current = view().url();
+    if (current.equals(URL::URL::about("certificate"sv), URL::ExcludeFragment::Yes)) {
+        auto displayed = view().displayed_url();
+        if (!displayed.equals(URL::URL::about("certificate"sv), URL::ExcludeFragment::Yes))
+            return displayed;
+    }
+    return current;
 }
 
 Optional<SessionTabId> Tab::session_tab_id() const

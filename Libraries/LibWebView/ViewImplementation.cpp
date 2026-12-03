@@ -418,6 +418,8 @@ void ViewImplementation::update_displayed_url()
         else if (m_last_stopped_navigation.has_value() && m_last_stopped_navigation->url != URL::about_blank())
             displayed_url = m_last_stopped_navigation->url;
     }
+    if (m_certificate_warning.has_value() && displayed_url.equals(URL::URL::about("certificate"sv), URL::ExcludeFragment::Yes))
+        displayed_url = m_certificate_warning->url;
     auto displayed_url_without_fragment_directive = displayed_url;
     if (auto const& raw_fragment = displayed_url_without_fragment_directive.fragment(); raw_fragment.has_value()) {
         if (auto position = raw_fragment->find(":~:"sv); position.has_value())
@@ -1129,6 +1131,7 @@ void ViewImplementation::did_request_certificate_warning(Badge<WebContentPage>, 
 
     m_certificate_warning = move(warning);
     load(traversable().prepare_navigation(URL::URL::about("certificate"sv), {}, Web::Bindings::NavigationHistoryBehavior::Replace));
+    update_displayed_url();
 }
 
 void ViewImplementation::answer_certificate_warning(Badge<CertificateUI>, URL::URL const& url, StringView fingerprint, bool trust)
@@ -1165,6 +1168,12 @@ void ViewImplementation::reload(BypassCache bypass_cache)
     // A load stopped before its document was activated is loaded again, rather than the document it was to replace.
     if (m_last_stopped_navigation.has_value()) {
         retry_navigation(m_last_stopped_navigation.release_value(), Web::Bindings::NavigationHistoryBehavior::Replace);
+        return;
+    }
+
+    if (m_certificate_warning.has_value() && url().equals(URL::URL::about("certificate"sv), URL::ExcludeFragment::Yes)) {
+        auto warning = exchange(m_certificate_warning, {});
+        load(traversable().prepare_navigation(warning->url, {}, Web::Bindings::NavigationHistoryBehavior::Replace));
         return;
     }
 
@@ -5043,8 +5052,22 @@ void ViewImplementation::reconstruct_current_session_history_entry_with_history_
 SessionHistorySnapshot ViewImplementation::session_history_snapshot() const
 {
     auto const& session_history = traversable().session_history();
+    auto entries = session_history.entries();
+    if (m_certificate_warning.has_value() && session_history.current_used_step_index() < session_history.used_steps().size()) {
+        auto current_step = session_history.used_steps()[session_history.current_used_step_index()];
+        for (auto& entry : entries) {
+            if (entry.step == current_step && entry.url.equals(URL::URL::about("certificate"sv), URL::ExcludeFragment::Yes)) {
+                entry.url = m_certificate_warning->url;
+                entry.document_state.origin = m_certificate_warning->url.origin();
+                entry.document_state.about_base_url = {};
+                entry.document_state.resource = Empty {};
+                entry.document_state.nested_histories.clear();
+                break;
+            }
+        }
+    }
     return SessionHistorySnapshot {
-        .entries = session_history.entries(),
+        .entries = move(entries),
         .used_steps = session_history.used_steps(),
         .current_used_step_index = session_history.current_used_step_index(),
         .document_states_holding_local_file_content = session_history.document_states_holding_local_file_content(),
@@ -5205,6 +5228,8 @@ void ViewImplementation::notify_session_history_changed()
         return;
     auto history = session_history_snapshot();
     auto url = traversable().session_history().current_entry().url;
+    if (m_certificate_warning.has_value() && url.equals(URL::URL::about("certificate"sv), URL::ExcludeFragment::Yes))
+        url = m_certificate_warning->url;
     if (m_records_reported_session_history_for_testing)
         m_reported_session_history_for_testing = ReportedSessionHistory { history, url };
     did_change_session_history(history, url);
