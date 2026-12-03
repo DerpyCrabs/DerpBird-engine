@@ -336,7 +336,7 @@ void Tab::initialize(Optional<u64> hub_view_id)
                 m_window->activate_tab(index_to_activate);
         }
         if (!m_window_is_closing) {
-            bool empty_blank = url() == URL::about_blank() && !view().navigate_back_action().enabled() && !view().navigate_forward_action().enabled();
+            bool empty_blank = view().url() == URL::about_blank() && !view().navigate_back_action().enabled() && !view().navigate_forward_action().enabled();
             if (empty_blank)
                 m_window->close_tab_without_keeping_it(index);
             else
@@ -1233,6 +1233,10 @@ URL::URL Tab::url() const
     if (current.equals(URL::URL::about("certificate"sv), URL::ExcludeFragment::Yes)) {
         auto displayed = view().displayed_url();
         if (!displayed.equals(URL::URL::about("certificate"sv), URL::ExcludeFragment::Yes))
+            return displayed;
+    } else if (current == URL::about_blank() && !m_view->navigate_back_action().enabled() && !m_view->navigate_forward_action().enabled()) {
+        auto displayed = view().displayed_url();
+        if (displayed != URL::about_blank() && displayed.scheme() != "javascript"sv)
             return displayed;
     }
     return current;

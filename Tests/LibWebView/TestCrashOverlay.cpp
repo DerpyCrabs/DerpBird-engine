@@ -5,6 +5,7 @@
  */
 
 #include "HeadlessTest.h"
+#include "PageServer.h"
 #include <AK/LexicalPath.h>
 #include <AK/Random.h>
 #include <AK/String.h>
@@ -16,6 +17,7 @@
 #include <LibWebView/Application.h>
 #include <LibWebView/CanonicalDocument.h>
 #include <LibWebView/HeadlessWebView.h>
+#include <LibWebView/SessionHistory.h>
 #include <LibWebView/Utilities.h>
 #include <stdlib.h>
 
@@ -176,4 +178,73 @@ TEST_CASE(crash_overlay)
 TEST_CASE(bidi_crash_recovery)
 {
     test_crash_overlay(true);
+}
+
+TEST_CASE(uncommitted_initial_navigation_preserves_session_url)
+{
+    Test::HeadlessTestEnvironment environment { "TestCrashOverlayUncommitted"sv };
+    auto const& test_directory = environment.directory();
+
+    VERIFY(setenv("XDG_DATA_HOME", test_directory.characters(), 1) == 0);
+
+    auto app = TRY_OR_FAIL(environment.create_application<TestApplication>());
+    auto theme_path = LexicalPath::join(WebView::s_ladybird_resource_root, "themes"sv, "Default.ini"sv);
+    auto theme = TRY_OR_FAIL(Gfx::load_system_theme(theme_path.string()));
+
+    size_t held_requests = 0;
+    Test::PageServer server([&](StringView) -> Test::PageResponse {
+        ++held_requests;
+        return { .hold = true };
+    });
+
+    auto pending_url = server.url("127.0.0.1"sv, "/pending"sv);
+    auto crashed_url = server.url("127.0.0.1"sv, "/crashed"sv);
+
+    // 1. In-flight and stopped initial navigation preserves URL in displayed_url and session_history_snapshot.
+    {
+        auto view = WebView::HeadlessWebView::create(theme, { 800, 600 });
+        Core::EventLoop::current().spin_until([&] { return !view->is_loading(); });
+
+        view->set_reports_session_history(true);
+        view->load_from_browser_ui(pending_url);
+        Core::EventLoop::current().spin_until([&] { return held_requests >= 1; });
+
+        EXPECT_EQ(view->url(), URL::about_blank());
+        EXPECT_EQ(view->displayed_url(), pending_url);
+        auto in_flight_snapshot = view->session_history_snapshot();
+        EXPECT_EQ(in_flight_snapshot.entries.size(), 1uz);
+        EXPECT_EQ(in_flight_snapshot.entries[0].url, pending_url);
+        TRY_OR_FAIL(WebView::validate_snapshot_is_restorable(in_flight_snapshot.entries, in_flight_snapshot.used_steps, in_flight_snapshot.current_used_step_index));
+
+        view->stop_loading();
+        Core::EventLoop::current().spin_until([&] { return !view->is_loading(); });
+
+        EXPECT_EQ(view->url(), URL::about_blank());
+        EXPECT_EQ(view->displayed_url(), pending_url);
+        auto stopped_snapshot = view->session_history_snapshot();
+        EXPECT_EQ(stopped_snapshot.entries.size(), 1uz);
+        EXPECT_EQ(stopped_snapshot.entries[0].url, pending_url);
+        TRY_OR_FAIL(WebView::validate_snapshot_is_restorable(stopped_snapshot.entries, stopped_snapshot.used_steps, stopped_snapshot.current_used_step_index));
+    }
+
+    // 2. Crash before initial commit preserves URL in displayed_url and session_history_snapshot.
+    {
+        auto view = WebView::HeadlessWebView::create(theme, { 800, 600 });
+        Core::EventLoop::current().spin_until([&] { return !view->is_loading(); });
+
+        view->set_reports_session_history(true);
+        view->load_from_browser_ui(crashed_url);
+        Core::EventLoop::current().spin_until([&] { return held_requests >= 2; });
+
+        view->debug_request("crash-current-page"sv);
+        Core::EventLoop::current().spin_until([&] { return view->crash_overlay_active(); });
+
+        EXPECT_EQ(view->url(), URL::about_blank());
+        EXPECT_EQ(view->displayed_url(), crashed_url);
+        EXPECT_EQ(view->crash_overlay_failed_url(), crashed_url.serialize());
+        auto crashed_snapshot = view->session_history_snapshot();
+        EXPECT_EQ(crashed_snapshot.entries.size(), 1uz);
+        EXPECT_EQ(crashed_snapshot.entries[0].url, crashed_url);
+        TRY_OR_FAIL(WebView::validate_snapshot_is_restorable(crashed_snapshot.entries, crashed_snapshot.used_steps, crashed_snapshot.current_used_step_index));
+    }
 }

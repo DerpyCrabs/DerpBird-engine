@@ -964,6 +964,8 @@ protected:
     void start_being_hidden();
     void for_each_process_that_discarding_ends(Function<void(WebContentClient&)> const&) const;
     Optional<URL::URL const&> browser_ui_load_url() const;
+    Optional<URL::URL> recoverable_session_url() const;
+    void sync_uncommitted_session_history_if_needed();
     void update_displayed_url();
     void did_start_navigation();
     void did_finish_navigation();
@@ -1109,6 +1111,9 @@ protected:
         bool exceeded_memory_limit { false };
     };
     Optional<CrashState> m_crash_state;
+    Optional<NavigationToRetry> m_navigation_lost_in_crash;
+    bool m_handling_web_content_crash { false };
+    Optional<URL::URL> m_reported_uncommitted_session_url;
 
     double m_zoom_level { 1.0 };
     double m_device_pixel_ratio { 1.0 };

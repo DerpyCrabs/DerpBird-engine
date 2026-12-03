@@ -14,6 +14,7 @@
 #include <AK/Random.h>
 #include <AK/ScopeGuard.h>
 #include <AK/String.h>
+#include <AK/TemporaryChange.h>
 #include <AK/Time.h>
 #include <LibCompositing/FrameFitting.h>
 #include <LibCompositing/PausedDebuggerOverlay.h>
@@ -390,9 +391,59 @@ Optional<URL::URL const&> ViewImplementation::browser_ui_load_url() const
     return m_browser_ui_load->url;
 }
 
+Optional<URL::URL> ViewImplementation::recoverable_session_url() const
+{
+    if (!m_top_level_traversable)
+        return {};
+
+    auto const& session_history = traversable().session_history();
+    auto const& current_url = session_history.current_entry().url;
+    if (m_certificate_warning.has_value() && current_url.equals(URL::URL::about("certificate"sv), URL::ExcludeFragment::Yes))
+        return m_certificate_warning->url;
+    if (session_history.used_step_count() != 1 || !current_url.equals(URL::about_blank()))
+        return {};
+
+    auto is_persistable = [](URL::URL const& candidate) {
+        return candidate != URL::about_blank() && candidate.scheme() != "javascript"sv;
+    };
+
+    if (auto browser_ui_load_url = this->browser_ui_load_url(); browser_ui_load_url.has_value() && is_persistable(*browser_ui_load_url))
+        return *browser_ui_load_url;
+    if (auto ongoing = navigation_to_retry_for_ongoing_navigation(); ongoing.has_value() && is_persistable(ongoing->url))
+        return ongoing->url;
+    if (m_last_stopped_navigation.has_value() && is_persistable(m_last_stopped_navigation->url))
+        return m_last_stopped_navigation->url;
+    if (m_navigation_lost_in_crash.has_value() && is_persistable(m_navigation_lost_in_crash->url))
+        return m_navigation_lost_in_crash->url;
+    if (m_crash_state.has_value() && is_persistable(m_crash_state->failed_url))
+        return m_crash_state->failed_url;
+    return {};
+}
+
+void ViewImplementation::sync_uncommitted_session_history_if_needed()
+{
+    if (!m_reports_session_history || !m_top_level_traversable || Core::EventLoop::current().was_exit_requested())
+        return;
+
+    auto const& session_history = traversable().session_history();
+    if (session_history.used_step_count() != 1 || !session_history.current_entry().url.equals(URL::about_blank())) {
+        m_reported_uncommitted_session_url.clear();
+        return;
+    }
+
+    auto recoverable_url = recoverable_session_url();
+    if (recoverable_url == m_reported_uncommitted_session_url)
+        return;
+
+    m_reported_uncommitted_session_url = recoverable_url;
+    notify_session_history_changed();
+}
+
 void ViewImplementation::did_change_ongoing_navigation(Badge<CanonicalNavigable>)
 {
     update_displayed_url();
+    if (!m_handling_web_content_crash)
+        sync_uncommitted_session_history_if_needed();
 }
 
 void ViewImplementation::did_change_active_document(Badge<CanonicalTraversable>)
@@ -412,6 +463,9 @@ void ViewImplementation::update_displayed_url()
     auto displayed_url = url();
     if (auto browser_ui_load_url = this->browser_ui_load_url(); browser_ui_load_url.has_value()) {
         displayed_url = *browser_ui_load_url;
+    } else if (m_crash_state.has_value() && m_crash_state->failed_url != URL::about_blank()
+        && (displayed_url == URL::about_blank() || m_crash_state->navigation_to_retry.has_value())) {
+        displayed_url = m_crash_state->failed_url;
     } else if (displayed_url == URL::about_blank() && m_top_level_traversable) {
         if (auto ongoing = navigation_to_retry_for_ongoing_navigation(); ongoing.has_value() && ongoing->url != URL::about_blank())
             displayed_url = ongoing->url;
@@ -1018,6 +1072,7 @@ void ViewImplementation::load(Web::HTML::PreparedNavigationDescriptor navigation
         on_before_browser_initiated_navigation();
 
     prepare_for_navigation_after_crash(NavigationToRetry { navigation.url, prepare_navigation_to_retry(navigation) });
+    m_navigation_lost_in_crash.clear();
     m_last_stopped_navigation.clear();
     if (navigation.url.scheme() != "javascript"sv) {
         if (navigation.url.fragment().has_value() && navigation.url.fragment()->contains(":~:"sv))
@@ -1237,6 +1292,7 @@ void ViewImplementation::did_stop_loading(Badge<CanonicalTraversable>, bool stop
 void ViewImplementation::did_end_uncommitted_navigation(StringView reason)
 {
     update_displayed_url();
+    sync_uncommitted_session_history_if_needed();
     if (m_webdriver_navigation_observation.has_value())
         complete_webdriver_navigation();
     dump_session_history(reason);
@@ -4649,8 +4705,16 @@ void ViewImplementation::did_lose_page(Badge<CanonicalTraversable>, WebContentPa
     }
 
     // NB: The view fails the commands of its own page when it recovers from its process's crash.
-    if (traversable().display_page() == &page)
+    if (traversable().display_page() == &page) {
+        if (process_lost == WebContentProcessLost::Yes) {
+            if (auto ongoing = navigation_to_retry_for_ongoing_navigation(); ongoing.has_value() && ongoing->url != URL::about_blank()) {
+                m_navigation_lost_in_crash = move(ongoing);
+            } else if (auto browser_ui_load_url = this->browser_ui_load_url(); browser_ui_load_url.has_value() && *browser_ui_load_url != URL::about_blank()) {
+                m_navigation_lost_in_crash = NavigationToRetry { *browser_ui_load_url, {} };
+            }
+        }
         return;
+    }
 
     m_pending_webdriver_commands.remove_all_matching([&](u64 command_id, PendingWebDriverCommand const& command) {
         if (command.page.ptr() != &page)
@@ -5053,15 +5117,17 @@ SessionHistorySnapshot ViewImplementation::session_history_snapshot() const
 {
     auto const& session_history = traversable().session_history();
     auto entries = session_history.entries();
-    if (m_certificate_warning.has_value() && session_history.current_used_step_index() < session_history.used_steps().size()) {
+    if (auto recoverable_url = recoverable_session_url(); recoverable_url.has_value()
+        && session_history.current_used_step_index() < session_history.used_steps().size()) {
         auto current_step = session_history.used_steps()[session_history.current_used_step_index()];
         for (auto& entry : entries) {
-            if (entry.step == current_step && entry.url.equals(URL::URL::about("certificate"sv), URL::ExcludeFragment::Yes)) {
-                entry.url = m_certificate_warning->url;
-                entry.document_state.origin = m_certificate_warning->url.origin();
+            if (entry.step == current_step) {
+                entry.url = *recoverable_url;
+                entry.document_state.origin = recoverable_url->origin();
                 entry.document_state.about_base_url = {};
                 entry.document_state.resource = Empty {};
                 entry.document_state.nested_histories.clear();
+                entry.document_state.ever_populated = true;
                 break;
             }
         }
@@ -5218,7 +5284,7 @@ void ViewImplementation::set_reports_session_history(bool reports_session_histor
     // NB: A view that navigated before reporting began has nothing else coming to tell of that. One still on its first
     //     blank page has nothing to tell, and must not overwrite the history a restored tab is about to get.
     auto const& session_history = traversable().session_history();
-    if (session_history.used_step_count() > 1 || !session_history.current_entry().url.equals(URL::about_blank()))
+    if (session_history.used_step_count() > 1 || !session_history.current_entry().url.equals(URL::about_blank()) || recoverable_session_url().has_value())
         notify_session_history_changed();
 }
 
@@ -5226,10 +5292,14 @@ void ViewImplementation::notify_session_history_changed()
 {
     if (!m_reports_session_history)
         return;
+    auto const& session_history = traversable().session_history();
+    auto recoverable_url = recoverable_session_url();
+    if (session_history.used_step_count() == 1 && session_history.current_entry().url.equals(URL::about_blank()))
+        m_reported_uncommitted_session_url = recoverable_url;
+    else
+        m_reported_uncommitted_session_url.clear();
     auto history = session_history_snapshot();
-    auto url = traversable().session_history().current_entry().url;
-    if (m_certificate_warning.has_value() && url.equals(URL::URL::about("certificate"sv), URL::ExcludeFragment::Yes))
-        url = m_certificate_warning->url;
+    auto url = recoverable_url.value_or(session_history.current_entry().url);
     if (m_records_reported_session_history_for_testing)
         m_reported_session_history_for_testing = ReportedSessionHistory { history, url };
     did_change_session_history(history, url);
@@ -5295,14 +5365,25 @@ void ViewImplementation::dump_session_history(StringView reason, SessionHistoryD
 
 void ViewImplementation::handle_web_content_process_crash(WebContentCrashReason crash_reason)
 {
+    TemporaryChange handling_crash { m_handling_web_content_crash, true };
+    auto lost_navigation = exchange(m_navigation_lost_in_crash, {});
+
     auto failed_url = url();
-    if (auto browser_ui_load_url = this->browser_ui_load_url(); browser_ui_load_url.has_value())
+    if (auto browser_ui_load_url = this->browser_ui_load_url(); browser_ui_load_url.has_value()) {
         failed_url = *browser_ui_load_url;
+    } else if (lost_navigation.has_value() && lost_navigation->url != URL::about_blank()) {
+        failed_url = lost_navigation->url;
+    } else if (failed_url == URL::about_blank()) {
+        if (auto ongoing = navigation_to_retry_for_ongoing_navigation(); ongoing.has_value() && ongoing->url != URL::about_blank())
+            failed_url = ongoing->url;
+    }
     Optional<NavigationToRetry> navigation_to_retry;
     if (traversable().session_history().current_entry().url != failed_url) {
         navigation_to_retry = NavigationToRetry { failed_url, {} };
         if (auto ongoing = navigation_to_retry_for_ongoing_navigation(); ongoing.has_value() && ongoing->url == failed_url)
             navigation_to_retry = ongoing.release_value();
+        else if (lost_navigation.has_value() && lost_navigation->url == failed_url)
+            navigation_to_retry = lost_navigation.release_value();
     }
 
     reject_pending_selection_requests();
@@ -5466,6 +5547,8 @@ void ViewImplementation::set_crash_state(Optional<CrashState> state)
     auto active = state.has_value();
     m_crash_state = move(state);
     notify_content_blocking_changed();
+    update_displayed_url();
+    sync_uncommitted_session_history_if_needed();
     did_change_state();
     if (on_crash_overlay_state_change)
         on_crash_overlay_state_change(active);
