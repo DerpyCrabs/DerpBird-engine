@@ -8,7 +8,9 @@
 #include <LibHTTP/HeaderList.h>
 #include <LibWeb/Page/DerpBirdValueProtocol.h>
 #include <LibWebView/Application.h>
+#include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/FileDownloader.h>
+#include <LibWebView/ViewImplementation.h>
 #include <LibWebView/WebContentPage.h>
 #include <LibWebView/WebContentClient.h>
 #include <QHash>
@@ -84,12 +86,36 @@ public:
             if (bytes.is_empty() || bytes.length() > 240 || bytes == "."sv || bytes == ".."sv
                 || bytes.contains('/') || bytes.contains('\\')) return Error::from_string_literal("Download name must be a filename");
             for (auto ch : bytes) if (static_cast<u8>(ch) < 32 || ch == 127) return Error::from_string_literal("Invalid download filename");
+            auto is_private = page.client().session().is_private();
+            Optional<URL::URL> page_url;
+            Optional<u64> source_view_id;
+            if (auto* view = page.view_if_exists()) {
+                page_url = view->url();
+                source_view_id = view->view_id();
+            } else if (page.has_traversable()) {
+                page_url = page.traversable().active_document_url();
+            }
+            if (!blob_size.has_value() && page_url.has_value()
+                && page_url->scheme().is_one_of("http"sv, "https"sv)
+                && !page_url->origin().is_opaque()
+                && !(page_url->scheme() == "https"sv && url->scheme() == "http"sv)) {
+                if (!headers)
+                    headers = HTTP::HeaderList::create();
+                headers->set({ "Referer"sv, ByteString::formatted("{}/", page_url->origin().serialize()) });
+            }
+            Optional<ByteString> site_host;
+            if (is_private == WebView::IsPrivate::No) {
+                if (page_url.has_value() && page_url->scheme().is_one_of("http"sv, "https"sv) && !page_url->serialized_host().is_empty())
+                    site_host = ByteString { page_url->serialized_host() };
+                else if (url->scheme().is_one_of("http"sv, "https"sv) && !url->serialized_host().is_empty())
+                    site_host = ByteString { url->serialized_host() };
+            }
             auto entry = std::make_shared<Entry>(move(valid));
             entry->blob_size = blob_size;
             entry->downloader = downloader.make_weak_ptr();
             m_entries.insert(key, entry);
             bool chosen = options.get_bool("saveAs"sv).value_or(false) || conflict == "prompt"sv;
-            auto start = [self = QPointer(this), entry, key, headers = move(headers), url = *url, chosen, overwrite = conflict == "overwrite"sv, is_private = page.client().session().is_private()](ErrorOr<LexicalPath> path) mutable {
+            auto start = [self = QPointer(this), entry, key, headers = move(headers), url = *url, chosen, overwrite = conflict == "overwrite"sv, is_private, source_view_id](ErrorOr<LexicalPath> path) mutable {
                 if (!self || !entry->valid() || entry->canceled) return;
                 if (path.is_error()) {
                     entry->failure = MUST(String::formatted("{}", path.error()));
@@ -100,8 +126,8 @@ public:
                     ? WebView::FileDownloader::MayReplaceDestination::Yes : WebView::FileDownloader::MayReplaceDestination::No;
                 auto& downloader = WebView::Application::the().file_downloader();
                 entry->id = entry->blob_size.has_value()
-                    ? downloader.start_download(is_private, url, path.release_value(), entry->blob_size, replace)
-                    : downloader.download_file(is_private, url, path.release_value(), replace, move(headers));
+                    ? downloader.start_download(is_private, url, path.release_value(), entry->blob_size, replace, source_view_id)
+                    : downloader.download_file(is_private, url, path.release_value(), replace, move(headers), source_view_id);
                 if (entry->blob_size.has_value()) downloader.enable_producer_pause(*entry->id);
                 self->deliver(key, entry, true);
             };
@@ -111,11 +137,19 @@ public:
             if (!lifetime || !entry->valid() || entry->canceled) return {};
             if (chosen) {
                 auto shared = std::make_shared<decltype(start)>(move(start));
-                auto picker = choose_path ? choose_path(ByteString(bytes)) : app.path_for_downloaded_file(ByteString(bytes));
-                picker->when_resolved([shared](auto const& path) { (*shared)(path); })
+                Optional<ByteString> initial_directory;
+                if (site_host.has_value())
+                    initial_directory = app.download_directory_for_site(site_host->view());
+                auto picker = choose_path ? choose_path(ByteString(bytes)) : app.path_for_downloaded_file(ByteString(bytes), move(initial_directory));
+                picker->when_resolved([shared, site_host = move(site_host), is_private](auto const& path) {
+                    if (site_host.has_value() && is_private == WebView::IsPrivate::No)
+                        WebView::Application::the().set_download_directory_for_site(site_host->view(), ByteString { path.dirname() });
+                    (*shared)(path);
+                })
                     .when_rejected([shared](auto const&) { (*shared)(Error::from_string_literal("Download canceled by user")); });
             } else {
-                auto path = app.default_path_for_downloaded_file(ByteString(bytes));
+                Optional<StringView> site_view = site_host.has_value() ? Optional<StringView> { site_host->view() } : Optional<StringView> {};
+                auto path = app.default_path_for_downloaded_file_for_site(ByteString(bytes), site_view);
                 if (!path.is_error() && conflict == "overwrite"sv)
                     path = LexicalPath::join(path.value().dirname(), bytes);
                 start(move(path));
