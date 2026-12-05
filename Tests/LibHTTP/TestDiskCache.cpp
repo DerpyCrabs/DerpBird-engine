@@ -184,8 +184,7 @@ TEST_CASE(revalidation_that_outgrows_entry_size_limit_removes_entry)
     EXPECT_EQ(reader->revalidation_type(), HTTP::CacheEntryReader::RevalidationType::MustRevalidate);
 
     reader->revalidation_succeeded(HTTP::HeaderList::create({ { "ETag"sv, "\"v1\""sv }, { "X-Large"sv, ByteString::repeated('x', 200) } }), UnixDateTime::now(), UnixDateTime::now());
-    if (auto body_file = reader->take_body_file(); !body_file.is_error())
-        MUST(Core::System::close(body_file.value().fd));
+    (void)reader->take_body_file();
 
     EXPECT(!open_cache_entry(disk_cache, request, url, *request_headers).has_value());
 }
@@ -257,6 +256,34 @@ TEST_CASE(unreadable_entry_is_removed)
     EXPECT_EQ(disk_cache.estimate_cache_size_accessed_since(UnixDateTime::earliest()).total, 0u);
 }
 
+TEST_CASE(entry_whose_body_prefix_is_truncated_is_removed)
+{
+    auto disk_cache = MUST(HTTP::DiskCache::create(HTTP::DiskCache::Mode::Testing, test_cache_root())).release_value();
+    TestCacheRequest request;
+
+    auto url = parse_url("https://example.com/script.js"sv);
+    auto request_headers = create_cacheable_request_headers();
+    store_cache_entry(disk_cache, request, url, *request_headers, create_cacheable_response_headers(), "console.log('hello');"sv);
+
+    auto cache_key = HTTP::create_cache_key(test_partition(), HTTP::serialize_url_for_cache_storage(url), "GET"sv);
+    auto path = HTTP::path_for_cache_entry(disk_cache.cache_directory(), cache_key, {});
+    {
+        auto file = TRY_OR_FAIL(Core::File::open(path.string(), Core::File::OpenMode::ReadWrite));
+        auto contents = TRY_OR_FAIL(file->read_until_eof());
+        auto body_offset = StringView { contents.bytes() }.find("console.log"sv);
+        VERIFY(body_offset.has_value());
+        TRY_OR_FAIL(file->truncate(*body_offset + 5));
+    }
+
+    auto reader = open_cache_entry(disk_cache, request, url, *request_headers);
+    VERIFY(reader.has_value());
+    EXPECT(reader->read_body_prefix(1445).is_error());
+
+    EXPECT(!open_cache_entry(disk_cache, request, url, *request_headers).has_value());
+    EXPECT(!FileSystem::exists(path.string()));
+    EXPECT_EQ(disk_cache.estimate_cache_size_accessed_since(UnixDateTime::earliest()).total, 0u);
+}
+
 TEST_CASE(clearing_the_cache_removes_responses_still_being_written)
 {
     auto disk_cache = MUST(HTTP::DiskCache::create(HTTP::DiskCache::Mode::Testing, test_cache_root())).release_value();
@@ -308,7 +335,7 @@ TEST_CASE(flush_returns_mappable_body_file)
     TRY_OR_FAIL(writer.write_data("console.log('hello');"sv.bytes()));
 
     auto body_file = TRY_OR_FAIL(writer.flush_and_take_body_file(request_headers));
-    auto body = TRY_OR_FAIL(Core::ImmutableBytes::map_from_fd_range_and_close(body_file.fd, "cache body"sv, body_file.offset, body_file.size));
+    auto body = TRY_OR_FAIL(Core::ImmutableBytes::map_from_handle_range(move(body_file.handle), "cache body"sv, body_file.offset, body_file.size));
     EXPECT_EQ(body.bytes(), "console.log('hello');"sv.bytes());
 }
 
@@ -326,7 +353,7 @@ TEST_CASE(replacing_cache_entry_keeps_existing_body_mapping_stable)
     TRY_OR_FAIL(writer.write_data("console.log('old');"sv.bytes()));
 
     auto old_body_file = TRY_OR_FAIL(writer.flush_and_take_body_file(request_headers));
-    auto old_body = TRY_OR_FAIL(Core::ImmutableBytes::map_from_fd_range_and_close(old_body_file.fd, "old cache body"sv, old_body_file.offset, old_body_file.size));
+    auto old_body = TRY_OR_FAIL(Core::ImmutableBytes::map_from_handle_range(move(old_body_file.handle), "old cache body"sv, old_body_file.offset, old_body_file.size));
     EXPECT_EQ(old_body.bytes(), "console.log('old');"sv.bytes());
 
     auto replacement_request_headers = create_cacheable_request_headers();
@@ -462,7 +489,7 @@ TEST_CASE(canonical_provenance_survives_disk_cache_reopen_and_preserves_body_off
     EXPECT_EQ(reader->canonical_host_names(), "tracker.example\nother.example\n"sv);
     EXPECT(!reader->response_headers().contains("tracker.example"sv));
     auto file = TRY_OR_FAIL(reader->take_body_file());
-    auto body = TRY_OR_FAIL(Core::ImmutableBytes::map_from_fd_range_and_close(file.fd, "canonical cached body"sv, file.offset, file.size));
+    auto body = TRY_OR_FAIL(Core::ImmutableBytes::map_from_fd_range_and_close(file.handle.release(), "canonical cached body"sv, file.offset, file.size));
     EXPECT_EQ(body.bytes(), "exact cached body"sv.bytes());
 }
 
@@ -491,7 +518,7 @@ TEST_CASE(legacy_disk_hash_collision_does_not_alias_responses)
         VERIFY(reader.has_value());
         EXPECT_EQ(reader->response_headers().get("X-Identity"sv), Optional<ByteString> { which == 0 ? "A" : "B" });
         auto file = TRY_OR_FAIL(reader->take_body_file());
-        auto body = TRY_OR_FAIL(Core::ImmutableBytes::map_from_fd_range_and_close(file.fd, "collision body"sv, file.offset, file.size));
+        auto body = TRY_OR_FAIL(Core::ImmutableBytes::map_from_handle_range(move(file.handle), "collision body"sv, file.offset, file.size));
         EXPECT_EQ(body.bytes(), expected.bytes());
     }
     disk_cache.invalidate(test_partition(), a);

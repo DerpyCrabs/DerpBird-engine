@@ -1,5 +1,6 @@
 #include <LibWeb/Page/DerpBirdCredentialFields.h>
 #include <LibWeb/Bindings/CSS.h>
+#include <LibWeb/DOM/Event.h>
 
 namespace Web {
 
@@ -59,10 +60,8 @@ bool DerpBirdCredentialFields::visible(HTML::HTMLInputElement& input)
 
 void DerpBirdCredentialFields::notify_input(HTML::HTMLInputElement& input)
 {
-    UIEvents::InputEventInit init;
-    init.bubbles = true;
-    init.composed = true;
-    auto event = UIEvents::InputEvent::create_from_platform_event(HTML::EventNames::input, init, {},
+    UIEvents::InputEventOptions init;
+    auto event = UIEvents::create_input_event_from_platform_event(HTML::EventNames::input, init, {},
         HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(input)));
     event->set_is_trusted(true);
     input.dispatch_event(*event);

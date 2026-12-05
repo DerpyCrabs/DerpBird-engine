@@ -290,8 +290,13 @@ static void merge_suggestion(AutocompleteSuggestion& existing, SuggestionDestina
     auto relevance = is_remote_address_meeting_local_row(existing, suggestion)
         ? relevance_of_local_row_for_remote_address(existing, suggestion)
         : max(existing.relevance, suggestion.relevance);
-    if (match_relevance != 0 || history_relevance != 0 || bookmark_relevance != 0 || adaptive_relevance != 0)
+    if (is_verbatim && existing.source == AutocompleteSuggestionSource::Search && suggestion.source == AutocompleteSuggestionSource::Search) {
+        // NB: Deduplicating a past or remote search into the verbatim search keeps its calibrated
+        //     baseline so prior searches for a term cannot outweigh frequently visited sites.
+        relevance = existing.is_verbatim ? existing.relevance : suggestion.relevance;
+    } else if (match_relevance != 0 || history_relevance != 0 || bookmark_relevance != 0 || adaptive_relevance != 0) {
         relevance = max(relevance, match_relevance + history_relevance + bookmark_relevance + adaptive_relevance);
+    }
 
     auto suggestion_has_preferred_presentation = suggestion.source == AutocompleteSuggestionSource::Bookmark
         || (existing.source == AutocompleteSuggestionSource::Adaptive && suggestion.source == AutocompleteSuggestionSource::History)

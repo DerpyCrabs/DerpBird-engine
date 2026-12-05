@@ -274,6 +274,7 @@ pub(crate) struct PaintableRowStore {
     visual_context_node_handles: VisualContextNodeHandleColumn,
     pub(crate) stacking_context_entries: StackingContextEntryColumn,
     pub(crate) stacking_context_roots_flagged_for_resort: Vec<NodeSlotId>,
+    pub(crate) stacking_contexts_whose_overlays_may_move: Vec<NodeSlotId>,
     line_roots_needing_fragment_ownership: Vec<NodeSlotId>,
     absolute_rect_memo_epoch: u64,
     committed_fragment_links: CowColumn<CommittedFragmentLinkSlot, PAINTABLE_SLOTS_PER_CHUNK>,
@@ -468,6 +469,9 @@ where
     /// that a row it commits as it was copies no chunk a published generation shares.
     pub(crate) fn begin_paintable_row_recommit(&mut self, id: NodeSlotId) {
         // The row's stamps are deliberately kept; the commit diff stamps what actually changed.
+        if self.arena.committed_side_data(id).fragment_ownership.is_none() {
+            return;
+        }
         let filter = self.arena.committed_side_data_mut(id).fragment_ownership.take();
         if filter.is_some() {
             self.arena
@@ -562,6 +566,7 @@ impl PaintableRowStore {
             + self.unique_node_ids.ids.row_bytes()
             + crate::heap_size::vec_bytes(&self.ink_overflow_requests)
             + crate::heap_size::vec_bytes(&self.stacking_context_roots_flagged_for_resort)
+            + crate::heap_size::vec_bytes(&self.stacking_contexts_whose_overlays_may_move)
             + crate::heap_size::vec_bytes(&self.line_roots_needing_fragment_ownership);
         report.add(LayoutMemoryOwner::PaintableRows, rows);
         for content in &contents {
@@ -736,6 +741,13 @@ impl LayoutNodeArena {
     // change reorders the context's own painting even when no row changed its own decisions.
     pub(crate) fn note_stacking_context_composition_changed(&mut self, context_root: NodeSlotId) {
         self.note_paint_change(context_root, RowPaintChange::ORDER);
+        self.note_overlays_of_stacking_context_may_move(context_root);
+    }
+
+    pub(crate) fn note_overlays_of_stacking_context_may_move(&mut self, context_root: NodeSlotId) {
+        self.paintable_rows
+            .stacking_contexts_whose_overlays_may_move
+            .push(context_root);
     }
 
     pub(crate) fn paintable_rows(&self) -> PaintableRowsRef<'_> {
@@ -1239,7 +1251,11 @@ impl LayoutNodeArena {
         row: NodeSlotId,
         inputs: crate::painting::paint_order_plan::PaintOrderInputs,
     ) -> bool {
-        std::mem::replace(&mut self.committed_side_data_mut(row).order_inputs, inputs) != inputs
+        if self.committed_side_data(row).order_inputs == inputs {
+            return false;
+        }
+        self.committed_side_data_mut(row).order_inputs = inputs;
+        true
     }
 
     pub(crate) fn committed_side_data(&self, id: NodeSlotId) -> &CommittedSideData {

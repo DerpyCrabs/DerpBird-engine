@@ -151,7 +151,7 @@ unsafe extern "C" {
         attribute_count: usize,
         had_duplicate_attribute: bool,
         form_element: usize,
-        has_template_element_on_stack: bool,
+        parsing_template_contents: bool,
     ) -> usize;
     fn ladybird_html_parser_append_child(parent: usize, child: usize);
     fn ladybird_html_parser_insert_node(
@@ -1097,7 +1097,6 @@ impl TreeBuilder {
             // NOTE: The Fragment scripting mode treats parser-inserted scripts as if they were not parser-inserted
             //       (so external scripts execute asynchronously), allowing, for example, executing scripts when applying
             //       a fragment created by createContextualFragment().
-            // FIXME: Keep force async true in Fragment mode; the C++ element configuration currently clears it.
             // NOTE: Setting force async to false ensures that, if the script is external, any document.write() calls
             //       in the script will execute in-line, instead of blowing the document away, as would happen in most
             //       other cases. It also prevents the script from executing until the end tag is seen.
@@ -1283,8 +1282,8 @@ impl TreeBuilder {
         // An end tag whose tag name is one of: "body", "html", "br"
         if token.is_end_tag_one_of(tag_set!["body", "html", "br"]) {
             // Act as described in the "anything else" entry below.
-            // FIXME: Set the frameset-ok flag to "ok" after inserting the implicit body element.
             self.insert_html_element_named("body");
+            self.frameset_ok = true;
             self.insertion_mode = InsertionMode::InBody;
             self.process_using_the_rules_for(InsertionMode::InBody, token);
             return;
@@ -1302,7 +1301,8 @@ impl TreeBuilder {
         {
             // Insert an HTML element for a "body" start tag token with no attributes.
             self.insert_html_element_named("body");
-            // FIXME: Set the frameset-ok flag to "ok".
+            // Set the frameset-ok flag to "ok".
+            self.frameset_ok = true;
             // Switch the insertion mode to "in body".
             self.insertion_mode = InsertionMode::InBody;
             // Reprocess the current token.
@@ -1527,10 +1527,8 @@ impl TreeBuilder {
         }
 
         if token.is_start_tag_named(tag_id!("form")) {
-            // FIXME: Use "parsing template contents", which also includes a template fragment context element.
-            // https://html.spec.whatwg.org/multipage/parsing.html#parsing-template-contents
-            let has_template_element_on_stack = self.has_template_element_on_stack_of_open_elements();
-            if self.form_element.is_some() && !has_template_element_on_stack {
+            let parsing_template_contents = self.parsing_template_contents();
+            if self.form_element.is_some() && !parsing_template_contents {
                 // Parse error. Ignore the token.
                 self.parse_error("form start tag with non-null form element pointer");
                 return;
@@ -1539,16 +1537,14 @@ impl TreeBuilder {
                 self.close_a_p_element();
             }
             let form = self.insert_html_element_for(token);
-            if !has_template_element_on_stack {
+            if !parsing_template_contents {
                 self.form_element = Some(form);
             }
             return;
         }
 
         if token.is_end_tag_named(tag_id!("form")) {
-            // FIXME: The current rule branches on whether the parser is parsing template contents, including the
-            //        template fragment-context case, rather than only checking the stack of open elements.
-            if !self.has_template_element_on_stack_of_open_elements() {
+            if !self.parsing_template_contents() {
                 let node = self.form_element.take();
                 if let Some(node) = node {
                     if self.has_in_scope_by_handle(node) {
@@ -2271,14 +2267,14 @@ impl TreeBuilder {
         if token.is_start_tag_named(tag_id!("form")) {
             // Parse error.
             self.parse_error("form start tag in in table insertion mode");
-            // FIXME: If the form element pointer is not null and the parser is not parsing template contents, ignore
-            //        the token. Otherwise, insert an HTML element for the token, and, if the parser is not parsing
-            //        template contents, set the form element pointer to point to the element created.
-            if self.form_element.is_some() || self.has_template_element_on_stack_of_open_elements() {
+            let parsing_template_contents = self.parsing_template_contents();
+            if self.form_element.is_some() && !parsing_template_contents {
                 return;
             }
             let form = self.insert_html_element_for(token);
-            self.form_element = Some(form);
+            if !parsing_template_contents {
+                self.form_element = Some(form);
+            }
             self.pop_current_node();
             return;
         }
@@ -3510,7 +3506,7 @@ impl TreeBuilder {
             .form_element
             .filter(|form_element| !self.insertion_target_redirection_map.contains_key(form_element))
             .unwrap_or(0);
-        let has_template_element_on_stack = self.has_template_element_on_stack_of_open_elements();
+        let parsing_template_contents = self.parsing_template_contents();
         unsafe {
             ladybird_html_parser_create_element(
                 self.host,
@@ -3523,7 +3519,7 @@ impl TreeBuilder {
                 attributes.len(),
                 had_duplicate_attribute,
                 form_element,
-                has_template_element_on_stack,
+                parsing_template_contents,
             )
         }
     }
@@ -4304,6 +4300,16 @@ impl TreeBuilder {
 
     fn has_template_element_on_stack_of_open_elements(&self) -> bool {
         self.has_on_stack_of_open_elements(tag_name!("template"))
+    }
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#parsing-template-contents
+    fn parsing_template_contents(&self) -> bool {
+        // An HTML parser is parsing template contents if there is a template element on the stack of open elements, or
+        // the parser's fragment context element is a template element.
+        self.has_template_element_on_stack_of_open_elements()
+            || self.context_element.as_ref().is_some_and(|element| {
+                element.local_name == tag_name!("template") && element.namespace_ == RustFfiHtmlNamespace::Html
+            })
     }
 
     fn pop_until_heading_has_been_popped(&mut self) {

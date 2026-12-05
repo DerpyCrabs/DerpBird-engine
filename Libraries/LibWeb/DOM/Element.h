@@ -37,12 +37,14 @@
 #include <LibWeb/HTML/AttributeNames.h>
 #include <LibWeb/HTML/EventLoop/Task.h>
 #include <LibWeb/HTML/Parser/ParserScriptingMode.h>
+#include <LibWeb/HTML/ScrollOptions.h>
 #include <LibWeb/HTML/TagNames.h>
 #include <LibWeb/HTML/TokenizedFeatures.h>
 #include <LibWeb/HTML/UserNavigationInvolvement.h>
 #include <LibWeb/TrustedTypes/TrustedHTML.h>
 #include <LibWeb/WebIDL/ExceptionOr.h>
 #include <LibWeb/WebIDL/Promise.h>
+#include <LibWebCommon/Bindings/ShadowRoot.h>
 #include <LibWebCommon/Fullscreen/FullscreenRequestType.h>
 #include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
 #include <LibWebCommon/WebIDL/Types.h>
@@ -79,20 +81,14 @@ enum class ScrollBehavior : u8;
 enum class ScrollIntoViewContainer : u8;
 enum class ScrollLogicalPosition : u8;
 struct GetHTMLOptions;
-struct PointerLockOptions;
 struct SetHTMLOptions;
 struct SetHTMLUnsafeOptions;
 WEB_API void set_prototype_from_custom_element_definition_if_needed(DOM::Element&, JS::HostObject& wrapper);
 WEB_API JS::Value element(JS::Realm&, GC::Ref<DOM::Element>);
 WEB_API DOM::Element* element_from_value(JS::Value);
-WEB_API GC::Ref<Geometry::DOMRect> get_bounding_client_rect(DOM::Element const&);
-WEB_API GC::Ref<Geometry::DOMRectList> get_client_rects(DOM::Element const&);
-WEB_API GC::Ptr<JS::Array> cached_reflected_element_array(DOM::Element&, WrapperWorld const&, FlyString const&);
 WEB_API GC::Ptr<JS::Array> cached_reflected_element_array(DOM::Element&, WrapperWorld const&, Utf16FlyString const&);
-WEB_API void set_cached_reflected_element_array(DOM::Element&, WrapperWorld const&, FlyString const&, GC::Ptr<JS::Array>);
 WEB_API void set_cached_reflected_element_array(DOM::Element&, WrapperWorld const&, Utf16FlyString const&, GC::Ptr<JS::Array>);
 WEB_API bool cached_reflected_element_array_contains_same_elements(GC::Ptr<JS::Array>, Optional<GC::RootVector<GC::Ref<DOM::Element>>> const&);
-WEB_API GC::Ref<WebIDL::Promise> request_pointer_lock(DOM::Element&, Optional<PointerLockOptions> const&);
 WEB_API WebIDL::ExceptionOr<TrustedTypes::TrustedHTMLOrString> inner_html(DOM::Element&);
 WEB_API WebIDL::ExceptionOr<void> set_inner_html(DOM::Element&, TrustedTypes::TrustedHTMLOrString const&);
 WEB_API WebIDL::ExceptionOr<TrustedTypes::TrustedHTMLOrString> outer_html(DOM::Element&);
@@ -255,7 +251,6 @@ public:
     void invalidate_lang_value();
     void invalidate_lang_value_of_inclusive_ancestors();
 
-    void set_attribute_value(FlyString const& local_name, String const& value, Optional<FlyString> const& prefix = {}, Optional<FlyString> const& namespace_ = {});
     void set_attribute_value(Utf16FlyString const& local_name, Utf16View value, Optional<Utf16FlyString> const& prefix = {}, Optional<Utf16FlyString> const& namespace_ = {});
     void set_attribute_value(Utf16FlyString const& local_name, Utf16String value, Optional<Utf16FlyString> const& prefix = {}, Optional<Utf16FlyString> const& namespace_ = {});
 
@@ -288,7 +283,15 @@ public:
     GC::Ref<DOMTokenList> part_list();
     ReadonlySpan<Utf16FlyString> part_names() const;
 
-    using ShadowRootOptions = Bindings::ShadowRootInit;
+    // https://dom.spec.whatwg.org/#dictdef-shadowrootinit
+    struct ShadowRootOptions {
+        ShadowRootMode mode { ShadowRootMode::Open };
+        bool delegates_focus { false };
+        SlotAssignmentMode slot_assignment { SlotAssignmentMode::Named };
+        bool clonable { false };
+        bool serializable { false };
+        Optional<GC::Ptr<HTML::CustomElementRegistry>> custom_element_registry {};
+    };
 
     // https://drafts.csswg.org/css-shadow-1/#exportparts
     // The `exportparts` attribute as a list of (inner name, outer name) pairs.
@@ -579,18 +582,6 @@ public:
     bool is_fullscreen_element() const { return m_element_core.extra_flags & RustFFI::ELEMENT_EXTRA_FULLSCREEN; }
     Fullscreen::RequestType fullscreen_request_type() const { return (m_element_core.extra_flags & RustFFI::ELEMENT_EXTRA_FULLSCREEN_WEBKIT_REQUEST) ? Fullscreen::RequestType::WebKit : Fullscreen::RequestType::Standard; }
 
-    GC::Ptr<WebIDL::CallbackType> onfullscreenchange();
-    void set_onfullscreenchange(GC::Ptr<WebIDL::CallbackType>);
-
-    GC::Ptr<WebIDL::CallbackType> onfullscreenerror();
-    void set_onfullscreenerror(GC::Ptr<WebIDL::CallbackType>);
-
-    GC::Ptr<WebIDL::CallbackType> onwebkitfullscreenchange();
-    void set_onwebkitfullscreenchange(GC::Ptr<WebIDL::CallbackType>);
-
-    GC::Ptr<WebIDL::CallbackType> onwebkitfullscreenerror();
-    void set_onwebkitfullscreenerror(GC::Ptr<WebIDL::CallbackType>);
-
     bool is_picture_in_picture_element() const;
 
     WebIDL::ExceptionOr<Utf16String> outer_html() const;
@@ -742,10 +733,9 @@ public:
     using ScrollBehavior = Bindings::ScrollBehavior;
     using ScrollLogicalPosition = Bindings::ScrollLogicalPosition;
     using ScrollIntoViewContainer = Bindings::ScrollIntoViewContainer;
-    using ScrollIntoViewOptions = Bindings::ScrollIntoViewOptions;
+    using ScrollIntoViewOptions = HTML::ScrollIntoViewOptions;
 
     // https://w3c.github.io/csswg-drafts/cssom-view-1/#dom-element-scrollintoview
-    void scroll_into_view(Variant<bool, ScrollIntoViewOptions> const&, GC::Ptr<WebIDL::Promise>);
     void scroll_into_view(ScrollIntoViewOptions const&, GC::Ptr<WebIDL::Promise>, ScrollIntoViewMode = ScrollIntoViewMode::Always);
 
     // https://www.w3.org/TR/wai-aria-1.2/#ARIAMixin
@@ -801,24 +791,35 @@ public:
     void clear_custom_element_reaction_queue();
     void setup_custom_element_from_constructor(HTML::CustomElementDefinition& custom_element_definition, Optional<Utf16FlyString> const& is_value);
 
-    using ScrollToOptions = Bindings::ScrollToOptions;
+    using ScrollToOptions = HTML::ScrollToOptions;
 
     void scroll(ScrollToOptions, GC::Ptr<WebIDL::Promise>, Optional<CSSPixelPoint> relative_displacement = {});
     void scroll(double x, double y, GC::Ptr<WebIDL::Promise>);
     void scroll_by(ScrollToOptions, GC::Ptr<WebIDL::Promise>);
     void scroll_by(double x, double y, GC::Ptr<WebIDL::Promise>);
 
-    using CheckVisibilityOptions = Bindings::CheckVisibilityOptions;
+    // https://drafts.csswg.org/cssom-view/#dictdef-checkvisibilityoptions
+    struct CheckVisibilityOptions {
+        bool check_opacity { false };
+        bool check_visibility_css { false };
+        bool content_visibility_auto { false };
+        bool opacity_property { false };
+        bool visibility_property { false };
+    };
 
     bool check_visibility(CheckVisibilityOptions const&);
 
-    void register_intersection_observer(Badge<IntersectionObserver::IntersectionObserver>, GC::Ref<IntersectionObserver::IntersectionObserver>);
-    void unregister_intersection_observer(Badge<IntersectionObserver::IntersectionObserver>, GC::Ref<IntersectionObserver::IntersectionObserver>);
     // Whether an intersection observer of any document observes the element.
     bool is_intersection_observation_target() const;
 
-    void register_resize_observer(Badge<ResizeObserver::ResizeObserver>, GC::Ref<ResizeObserver::ResizeObserver>);
-    void unregister_resize_observer(Badge<ResizeObserver::ResizeObserver>, GC::Ref<ResizeObserver::ResizeObserver>);
+    // The intersection observers that observe the element, a cell of the Rust implementation of IntersectionObserver,
+    // or null.
+    GC::Ptr<GC::ForeignCell> intersection_observer_registrations() const;
+    void set_intersection_observer_registrations(GC::Ref<GC::ForeignCell>);
+
+    // The resize observers that observe the element, a cell of the Rust implementation of ResizeObserver, or null.
+    GC::Ptr<GC::ForeignCell> resize_observer_registrations() const;
+    void set_resize_observer_registrations(GC::Ref<GC::ForeignCell>);
 
     CSSPixelPoint scroll_offset(Optional<CSS::PseudoElement> type) const;
     void store_scroll_offset(Badge<HTML::LocalNavigable>, Optional<CSS::PseudoElement> type, CSSPixelPoint offset);
@@ -844,7 +845,6 @@ public:
     };
     Directionality directionality() const;
     Optional<Directionality> directionality_unless_from_parent() const;
-    bool is_auto_directionality_form_associated_element() const;
 
     Optional<Utf16FlyString> const& id() const { return m_element_core.id; }
     Optional<Utf16FlyString> name() const;
@@ -927,12 +927,6 @@ public:
     bool is_potentially_render_blocking();
     // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#implicitly-potentially-render-blocking
     virtual bool is_implicitly_potentially_render_blocking() const { return false; }
-
-    struct PointerLockOptions {
-        bool unadjusted_movement { false };
-    };
-
-    WebIDL::ExceptionOr<void> request_pointer_lock(PointerLockOptions const&);
 
     GC::Ptr<HTML::CustomElementRegistry> custom_element_registry() const;
     void set_custom_element_registry(GC::Ptr<HTML::CustomElementRegistry>);
@@ -1035,10 +1029,6 @@ private:
     void replace_installed_style(Layout::BegunRead const&, CSS::InstalledStyle);
 
     void enqueue_an_element_on_the_appropriate_element_queue();
-
-    Optional<Directionality> auto_directionality() const;
-    Optional<Directionality> contained_text_auto_directionality(bool can_exclude_root) const;
-    Directionality parent_directionality() const;
 
     // The state that names the element, whose layout libweb_rust defines (see Rust/src/dom/element_core.rs), which reads
     // it in place.

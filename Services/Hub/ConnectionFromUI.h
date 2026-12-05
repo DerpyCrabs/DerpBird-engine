@@ -140,7 +140,7 @@ private:
     virtual void geolocation_position(u64 id, Core::GeolocationCoordinates coordinates) override;
     virtual void geolocation_error(u64 id, Core::GeolocationError error) override;
     virtual void geolocation_authorization_changed(Core::GeolocationAuthorization authorization) override;
-    virtual void microphone_authorization_changed(WebView::MicrophoneAuthorization authorization) override;
+    virtual void capture_authorization_changed(WebView::CaptureDevice device, WebView::CaptureAuthorization authorization) override;
     virtual void default_browser_status_changed(WebView::DefaultBrowserStatus status) override;
     virtual void default_browser_make_default_finished(bool failed, Optional<String> system_message) override;
     virtual void gamepad_connected(Web::Gamepad::GamepadDescription description, Web::Gamepad::GamepadState state) override;
@@ -226,7 +226,7 @@ private:
     virtual void view_zoom_in(u64 view_id) override;
     virtual void view_zoom_out(u64 view_id) override;
     virtual void view_reset_zoom(u64 view_id) override;
-    virtual void view_set_display_metadata(u64 view_id, Optional<u64> display_id, double maximum_frames_per_second, bool screen_shows_high_dynamic_range) override;
+    virtual void view_set_display_metadata(u64 view_id, Optional<u64> display_id, double maximum_frames_per_second, Optional<float> high_dynamic_range_headroom) override;
     virtual void view_set_scales_frames_to_fit(u64 view_id, bool scales_frames_to_fit) override;
     virtual void view_enable_picture_in_picture_controls(u64 view_id) override;
     virtual void view_update_interface_color_scheme(u64 view_id) override;
@@ -235,7 +235,7 @@ private:
     virtual void view_find_in_page_end(u64 view_id) override;
     virtual void view_report_website_issue(u64 view_id) override;
     virtual void view_request_accessibility_tree(u64 view_id) override;
-    virtual void view_perform_accessibility_action(u64 view_id, i64 node_id, String action) override;
+    virtual void view_perform_accessibility_action(u64 view_id, i64 node_id, String action, Optional<double> value) override;
     virtual void view_clear_node_picker(u64 view_id) override;
     virtual void view_node_picker_hover(u64 view_id, Web::DevicePixelPoint position) override;
     virtual void view_node_picker_pick(u64 view_id, Web::DevicePixelPoint position) override;

@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Endian.h>
+#include <AK/QuickSort.h>
 #include <LibMediaCodecs/BitReader.h>
 #include <LibMediaCodecs/Codecs/CodecString.h>
 #include <LibMediaCodecs/Codecs/DolbyVision.h>
@@ -103,6 +105,21 @@ static u32 reverse_profile_compatibility_flag_bits(u32 flags)
     return reversed;
 }
 
+// ITU-T H.265 (07/2024), 7.3.3: the general part of profile_tier_level(), which a configuration record stores the same way.
+template<typename Reader>
+static H265::Parameters read_general_profile_tier_level(Reader& reader)
+{
+    H265::Parameters parameters {};
+    parameters.profile_space = reader.template read_bits<u8>(2);
+    parameters.tier_flag = reader.read_bit();
+    parameters.profile_idc = reader.template read_bits<u8>(5);
+    parameters.profile_compatibility_flags = reverse_profile_compatibility_flag_bits(reader.template read_bits<u32>(32));
+    for (auto& constraint_indicator_flag : parameters.constraint_indicator_flags)
+        constraint_indicator_flag = reader.template read_bits<u8>(8);
+    parameters.level_idc = reader.template read_bits<u8>(8);
+    return parameters;
+}
+
 Optional<H265::Parameters> H265::parse_configuration_record(ReadonlyBytes record)
 {
     BitReader reader { record };
@@ -111,14 +128,7 @@ Optional<H265::Parameters> H265::parse_configuration_record(ReadonlyBytes record
     if (version != 1)
         return {};
 
-    Parameters parameters {};
-    parameters.profile_space = reader.read_bits<u8>(2);
-    parameters.tier_flag = reader.read_bit();
-    parameters.profile_idc = reader.read_bits<u8>(5);
-    parameters.profile_compatibility_flags = reverse_profile_compatibility_flag_bits(reader.read_bits<u32>(32));
-    for (auto& constraint_indicator_flag : parameters.constraint_indicator_flags)
-        constraint_indicator_flag = reader.read_bits<u8>(8);
-    parameters.level_idc = reader.read_bits<u8>(8);
+    auto parameters = read_general_profile_tier_level(reader);
 
     if (reader.has_overrun())
         return {};
@@ -222,14 +232,12 @@ ColorMetadata H265::high_dynamic_range_metadata_of_nal_unit(ReadonlyBytes nal_un
 }
 
 // ITU-T H.265 (07/2024), 7.3.3: the spec notes that the constraint flag branches do not affect the structure's
-// width, so reaching what follows only takes counting bits.
-static void skip_profile_tier_level(RBSPBitReader& reader, u8 max_sub_layers_minus1)
+// width, so reaching what follows the general part only takes counting bits.
+static void skip_sub_layer_profile_tier_levels(RBSPBitReader& reader, u8 max_sub_layers_minus1)
 {
-    static constexpr size_t GENERAL_PROFILE_TIER_LEVEL_BIT_COUNT = 96;
     static constexpr size_t SUB_LAYER_PROFILE_BIT_COUNT = 88;
     static constexpr size_t SUB_LAYER_LEVEL_BIT_COUNT = 8;
 
-    reader.skip_bits(GENERAL_PROFILE_TIER_LEVEL_BIT_COUNT);
     if (max_sub_layers_minus1 == 0)
         return;
 
@@ -467,27 +475,42 @@ Optional<H265::SequenceParameterSet> H265::parse_sequence_parameter_set(Readonly
     RBSPBitReader reader { nal_unit.slice(NAL_UNIT_HEADER_SIZE) };
     auto sps_video_parameter_set_id = reader.read_bits<u8>(4);
     auto sps_max_sub_layers_minus1 = reader.read_bits<u8>(3);
-    reader.skip_bits(1); // sps_temporal_id_nesting_flag
+    auto sps_temporal_id_nesting_flag = reader.read_bit();
     // ITU-T H.265 (07/2024), 7.4.3.2.1: sps_max_sub_layers_minus1 is in the range 0 to 6.
     if (reader.has_overrun() || sps_max_sub_layers_minus1 > 6)
         return {};
 
-    skip_profile_tier_level(reader, sps_max_sub_layers_minus1);
+    auto parameters = read_general_profile_tier_level(reader);
+    skip_sub_layer_profile_tier_levels(reader, sps_max_sub_layers_minus1);
 
     auto sps_seq_parameter_set_id = reader.read_unsigned_exp_golomb();
     auto chroma_format_idc = reader.read_unsigned_exp_golomb();
+    auto separate_colour_plane_flag = false;
     if (chroma_format_idc == 3)
-        reader.skip_bits(1); // separate_colour_plane_flag
+        separate_colour_plane_flag = reader.read_bit();
     auto pic_width_in_luma_samples = reader.read_unsigned_exp_golomb();
     auto pic_height_in_luma_samples = reader.read_unsigned_exp_golomb();
-    if (reader.read_bit()) {               // conformance_window_flag
-        reader.read_unsigned_exp_golomb(); // conf_win_left_offset
-        reader.read_unsigned_exp_golomb(); // conf_win_right_offset
-        reader.read_unsigned_exp_golomb(); // conf_win_top_offset
-        reader.read_unsigned_exp_golomb(); // conf_win_bottom_offset
+    u64 conf_win_left_offset = 0;
+    u64 conf_win_right_offset = 0;
+    u64 conf_win_top_offset = 0;
+    u64 conf_win_bottom_offset = 0;
+    if (reader.read_bit()) { // conformance_window_flag
+        conf_win_left_offset = reader.read_unsigned_exp_golomb();
+        conf_win_right_offset = reader.read_unsigned_exp_golomb();
+        conf_win_top_offset = reader.read_unsigned_exp_golomb();
+        conf_win_bottom_offset = reader.read_unsigned_exp_golomb();
     }
+    // ITU-T H.265 (07/2024), 7.4.3.2.1: the conformance window is offset in units of SubWidthC and SubHeightC, which
+    // Table 6-1 gives as 2 horizontally for 4:2:0 and 4:2:2, 2 vertically for 4:2:0, and 1 otherwise.
+    auto chroma_array_type = separate_colour_plane_flag ? 0 : chroma_format_idc;
+    u64 sub_width_c = chroma_array_type == 1 || chroma_array_type == 2 ? 2 : 1;
+    u64 sub_height_c = chroma_array_type == 1 ? 2 : 1;
+    u64 crop_width = sub_width_c * (conf_win_left_offset + conf_win_right_offset);
+    u64 crop_height = sub_height_c * (conf_win_top_offset + conf_win_bottom_offset);
+    // NB: The size is left unknown, rather than the parameter set rejected, when the window is out of range.
+    auto window_is_in_range = crop_width < pic_width_in_luma_samples && crop_height < pic_height_in_luma_samples;
     auto bit_depth_luma_minus8 = reader.read_unsigned_exp_golomb();
-    reader.read_unsigned_exp_golomb(); // bit_depth_chroma_minus8
+    auto bit_depth_chroma_minus8 = reader.read_unsigned_exp_golomb();
     auto log2_max_pic_order_cnt_lsb_minus4 = reader.read_unsigned_exp_golomb();
 
     // ITU-T H.265 (07/2024), 7.4.3.2.1: the counts absent below the highest sub-layer are inferred from it, so the
@@ -501,8 +524,8 @@ Optional<H265::SequenceParameterSet> H265::parse_sequence_parameter_set(Readonly
     }
 
     // ITU-T H.265 (07/2024), 7.4.3.2.1: sps_seq_parameter_set_id is in 0 to 15, chroma_format_idc in 0 to 3,
-    // bit_depth_luma_minus8 in 0 to 8, and log2_max_pic_order_cnt_lsb_minus4 in 0 to 12.
-    if (reader.has_overrun() || sps_seq_parameter_set_id > 15 || chroma_format_idc > 3 || bit_depth_luma_minus8 > 8 || log2_max_pic_order_cnt_lsb_minus4 > 12)
+    // bit_depth_luma_minus8 and bit_depth_chroma_minus8 in 0 to 8, and log2_max_pic_order_cnt_lsb_minus4 in 0 to 12.
+    if (reader.has_overrun() || sps_seq_parameter_set_id > 15 || chroma_format_idc > 3 || bit_depth_luma_minus8 > 8 || bit_depth_chroma_minus8 > 8 || log2_max_pic_order_cnt_lsb_minus4 > 12)
         return {};
 
     // The fields up to here are all a decoder needs to be configured, so a colour description that cannot be read is
@@ -510,16 +533,38 @@ Optional<H265::SequenceParameterSet> H265::parse_sequence_parameter_set(Readonly
     auto cicp = parse_sequence_parameter_set_colour_description(reader, log2_max_pic_order_cnt_lsb_minus4).value_or({});
 
     return SequenceParameterSet {
+        .parameters = parameters,
         .sps_seq_parameter_set_id = static_cast<u8>(sps_seq_parameter_set_id),
         .sps_video_parameter_set_id = sps_video_parameter_set_id,
         .sps_max_sub_layers_minus1 = sps_max_sub_layers_minus1,
+        .sps_temporal_id_nesting_flag = sps_temporal_id_nesting_flag,
         .sps_max_num_reorder_pics = static_cast<u8>(min(sps_max_num_reorder_pics, static_cast<u32>(MAXIMUM_REORDER_FRAME_COUNT))),
         .chroma_format_idc = static_cast<u8>(chroma_format_idc),
         .bit_depth_luma = static_cast<u8>(bit_depth_luma_minus8 + 8),
+        .bit_depth_chroma = static_cast<u8>(bit_depth_chroma_minus8 + 8),
         .pic_width_in_luma_samples = pic_width_in_luma_samples,
         .pic_height_in_luma_samples = pic_height_in_luma_samples,
+        .width = window_is_in_range ? static_cast<u32>(pic_width_in_luma_samples - crop_width) : 0,
+        .height = window_is_in_range ? static_cast<u32>(pic_height_in_luma_samples - crop_height) : 0,
         .cicp = cicp,
     };
+}
+
+// ITU-T H.265 (07/2024), 7.3.6.1: slice_segment_header(), through slice_pic_parameter_set_id.
+Optional<u8> H265::picture_parameter_set_id_of_slice(ReadonlyBytes nal_unit)
+{
+    auto header = parse_nal_unit_header(nal_unit);
+    if (!header.has_value() || header->nuh_layer_id != 0 || !is_coded_slice(header.value()))
+        return {};
+    RBSPBitReader reader { nal_unit.slice(NAL_UNIT_HEADER_SIZE) };
+    reader.skip_bits(1); // first_slice_segment_in_pic_flag
+    if (is_random_access_point(header.value()))
+        reader.skip_bits(1); // no_output_of_prior_pics_flag
+    auto slice_pic_parameter_set_id = reader.read_unsigned_exp_golomb();
+    // ITU-T H.265 (07/2024), 7.4.7.1: slice_pic_parameter_set_id is in the range 0 to 63.
+    if (reader.has_overrun() || slice_pic_parameter_set_id > 63)
+        return {};
+    return static_cast<u8>(slice_pic_parameter_set_id);
 }
 
 // ITU-T H.265 (07/2024), 7.3.2.3.1: pic_parameter_set_rbsp(), whose two IDs open the payload.
@@ -683,6 +728,82 @@ Optional<H265::ParameterSets> H265::parse_parameter_sets_from_configuration_reco
     }
 
     return parameter_sets;
+}
+
+// ISO/IEC 14496-15, 8.3.3.1.2: HEVCDecoderConfigurationRecord.
+Optional<FixedArray<u8>> H265::configuration_record_from_parameter_sets(ParameterSetStore const& store)
+{
+    // Each array counts its parameter sets in 16 bits, and gives each a 16-bit length.
+    auto fits = [](ByteBuffer const& nal_unit) { return nal_unit.size() <= NumericLimits<u16>::max(); };
+
+    // A parameter set is only of use alongside the sets it refers to.
+    Vector<ParameterSetStore::StoredSPS const*, 2> sequence_parameter_sets;
+    for (auto const& set : store.sequence_parameter_sets()) {
+        auto const* video_parameter_set = store.video_parameter_set(set.parameters.sps_video_parameter_set_id);
+        if (fits(set.nal_unit) && video_parameter_set && fits(video_parameter_set->nal_unit))
+            sequence_parameter_sets.append(&set);
+    }
+    Vector<ParameterSetStore::StoredVPS const*, 1> video_parameter_sets;
+    for (auto const& set : store.video_parameter_sets()) {
+        auto is_referenced = any_of(sequence_parameter_sets, [&](auto const* sequence_parameter_set) { return sequence_parameter_set->parameters.sps_video_parameter_set_id == set.parameters.vps_video_parameter_set_id; });
+        if (is_referenced)
+            video_parameter_sets.append(&set);
+    }
+    Vector<ParameterSetStore::StoredPPS const*, 2> picture_parameter_sets;
+    for (auto const& set : store.picture_parameter_sets()) {
+        auto is_referenced = any_of(sequence_parameter_sets, [&](auto const* sequence_parameter_set) { return sequence_parameter_set->parameters.sps_seq_parameter_set_id == set.parameters.pps_seq_parameter_set_id; });
+        if (fits(set.nal_unit) && is_referenced)
+            picture_parameter_sets.append(&set);
+    }
+    if (picture_parameter_sets.is_empty())
+        return {};
+    quick_sort(video_parameter_sets, [](auto const* a, auto const* b) { return a->parameters.vps_video_parameter_set_id < b->parameters.vps_video_parameter_set_id; });
+    quick_sort(sequence_parameter_sets, [](auto const* a, auto const* b) { return a->parameters.sps_seq_parameter_set_id < b->parameters.sps_seq_parameter_set_id; });
+    quick_sort(picture_parameter_sets, [](auto const* a, auto const* b) { return a->parameters.pps_pic_parameter_set_id < b->parameters.pps_pic_parameter_set_id; });
+
+    // The record takes its format from the first SPS. Its general_profile_tier_level() is the 12 bytes after the
+    // first byte of the SPS.
+    auto const& first = *sequence_parameter_sets.first();
+    if (first.parameters.bit_depth_luma > 15 || first.parameters.bit_depth_chroma > 15)
+        return {};
+    static constexpr size_t profile_tier_level_size = 12;
+    Array<u8, profile_tier_level_size> profile_tier_level {};
+    RBSPBitReader reader { first.nal_unit.span().slice(NAL_UNIT_HEADER_SIZE) };
+    reader.skip_bits(8);
+    for (auto& byte : profile_tier_level)
+        byte = reader.read_bits<u8>(8);
+    if (reader.has_overrun())
+        return {};
+
+    ByteBuffer record;
+    record.append(1); // configurationVersion
+    record.append(profile_tier_level.span());
+    record.append(0xf0); // reserved, min_spatial_segmentation_idc
+    record.append(0x00);
+    record.append(0xfc);                                           // reserved, parallelismType
+    record.append(0xfc | first.parameters.chroma_format_idc);      // reserved, chromaFormat
+    record.append(0xf8 | (first.parameters.bit_depth_luma - 8));   // reserved, bitDepthLumaMinus8
+    record.append(0xf8 | (first.parameters.bit_depth_chroma - 8)); // reserved, bitDepthChromaMinus8
+    record.append(0x00);                                           // avgFrameRate
+    record.append(0x00);
+    // constantFrameRate, numTemporalLayers, temporalIdNested, and a lengthSizeMinusOne of 3.
+    record.append(static_cast<u8>(((first.parameters.sps_max_sub_layers_minus1 + 1) << 3) | (first.parameters.sps_temporal_id_nesting_flag ? 0x04 : 0) | 3));
+    record.append(3); // numOfArrays
+    auto append_array = [&](u8 nal_unit_type, auto const& sets) {
+        // array_completeness is 0, as the frames may carry parameter sets of their own.
+        record.append(nal_unit_type);
+        BigEndian<u16> count = static_cast<u16>(sets.size());
+        record.append(&count, sizeof(count));
+        for (auto const* set : sets) {
+            BigEndian<u16> size = static_cast<u16>(set->nal_unit.size());
+            record.append(&size, sizeof(size));
+            record.append(set->nal_unit);
+        }
+    };
+    append_array(VIDEO_PARAMETER_SET_NAL_UNIT_TYPE, video_parameter_sets);
+    append_array(SEQUENCE_PARAMETER_SET_NAL_UNIT_TYPE, sequence_parameter_sets);
+    append_array(PICTURE_PARAMETER_SET_NAL_UNIT_TYPE, picture_parameter_sets);
+    return MUST(FixedArray<u8>::create(record.span()));
 }
 
 // general_profile_idc 1, Main.

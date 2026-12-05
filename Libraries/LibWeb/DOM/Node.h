@@ -58,16 +58,6 @@ struct SetHTMLOptions;
 
 namespace Web::DOM {
 
-enum class NameOrDescription {
-    Name,
-    Description
-};
-
-enum class IsDescendant {
-    No,
-    Yes,
-};
-
 enum class ShouldComputeRole {
     No,
     Yes,
@@ -178,6 +168,23 @@ void store_hook_exception(RustFFI::HookException&, WebIDL::Exception);
 
 // Takes the exception out of the slot, which holds one.
 WEB_API WebIDL::Exception take_hook_exception(RustFFI::HookException&);
+
+// Whether the steps of a DOM algorithm completed normally. Otherwise, puts what they threw into the slot, for the Rust
+// bindings to throw in the current realm.
+template<typename T>
+bool completed_normally(RustFFI::HookException& exception, WebIDL::ExceptionOr<T>& result)
+{
+    if (!result.is_exception())
+        return true;
+    store_hook_exception(exception, result.release_error());
+    return false;
+}
+
+template<typename T>
+bool completed_normally(RustFFI::HookException& exception, WebIDL::ExceptionOr<T>&& result)
+{
+    return completed_normally(exception, result);
+}
 
 class WEB_API Node : public EventTarget
     , public TreeNode<Node> {
@@ -323,8 +330,6 @@ public:
     //     Node with a call to its destructor (see DOM/NodeObjects.cpp), and a compiler may leave out the destructor
     //     that destroys a complete object of an abstract class.
     virtual Utf16FlyString node_name() const { VERIFY_NOT_REACHED(); }
-
-    Utf16String base_uri() const;
 
     virtual Optional<Utf16String> alternative_text() const;
 
@@ -563,8 +568,6 @@ public:
     template<typename Callback>
     TraversalDecision for_each_shadow_including_descendant(Callback);
 
-    Slottable as_slottable();
-
     template<typename U, typename Callback>
     WebIDL::ExceptionOr<void> for_each_child_of_type_fallible(Callback callback)
     {
@@ -596,8 +599,8 @@ public:
         return nullptr;
     }
 
-    ErrorOr<Utf16String> accessible_name(Document const&, ShouldComputeRole = ShouldComputeRole::Yes) const;
-    ErrorOr<Utf16String> accessible_description(Document const&) const;
+    ErrorOr<Utf16String> accessible_name(Document const&, ShouldComputeRole = ShouldComputeRole::Yes, bool* used_title = nullptr) const;
+    ErrorOr<Utf16String> accessible_description(Document const&, bool name_used_title) const;
 
     Optional<Utf16String> locate_a_namespace(Optional<Utf16View> prefix) const;
     Optional<Utf16String> lookup_namespace_uri(Optional<Utf16View> prefix) const;
@@ -695,7 +698,6 @@ protected:
 
     void build_accessibility_tree(AccessibilityTreeNode& parent);
 
-    ErrorOr<Utf16String> name_or_description(Layout::BegunRead const& read, NameOrDescription, Document const&, HashTable<UniqueNodeID>&, IsDescendant = IsDescendant::No, ShouldComputeRole = ShouldComputeRole::Yes) const;
     // The first ID token of an aria-labelledby or aria-describedby value that names an element in the document.
     static Optional<Utf16View> first_valid_id(Utf16View, Document const&);
 

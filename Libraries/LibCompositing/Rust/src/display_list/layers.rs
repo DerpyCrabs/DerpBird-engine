@@ -510,6 +510,7 @@ pub struct WindowServerCompositing {
     /// composites inside the effects it can composite, so that a frame all of whose layers it shows needs no surface
     /// of its own. One that does not shows no layer of the frame, not even its canvases and videos.
     pub shows_tiles_of_painted_layers: bool,
+    pub shows_extended_range_tiles: bool,
     /// Whether it runs what it shows below a layer through a blur and color matrices, as a backdrop filter does.
     pub filters_what_is_below_layers: bool,
 }
@@ -634,6 +635,26 @@ impl WindowServerPresentationOfMedia {
 
     fn layer_is_shown_by_window_server(&self, layer_index: LayerIndex) -> bool {
         self.presentation_of_layer(layer_index) == LayerPresentation::ShownByWindowServer
+    }
+
+    pub fn gain_map_description_of_painted_layer(&self, stack: &LayerStack, layer_index: LayerIndex) -> String {
+        match self.presentation_of_layer(layer_index) {
+            LayerPresentation::ShownByWindowServer if self.window_server_compositing.shows_extended_range_tiles => {
+                "images with gain maps: can be rastered in extended range".into()
+            }
+            presentation => {
+                let reason = match presentation {
+                    LayerPresentation::ShownByWindowServer => {
+                        "the window server shows only standard-range tiles".into()
+                    }
+                    LayerPresentation::InPrecompositedEffect(_) => "inside a precomposited effect".into(),
+                    LayerPresentation::HeldByFrame => self
+                        .why_frame_holds_painted_layer(stack, layer_index)
+                        .map_or_else(|| "held by the frame".into(), |reason| reason.to_string()),
+                };
+                format!("images with gain maps: drawn as base images: {reason}")
+            }
+        }
     }
 
     /// Whether the compositor precomposites the effect of the composited node of `stack`, which the presentation is of.
@@ -1642,6 +1663,7 @@ impl LayerStack {
     ) -> WindowServerPresentationOfMedia {
         let window_server_compositing = WindowServerCompositing {
             shows_tiles_of_painted_layers: true,
+            shows_extended_range_tiles: true,
             filters_what_is_below_layers: true,
         };
         let world_of_frame = WorldTransformsWorkedOutAsRead::new(

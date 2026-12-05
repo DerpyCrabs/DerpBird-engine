@@ -4,33 +4,21 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibGC/Heap.h>
+#include <LibJS/HostClassBuilder.h>
+#include <LibWeb/DOM/Event.h>
 #include <LibWeb/WebRTC/RTCRtpScriptTransformer.h>
 #include <LibWeb/WebRTC/RTCTransformEvent.h>
 
 namespace Web::WebRTC {
 
-GC_DEFINE_ALLOCATOR(RTCTransformEvent);
-
-GC::Ref<RTCTransformEvent> RTCTransformEvent::create(Utf16FlyString const& event_name, GC::Ref<RTCRtpScriptTransformer> transformer, HighResolutionTime::DOMHighResTimeStamp time_stamp)
-{
-    return GC::Heap::the().allocate<RTCTransformEvent>(event_name, transformer, time_stamp);
+extern "C" {
+// Defined in Bindings/Rust/src/web_rtc/rtc_transform_event.rs.
+DOM::Event* web_rust_rtc_transform_event_create(JSVM*, JS::Realm*, RTCRtpScriptTransformer*);
 }
 
-RTCTransformEvent::RTCTransformEvent(Utf16FlyString const& event_name, GC::Ref<RTCRtpScriptTransformer> transformer, HighResolutionTime::DOMHighResTimeStamp time_stamp)
-    : DOM::Event(event_name, time_stamp)
-    , m_transformer(transformer)
+GC::Ref<DOM::Event> create_rtc_transform_event(JS::Realm& realm, RTCRtpScriptTransformer& transformer)
 {
+    return *web_rust_rtc_transform_event_create(JS::HostABI::vm_to_abi(realm.vm()), &realm, &transformer);
 }
-
-RTCTransformEvent::~RTCTransformEvent() = default;
-
-void RTCTransformEvent::visit_edges(Cell::Visitor& visitor)
-{
-    Base::visit_edges(visitor);
-    visitor.visit(m_transformer);
-}
-
-GC::Ref<RTCRtpScriptTransformer> RTCTransformEvent::transformer() const { return m_transformer; }
 
 }

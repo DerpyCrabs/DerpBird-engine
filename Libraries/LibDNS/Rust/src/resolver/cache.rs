@@ -42,6 +42,27 @@ impl LookupResult {
             .iter()
             .any(|record| matches!(record.data, RecordData::A(_) | RecordData::Aaaa(_)))
     }
+
+    pub fn canonical_address_names(&self) -> Vec<String> {
+        let mut owners = Vec::new();
+        let query_string = self.name.to_string();
+        let query = query_string.trim_end_matches('.');
+        for record in &self.records {
+            if !matches!(record.data, RecordData::A(_) | RecordData::Aaaa(_)) {
+                continue;
+            }
+            let owner_string = record.name.to_string();
+            let owner = owner_string.trim_end_matches('.');
+            if owner.is_empty() || owner.eq_ignore_ascii_case(query) {
+                continue;
+            }
+            let normalized = owner.to_ascii_lowercase();
+            if !owners.contains(&normalized) {
+                owners.push(normalized);
+            }
+        }
+        owners
+    }
 }
 
 struct RecordWithExpiration {

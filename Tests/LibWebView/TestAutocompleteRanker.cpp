@@ -496,4 +496,28 @@ TEST_CASE(habitual_origin_engagement_completes_on_single_character_prefix)
     EXPECT_EQ(suggestions[0].text, "https://github.com/"sv);
     EXPECT(suggestions[0].can_be_automatically_selected);
     EXPECT(suggestions[0].can_be_inline_completed);
+
+    auto habitual_default = WebView::rank_engagement_suggestions("g"sv, {
+                                                                            engagement("git"sv, WebView::OmniboxDestinationKind::URL, "https://github.com/"sv, 1, 4),
+                                                                        },
+        8, UnixDateTime::from_seconds_since_epoch(now_seconds));
+
+    EXPECT_EQ(habitual_default.size(), 1u);
+    EXPECT_EQ(habitual_default[0].text, "https://github.com/"sv);
+    EXPECT(habitual_default[0].can_be_automatically_selected);
+    EXPECT(habitual_default[0].can_be_inline_completed);
+}
+
+TEST_CASE(frequently_picked_deep_page_completes_for_three_or_more_character_prefixes)
+{
+    auto suggestions = WebView::rank_engagement_suggestions("jir"sv, {
+                                                                         engagement("jira"sv, WebView::OmniboxDestinationKind::URL, "https://jira.example/secure/RapidBoard.jspa?rapidView=1"sv, 2),
+                                                                     },
+        8, UnixDateTime::from_seconds_since_epoch(now_seconds));
+
+    EXPECT_EQ(suggestions.size(), 1u);
+    EXPECT_EQ(suggestions[0].text, "https://jira.example/secure/RapidBoard.jspa?rapidView=1"sv);
+    EXPECT(suggestions[0].can_be_automatically_selected);
+    EXPECT(suggestions[0].can_be_inline_completed);
+    EXPECT(suggestions[0].relevance > 900);
 }

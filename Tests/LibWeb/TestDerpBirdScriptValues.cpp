@@ -184,7 +184,7 @@ static void value_microtask_checkpoint(JS::VM& vm)
 {
     vm.save_execution_context_stack();
     ScopeGuard restore = [&] { vm.restore_execution_context_stack(); };
-    Web::HTML::main_thread_event_loop().perform_a_microtask_checkpoint();
+    Web::HTML::perform_a_microtask_checkpoint();
 }
 
 TEST_CASE(derpbird_value_promises_queue_in_order_and_preserve_defaults)

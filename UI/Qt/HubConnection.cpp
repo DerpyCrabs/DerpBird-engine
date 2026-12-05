@@ -16,10 +16,9 @@
 #include <UI/Qt/DerpBirdAutomation.h>
 #include <LibCore/Process.h>
 #include <LibGamepad/SDLGamepadSource.h>
+#include <LibWebView/CaptureAuthorizer.h>
 #include <LibWebView/CrashReportOutbox.h>
-#include <LibWebView/MicrophoneAuthorizer.h>
 #include <UI/Qt/Application.h>
-#include <UI/Qt/ApplicationActions.h>
 #include <UI/Qt/Bookmarks.h>
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/ExternalURLActivationToken.h>
@@ -726,15 +725,15 @@ void HubConnection::translator_open_language_download_settings()
         translator->open_language_download_settings();
 }
 
-void HubConnection::microphone_request_authorization()
+void HubConnection::capture_request_authorization(WebView::CaptureDevice device)
 {
-    auto* authorizer = Application::the().microphone_authorizer();
+    auto* authorizer = Application::the().capture_authorizer();
     if (!authorizer) {
-        async_microphone_authorization_changed(WebView::MicrophoneAuthorization::Authorized);
+        async_capture_authorization_changed(device, WebView::CaptureAuthorization::Authorized);
         return;
     }
-    authorizer->request_authorization([this](WebView::MicrophoneAuthorization authorization) {
-        async_microphone_authorization_changed(authorization);
+    authorizer->request_authorization(device, [this, device](WebView::CaptureAuthorization authorization) {
+        async_capture_authorization_changed(device, authorization);
     });
 }
 
@@ -1045,7 +1044,7 @@ void HubConnection::view_state_changed(u64 view_id, Hub::ViewState state)
             view->update_bookmark_action();
         // NB: The application actions follow the active view only, and background tabs change state often.
         if (auto* tab = Application::the().active_tab(); tab && tab->is_loaded() && &tab->view() == view)
-            ApplicationActions::the().update_for_active_view();
+            Application::the().update_actions_for_active_view();
     }
 }
 
@@ -1285,6 +1284,25 @@ void HubConnection::view_cancel_permission_prompt(u64 view_id, WebView::Permissi
 {
     if (auto* view = RemoteView::find(view_id); view && view->on_cancel_permission_prompt)
         view->on_cancel_permission_prompt(move(request));
+}
+
+void HubConnection::view_request_paste_confirmation(u64 view_id, u64 answer_id)
+{
+    auto* view = RemoteView::find(view_id);
+    if (!view || !view->on_request_paste_confirmation) {
+        async_view_answer(view_id, answer_id, false);
+        return;
+    }
+    view->on_request_paste_confirmation([view_id, answer_id](bool answer) {
+        if (auto* hub = HubConnection::the_if_connected())
+            hub->async_view_answer(view_id, answer_id, answer);
+    });
+}
+
+void HubConnection::view_cancel_paste_confirmation(u64 view_id)
+{
+    if (auto* view = RemoteView::find(view_id); view && view->on_cancel_paste_confirmation)
+        view->on_cancel_paste_confirmation();
 }
 
 void HubConnection::view_tab_indicator_change(u64 view_id, WebView::TabIndicator indicator, bool visible)

@@ -10,6 +10,8 @@
 #include <LibWebView/CookieJar.h>
 #include <LibWebView/FileSystemStore.h>
 #include <LibWebView/HSTSStore.h>
+#include <LibWebView/IndexedDBRegistry.h>
+#include <LibWebView/IndexedDBStore.h>
 #include <LibWebView/PermissionManager.h>
 #include <LibWebView/StorageJar.h>
 
@@ -29,6 +31,7 @@ BrowsingSession::~BrowsingSession()
         on_derpbird_values_close();
     if (navigation_fetch_executor)
         navigation_fetch_executor->shutdown();
+    IndexedDBRegistry::the().remove_session(m_id);
 }
 
 NonnullRefPtr<BrowsingSession> BrowsingSession::create(IsPrivate is_private)

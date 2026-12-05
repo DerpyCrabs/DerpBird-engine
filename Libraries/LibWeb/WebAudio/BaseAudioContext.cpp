@@ -12,14 +12,12 @@
 #include <LibJS/HostClassBuilder.h>
 #include <LibJS/Runtime/VM.h>
 #include <LibMediaClient/Client.h>
-#include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentObserver.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/Navigable.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HTML/Scripting/ExceptionReporter.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
 #include <LibWeb/WebAudio/AudioWorklet.h>
@@ -46,12 +44,10 @@ extern "C" bool web_audio_context_document_is_fully_active(DOM::EventTarget*);
 extern "C" bool web_audio_context_responsible_document_is_fully_active(DOM::EventTarget*);
 extern "C" bool web_audio_context_navigable_is_destroyed(DOM::EventTarget*);
 extern "C" AudioWorklet* web_audio_context_get_worklet(BaseAudioContext*);
-extern "C" JS::Object* web_audio_context_wrap_worklet(JS::Realm*, AudioWorklet*);
 extern "C" void web_audio_context_decode(ReadonlyBytes, u32, GC::Cell*);
 extern "C" void web_audio_context_decoded_destroy(MediaClient::Client::DecodedAudioData*);
 extern "C" void web_audio_context_decoded_metadata(MediaClient::Client::DecodedAudioData*, u32*, u64*, u32*);
 extern "C" void web_audio_context_decoded_channel(MediaClient::Client::DecodedAudioData*, u32, ReadonlySpan<float>*);
-extern "C" void web_audio_context_report_exception(JS::Realm*, JSValue);
 void* RustFFI::web_audio_current_event_loop() { return &Core::EventLoop::current(); }
 void RustFFI::web_audio_deferred_invoke(void* event_loop, void* task, void (*invoke)(void*))
 {
@@ -91,7 +87,6 @@ bool web_audio_context_navigable_is_destroyed(DOM::EventTarget* global)
     return navigable && navigable->has_been_destroyed();
 }
 AudioWorklet* web_audio_context_get_worklet(BaseAudioContext* context) { return AudioWorklet::create(*context).ptr(); }
-JS::Object* web_audio_context_wrap_worklet(JS::Realm* realm, AudioWorklet* worklet) { return Bindings::wrap(Bindings::host_defined_wrapper_world(*realm), *realm, GC::Ref { *worklet }).ptr(); }
 void web_audio_context_decode(ReadonlyBytes data, u32 sample_rate, GC::Cell* operation)
 {
     auto media_client = MediaClient::Client::acquire();
@@ -114,11 +109,6 @@ void web_audio_context_decoded_metadata(MediaClient::Client::DecodedAudioData* d
 void web_audio_context_decoded_channel(MediaClient::Client::DecodedAudioData* decoded, u32 channel, ReadonlySpan<float>* samples)
 {
     *samples = decoded->channel(channel);
-}
-
-void web_audio_context_report_exception(JS::Realm* realm, JSValue error)
-{
-    HTML::report_exception(JS::throw_completion(JS::HostABI::value_from_abi(error)), *realm);
 }
 
 }

@@ -9,15 +9,20 @@
 use core::ffi::c_void;
 
 use ak::{Utf16FlyString, Utf16String};
-use libweb_rust::dom::bindings::{self as dom_bindings, EventTargetCell};
+use libweb_rust::dom::bindings::{self as dom_bindings, DispatchEventError, EventTargetCell};
 
 use crate::bindings::callback::CallbackInterfaceObject;
+use crate::bindings::conversions::CppInterface;
+use crate::bindings::dom_event::DomEvent;
 use crate::bindings::dom_event_target::DomEventTarget;
-use crate::bindings::interface::{Ref, cell_into_abi};
+use crate::bindings::dom_node::dom_exception;
+use crate::bindings::event_target::web_bindings_dispatch_event;
+use crate::bindings::interface::{ConstructedCppCell, Ref, cell_into_abi};
 use crate::bindings::{CallContext, WebIdlResult};
 use crate::dom::abort_signal::AbortSignal;
 
 unsafe extern "C" {
+    fn web_dom_event_target_create_for_constructor() -> *mut c_void;
     /// Makes an event listener whose type is the interned string whose raw word is `type_`, whose callback is the IDL
     /// callback interface type value of the object `callback` with the incumbent realm as its callback context, and
     /// whose capture, passive, once and signal are the others, and runs steps 5 and 6 of adding it to the event
@@ -189,4 +194,43 @@ pub(crate) fn remove_event_listener(
     // SAFETY: The target and the callback are live, and the bindings run on the main thread.
     unsafe { dom_bindings::remove_event_listener(this.cell(), &event_type, callback, capture) };
     Ok(())
+}
+
+/// https://dom.spec.whatwg.org/#dom-eventtarget-dispatchevent
+pub(crate) fn dispatch_event(this: &DomEventTarget, _: &mut CallContext, event: CppInterface) -> WebIdlResult<bool> {
+    let event = DomEvent::of_wrapper(&event).expect("a wrapper of an Event wraps one");
+
+    // 1. If event's dispatch flag is set, or if its initialized flag is not set, then throw an "InvalidStateError"
+    //    DOMException.
+    // 2. Initialize event's isTrusted attribute to false.
+    // SAFETY: The event is live, and the bindings run on the main thread.
+    match unsafe { dom_bindings::prepare_to_dispatch_event_for_bindings(event.cell()) } {
+        Ok(()) => {}
+        Err(DispatchEventError::BeingDispatched) => {
+            return Err(dom_exception(
+                "InvalidStateError",
+                "The event is already being dispatched.",
+            ));
+        }
+        Err(DispatchEventError::NotInitialized) => {
+            return Err(dom_exception(
+                "InvalidStateError",
+                "Cannot dispatch an uninitialized event.",
+            ));
+        }
+    }
+
+    // 3. Return the result of dispatching event to this.
+    // SAFETY: The event target and the event are live, and the bindings run on the main thread.
+    Ok(unsafe { web_bindings_dispatch_event(core::ptr::from_ref(this.cell()).cast_mut().cast(), event.as_ptr()) })
+}
+
+/// https://dom.spec.whatwg.org/#dom-eventtarget-eventtarget
+pub(crate) fn construct(_: &mut CallContext) -> WebIdlResult<ConstructedCppCell> {
+    // The new EventTarget() constructor steps are to do nothing.
+    // SAFETY: LibWeb creates a new EventTarget.
+    let target = unsafe { web_dom_event_target_create_for_constructor() };
+    Ok(ConstructedCppCell(
+        core::ptr::NonNull::new(target).expect("LibWeb creates the event target"),
+    ))
 }

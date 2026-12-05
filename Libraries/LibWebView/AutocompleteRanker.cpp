@@ -439,14 +439,16 @@ Vector<AutocompleteSuggestion> rank_engagement_suggestions(StringView query, Vec
         auto prefix_strength = AK::sqrt(static_cast<double>(current_length) / static_cast<double>(stored_length));
         auto weighted_uses = 2.0 * static_cast<double>(engagement.explicit_use_count) + static_cast<double>(engagement.default_use_count);
         auto use_strength = 1.0 - AK::exp(-weighted_uses / 2.0);
-        auto frequency_bonus = 95.0 * AK::log(1.0 + weighted_uses);
+        auto is_url_destination = engagement.destination_kind == OmniboxDestinationKind::URL;
+        auto frequency_bonus = is_url_destination ? 95.0 * AK::log(1.0 + weighted_uses) : 0.0;
         auto age = now - engagement.last_used_time;
         auto age_in_days = max(0.0, static_cast<double>(age.to_seconds()) / 86'400.0);
-        // Frequently chosen destinations decay slower so habitual picks stay on top longer.
-        auto half_life_days = 30.0 * (1.0 + 0.75 * AK::log(1.0 + weighted_uses));
+        // Frequently chosen URL destinations decay slower so habitual picks stay on top longer.
+        auto half_life_days = is_url_destination ? 30.0 * (1.0 + 0.75 * AK::log(1.0 + weighted_uses)) : 30.0;
         auto recency = AK::pow(0.5, age_in_days / half_life_days);
         auto exact_bonus = exact_association ? 1.15 : 1.0;
-        auto adaptive_relevance = static_cast<i32>(min(950.0, (500.0 * use_strength + frequency_bonus) * prefix_strength * recency * exact_bonus));
+        auto adaptive_cap = is_url_destination ? 950.0 : 500.0;
+        auto adaptive_relevance = static_cast<i32>(min(adaptive_cap, (500.0 * use_strength + frequency_bonus) * prefix_strength * recency * exact_bonus));
 
         auto match_class = exact_association ? AutocompleteMatchClass::AdaptiveExact : AutocompleteMatchClass::AdaptivePrefix;
         auto adjusted_match_relevance = exact_association
@@ -469,33 +471,36 @@ Vector<AutocompleteSuggestion> rank_engagement_suggestions(StringView query, Vec
             auto is_deep_page_without_path_input = parsed_url.has_value()
                 && url_has_non_origin_components(*parsed_url)
                 && !query_contains_url_suffix(query);
-            auto short_deep_prefix_explicit_threshold = query_length == 1 ? 3 : 2;
-            auto short_deep_prefix_has_evidence = query_length <= 2
-                && engagement.explicit_use_count >= short_deep_prefix_explicit_threshold;
-            if (query_length <= 2 && is_deep_page_without_path_input && !exact_association && !short_deep_prefix_has_evidence)
+            auto deep_prefix_explicit_threshold = query_length == 1 ? 3 : 2;
+            auto deep_prefix_has_evidence = engagement.explicit_use_count >= deep_prefix_explicit_threshold
+                || (query_length == 1 && engagement.explicit_use_count >= 2 && weighted_uses >= 6.0);
+            if (query_length <= 2 && is_deep_page_without_path_input && !exact_association && !deep_prefix_has_evidence)
                 continue;
             if (is_deep_page_without_path_input && match_class == AutocompleteMatchClass::URLPrefix
-                && !exact_association && !short_deep_prefix_has_evidence)
+                && !exact_association && !deep_prefix_has_evidence)
                 adjusted_match_relevance -= 200;
             auto syntactic_url_prefix = autocomplete_url_can_complete(query, engagement.destination);
             auto explicit_threshold = query_length == 1 ? 3u : 1u;
+            auto single_char_has_evidence = engagement.explicit_use_count >= 3
+                || (engagement.explicit_use_count >= 1 && weighted_uses >= 6.0);
             if (exact_association) {
                 can_be_automatically_selected = engagement.explicit_use_count >= explicit_threshold
+                    || (query_length == 1 && single_char_has_evidence)
                     || (query_length >= 2 && weighted_uses >= 3.0);
             } else {
                 can_be_automatically_selected = syntactic_url_prefix
                     && ((query_length >= 2
-                            && (short_deep_prefix_has_evidence
+                            && (deep_prefix_has_evidence
                                 || weighted_uses >= 3.0
                                 || (!is_deep_page_without_path_input && engagement.explicit_use_count >= 1)))
                         || (query_length == 1
-                            && !is_deep_page_without_path_input
-                            && engagement.explicit_use_count >= 3));
+                            && (deep_prefix_has_evidence
+                                || (!is_deep_page_without_path_input && single_char_has_evidence))));
             }
 
             auto deep_page_has_inline_intent = !is_deep_page_without_path_input
                 || (exact_association && engagement.explicit_use_count >= 2)
-                || short_deep_prefix_has_evidence;
+                || deep_prefix_has_evidence;
             // NB: Return goes where the text shows. A deep page that the text could be completed to only becomes the
             //     default when it is completed to, as uses of the default row count toward it but say little.
             if (syntactic_url_prefix && !deep_page_has_inline_intent)

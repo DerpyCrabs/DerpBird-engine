@@ -706,7 +706,7 @@ GC::Ref<SVGAnimatedString> SVGElement::class_name()
 {
     // The className IDL attribute reflects the ‘class’ attribute.
     if (!m_class_name_animated_string)
-        m_class_name_animated_string = SVGAnimatedString::create(*this, DOM::QualifiedName { AttributeNames::class_, OptionalNone {}, OptionalNone {} });
+        m_class_name_animated_string = SVGAnimatedString::create(*this, AttributeNames::class_);
 
     return *m_class_name_animated_string;
 }
@@ -808,12 +808,7 @@ GC::Ref<SVGAnimatedLength> SVGElement::svg_animated_length_for_attribute(Utf16Fl
     if (auto cached = m_reflected_attribute_cache.get(attribute_name); cached.has_value())
         return as<SVGAnimatedLength>(*cached.value());
 
-    auto base_length = SVGLength::create_reflected_attribute(document().relevant_settings_object().realm(), *this, attribute_name, directionality, SVGLength::ReflectedAttributeType::BaseValue, default_value, SVGLength::ReadOnly::No);
-    // AD-HOC: The spec says this should reflect the base value of the attribute but other browsers reflect the SMIL
-    //         animated value instead.
-    auto anim_length = SVGLength::create_reflected_attribute(document().relevant_settings_object().realm(), *this, attribute_name, directionality, SVGLength::ReflectedAttributeType::AnimatedValue, default_value, SVGLength::ReadOnly::Yes);
-
-    auto animated_length = SVGAnimatedLength::create(base_length, anim_length);
+    auto animated_length = SVGAnimatedLength::create(*this, attribute_name, directionality, default_value);
     m_reflected_attribute_cache.set(attribute_name, animated_length);
     return animated_length;
 }

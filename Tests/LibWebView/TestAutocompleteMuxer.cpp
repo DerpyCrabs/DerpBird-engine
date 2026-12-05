@@ -900,3 +900,35 @@ TEST_CASE(the_search_for_a_typed_address_does_not_take_a_remote_slot)
     EXPECT_EQ(results.size(), 6u);
     EXPECT(results.contains([](auto const& result) { return result.text == "setup.py develop"sv; }));
 }
+
+TEST_CASE(visited_site_outweighs_verbatim_search_even_after_prior_searches)
+{
+    auto prior_search = search("jira"sv, 1050, false);
+    prior_search.match_relevance = 550;
+    prior_search.adaptive_relevance = 500;
+    prior_search.can_be_automatically_selected = false;
+
+    auto prior_results_page = history("https://duckduckgo.com/?q=jira"sv, 750, false);
+    prior_results_page.match_relevance = 550;
+    prior_results_page.history_relevance = 200;
+
+    auto visited_site = history("https://jira.example/"sv, 1050, true);
+    visited_site.match_relevance = 850;
+    visited_site.history_relevance = 200;
+
+    Vector<WebView::AutocompleteSuggestion> local_rows { move(prior_search), move(prior_results_page), move(visited_site) };
+    WebView::show_search_results_pages_as_searches("jira"sv, local_rows, duckduckgo());
+
+    auto results = WebView::mux_autocomplete_suggestions(
+        "jira"sv,
+        search("jira"sv, 900, true),
+        move(local_rows),
+        {},
+        8);
+
+    EXPECT_EQ(results.size(), 2u);
+    EXPECT_EQ(results[0].text, "https://jira.example/"sv);
+    EXPECT(results[0].can_be_automatically_selected);
+    EXPECT_EQ(results[1].text, "jira"sv);
+    EXPECT(results[1].is_verbatim);
+}

@@ -71,8 +71,7 @@ struct DisplayListRecording;
 namespace Web::HTML {
 
 enum class ClockAnimations : u8;
-struct PopulateSessionHistoryEntryDocumentOutput;
-class DocumentToCreate;
+class PendingDocument;
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#navigable
 class WEB_API LocalNavigable : public Navigable {
@@ -82,9 +81,6 @@ class WEB_API LocalNavigable : public Navigable {
 public:
     Optional<URL::URL> derpbird_click_to_load_url;
     virtual ~LocalNavigable() override;
-
-    using NullOrError = NavigationParamsNullOrError;
-    using NavigationParamsVariant = HTML::NavigationParamsVariant;
 
     void initialize_navigable(NonnullRefPtr<DocumentState> document_state, GC::Ptr<Navigable> parent, GC::Ref<DOM::Document> document, VisibilityState system_visibility_state, bool is_stand_in = false);
     void inherit_page_state_from(LocalNavigable const& parent);
@@ -199,9 +195,11 @@ public:
     Variant<Empty, Traversal, Utf16String> ongoing_navigation() const { return m_ongoing_navigation; }
     void set_ongoing_navigation(Variant<Empty, Traversal, Utf16String> ongoing_navigation);
     void set_ongoing_navigation_without_informing_navigation_api(Variant<Empty, Traversal, Utf16String> ongoing_navigation);
+    // Sets the ongoing navigation to null, and tells the UI process of a navigation ID that this stops.
+    void stop_ongoing_navigation();
     void clear_ongoing_history_traversal();
 
-    void cancel_navigation_parked_for_population(Utf16String const& navigation_id);
+    void navigation_ended(Utf16String const& navigation_id);
     // The navigation keeps delaying load events while it is the ongoing navigation.
     void navigation_params_creation_started(Utf16String const& navigation_id);
     void adopt_navigation_started_in_ui_process(Utf16String navigation_id);
@@ -210,13 +208,15 @@ public:
     void deliver_posted_message_from_another_process(MessageDescriptor);
     bool take_text_directive_user_activation();
     void run_navigation_unload_check(Utf16String const& navigation_id, UnloadPromptShown, GC::Ref<GC::Function<void(bool)>> completion_steps);
-    void continue_navigation_at_population(NavigationPopulationRequest, NavigationPopulationResult);
+    void continue_navigation_at_population(NavigationPopulation);
 
     // Steps 5 on of attempt to populate the history entry's document, for the navigation params the UI process created
     // for the request. Runs no completion steps if this process cannot take the navigation params.
-    ErrorOr<void> queue_navigation_and_traversal_task_for_session_history_entry_population(URL::URL url, NavigationPopulationRequest const&, NavigationPopulationResult, GC::Ref<GC::Function<void(GC::Ptr<PopulateSessionHistoryEntryDocumentOutput>)>> completion_steps);
+    // The document whose window a population reuses must still be active, with the same environment.
+    bool can_reuse_window_for_population(NavigationPopulation const&) const;
+    ErrorOr<GC::Ptr<PendingDocument>> prepare_navigation_population(NavigationPopulation);
 
-    GC::Ptr<DocumentToCreate> evaluate_javascript_url(URL::URL const&, URL::Origin const& new_document_origin, UserNavigationInvolvement, Utf16String navigation_id);
+    GC::Ptr<PendingDocument> evaluate_javascript_url(URL::URL const&, URL::Origin const& new_document_origin, Utf16String navigation_id);
 
     void reload(Optional<StorageSerializationRecord> navigation_api_state = {}, UserNavigationInvolvement = UserNavigationInvolvement::None, GC::Ptr<NavigationAPIMethodTracker> api_method_tracker = {});
 
@@ -294,8 +294,6 @@ public:
     // https://drafts.csswg.org/css-view-transitions-1/#snapshot-containing-block-size
     CSSPixelSize snapshot_containing_block_size();
 
-    virtual bool has_session_history_entry_and_ready_for_navigation() const override { return m_has_session_history_entry_and_ready_for_navigation; }
-    void set_has_session_history_entry_and_ready_for_navigation();
     virtual bool delays_the_load_event_of_its_container() const override;
 
     void inform_the_navigation_api_about_child_navigable_destruction();
@@ -651,8 +649,6 @@ private:
 
     Web::EventHandler m_event_handler;
 
-    bool m_has_session_history_entry_and_ready_for_navigation { false };
-
     Vector<NavigationParkedForPopulation> m_navigations_parked_for_population;
 
     // The navigation IDs of javascript: URL navigations whose navigate to a javascript: URL task is queued.
@@ -787,74 +783,50 @@ private:
     Vector<Web::AsyncScrollNodeStableID, 1> m_held_boxes;
 };
 
-// AD-HOC: The Document a navigation creates once the document it replaces is unloaded, as what it is created from.
-//         What the steps before then read of the Document is read from there.
-class DocumentToCreate final : public GC::Cell {
-    GC_CELL(DocumentToCreate, GC::Cell);
-    GC_DECLARE_ALLOCATOR(DocumentToCreate);
+// A fresh window can own its Document during population. A reused initial window stays associated
+// with its displayed document until unload finishes.
+class PendingDocument final : public GC::Cell {
+    GC_CELL(PendingDocument, GC::Cell);
+    GC_DECLARE_ALLOCATOR(PendingDocument);
 
 public:
-    using LoadSteps = GC::Function<GC::Ref<DOM::Document>(NavigationParams const&)>;
+    using LoadSteps = GC::Function<void(GC::Ref<DOM::Document>, NavigationParams const&)>;
 
-    static GC::Ref<DocumentToCreate> create(GC::Ref<NavigationParams>, GC::Ref<LoadSteps>, Optional<URL::Origin> origin = {});
+    static GC::Ref<PendingDocument> create(GC::Ref<NavigationParams>, DocumentLoadingAlgorithm, Utf16FlyString content_type, GC::Ref<LoadSteps>, GC::Ptr<Fetch::Infrastructure::ResponseView> response_to_load = {});
 
     URL::Origin origin() const;
-    bool replaces_response_origin() const { return m_replaces_response_origin; }
-    URL::URL url() const;
     CrossProcessId id() const;
     EnvironmentId const& environment_id() const;
+    ReferrerPolicy::ReferrerPolicy iframe_element_referrer_policy() const;
 
     bool takes_over_window_of(DOM::Document const&) const;
 
-    GC::Ref<DOM::Document> create_document();
+    GC::Ptr<DOM::Document> document() const { return m_document; }
+    GC::Ref<DOM::Document> take_document_for_activation();
     void discard();
 
 private:
-    DocumentToCreate(GC::Ref<NavigationParams>, GC::Ref<LoadSteps>, Optional<URL::Origin>);
+    PendingDocument(GC::Ref<NavigationParams>, DocumentLoadingAlgorithm, Utf16FlyString content_type, GC::Ref<LoadSteps>, GC::Ref<Fetch::Infrastructure::ResponseView>);
 
     virtual void visit_edges(Cell::Visitor&) override;
 
     // Null once the document is created or discarded, so that what it was created from is released.
     GC::Ptr<NavigationParams> m_navigation_params;
+    void initialize_document();
+    GC::Ptr<DOM::Document> m_document;
+    DocumentLoadingAlgorithm m_algorithm;
+    Utf16FlyString m_content_type;
     GC::Ptr<LoadSteps> m_load_steps;
-    bool m_replaces_response_origin { false };
-    // Creating the document moves the id out of the reserved environment.
-    EnvironmentId m_environment_id;
+    GC::Ptr<Fetch::Infrastructure::ResponseView> m_response_to_load;
 };
 
-struct PopulateSessionHistoryEntryDocumentOutput final : public JS::Cell {
-    GC_CELL(PopulateSessionHistoryEntryDocumentOutput, JS::Cell);
-    GC_DECLARE_ALLOCATOR(PopulateSessionHistoryEntryDocumentOutput);
-
-public:
-    GC::Ptr<DocumentToCreate> document_to_create;
-
-    LocalNavigable::NavigationParamsVariant navigation_params { LocalNavigable::NullOrError {} };
-    bool save_extra_document_state = true;
-    bool download_handled = false;
-
-    Optional<URL::URL> redirected_url;
-    bool redirect_replaced_fragment { false };
-    Optional<StorageSerializationRecord> classic_history_api_state;
-    RefPtr<DocumentState> replacement_document_state;
-    bool resource_cleared = false;
-    Optional<HTTP::Cookie::SameSiteStatus> navigation_same_site_status;
-    bool derpbird_click_to_load_placeholder { false };
-    Optional<URL::Origin> inline_content_origin;
-    Optional<URL::Origin> pdf_viewer_origin;
-    Optional<CrossProcessId> document_id;
-
-    void apply_to(NonnullRefPtr<SessionHistoryEntry> entry);
-
-private:
-    virtual void visit_edges(Cell::Visitor&) override;
-};
+void apply_history_entry_updates(SessionHistoryEntry&, HistoryEntryUpdates const&);
 
 WEB_API GC::WeakHashSet<LocalNavigable>& all_local_navigables();
 WEB_API GC::Ptr<LocalNavigable> local_navigable_with_id(CrossProcessId);
 
 bool navigation_must_be_a_replace(URL::URL const& url, DOM::Document const& document);
-void finalize_a_cross_document_navigation(GC::Ref<LocalNavigable>, HistoryHandlingBehavior, UserNavigationInvolvement, NonnullRefPtr<SessionHistoryEntry>, GC::Ptr<DocumentToCreate> pending_document, Utf16String navigation_id);
+void finalize_a_cross_document_navigation(GC::Ref<LocalNavigable>, UserNavigationInvolvement, RefPtr<SessionHistoryEntry>, GC::Ptr<PendingDocument> pending_document, Utf16String navigation_id, bool is_javascript_url = false);
 
 WEB_API void check_if_unloading_is_canceled(Page&, Vector<GC::Root<LocalNavigable>> navigables_that_need_before_unload, GC::Ptr<LocalTraversableNavigable> owner, GC::Ptr<LocalTraversableNavigable> traversable, RefPtr<SessionHistoryEntry> target_entry, Optional<UserNavigationInvolvement> user_involvement_for_navigate_events, UnloadPromptShown, GC::Ref<GC::Function<void(CheckIfUnloadingIsCanceledResult, UnloadPromptShown)>> callback);
 void perform_url_and_history_update_steps(DOM::Document& document, URL::URL new_url, Optional<StorageSerializationRecord> = {}, HistoryHandlingBehavior history_handling = HistoryHandlingBehavior::Replace);

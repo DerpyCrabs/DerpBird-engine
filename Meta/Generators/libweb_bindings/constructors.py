@@ -3,19 +3,16 @@
 # SPDX-License-Identifier: BSD-2-Clause
 
 
+from typing import List
 from typing import Optional
 from typing import TextIO
 
-from Generators.libweb_bindings import overload_resolution
-from Generators.libweb_bindings.arguments import write_operation_parameter_conversions
 from Generators.libweb_bindings.context import GenerationContext
 from Generators.libweb_bindings.cpp_types import fully_qualified_name_for_interface
 from Generators.libweb_bindings.cpp_types import idl_identifier_cpp_name
 from Generators.libweb_bindings.cpp_types import static_utf16_fly_string
 from Generators.libweb_bindings.glue_headers import bindings_glue_header_for_interface
 from Generators.libweb_bindings.includes import GeneratedIncludes
-from Generators.libweb_bindings.operations import write_argument_count_check
-from Generators.libweb_bindings.overload_resolution import parameter_list_length
 from Utils.webidl_parser import Constructor
 from Utils.webidl_parser import Interface
 
@@ -27,100 +24,20 @@ def bindings_constructor_call(interface: Interface, arguments: str, needs_realm:
     return f"Web::Bindings::construct_{idl_identifier_cpp_name(interface)}({arguments})"
 
 
-def write_constructor_function(
-    out: TextIO,
+def cpp_construction_steps(
     context: GenerationContext,
     includes: GeneratedIncludes,
     interface: Interface,
     constructor: Constructor,
-    overload_index: int,
-) -> None:
-    out.write(
-        f"""JS::ThrowCompletionOr<GC::Ref<JS::Object>> {interface.constructor_class}::construct{overload_index}([[maybe_unused]] JS::HostFunction& constructor, [[maybe_unused]] JS::FunctionObject& new_target)
-{{
-"""
-    )
-    write_constructor_steps(out, context, includes, interface, constructor)
-    out.write(
-        """}
-
-"""
-    )
-
-
-def write_constructor_overload_arbiter(
-    out: TextIO, context: GenerationContext, includes: GeneratedIncludes, interface: Interface
-) -> None:
-    includes.add("AK/Optional.h")
-    includes.add("AK/Vector.h")
-    includes.add("LibWebCommon/WebIDL/Types.h")
-    includes.add("LibWeb/WebIDL/OverloadResolution.h")
-
-    out.write(
-        """    auto& vm = constructor.vm();
-
-"""
-    )
-    overload_resolution.write_overload_resolution_switch(out, context, interface, interface.constructors)
-    out.write(
-        """
-    switch (chosen_overload_callable_id.value()) {
-"""
-    )
-    for overload_index, _ in enumerate(interface.constructors):
-        out.write(
-            f"""    case {overload_index}:
-        return construct{overload_index}(constructor, new_target);
-"""
-        )
-    out.write(
-        """    default:
-        VERIFY_NOT_REACHED();
-    }
-"""
-    )
-
-
-# https://webidl.spec.whatwg.org/#overridden-constructor-steps
-def write_constructor_steps(
-    out: TextIO,
-    context: GenerationContext,
-    includes: GeneratedIncludes,
-    interface: Interface,
-    constructor: Constructor,
-) -> None:
+) -> List[str]:
+    """The C++ steps of a constructor of an interface implemented in C++, which the Rust bindings run through the export
+    of the interface once they have the prototype of the new object, in `prototype`, and the IDL values of the
+    arguments, in the variables named after the parameters. They create the object, wrap it in the current realm, give
+    the wrapper the prototype and return it, see rust_cpp_steps.write_cpp_steps_export()."""
     includes.add("AK/Concepts.h")
     includes.add("LibWeb/Bindings/Wrappable.h")
     includes.add("LibWeb/Bindings/WrapperWorld.h")
-    if "HTMLConstructor" in constructor.extended_attributes:
-        includes.add("LibWeb/HTML/CustomElements/CustomElementAlgorithms.h")
-        write_html_constructor_steps(out, interface, constructor, includes)
-        return
-
-    out.write(
-        f"""    auto& vm = constructor.vm();
-    [[maybe_unused]] auto& realm = *vm.current_realm();
-    {static_utf16_fly_string("interface_name", interface.namespaced_name)}
-
-    // To internally create a new object implementing the interface {interface.name}:
-
-    // 3.2. Let prototype be ? Get(newTarget, "prototype").
-    auto prototype = TRY(new_target.get(vm.names.prototype));
-
-    // 3.3. If Type(prototype) is not Object, then:
-    if (!prototype.is_object()) {{
-        // 1. Let targetRealm be ? GetFunctionRealm(newTarget).
-        auto* target_realm = TRY(JS::get_function_realm(vm, new_target));
-        VERIFY(target_realm);
-
-        // 2. Set prototype to the interface prototype object for interface in targetRealm.
-        prototype = &Bindings::ensure_web_prototype<{interface.prototype_class}>(*target_realm, interface_name);
-    }}
-
-"""
-    )
-    write_argument_count_check(out, interface.name, parameter_list_length(constructor.parameters))
-    write_operation_parameter_conversions(out, constructor.parameters, includes, context)
+    lines = [static_utf16_fly_string("interface_name", interface.namespaced_name)]
     arguments = ", ".join(idl_identifier_cpp_name(parameter) for parameter in constructor.parameters)
     arguments_with_leading_comma = f", {arguments}" if arguments else ""
     arguments_with_vm = f"vm{arguments_with_leading_comma}"
@@ -139,11 +56,11 @@ def write_constructor_steps(
     event_create_for_constructor_call: Optional[str] = None
     event_create_call: Optional[str] = None
     if event_constructor_timestamp_argument:
-        event_create_for_constructor_call = f"""            [&]<typename StaticImplementation>() requires (
+        event_create_for_constructor_call = f"""[&]<typename StaticImplementation>() requires (
                 requires {{ {{ StaticImplementation::create_for_constructor({event_constructor_timestamp_argument}) }} -> SameAs<GC::Ref<StaticImplementation>>; }}
                 || requires {{ {{ StaticImplementation::create_for_constructor({event_constructor_timestamp_argument}) }} -> SameAs<WebIDL::ExceptionOr<GC::Ref<StaticImplementation>>>; }})
             {{ return StaticImplementation::create_for_constructor({event_constructor_timestamp_argument}); }}"""
-        event_create_call = f"""            [&]<typename StaticImplementation>() requires (
+        event_create_call = f"""[&]<typename StaticImplementation>() requires (
                 requires {{ {{ StaticImplementation::create({event_constructor_timestamp_argument}) }} -> SameAs<GC::Ref<StaticImplementation>>; }}
                 || requires {{ {{ StaticImplementation::create({event_constructor_timestamp_argument}) }} -> SameAs<WebIDL::ExceptionOr<GC::Ref<StaticImplementation>>>; }})
             {{ return StaticImplementation::create({event_constructor_timestamp_argument}); }}"""
@@ -181,7 +98,7 @@ def write_constructor_steps(
     constructor_calls.append(
         f"[&]<typename StaticImplementation>() {{ return StaticImplementation::create({arguments}); }}"
     )
-    constructor_call_list = ",\n".join(f"        {call}" for call in constructor_calls)
+    constructor_call_list = ",\n".join(f"                    {call}" for call in constructor_calls)
     implementation_type = fully_qualified_name_for_interface(interface)
     if "ImplementedInBindings" in constructor.extended_attributes:
         includes.add(bindings_glue_header_for_interface(interface))
@@ -190,41 +107,37 @@ def write_constructor_steps(
             arguments,
             "RealmFreeConstructor" not in constructor.extended_attributes,
         )
-        out.write(
-            f"""    auto impl = TRY(WebIDL::throw_dom_exception_if_needed(vm, *vm.current_realm(), [&] {{ return {construct_impl_call}; }}));
-"""
+        lines.append(
+            f"auto impl = TRY(WebIDL::throw_dom_exception_if_needed(vm, realm, [&] {{ return {construct_impl_call}; }}));"
         )
     else:
-        out.write(
-            f"""    auto construct_impl = [&]<typename Implementation = {implementation_type}>() {{
-        return Web::Bindings::invoke_first_available_static<Implementation>(
+        lines.append(
+            f"""auto construct_impl = [&]<typename Implementation = {implementation_type}>() {{
+                return Web::Bindings::invoke_first_available_static<Implementation>(
 {constructor_call_list});
-    }};
-
-    auto impl = TRY(WebIDL::throw_dom_exception_if_needed(vm, *vm.current_realm(), [&] {{ return construct_impl(); }}));
-"""
+            }};
+            auto impl = TRY(WebIDL::throw_dom_exception_if_needed(vm, realm, [&] {{ return construct_impl(); }}));"""
         )
     if is_event_interface:
-        out.write(
-            """
-    // https://dom.spec.whatwg.org/#dom-event-istrusted
-    // When an event is created the attribute must be initialized to false.
-    impl->set_is_trusted(false);
-
-"""
+        lines.extend(
+            [
+                "// https://dom.spec.whatwg.org/#dom-event-istrusted",
+                "// When an event is created the attribute must be initialized to false.",
+                "impl->set_is_trusted(false);",
+            ]
         )
-    out.write(
-        f"""    auto wrapper = wrap(host_defined_wrapper_world(realm), realm, impl);
-
-    // 7. Set instance.[[Prototype]] to prototype.
-    TRY(set_prototype_from_new_target<{interface.prototype_class}>(realm, prototype, interface_name, *wrapper));
-
-    // FIXME: Steps 8...11. of the "internally create a new object implementing the interface {interface.name}" algorithm
-    // (https://webidl.spec.whatwg.org/#js-platform-objects) are currently not handled, or are handled within {fully_qualified_name_for_interface(interface)}::construct_impl().
-
-    return *wrapper;
-"""
+    lines.extend(
+        [
+            "auto wrapper = wrap(host_defined_wrapper_world(realm), realm, impl);",
+            "// 7. Set instance.[[Prototype]] to prototype.",
+            f"TRY(set_prototype_from_new_target<{interface.prototype_class}>(realm, &prototype, interface_name, *wrapper));",
+            f'// FIXME: Steps 8...11. of the "internally create a new object implementing the interface {interface.name}" algorithm',
+            "//        (https://webidl.spec.whatwg.org/#js-platform-objects) are currently not handled, or are handled within",
+            f"//        {fully_qualified_name_for_interface(interface)}::construct_impl().",
+            "return wrapper;",
+        ]
     )
+    return lines
 
 
 # https://html.spec.whatwg.org/#htmlconstructor
@@ -236,6 +149,9 @@ def write_html_constructor_steps(
 
     includes.add("AK/Optional.h")
     includes.add("AK/String.h")
+    includes.add("LibWeb/Bindings/Wrappable.h")
+    includes.add("LibWeb/Bindings/WrapperWorld.h")
+    includes.add("LibWeb/HTML/CustomElements/CustomElementAlgorithms.h")
     includes.add("LibGC/Ptr.h")
     includes.add("LibJS/Runtime/Error.h")
     includes.add("LibWeb/Bindings/MainThreadVM.h")
@@ -293,7 +209,7 @@ def write_html_constructor_steps(
     // 8. Otherwise (i.e., if definition is for a customized built-in element):
     else {{
         // 1. Let valid local names be the list of local names for elements defined in this specification or in other applicable specifications that use the active function object as their element interface.
-        static auto const& valid_local_names = *new auto(MUST(DOM::valid_local_names_for_given_html_element_interface(Utf16View {{ "{interface.name}"sv }})));
+        static auto const& valid_local_names = *new auto(MUST(DOM::valid_local_names_for_given_html_element_interface("{interface.name}"sv)));
 
         // 2. If valid local names does not contain definition's local name, then throw a TypeError.
         if (!valid_local_names.contains_slow(definition->local_name()))
@@ -304,7 +220,8 @@ def write_html_constructor_steps(
     }}
 
     // 9. If definition's construction stack is empty:
-    if (definition->construction_stack().is_empty()) {{
+    auto last_entry = definition->last_entry_in_construction_stack();
+    if (last_entry.is_empty_stack) {{
         // 1. Let element be the result of internally creating a new object implementing the interface to which the active function object corresponds, given the current Realm Record and NewTarget.
         // 2. Set element's node document to the current global object's associated Document.
         // 3. Set element's namespace to the HTML namespace.
@@ -347,21 +264,23 @@ def write_html_constructor_steps(
     VERIFY(prototype.is_object());
 
     // 12. Let element be the last entry in definition's construction stack.
-    auto& element = definition->construction_stack().last();
+    // NB: The prototype steps above can run script, which can change the stack.
+    last_entry = definition->last_entry_in_construction_stack();
+    VERIFY(!last_entry.is_empty_stack);
 
     // 13. If element is an already constructed marker, then throw a TypeError.
-    if (element.has<HTML::AlreadyConstructedCustomElementMarker>())
+    if (!last_entry.element)
         return vm.throw_completion<JS::TypeError>("Custom element has already been constructed"_utf16);
 
     // 14. Perform ? element.[[SetPrototypeOf]](prototype).
-    auto actual_element = element.get<GC::Ref<DOM::Element>>();
+    GC::Ref<DOM::Element> actual_element = *last_entry.element;
     auto wrapper = wrap(host_defined_wrapper_world(realm), realm, actual_element);
     remember_custom_element_definition_prototype(*definition, prototype.as_object());
     TRY(wrapper->internal_set_prototype_of(&prototype.as_object()));
     TRY(set_prototype_of_cached_main_world_wrapper(actual_element, prototype.as_object()));
 
     // 15. Replace the last entry in definition's construction stack with an already constructed marker.
-    definition->construction_stack().last() = HTML::AlreadyConstructedCustomElementMarker {{}};
+    definition->replace_last_entry_in_construction_stack_with_already_constructed_marker();
 
     // 16. Return element.
     return *wrapper;

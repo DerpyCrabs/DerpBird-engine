@@ -16,6 +16,7 @@
 #include <LibMediaCodecs/Codecs/HDR10Plus.h>
 #include <LibMediaCodecs/Codecs/HighDynamicRangeMetadataTracker.h>
 #include <LibMediaCodecs/Codecs/NALUnit.h>
+#include <LibMediaCodecs/Codecs/StreamFormatTracker.h>
 #include <LibMediaCodecs/Codecs/VP9.h>
 #include <LibMediaCodecs/Limits.h>
 #include <LibTest/TestCase.h>
@@ -101,6 +102,52 @@ TEST_CASE(h264_configuration_record_rejects_invalid_wrapper)
     unsupported_version[0] = 0;
     EXPECT(!Media::Codecs::H264::parse_configuration_record(unsupported_version).has_value());
     EXPECT(!Media::Codecs::H264::parse_configuration_record(record.span().trim(3)).has_value());
+}
+
+// The parameter sets of a 854x480 Constrained Baseline stream from x264.
+static constexpr Array<u8, 29> h264_sequence_parameter_set { 0x67, 0x42, 0xc0, 0x1f, 0xd9, 0x00, 0xd8, 0x3d, 0xe6, 0xff, 0xf0, 0x35, 0x50, 0x35, 0x61, 0x00, 0x00, 0x03, 0x00, 0x01, 0x00, 0x00, 0x03, 0x00, 0x3c, 0x0f, 0x18, 0x32, 0x48 };
+static constexpr Array<u8, 4> h264_picture_parameter_set { 0x68, 0xcb, 0x8c, 0xb2 };
+
+TEST_CASE(h264_configuration_record_is_made_from_stored_parameter_sets)
+{
+    Media::Codecs::H264::ParameterSetStore store;
+    EXPECT(TRY_OR_FAIL(store.apply_nal_unit(h264_sequence_parameter_set)));
+    // A PPS is needed too.
+    EXPECT(!Media::Codecs::H264::configuration_record_from_parameter_sets(store).has_value());
+    EXPECT(TRY_OR_FAIL(store.apply_nal_unit(h264_picture_parameter_set)));
+
+    auto record = Media::Codecs::H264::configuration_record_from_parameter_sets(store);
+    EXPECT(record.has_value());
+    auto parameters = Media::Codecs::H264::parse_configuration_record(record.value().span());
+    EXPECT(parameters.has_value());
+    auto codec = Media::parse_codec_parameters_string("avc1.42C01F"sv);
+    EXPECT(codec.has_value());
+    EXPECT_EQ(parameters.value(), codec.value().h264_parameters().value());
+
+    auto sets = Media::Codecs::H264::parse_parameter_sets_from_configuration_record(record.value().span());
+    EXPECT(sets.has_value());
+    EXPECT_EQ(sets.value().nal_unit_length_size, 4);
+    EXPECT_EQ(sets.value().sequence.size(), 1u);
+    EXPECT_EQ(sets.value().picture.size(), 1u);
+    EXPECT(sets.value().sequence[0] == h264_sequence_parameter_set.span());
+    EXPECT(sets.value().picture[0] == h264_picture_parameter_set.span());
+}
+
+TEST_CASE(annex_b_nal_units_are_found_between_start_codes)
+{
+    // Leading zeros and a four-byte start code, a three-byte one, and trailing zero bytes, which belong to no NAL unit.
+    Array<u8, 17> stream { 0x00, 0x00, 0x00, 0x00, 0x01, 0x09, 0xf0, 0x00, 0x00, 0x01, 0x68, 0xcb, 0x8c, 0xb2, 0x00, 0x00, 0x00 };
+    Media::Codecs::AnnexBNALUnitIterator iterator { stream };
+    auto first = iterator.next();
+    EXPECT(first.has_value());
+    EXPECT(first.value() == stream.span().slice(5, 2));
+    auto second = iterator.next();
+    EXPECT(second.has_value());
+    EXPECT(second.value() == stream.span().slice(10, 4));
+    EXPECT(!iterator.next().has_value());
+
+    Array<u8, 3> no_start_code { 0x09, 0xf0, 0x00 };
+    EXPECT(!Media::Codecs::AnnexBNALUnitIterator { no_start_code }.next().has_value());
 }
 
 TEST_CASE(h265_configuration_record_matches_its_codec_string)
@@ -479,6 +526,20 @@ TEST_CASE(aac_elementary_stream_descriptor_omits_an_empty_configuration_record)
     EXPECT_EQ(descriptor.span(), expected.span());
 }
 
+TEST_CASE(vp9_chroma_subsampling_field_has_a_value_for_each_layout_but_4_4_0)
+{
+    using Media::Codecs::VP9;
+    for (auto layout : { Media::Subsampling::yuv420(), Media::Subsampling::yuv422(), Media::Subsampling::yuv444() }) {
+        auto value = VP9::chroma_subsampling_of(layout);
+        EXPECT(value.has_value());
+        if (value.has_value())
+            EXPECT(VP9::subsampling_of(value.value()) == layout);
+    }
+    EXPECT(VP9::chroma_subsampling_of(Media::Subsampling::yuv422()) == VP9::ChromaSubsampling::Subsampled422);
+    EXPECT(VP9::subsampling_of(VP9::ChromaSubsampling::Vertical420) == Media::Subsampling::yuv420());
+    EXPECT(!VP9::chroma_subsampling_of(Media::Subsampling { false, true }).has_value());
+}
+
 TEST_CASE(vp9_frame_header_reads_a_keyframe_format)
 {
     // The head of vp9_in_webm.webm's keyframe, whose color space field is unknown.
@@ -854,6 +915,146 @@ static constexpr Array<u8, 27> avc_1918x1080_sequence_parameter_set {
     0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27, 0xa9, 0x70, 0x11, 0x00, 0x00, 0x03,
     0x00, 0x01, 0x00, 0x00, 0x03, 0x00, 0x32, 0x0f, 0x18, 0x31, 0x96
 };
+
+// The pictures are the size given by the SPS that the slices' PPS refers to, not by whichever SPS came first.
+TEST_CASE(h264_picture_size_is_that_of_the_sequence_parameter_set_its_slices_use)
+{
+    // pic_parameter_set_id 0 and seq_parameter_set_id 0, and an IDR slice of the first macroblock of an I slice with
+    // pic_parameter_set_id 0.
+    constexpr Array<u8, 4> picture_parameter_set { 0x68, 0xce, 0x38, 0x80 };
+    constexpr Array<u8, 4> idr_slice { 0x65, 0x88, 0x84, 0x00 };
+    constexpr Array<u8, 4> start_code { 0x00, 0x00, 0x00, 0x01 };
+    ByteBuffer keyframe;
+    // Both sets are SPS 0, so the second one replaces the first.
+    for (ReadonlyBytes nal_unit : { avc_640x360_sequence_parameter_set.span(), avc_1918x1080_sequence_parameter_set.span(), picture_parameter_set.span(), idr_slice.span() }) {
+        keyframe.append(start_code.span());
+        keyframe.append(nal_unit);
+    }
+    EXPECT_EQ(Media::Codecs::H264::picture_parameter_set_id_of_slice(idr_slice), 0);
+
+    auto tracker = MUST(Media::Codecs::StreamFormatTracker::create(Media::ParsedCodec { Media::CodecID::H264 }, {}, Media::Codecs::NALUnitFraming::AnnexB));
+    EXPECT_EQ(tracker->picture_size(), OptionalNone {});
+    EXPECT_EQ(MUST(tracker->apply_frame_data(keyframe)), true);
+    EXPECT_EQ(tracker->picture_size(), Gfx::IntSize(1918, 1080));
+}
+
+// The HEVC sequence parameter set above, with a conformance window that crops 8 columns on the right and 4 rows at the
+// bottom.
+static constexpr Array<u8, 43> hevc_cropped_sequence_parameter_set {
+    0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03,
+    0x00, 0x3f, 0xa0, 0x05, 0x02, 0x01, 0x69, 0xcb, 0x79, 0x65, 0x66, 0x92, 0x4c, 0xaf, 0x01, 0x01,
+    0x00, 0x00, 0x03, 0x00, 0x01, 0x00, 0x00, 0x03, 0x00, 0x1e, 0x08
+};
+
+// The pictures are the size, within its conformance window, of the SPS that the slices' PPS refers to.
+TEST_CASE(h265_picture_size_is_that_of_the_sequence_parameter_set_its_slices_use)
+{
+    // An IDR slice segment that starts a picture, with slice_pic_parameter_set_id 0.
+    constexpr Array<u8, 3> idr_slice { 0x26, 0x01, 0xa0 };
+    EXPECT_EQ(Media::Codecs::H265::picture_parameter_set_id_of_slice(idr_slice), 0);
+
+    auto frame_of = [](std::initializer_list<ReadonlyBytes> nal_units) {
+        ByteBuffer frame;
+        for (auto nal_unit : nal_units) {
+            frame.append(Array<u8, 4> { 0, 0, 0, static_cast<u8>(nal_unit.size()) }.span());
+            frame.append(nal_unit);
+        }
+        return frame;
+    };
+
+    auto configuration = hevc_configuration_record_from(hevc_video_parameter_set, hevc_sequence_parameter_set, hevc_picture_parameter_set);
+    auto tracker = MUST(Media::Codecs::StreamFormatTracker::create(Media::ParsedCodec { Media::CodecID::H265 }, configuration));
+    EXPECT_EQ(tracker->picture_size(), OptionalNone {});
+    auto keyframe = frame_of({ idr_slice });
+    EXPECT_EQ(MUST(tracker->apply_frame_data(keyframe)), true);
+    EXPECT_EQ(tracker->picture_size(), Gfx::IntSize(640, 360));
+
+    // The cropped set is also SPS 0, so it replaces the first.
+    auto cropped_keyframe = frame_of({ hevc_cropped_sequence_parameter_set, idr_slice });
+    EXPECT_EQ(MUST(tracker->apply_frame_data(cropped_keyframe)), true);
+    EXPECT_EQ(tracker->picture_size(), Gfx::IntSize(632, 356));
+}
+
+// A record built from the parameter sets of a record that an encoder wrote holds the same sets and format.
+TEST_CASE(h265_configuration_record_holds_the_stored_parameter_sets)
+{
+    auto original = Media::Codecs::H265::representative_configuration_record_for_profile(Media::Codecs::H265::Profile::Main);
+    auto original_sets = Media::Codecs::H265::parse_parameter_sets_from_configuration_record(original);
+    VERIFY(original_sets.has_value());
+
+    Media::Codecs::H265::ParameterSetStore store;
+    for (auto nal_unit : original_sets->picture)
+        MUST(store.apply_nal_unit(nal_unit));
+    MUST(store.apply_nal_unit(original_sets->sequence.first()));
+    // The PPS can't be used without its SPS, nor the SPS without its VPS.
+    EXPECT(!Media::Codecs::H265::configuration_record_from_parameter_sets(store).has_value());
+    for (auto nal_unit : original_sets->video)
+        MUST(store.apply_nal_unit(nal_unit));
+
+    auto record = Media::Codecs::H265::configuration_record_from_parameter_sets(store);
+    VERIFY(record.has_value());
+    // configurationVersion through lengthSizeMinusOne describe the same format, and the NAL units have 4-byte lengths.
+    static constexpr size_t fields_before_the_arrays = 22;
+    EXPECT_EQ(record->span().trim(fields_before_the_arrays), original.trim(fields_before_the_arrays));
+
+    auto sets = Media::Codecs::H265::parse_parameter_sets_from_configuration_record(record->span());
+    VERIFY(sets.has_value());
+    EXPECT_EQ(sets->nal_unit_length_size, 4);
+    auto have_the_same_contents = [](auto const& sets, auto const& original_sets) {
+        if (sets.size() != original_sets.size())
+            return false;
+        for (size_t i = 0; i < sets.size(); i++) {
+            if (sets[i] != original_sets[i])
+                return false;
+        }
+        return true;
+    };
+    EXPECT(have_the_same_contents(sets->video, original_sets->video));
+    EXPECT(have_the_same_contents(sets->sequence, original_sets->sequence));
+    EXPECT(have_the_same_contents(sets->picture, original_sets->picture));
+}
+
+TEST_CASE(vp9_and_av1_configuration_records_hold_the_parameters_they_were_built_from)
+{
+    Media::Codecs::VP9::Parameters vp9_parameters {
+        .profile = 2,
+        .level = 0,
+        .bit_depth = 10,
+        .color_parameters = {
+            .subsampling = Media::Subsampling::yuv420(),
+            .cicp = { Media::ColorPrimaries::BT2020, Media::TransferCharacteristics::SMPTE2084, Media::MatrixCoefficients::BT2020NonConstantLuminance, Media::VideoFullRangeFlag::Studio },
+        },
+    };
+    EXPECT(Media::Codecs::VP9::parse_configuration_record(Media::Codecs::VP9::configuration_record(vp9_parameters)) == vp9_parameters);
+
+    auto av1_parameters = Media::Codecs::AV1::parse_configuration_record(Array<u8, 4> { 0x81, 0x08, 0x4c, 0x00 });
+    VERIFY(av1_parameters.has_value());
+    EXPECT(Media::Codecs::AV1::parse_configuration_record(Media::Codecs::AV1::configuration_record(av1_parameters.value())) == av1_parameters);
+}
+
+TEST_CASE(vp8_picture_size_is_that_of_the_last_keyframe)
+{
+    // A keyframe's tag, start code, and 14-bit width and height of 320 by 240.
+    constexpr Array<u8, 10> keyframe { 0x10, 0x02, 0x00, 0x9d, 0x01, 0x2a, 0x40, 0x01, 0xf0, 0x00 };
+    // An interframe's tag has its lowest bit set, and has no size.
+    constexpr Array<u8, 10> interframe { 0x11, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+
+    auto tracker = MUST(Media::Codecs::StreamFormatTracker::create(Media::ParsedCodec { Media::CodecID::VP8 }, {}));
+    EXPECT_EQ(tracker->picture_size(), OptionalNone {});
+    EXPECT_EQ(MUST(tracker->apply_frame_data(keyframe)), true);
+    EXPECT_EQ(tracker->picture_size(), Gfx::IntSize(320, 240));
+    EXPECT_EQ(MUST(tracker->apply_frame_data(interframe)), false);
+    EXPECT_EQ(tracker->picture_size(), Gfx::IntSize(320, 240));
+
+    // VP8 has the record of VP9, with its profile and the 8-bit 4:2:0 format that VP8 always has.
+    auto record = tracker->configuration_record();
+    VERIFY(record.has_value());
+    auto parameters = Media::Codecs::VP9::parse_configuration_record(record.value().span());
+    VERIFY(parameters.has_value());
+    EXPECT_EQ(parameters->profile, 0);
+    EXPECT_EQ(parameters->bit_depth, 8);
+    EXPECT_EQ(parameters->color_parameters.subsampling, Media::Subsampling::yuv420());
+}
 
 TEST_CASE(h264_sequence_parameter_set_reads_its_cropped_size)
 {
@@ -1616,6 +1817,28 @@ TEST_CASE(av1_metadata_obus_give_the_mastering_display_and_content_light_levels)
         EXPECT_APPROXIMATE(volume.white_point.y, 21561 / 65536.0);
         EXPECT_APPROXIMATE(volume.maximum_luminance, 1000.0);
         EXPECT_APPROXIMATE(volume.minimum_luminance, 82 / 16384.0);
+    }
+}
+
+TEST_CASE(av1_configuration_obus_give_the_content_light_levels_to_frames_without_their_own)
+{
+    // clang-format off
+    auto configuration = to_array<u8>({
+        0x81, 0x08, 0x0c, 0x00, // av1C: version 1, main profile, level 4.0, 8-bit 4:2:0
+        0x2a, 0x06, // metadata
+        0x01, 0x03, 0xed, 0x01, 0x3b, // HDR_CLL: 1005 and 315
+        0x80, // trailing bits
+    });
+    // clang-format on
+    Media::Codecs::HighDynamicRangeMetadataTracker tracker { Media::CodecID::AV1, configuration };
+
+    auto timestamp = AK::Duration::zero();
+    Media::CodedFrame frame(Media::CodecID::AV1, timestamp, timestamp, AK::Duration::from_milliseconds(33), Media::FrameFlags::Keyframe, MUST(FixedArray<u8>::create(to_array<u8>({ 0x12, 0x00 }).span())));
+    auto const& metadata = tracker.apply_coded_frame(frame);
+    EXPECT(metadata.content_light_level_information.has_value());
+    if (metadata.content_light_level_information.has_value()) {
+        EXPECT_EQ(metadata.content_light_level_information->maximum_content_light_level, 1005);
+        EXPECT_EQ(metadata.content_light_level_information->maximum_frame_average_light_level, 315);
     }
 }
 

@@ -23,6 +23,7 @@ extern "C" {
 
 // Called by Bindings/Rust/src/fetch/infrastructure/http/bodies.rs.
 bool web_fetch_body_length(Body*, u64* out_length);
+Streams::ReadableStream* web_fetch_body_stream(Body*);
 }
 
 GC_DEFINE_ALLOCATOR(Body);
@@ -199,6 +200,9 @@ GC::Ref<Body> byte_sequence_as_body(JS::Realm& realm, ReadonlyBytes bytes)
 
 void cancel_incremental_read(Streams::ReadableStreamDefaultReader& reader)
 {
+    // Closing the stream resolves the reader's promises, which needs an execution context, and the user cancels a
+    // download from outside any script.
+    HTML::TemporaryExecutionContext const execution_context { reader.closed_promise_realm(), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
     reader.cancel({});
 }
 
@@ -208,6 +212,11 @@ bool web_fetch_body_length(Body* body, u64* out_length)
         return false;
     *out_length = *body->length();
     return true;
+}
+
+Streams::ReadableStream* web_fetch_body_stream(Body* body)
+{
+    return body->stream().ptr();
 }
 
 }

@@ -242,6 +242,8 @@ public:
     }
 
     void update_tabs_display();
+    bool is_sidebar_expanded() const { return m_sidebar_expanded; }
+    void toggle_sidebar();
 
     void rebuild_bookmarks_menu();
     enum class DetachedWindowFollowsPointer : bool {
@@ -259,7 +261,7 @@ public:
 
     double refresh_rate() const { return m_screen_observer->refresh_rate(); }
     Optional<u64> display_id() const { return m_screen_observer->display_id(); }
-    bool screen_shows_high_dynamic_range() const { return m_screen_observer->screen_shows_high_dynamic_range(); }
+    Optional<float> high_dynamic_range_headroom() const { return m_screen_observer->high_dynamic_range_headroom(); }
 
     void on_devtools_enabled();
     void on_devtools_disabled();
@@ -320,6 +322,11 @@ private:
     void update_resize_cursor(QPoint const&);
     void refresh_resize_cursor_at_current_position(bool force_reapply = false);
     void clear_resize_cursor();
+    void set_client_side_decoration_flags(bool);
+#if defined(AK_OS_WINDOWS)
+    void give_frameless_window_native_frame_styles();
+    QMargins maximized_window_overhang() const;
+#endif
     bool should_draw_window_border() const;
     void update_window_border();
     void report_session_window_geometry();
@@ -362,6 +369,15 @@ private:
     TabWidget* m_tabs_container { nullptr };
     Tab* m_current_tab { nullptr };
     QPointer<Tab> m_tab_to_activate_on_commit;
+
+    struct SidebarLayout {
+        bool vertical_tabs_enabled { false };
+        bool everything_in_sidebar { false };
+        WebView::VerticalTabsPosition position { WebView::VerticalTabsPosition::Left };
+        bool operator==(SidebarLayout const&) const = default;
+    };
+    Optional<SidebarLayout> m_sidebar_layout;
+    bool m_sidebar_expanded { true };
     Array<QPointer<PageCard>, 3> m_page_cards;
     QPointer<WebContentView> m_page_cards_view;
     Vector<QPointer<Tab>> m_background_tabs_from_current_tab;

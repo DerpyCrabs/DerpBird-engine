@@ -20,7 +20,7 @@ use crate::frame_inputs::FrameInputs;
 use crate::host::{ContextTimer, Host, PendingFrame};
 use crate::raster_host::{PaintingResources, RasterHost, SurfaceBlend, SurfaceSampling};
 use crate::remote_layers::ShowingLayer;
-use crate::surfaces::painting_surface::PaintingSurface;
+use crate::surfaces::painting_surface::{PaintingSurface, PixelRange};
 use crate::surfaces::presentable_surface::PresentableSurface;
 use crate::window_server::{FrameSublayer, PlannedSublayer, WindowServer, sublayers_for_frame};
 use damage::{FrameDamage, PaintedFrame, StoreDamage};
@@ -263,6 +263,8 @@ pub struct ContextPresenting {
     pub presents_to_client: bool,
     pub display_id: Option<u64>,
     pub display_refresh_rate: f64,
+    /// None on a display that never shows high dynamic range.
+    pub display_high_dynamic_range_headroom: Option<f32>,
     /// Whether the presentation shows this context's frames from CPU memory for now, as when the UI paints it itself.
     pub presents_from_cpu_memory: bool,
     pub scales_frames_to_fit: bool,
@@ -312,11 +314,20 @@ pub struct ContextPresenting {
 }
 
 impl ContextPresenting {
+    pub fn quantized_high_dynamic_range_headroom(&self) -> Option<f32> {
+        let headroom = self.display_high_dynamic_range_headroom?;
+        // Round down in sixteenths of a stop so small variations do not invalidate tiles.
+        let stops = (ak::math::log2(headroom) * 16.0).floor() / 16.0;
+        // Some screens report 1.0 until a layer requests extended range.
+        Some(ak::math::exp2(stops).min(headroom).max(1.0625))
+    }
+
     pub fn new(presents_to_client: bool) -> Self {
         Self {
             presents_to_client,
             display_id: None,
             display_refresh_rate: 60.0,
+            display_high_dynamic_range_headroom: None,
             presents_from_cpu_memory: false,
             scales_frames_to_fit: false,
             shown_in_remote_layer: false,
@@ -1056,7 +1067,10 @@ impl ContextPresenting {
         let (surface, holds_earlier_frame) = match self.surface_drawn_by_parent.take() {
             Some(surface) if surface.size() == raster_size => (surface, true),
             _ => {
-                let Some(surface) = env.raster.create_surface(raster_size, None, false) else {
+                let Some(surface) = env
+                    .raster
+                    .create_surface(raster_size, None, false, PixelRange::Standard)
+                else {
                     // The parent draws nothing of the context into the tiles it rasters now. A new generation makes
                     // the next frame of the parent key those tiles again, and so paint the context again.
                     self.frame_generation += 1;
@@ -1220,16 +1234,18 @@ impl ContextPresenting {
         if let Some(painted_frame) = painted_frame_shown_by_window_server
             .filter(|painted_frame| painted_frame.layers.window_server_shows_every_layer())
         {
-            let composited = env
-                .raster
-                .create_surface(self.size_of_latest_rendered_frame, None, false)?;
+            let composited =
+                env.raster
+                    .create_surface(self.size_of_latest_rendered_frame, None, false, PixelRange::Standard)?;
             composite_layers_shown_by_window_server(&composited, painted_frame);
             return Some(composited);
         }
         let mut source = self.backing_stores.latest_rendered_surface()?;
         if let Some(painted_frame) = painted_frame_shown_by_window_server {
             let source_size = source.size();
-            let composited = env.raster.create_surface(source_size, Some(&source), false);
+            let composited = env
+                .raster
+                .create_surface(source_size, Some(&source), false, PixelRange::Standard);
             if let Some(composited) = composited {
                 let source_rect = rect_of_size(source_size);
                 env.raster.draw_surface(
@@ -1279,17 +1295,29 @@ impl ContextPresenting {
         target: &Rc<PaintingSurface>,
         frame_inputs: &FrameInputs,
     ) {
-        env.raster
-            .paint(env.context_id, target, PaintingResources::Overlays, false, |painter| {
+        env.raster.paint(
+            env.context_id,
+            target,
+            PaintingResources::Overlays,
+            false,
+            None,
+            |painter| {
                 frame_inputs.overlays.paint(painter);
-            });
+            },
+        );
         let Some(layer_overlay_frame) = self.layer_overlay.latest_frame() else {
             return;
         };
-        env.raster
-            .paint(env.context_id, target, PaintingResources::Overlays, false, |painter| {
+        env.raster.paint(
+            env.context_id,
+            target,
+            PaintingResources::Overlays,
+            false,
+            None,
+            |painter| {
                 layer_overlay_frame.records.paint(painter);
-            });
+            },
+        );
     }
 
     /// Until when the compositor layers overlay needs frames without anything else changing.
@@ -1373,6 +1401,7 @@ pub(crate) fn replay_with_scroll_offsets(
         target,
         PaintingResources::Page,
         selection.allows_lcd_text,
+        selection.gain_map_headroom,
         |painter| {
             let replay_frame = ReplayFrame {
                 scroll_offsets,
@@ -1405,8 +1434,13 @@ pub(crate) fn composite_inside_effects_of_frame(
 ) {
     let frame_inputs = frame.frame_inputs;
     let display_list = frame.display_list;
-    env.raster
-        .paint(env.context_id, target, PaintingResources::Page, false, |painter| {
+    env.raster.paint(
+        env.context_id,
+        target,
+        PaintingResources::Page,
+        false,
+        None,
+        |painter| {
             let replay_frame = ReplayFrame {
                 scroll_offsets: frame_inputs.presented_scroll_state_snapshot.device_offsets(),
                 scrollbars: &frame_inputs.scrollbars,
@@ -1424,7 +1458,8 @@ pub(crate) fn composite_inside_effects_of_frame(
                 painter,
                 composite,
             );
-        });
+        },
+    );
 }
 
 #[cfg(test)]

@@ -122,12 +122,17 @@ public:
     void suggestions_source_element_did_change();
 
     void did_pick_color(Optional<Color> picked_color, ColorPickerUpdateState state);
+    void did_dismiss_color_picker(Optional<Utf16String> value_before_picker);
     void did_pick_date(Optional<Utf16String> picked_value);
     bool has_date_picker() const { return has_type_fact(DOM::RustFFI::INPUT_FACT_HAS_DATE_PICKER); }
     void show_the_picker_if_applicable();
     bool handle_date_time_field_key(UIEvents::KeyCode, u32 modifiers, u32 code_point);
+    Optional<double> min() const;
+    Optional<double> max() const;
+    Optional<double> allowed_value_step() const;
     bool handle_range_key(UIEvents::KeyCode, u32 modifiers);
-    void start_slider_drag(CSSPixelPoint viewport_position);
+    void set_slider_value_from_position(CSSPixelPoint viewport_position);
+    void finish_slider_drag(Utf16String const& value_before_edit);
     void activate_last_date_time_field();
     void update_date_time_fields_for_step();
 
@@ -187,6 +192,7 @@ public:
         No,
         Yes,
     };
+    void set_slider_value_from_user(double, CommitChange);
     void step_for_user_interaction(StepDirection, CommitChange);
     bool before_stepping_by_user_interaction(Utf16String const& value_as_string);
 
@@ -246,9 +252,7 @@ public:
 
     // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#definitions
     bool suffering_from_being_missing() const;
-    bool suffering_from_a_type_mismatch() const;
     bool suffering_from_a_pattern_mismatch() const;
-    bool suffering_from_bad_input() const;
 
     virtual bool is_mutable() const override;
     virtual bool uses_button_layout() const override { return has_type_fact(DOM::RustFFI::INPUT_FACT_USES_BUTTON_LAYOUT); }
@@ -287,9 +291,6 @@ private:
     Optional<double> convert_string_to_number(Utf16View input) const;
     Utf16String convert_number_to_string(double input) const;
 
-    Optional<double> min() const;
-    Optional<double> max() const;
-    bool is_valid_value_string(Utf16String const&) const;
     void step_for_range_key(bool is_down, i32 n);
 
     static TypeAttributeState parse_type_attribute(Utf16View);
@@ -379,10 +380,8 @@ private:
     GC::Ptr<DOM::Element> m_slider_thumb;
     GC::Ptr<DOM::Element> m_slider_ticks_element;
     Vector<double> m_slider_tick_positions;
-    void set_slider_value_from_position(CSSPixelPoint viewport_position);
-    void end_slider_drag();
-    GC::Ptr<DOM::IDLEventListener> m_slider_drag_mousemove_listener;
-    GC::Ptr<DOM::IDLEventListener> m_slider_drag_mouseup_listener;
+    void slider_value_did_change(CommitChange);
+    void commit_slider_change();
 
     GC::Ptr<DecodedImageData> image_data() const;
     GC::Ptr<SharedResourceRequest> m_resource_request;

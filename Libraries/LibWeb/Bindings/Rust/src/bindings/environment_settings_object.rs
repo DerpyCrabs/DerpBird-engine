@@ -15,7 +15,8 @@ use libjs_rust::api::{Gc, Object, Realm, Trace, Vm};
 use liburl_rust::origin::Origin;
 use liburl_rust::{FfiOrigin, RustUrl, Url};
 
-use crate::bindings::cpp_cell::CppCell;
+use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
+use crate::bindings::realm_data::realm_data;
 
 unsafe extern "C" {
     fn web_bindings_relevant_settings_object(global_object: *mut c_void) -> *mut c_void;
@@ -48,6 +49,12 @@ unsafe extern "C" {
     fn web_bindings_environment_settings_object_creation_url(
         settings_object: *mut c_void,
         url: *mut c_void,
+        on_url: unsafe extern "C" fn(*mut c_void, *const RustUrl),
+    );
+    fn web_bindings_environment_settings_object_parse_url(
+        settings_object: *mut c_void,
+        url: usize,
+        parsed_url: *mut c_void,
         on_url: unsafe extern "C" fn(*mut c_void, *const RustUrl),
     );
     fn web_bindings_environment_settings_object_encoding_parse_url(
@@ -85,16 +92,25 @@ pub(crate) fn relevant_settings_object(global_object: Gc<Object>) -> CppEnvironm
     })
 }
 
+/// The settings object of the realm, https://html.spec.whatwg.org/multipage/webappapis.html#concept-realm-settings-object,
+/// which LibWeb is asked for once per realm.
+pub(crate) fn settings_object_of_realm(vm: &Vm, realm: Gc<Realm>) -> CppEnvironmentSettingsObject {
+    let data = realm_data(vm, realm);
+    if let Some(settings_object) = data.settings_object() {
+        return settings_object;
+    }
+    // SAFETY: The realm is live, and LibWeb returns its live settings object.
+    let settings_object = CppEnvironmentSettingsObject(unsafe {
+        CppCell::from_raw(web_bindings_principal_realm_settings_object(realm.as_ptr().cast()))
+    });
+    data.set_settings_object(&settings_object);
+    settings_object
+}
+
 /// https://html.spec.whatwg.org/multipage/webappapis.html#current-settings-object
 pub(crate) fn current_settings_object(vm: &Vm) -> CppEnvironmentSettingsObject {
     // Then, the current settings object is the environment settings object of the current realm.
-    let current_realm = vm.current_realm().expect("there is a current realm");
-    // SAFETY: The realm is live, and LibWeb returns its live environment settings object.
-    CppEnvironmentSettingsObject(unsafe {
-        CppCell::from_raw(web_bindings_principal_realm_settings_object(
-            current_realm.as_ptr().cast(),
-        ))
-    })
+    settings_object_of_realm(vm, vm.current_realm().expect("there is a current realm"))
 }
 
 impl CppEnvironmentSettingsObject {
@@ -104,6 +120,11 @@ impl CppEnvironmentSettingsObject {
     pub(crate) unsafe fn from_raw(environment: *mut c_void) -> Self {
         // SAFETY: The caller passes a live environment settings object.
         Self(unsafe { CppCell::from_raw(environment) })
+    }
+
+    /// Keeps alive the settings object that C++ lends.
+    pub(crate) fn from_lent(settings_object: &LentCppCell<cpp_class::EnvironmentSettingsObject>) -> Self {
+        Self(CppCell::from_lent(settings_object))
     }
 
     pub(crate) fn as_ptr(&self) -> *mut c_void {
@@ -188,6 +209,21 @@ impl CppEnvironmentSettingsObject {
     pub(crate) fn current_wall_time(&self) -> f64 {
         // SAFETY: The settings object is live.
         unsafe { web_bindings_environment_settings_object_current_wall_time(self.as_ptr()) }
+    }
+
+    /// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#parse-a-url
+    pub(crate) fn parse_url(&self, url: &Utf16String) -> Option<Url> {
+        let mut parsed_url = None;
+        // SAFETY: The settings object is live, the URL is lent for the call, and the parsed URL outlives it.
+        unsafe {
+            web_bindings_environment_settings_object_parse_url(
+                self.as_ptr(),
+                url.raw_identity(),
+                (&raw mut parsed_url).cast(),
+                on_url,
+            );
+        }
+        parsed_url
     }
 
     /// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#encoding-parsing-a-url

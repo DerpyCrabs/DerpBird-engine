@@ -18,6 +18,8 @@ namespace Web::WebRTC {
 
 GC_DEFINE_ALLOCATOR(RTCRtpTransceiver);
 
+// Called by Bindings/Rust/src/web_rtc/rtc_track_event.rs.
+
 GC::Ref<RTCRtpTransceiver> RTCRtpTransceiver::create(RTCPeerConnection& connection, GC::Ref<RTCRtpSender> sender, GC::Ref<RTCRtpReceiver> receiver, Bindings::RTCRtpTransceiverDirection direction, Bindings::MediaStreamTrackKind kind)
 {
     return GC::Heap::the().allocate<RTCRtpTransceiver>(connection, sender, receiver, direction, kind);
@@ -168,6 +170,52 @@ void RTCRtpTransceiver::stop(bool disappear)
     m_receptive = false;
     // 4. Set transceiver.[[CurrentDirection]] to null.
     m_current_direction = {};
+}
+
+// The steps of the members of RTCRtpTransceiver that the Rust bindings run in C++, see
+// Bindings/Rust/src/web_rtc/rtc_rtp_transceiver.rs.
+enum class RTCRtpTransceiverSteps : u8 {
+    Mid,
+    Sender,
+    Receiver,
+    Direction,
+    CurrentDirection,
+    SetDirection,
+    Stop,
+};
+
+// NB: The Rust bindings pass a direction by its index in the enumeration, and get one back in the same way.
+static_assert(to_underlying(Bindings::RTCRtpTransceiverDirection::Sendrecv) == 0);
+static_assert(to_underlying(Bindings::RTCRtpTransceiverDirection::Stopped) == 4);
+
+extern "C" {
+
+WEB_API FlatPtr web_rtc_rtp_transceiver_steps(RTCRtpTransceiver&, RTCRtpTransceiverSteps, u8 direction);
+
+// Returns the string of the mid, or 0 if it is null, the cell of the sender or the receiver, the direction, or the
+// current direction plus 1, or 0 if it is null. stop() returns 1 if it threw, which it does only as the connection is
+// closed.
+FlatPtr web_rtc_rtp_transceiver_steps(RTCRtpTransceiver& transceiver, RTCRtpTransceiverSteps steps, u8 direction)
+{
+    switch (steps) {
+    case RTCRtpTransceiverSteps::Mid:
+        return transceiver.mid().has_value() ? Utf16String { *transceiver.mid() }.into_raw() : 0;
+    case RTCRtpTransceiverSteps::Sender:
+        return bit_cast<FlatPtr>(transceiver.sender().ptr());
+    case RTCRtpTransceiverSteps::Receiver:
+        return bit_cast<FlatPtr>(transceiver.receiver().ptr());
+    case RTCRtpTransceiverSteps::Direction:
+        return to_underlying(transceiver.direction());
+    case RTCRtpTransceiverSteps::CurrentDirection:
+        return transceiver.current_direction().has_value() ? to_underlying(*transceiver.current_direction()) + 1 : 0;
+    case RTCRtpTransceiverSteps::SetDirection:
+        transceiver.set_direction(static_cast<Bindings::RTCRtpTransceiverDirection>(direction));
+        return 0;
+    case RTCRtpTransceiverSteps::Stop:
+        return transceiver.stop_method().is_error() ? 1 : 0;
+    }
+    VERIFY_NOT_REACHED();
+}
 }
 
 }

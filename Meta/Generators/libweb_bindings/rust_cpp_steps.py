@@ -1,0 +1,1073 @@
+# Copyright (c) 2026-present, the Ladybird developers.
+#
+# SPDX-License-Identifier: BSD-2-Clause
+
+# The members of the interfaces implemented in C++ that are [RustBindings], see has_cpp_steps(). Their Rust bindings
+# check the this value and convert the arguments as they do for any member implemented in Rust, then hand the IDL
+# values of the arguments to the C++ steps through one export per interface, which the C++ bindings of the interface
+# define. The export calls the function of the member with the number, which reads the arguments, calls the C++ method
+# of the implementation and converts its result to a JS value.
+#
+# The IDL values travel in an array of 64-bit slots, which the Rust bindings fill and the export reads, each type in a
+# fixed number of slots: one for a boolean, a number, a string (its AK representation, which the Rust bindings lend for
+# the call), an enumeration value (its index), an object, the JS value of an any, the object of an interface, or the
+# WebIDL::CallbackType of a callback function; two for a ByteString and for a sequence (the start and the length of its
+# elements, which stay where the Rust bindings hold them, if each is one word that C++ reads in place, or else the index
+# of the slots of its first element, which follow the slots of the arguments); the slots of its members, in order, for a
+# dictionary; and for a union, a slot with the index of the member whose value it is, then as many slots as its member
+# with the most take. A nullable value, and that of an optional parameter or dictionary member without a default value,
+# has a slot before its own that says whether it is there. The values whose slots point at memory or cells are the Rust
+# bindings' own IDL values, which they keep alive until the export returns.
+
+import itertools
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Dict
+from typing import List
+from typing import Optional
+from typing import TextIO
+from typing import Tuple
+from typing import Union
+
+from Generators.libweb_bindings.attributes import bindings_attribute_getter_call
+from Generators.libweb_bindings.attributes import bindings_attribute_setter_call
+from Generators.libweb_bindings.attributes import implementation_attribute_getter_call
+from Generators.libweb_bindings.attributes import implementation_attribute_setter_call
+from Generators.libweb_bindings.constructors import cpp_construction_steps
+from Generators.libweb_bindings.context import GenerationContext
+from Generators.libweb_bindings.cpp_types import TypeOptionality
+from Generators.libweb_bindings.cpp_types import add_header_includes_for_idl_type
+from Generators.libweb_bindings.cpp_types import cpp_type
+from Generators.libweb_bindings.cpp_types import cpp_type_for_idl_type
+from Generators.libweb_bindings.cpp_types import cpp_type_for_idl_type_details
+from Generators.libweb_bindings.cpp_types import cpp_value_type
+from Generators.libweb_bindings.cpp_types import fully_qualified_name_for_interface
+from Generators.libweb_bindings.cpp_types import idl_identifier_cpp_name
+from Generators.libweb_bindings.cpp_types import idl_implementation_cpp_name
+from Generators.libweb_bindings.cpp_types import implementation_header_for_interface
+from Generators.libweb_bindings.cpp_types import is_optional_without_default
+from Generators.libweb_bindings.glue_headers import bindings_glue_header_for_interface
+from Generators.libweb_bindings.includes import GeneratedIncludes
+from Generators.libweb_bindings.operations import bindings_operation_call
+from Generators.libweb_bindings.operations import bindings_wrapper_header_for_operation
+from Generators.libweb_bindings.operations import implementation_operation_call
+from Generators.libweb_bindings.realms import member_realm_expr
+from Generators.libweb_bindings.rust_names import rust_identifier
+from Generators.libweb_bindings.rust_names import rust_local_name
+from Generators.libweb_bindings.rust_types import FLOATING_POINT_TYPES
+from Generators.libweb_bindings.rust_types import INTEGER_TYPES
+from Generators.libweb_bindings.rust_types import UnsupportedByRustBindings
+from Generators.libweb_bindings.rust_types import cpp_constructors
+from Generators.libweb_bindings.rust_types import cpp_interface
+from Generators.libweb_bindings.rust_types import global_scope_event_target_flag
+from Generators.libweb_bindings.rust_types import has_cpp_steps
+from Generators.libweb_bindings.rust_types import holds_dom_node_handles
+from Generators.libweb_bindings.rust_types import inheriting_interfaces
+from Generators.libweb_bindings.rust_types import is_constructor_implemented_in_rust
+from Generators.libweb_bindings.rust_types import is_sequence_of_cells
+from Generators.libweb_bindings.rust_types import is_window_proxy
+from Generators.libweb_bindings.rust_types import named_special_operations
+from Generators.libweb_bindings.rust_types import node_class_name
+from Generators.libweb_bindings.rust_types import range_interface_name
+from Generators.libweb_bindings.rust_types import runtime_union_type
+from Generators.libweb_bindings.rust_types import rust_any_interface_path
+from Generators.libweb_bindings.rust_types import rust_enumeration_path
+from Generators.libweb_bindings.rust_types import rust_enumeration_variant
+from Generators.libweb_bindings.rust_types import rust_interface
+from Generators.libweb_bindings.rust_types import rust_union_path
+from Generators.libweb_bindings.rust_types import rust_union_variant
+from Generators.libweb_bindings.rust_types import special_operation_as_operation
+from Generators.libweb_bindings.rust_types import union_member_types
+from Generators.libweb_bindings.to_js_value import to_javascript_value
+from Utils.utils import title_case_to_snake_case
+from Utils.webidl_parser import Attribute
+from Utils.webidl_parser import Constructor
+from Utils.webidl_parser import Dictionary
+from Utils.webidl_parser import DictionaryMember
+from Utils.webidl_parser import IDLParameterizedType
+from Utils.webidl_parser import IDLType
+from Utils.webidl_parser import IDLUnionType
+from Utils.webidl_parser import Interface
+from Utils.webidl_parser import Operation
+from Utils.webidl_parser import OperationParameter
+
+# The string types, whose values are AK strings in both languages.
+STRING_TYPES = {"CSSOMString", "DOMString", "USVString"}
+
+# The element types of the sequences whose Rust elements are one word that the export reads in place, with the C++
+# type of that word. The elements of other sequences have slots of their own, see SequenceElements.
+SEQUENCE_ELEMENT_WORDS = {
+    "any": "u64",
+    "boolean": "bool",
+    "CSSOMString": "FlatPtr",
+    "DOMString": "FlatPtr",
+    "USVString": "FlatPtr",
+    "octet": "u8",
+    "short": "i16",
+    "unsigned short": "u16",
+    "long": "i32",
+    "unsigned long": "u32",
+    "long long": "i64",
+    "unsigned long long": "u64",
+    "float": "float",
+    "unrestricted float": "float",
+    "double": "double",
+    "unrestricted double": "double",
+}
+
+
+# An offset into the slots: a number, or an expression that the generated code computes.
+Offset = Union[int, str]
+
+
+def plus(offset: Offset, count: int) -> Offset:
+    if isinstance(offset, int):
+        return offset + count
+    return f"{offset} + {count}" if count else offset
+
+
+# NB: The variables of the generated code of one member have numbers of their own, which nested ones would shadow
+#     otherwise.
+_variable_numbers = itertools.count()
+
+
+def variable(name: str) -> str:
+    return f"{name}_{next(_variable_numbers)}"
+
+
+def cpp_steps_export(interface: Interface) -> str:
+    """The export of the C++ bindings of an interface that runs the C++ steps of its [RustBindings] members."""
+    return f"web_bindings_{title_case_to_snake_case(interface.name)}_cpp_steps"
+
+
+# Whether the value whose slots are being written or read is in a dictionary or a union, see in_definition().
+_in_definition = False
+
+
+@contextmanager
+def in_definition() -> Iterator[None]:
+    """Within this, the slots are those of a value that a dictionary or a union holds, whose Rust types the bindings
+    define outside of the bindings of any interface, so that they hold nodes as CppInterface wrappers."""
+    global _in_definition
+    previous = _in_definition
+    _in_definition = True
+    try:
+        yield
+    finally:
+        _in_definition = previous
+
+
+def receives_dom_node_handles(interface: Interface, context: GenerationContext) -> bool:
+    """Whether the Rust bindings of the members of the interface hold the nodes of their arguments as DomNode handles,
+    see rust_types.dom_node_handles(), which the export then receives for them. A dictionary or a union holds them as
+    wrappers, see in_definition()."""
+    return not _in_definition and holds_dom_node_handles(interface, context)
+
+
+MemberKey = Tuple[str, str, Tuple[str, ...]]
+
+
+def operation_key(operation: Operation, kind: str = "operation") -> MemberKey:
+    return (
+        kind,
+        operation.name,
+        tuple(f"{parameter.type}{parameter.optional}" for parameter in operation.parameters),
+    )
+
+
+@dataclass
+class CppStepsMember:
+    kind: str
+    member: Union[Attribute, Operation, Constructor]
+
+
+def cpp_steps_members(interface: Interface) -> List[CppStepsMember]:
+    """The getters, setters, operations, static operations and constructors whose C++ steps the export runs, in the
+    order that numbers them."""
+    members = []
+    for attribute in interface.regular_attributes:
+        if not has_cpp_steps(attribute):
+            continue
+        members.append(CppStepsMember("getter", attribute))
+        if not attribute.readonly:
+            members.append(CppStepsMember("setter", attribute))
+    for operation in interface.regular_operations:
+        if has_cpp_steps(operation):
+            members.append(CppStepsMember("operation", operation))
+    for special_operation in named_special_operations(interface):
+        if has_cpp_steps(special_operation):
+            members.append(CppStepsMember("operation", special_operation_as_operation(special_operation)))
+    for operation in interface.static_operations:
+        if has_cpp_steps(operation):
+            if "CreatesPromise" in operation.extended_attributes:
+                raise UnsupportedByRustBindings(
+                    f"The static operation {interface.name}.{operation.name} is [CreatesPromise], which the C++ steps "
+                    "of a static operation do not create a promise for yet"
+                )
+            members.append(CppStepsMember("static operation", operation))
+    for constructor in cpp_constructors(interface):
+        if not is_constructor_implemented_in_rust(constructor):
+            members.append(CppStepsMember("constructor", constructor))
+    return members
+
+
+def cpp_steps_member_numbers(interface: Interface) -> Dict[MemberKey, int]:
+    numbers: Dict[MemberKey, int] = {}
+    for number, entry in enumerate(cpp_steps_members(interface)):
+        numbers[key_of_member(entry.kind, entry.member)] = number
+    return numbers
+
+
+@dataclass
+class SlotValue:
+    """A value that the slots hold: of the type, behind as many Rust options as `rust_options` says, and with a slot
+    that says whether it is there if `has_presence`."""
+
+    idl_type: IDLType
+    rust_options: int
+
+    @property
+    def core_type(self) -> IDLType:
+        return self.idl_type.without_nullable()
+
+    @property
+    def has_presence(self) -> bool:
+        # NB: A missing value of the type any is undefined in C++ as well.
+        return self.rust_options > 0 and self.core_type.name != "any"
+
+
+def parameter_slot_value(parameter: OperationParameter) -> SlotValue:
+    options = (1 if parameter.type.nullable else 0) + (
+        1 if parameter.optional and parameter.default_value is None and not parameter.variadic else 0
+    )
+    return SlotValue(parameter.type, options)
+
+
+def dictionary_member_slot_value(member: DictionaryMember) -> SlotValue:
+    options = (1 if member.type.nullable else 0) + (1 if is_optional_without_default(member) else 0)
+    return SlotValue(member.type, options)
+
+
+def dictionary_members_in_order(dictionary_name: str, context: GenerationContext) -> List[DictionaryMember]:
+    """The members of a dictionary and of those it inherits from, which the slots hold in this order."""
+    dictionary = context.dictionaries[dictionary_name]
+    return [member for inherited in context.dictionary_inheritance_stack(dictionary) for member in inherited.members]
+
+
+def is_buffer_source(idl_type: IDLType, context: GenerationContext) -> bool:
+    return runtime_union_type(idl_type, context) == "BufferSource"
+
+
+def is_callback_function(idl_type: IDLType, context: GenerationContext) -> bool:
+    """Whether the type is a callback function, whose values are a WebIDL::CallbackType in both languages."""
+    return context.callback_function(idl_type) is not None
+
+
+def core_slot_count(idl_type: IDLType, context: GenerationContext, what: str) -> int:
+    if is_buffer_source(idl_type, context):
+        return 1
+    if isinstance(idl_type, IDLUnionType):
+        # NB: A union has a slot with the index of its member, then the slots of the value of that member.
+        return 1 + max(
+            core_slot_count(member_type, context, what) for member_type in union_member_types(idl_type, context)
+        )
+    if isinstance(idl_type, IDLParameterizedType):
+        if idl_type.name == "sequence":
+            if not is_sequence_of_words(idl_type):
+                # NB: This checks that the export reads the elements.
+                element_slot_count(idl_type, context, what)
+            return 2
+        raise UnsupportedByRustBindings(f"{what} has the type {idl_type}, which the C++ steps do not read yet")
+    if idl_type.name == "ByteString":
+        return 2
+    if context.dictionary(idl_type) is not None:
+        return sum(
+            slot_count(dictionary_member_slot_value(member), context, f"{what}.{member.name}")
+            for member in dictionary_members_in_order(idl_type.name, context)
+        )
+    return 1
+
+
+def slot_count(value: SlotValue, context: GenerationContext, what: str) -> int:
+    return (1 if value.has_presence else 0) + core_slot_count(value.core_type, context, what)
+
+
+def is_sequence_of_words(idl_type: IDLParameterizedType) -> bool:
+    """Whether the elements of a sequence are one word each that the export reads where the Rust bindings hold them."""
+    element_type = idl_type.parameters[0]
+    return not element_type.nullable and element_type.name in SEQUENCE_ELEMENT_WORDS
+
+
+def element_value(idl_type: IDLParameterizedType) -> SlotValue:
+    element_type = idl_type.parameters[0]
+    return SlotValue(element_type, 1 if element_type.nullable else 0)
+
+
+def element_slot_count(idl_type: IDLParameterizedType, context: GenerationContext, what: str) -> int:
+    """The number of slots of each element of a sequence that is not one of words."""
+    return slot_count(element_value(idl_type), context, f"an element of {what}")
+
+
+def appends_slots(idl_type: IDLType, context: GenerationContext) -> bool:
+    """Whether the slots of a value of the type are followed by those of the elements of a sequence that it holds."""
+    if is_buffer_source(idl_type, context):
+        return False
+    if isinstance(idl_type, IDLUnionType):
+        return any(appends_slots(member_type, context) for member_type in union_member_types(idl_type, context))
+    if isinstance(idl_type, IDLParameterizedType):
+        return idl_type.name == "sequence" and not is_sequence_of_words(idl_type)
+    if context.dictionary(idl_type) is not None:
+        return any(
+            appends_slots(member.type, context) for member in dictionary_members_in_order(idl_type.name, context)
+        )
+    return False
+
+
+# The Rust side.
+
+
+def rust_slot_writes(
+    value: SlotValue,
+    expression: str,
+    offset: Offset,
+    interface: Interface,
+    context: GenerationContext,
+    what: str,
+    is_parameter: bool,
+) -> List[str]:
+    """The statements that write the slots of a value from a Rust expression that is a reference to it."""
+    if value.rust_options == 0:
+        return rust_core_slot_writes(value.core_type, expression, offset, interface, context, what, is_parameter)
+    binding = variable("value")
+    pattern = binding
+    for _ in range(value.rust_options):
+        pattern = f"Some({pattern})"
+    if not value.has_presence:
+        # NB: See SlotValue.has_presence.
+        return [
+            f"slots[{offset}] = if let {pattern} = {expression} {{ {binding}.to_raw() }} else {{ Value::UNDEFINED.to_raw() }};"
+        ]
+    inner = rust_core_slot_writes(value.core_type, binding, plus(offset, 1), interface, context, what, False)
+    return [f"if let {pattern} = {expression} {{", f"    slots[{offset}] = 1;", *(f"    {line}" for line in inner), "}"]
+
+
+def rust_core_slot_writes(
+    idl_type: IDLType,
+    expression: str,
+    offset: Offset,
+    interface: Interface,
+    context: GenerationContext,
+    what: str,
+    is_parameter: bool,
+) -> List[str]:
+    name = idl_type.name
+    # NB: The expression is a reference, which a match takes as it is and other uses take in parentheses.
+    scrutinee = expression
+    expression = f"({expression})"
+    if is_buffer_source(idl_type, context):
+        # NB: The slot holds the object, whose kind C++ finds again.
+        return [
+            f"slots[{offset}] = match {scrutinee} {{ BufferSource::ArrayBuffer(object) => object.as_ptr() as u64, "
+            "BufferSource::DataView(object) => object.as_ptr() as u64, BufferSource::TypedArray(object) => object.as_ptr() as u64 };"
+        ]
+    if isinstance(idl_type, IDLUnionType):
+        path = rust_union_path(idl_type, context, what)
+        arms = []
+        for index, member_type in enumerate(union_member_types(idl_type, context)):
+            binding = variable("member")
+            with in_definition():
+                inner = rust_core_slot_writes(
+                    member_type, binding, plus(offset, 1), interface, context, what, is_parameter
+                )
+            body = " ".join([f"slots[{offset}] = {index};", *inner])
+            arms.append(f"    {path}::{rust_union_variant(member_type, context)}({binding}) => {{ {body} }}")
+        return [f"match {scrutinee} {{", *arms, "}"]
+    if isinstance(idl_type, IDLParameterizedType):
+        core_slot_count(idl_type, context, what)
+        assert isinstance(idl_type, IDLParameterizedType)
+        if not is_sequence_of_words(idl_type):
+            return rust_sequence_element_slot_writes(idl_type, expression, offset, interface, context, what)
+        if is_parameter and is_sequence_of_cells(idl_type, context):
+            # NB: The values stay borrowed until the end of the block that calls the export.
+            values = variable("values")
+            return [
+                f"let {values} = {expression}.values();",
+                f"slots[{offset}] = {values}.as_ptr() as u64;",
+                f"slots[{plus(offset, 1)}] = {values}.len() as u64;",
+            ]
+        if is_sequence_of_cells(idl_type, context):
+            raise UnsupportedByRustBindings(
+                f"{what} has the type {idl_type}, which the C++ steps only read in a parameter"
+            )
+        return [
+            f"slots[{offset}] = {expression}.as_ptr() as u64;",
+            f"slots[{plus(offset, 1)}] = {expression}.len() as u64;",
+        ]
+    if name == "boolean":
+        return [f"slots[{offset}] = u64::from(*{expression});"]
+    if name in INTEGER_TYPES:
+        return [f"slots[{offset}] = *{expression} as u64;"]
+    if name in FLOATING_POINT_TYPES:
+        if FLOATING_POINT_TYPES[name] == "f32":
+            return [f"slots[{offset}] = f64::from(*{expression}).to_bits();"]
+        return [f"slots[{offset}] = {expression}.to_bits();"]
+    if name in ("CSSOMString", "DOMString"):
+        return [f"slots[{offset}] = {expression}.raw_identity() as u64;"]
+    if name == "USVString":
+        return [f"slots[{offset}] = {expression}.as_utf16_string().raw_identity() as u64;"]
+    if name == "ByteString":
+        return [
+            f"slots[{offset}] = {expression}.as_bytes().as_ptr() as u64;",
+            f"slots[{plus(offset, 1)}] = {expression}.as_bytes().len() as u64;",
+        ]
+    if name == "any":
+        return [f"slots[{offset}] = {expression}.to_raw();"]
+    if name == "object":
+        return [f"slots[{offset}] = {expression}.as_ptr() as u64;"]
+    if is_callback_function(idl_type, context):
+        return [f"slots[{offset}] = {expression}.as_ptr() as u64;"]
+    enumeration = context.enumeration(idl_type)
+    if enumeration is not None:
+        path = rust_enumeration_path(enumeration, context)
+        arms = " ".join(
+            f"{path}::{rust_enumeration_variant(enumeration_value, enumeration)} => {index},"
+            for index, enumeration_value in enumerate(enumeration.values)
+        )
+        return [f"slots[{offset}] = match {scrutinee} {{ {arms} }};"]
+    if context.dictionary(idl_type) is not None:
+        lines = []
+        member_offset = offset
+        dictionary = context.dictionaries[name]
+        for depth, inherited in enumerate(context.dictionary_inheritance_stack(dictionary)):
+            # NB: The struct of a dictionary holds that of the dictionary it inherits from in the field `parent`, and
+            #     the inheritance stack starts with the dictionary itself.
+            prefix = expression + ".parent" * depth
+            for member in inherited.members:
+                member_value = dictionary_member_slot_value(member)
+                member_what = f"{what}.{member.name}"
+                with in_definition():
+                    member_lines = rust_slot_writes(
+                        member_value,
+                        f"&{prefix}.{rust_identifier(member.name)}",
+                        member_offset,
+                        interface,
+                        context,
+                        member_what,
+                        False,
+                    )
+                lines.extend(member_lines)
+                member_offset = plus(member_offset, slot_count(member_value, context, member_what))
+        return lines
+    if is_window_proxy(idl_type):
+        # NB: The slot holds the WindowProxy's exotic object, which C++ finds the WindowProxy of again.
+        return [f"slots[{offset}] = {expression}.wrapper().as_ptr() as u64;"]
+    named_interface = cpp_interface(idl_type, context)
+    if named_interface is not None:
+        if receives_dom_node_handles(interface, context) and node_class_name(named_interface, context) is not None:
+            return [f"slots[{offset}] = {expression}.as_ptr() as u64;"]
+        if receives_dom_node_handles(interface, context) and range_interface_name(named_interface, context) is not None:
+            raise UnsupportedByRustBindings(
+                f"{what} has the range type {idl_type}, which the C++ steps do not read yet"
+            )
+        return [f"slots[{offset}] = {expression}.wrapper().as_ptr() as u64;"]
+    named_rust_interface = rust_interface(idl_type, context)
+    if named_rust_interface is not None:
+        inheriting = inheriting_interfaces(named_rust_interface, context)
+        if not inheriting:
+            return [f"slots[{offset}] = {expression}.as_ptr() as u64;"]
+        # NB: The value is an object of the interface or of one that inherits from it, whose cell C++ holds as one of
+        #     the interface.
+        path = rust_any_interface_path(named_rust_interface)
+        arms = " ".join(
+            f"{path}::{variant.name}(object) => object.as_ptr() as u64,"
+            for variant in [named_rust_interface, *inheriting]
+        )
+        return [f"slots[{offset}] = match {scrutinee} {{ {arms} }};"]
+    raise UnsupportedByRustBindings(f"{what} has the type {idl_type}, which the C++ steps do not read yet")
+
+
+def rust_sequence_element_slot_writes(
+    idl_type: IDLParameterizedType,
+    expression: str,
+    offset: Offset,
+    interface: Interface,
+    context: GenerationContext,
+    what: str,
+) -> List[str]:
+    """The statements that append the slots of the elements of a sequence that is not one of words to the slots, and
+    write the index of the first and their number to the slots of the sequence."""
+    value = element_value(idl_type)
+    count = element_slot_count(idl_type, context, what)
+    elements = variable("elements")
+    start = variable("start")
+    index = variable("index")
+    element = variable("element")
+    base = variable("base")
+    # NB: The elements of a sequence of values that are or can hold cells are in a MarkedVec, which lends them.
+    source = f"{expression}.values()" if is_sequence_of_cells(idl_type, context) else f"&{expression}[..]"
+    inner = rust_slot_writes(value, element, base, interface, context, f"an element of {what}", False)
+    return [
+        f"let {elements} = {source};",
+        f"let {start} = slots.append({elements}.len() * {count});",
+        f"slots[{offset}] = {start} as u64;",
+        f"slots[{plus(offset, 1)}] = {elements}.len() as u64;",
+        f"for ({index}, {element}) in {elements}.iter().enumerate() {{",
+        f"    let {base} = {start} + {index} * {count};",
+        *(f"    {line}" for line in inner),
+        "}",
+    ]
+
+
+def rust_cpp_steps_call(
+    interface: Interface,
+    context: GenerationContext,
+    key: MemberKey,
+    values: List[Tuple[SlotValue, str, bool]],
+    what: str,
+) -> str:
+    """The expression of a WebIdlResult<Value> that runs the C++ steps of a member, given the values of its arguments
+    with the Rust expressions of references to them, and whether each is a parameter."""
+    number = cpp_steps_member_numbers(interface)[key]
+    # NB: A static operation runs on no object, and the C++ steps of a constructor receive the prototype of the new
+    #     object.
+    receiver = {
+        "static operation": "core::ptr::null_mut()",
+        "constructor": "prototype.as_ptr().cast()",
+    }.get(key[0], "implementation_pointer(&implementation)")
+    lines: List[str] = []
+    offset = 0
+    for value, expression, is_parameter in values:
+        count = slot_count(value, context, what)
+        if count == 0:
+            # NB: A dictionary without members has no slots, and C++ creates it from nothing.
+            lines.append(f"let _ = {expression};")
+            continue
+        lines.extend(rust_slot_writes(value, expression, offset, interface, context, what, is_parameter))
+        offset += count
+    if offset == 0 and not lines:
+        return f"cpp_steps({receiver}, &cx, {number}, &[])"
+    body = "".join(f"            {line}\n" for line in lines)
+    slots = f"[0_u64; {offset}]"
+    if offset == 0:
+        return f"""{{
+{body}            cpp_steps({receiver}, &cx, {number}, &[])
+        }}"""
+    if any(appends_slots(value.core_type, context) for value, _, _ in values):
+        slots = f"crate::bindings::cpp_steps::SlotBuffer::new({offset})"
+    return f"""{{
+            let mut slots = {slots};
+{body}            cpp_steps({receiver}, &cx, {number}, &slots)
+        }}"""
+
+
+def write_rust_cpp_steps_export_declaration(out: TextIO, interface: Interface, this_type: Optional[str]) -> None:
+    """The declaration of the export, and the functions through which the bindings of the members call it. The type of
+    the object that the members run on is None if only constructors call the export."""
+    export = cpp_steps_export(interface)
+    # NB: The export receives a node, a range, an event target or an event as the start of its cell, and any other
+    #     object as its wrapper, see cpp_receiver().
+    if this_type is None:
+        pointer = None
+    elif this_type in ("DomNode", "DomEvent"):
+        pointer = "implementation.as_ptr()"
+    elif this_type in ("DomRange", "DomEventTarget"):
+        pointer = "core::ptr::from_ref(implementation.cell()).cast_mut().cast()"
+    elif this_type == "CppInterface":
+        pointer = "implementation.wrapper().as_ptr().cast()"
+    else:
+        raise UnsupportedByRustBindings(
+            f"{interface.path}: {interface.name} has [RustBindings] members, whose C++ steps do not run on a "
+            f"{this_type} yet"
+        )
+    implementation_pointer = (
+        ""
+        if pointer is None
+        else f"""
+    /// What the C++ steps of a member receive as the object it runs on.
+    #[inline(always)]
+    fn implementation_pointer(implementation: &{this_type}) -> *mut c_void {{
+        {pointer}
+    }}
+"""
+    )
+    out.write(
+        f"""
+    unsafe extern "C" {{
+        fn {export}(receiver: *mut c_void, realm: *mut c_void, member: u16, slots: *const u64) -> RawNativeFunctionResult;
+    }}
+{implementation_pointer}
+    /// Runs the C++ steps of the member with the number, with the IDL values of its arguments in the slots, and returns
+    /// their result converted to a JS value.
+    #[inline(always)]
+    fn cpp_steps(receiver: *mut c_void, cx: &CallContext, member: u16, slots: &[u64]) -> WebIdlResult<Value> {{
+        // SAFETY: The receiver is a live object of the interface, null for a static operation, or the live prototype
+        //         of the new object for a constructor, the realm is live, and the slots hold the arguments that the C++
+        //         steps of the member read, which the caller keeps alive for the call.
+        Ok(unsafe {{ {export}(receiver, cx.realm().as_ptr().cast(), member, slots.as_ptr()) }}.into_completion()?)
+    }}
+"""
+    )
+
+
+# The C++ side.
+
+
+def cpp_raw_value(idl_type: IDLType, raw: str, context: GenerationContext, what: str) -> str:
+    """The C++ IDL value of a type whose value is one word, from that word."""
+    name = idl_type.name
+    if name == "boolean":
+        return f"({raw} != 0)"
+    if name in INTEGER_TYPES:
+        return f"static_cast<{cpp_type_for_idl_type(idl_type, context)}>({raw})"
+    if name in STRING_TYPES:
+        if "FlyString" in idl_type.extended_attributes:
+            return f"Utf16FlyString {{ Utf16String::from_raw({raw}) }}"
+        return f"Utf16String::from_raw({raw})"
+    if name == "any":
+        return f"JS::HostABI::value_from_abi({raw})"
+    raise UnsupportedByRustBindings(f"{what} has the type {idl_type}, which the C++ steps do not read yet")
+
+
+def cpp_core_slot_value(
+    idl_type: IDLType,
+    offset: Offset,
+    interface: Interface,
+    context: GenerationContext,
+    includes: GeneratedIncludes,
+    what: str,
+) -> str:
+    """The C++ IDL value of a type that is not nullable, from its slots."""
+    name = idl_type.name
+    slot = f"slots[{offset}]"
+    if is_buffer_source(idl_type, context):
+        includes.add("LibWeb/WebIDL/Buffers.h")
+        return f"WebIDL::BufferSource::from_object(*JS::HostABI::object_from_abi(reinterpret_cast<JSObject*>({slot})))"
+    if isinstance(idl_type, IDLUnionType):
+        union_cpp_type = cpp_type_for_idl_type(idl_type, context)
+        with in_definition():
+            cases = "".join(
+                f"""
+                case {index}:
+                    return {union_cpp_type} {{ {cpp_core_slot_value(member_type, plus(offset, 1), interface, context, includes, what)} }};"""
+                for index, member_type in enumerate(union_member_types(idl_type, context))
+            )
+        return f"""[&]() -> {union_cpp_type} {{
+                switch ({slot}) {{{cases}
+                }}
+                VERIFY_NOT_REACHED();
+            }}()"""
+    if isinstance(idl_type, IDLParameterizedType):
+        core_slot_count(idl_type, context, what)
+        assert isinstance(idl_type, IDLParameterizedType)
+        element_type = idl_type.parameters[0]
+        sequence = variable("sequence")
+        index = variable("i")
+        length = f"slots[{plus(offset, 1)}]"
+        if not is_sequence_of_words(idl_type):
+            base = variable("base")
+            value = element_value(idl_type)
+            element = cpp_core_slot_value(
+                element_type.without_nullable(),
+                plus(base, 1 if value.has_presence else 0),
+                interface,
+                context,
+                includes,
+                f"an element of {what}",
+            )
+            if value.has_presence:
+                element_cpp_type = cpp_type_for_idl_type(element_type, context)
+                element = f"({base_slot(base)} ? {element_cpp_type} {{ {element} }} : {element_cpp_type} {{}})"
+            return f"""[&] {{
+                {cpp_type_for_idl_type(idl_type, context)} {sequence};
+                {sequence}.ensure_capacity({length});
+                for (size_t {index} = 0; {index} < {length}; ++{index}) {{
+                    auto {base} = {slot} + {index} * {element_slot_count(idl_type, context, what)};
+                    {sequence}.unchecked_append({element});
+                }}
+                return {sequence};
+            }}()"""
+        word = SEQUENCE_ELEMENT_WORDS[element_type.name]
+        elements = variable("elements")
+        # NB: The elements of a sequence of booleans or numbers are the C++ values themselves.
+        element = f"{elements}[{index}]"
+        if element_type.name in STRING_TYPES or element_type.name == "any":
+            element = cpp_raw_value(element_type, element, context, what)
+        return f"""[&] {{
+                {cpp_type_for_idl_type(idl_type, context)} {sequence};
+                auto const* {elements} = reinterpret_cast<{word} const*>({slot});
+                {sequence}.ensure_capacity({length});
+                for (size_t {index} = 0; {index} < {length}; ++{index})
+                    {sequence}.unchecked_append({element});
+                return {sequence};
+            }}()"""
+    if name == "boolean" or name in INTEGER_TYPES or name in STRING_TYPES or name == "any":
+        return cpp_raw_value(idl_type, slot, context, what)
+    if name in FLOATING_POINT_TYPES:
+        double = f"bit_cast<double>({slot})"
+        return f"static_cast<float>({double})" if FLOATING_POINT_TYPES[name] == "f32" else double
+    if name == "ByteString":
+        includes.add("AK/StringBuilder.h")
+        # NB: An IDL ByteString is a String of the code points of its bytes in C++, see WebIDL::to_byte_string().
+        return f"""[&] {{
+                StringBuilder builder;
+                for (auto byte : ReadonlyBytes {{ reinterpret_cast<u8 const*>({slot}), static_cast<size_t>(slots[{plus(offset, 1)}]) }})
+                    builder.append_code_point(byte);
+                return builder.to_string_without_validation();
+            }}()"""
+    if name == "object":
+        return f"GC::Ref {{ *JS::HostABI::object_from_abi(reinterpret_cast<JSObject*>({slot})) }}"
+    if is_callback_function(idl_type, context):
+        includes.add("LibWeb/WebIDL/CallbackType.h")
+        return f"GC::Ref {{ *reinterpret_cast<WebIDL::CallbackType*>({slot}) }}"
+    enumeration = context.enumeration(idl_type)
+    if enumeration is not None:
+        return f"static_cast<{cpp_type_for_idl_type(idl_type, context)}>({slot})"
+    dictionary = context.dictionary(idl_type)
+    if dictionary is not None:
+        # NB: The slots hold the members of the dictionary before those of the dictionaries it inherits from, and the
+        #     C++ struct of a dictionary derives from that of the dictionary it inherits from. Some members have no
+        #     default value in C++, so the struct is initialized as an aggregate, with its members in their order.
+        member_offsets: Dict[int, Offset] = {}
+        member_offset: Offset = offset
+        for member in dictionary_members_in_order(name, context):
+            member_offsets[id(member)] = member_offset
+            member_offset = plus(member_offset, slot_count(dictionary_member_slot_value(member), context, what))
+
+        def aggregate(dictionary: Dictionary) -> str:
+            values = []
+            parent = context.dictionary_parent(dictionary)
+            if parent is not None:
+                values.append(aggregate(parent))
+            for member in dictionary.members:
+                with in_definition():
+                    values.append(
+                        cpp_slot_expression(
+                            dictionary_member_slot_value(member),
+                            cpp_type(member, context),
+                            member_offsets[id(member)],
+                            interface,
+                            context,
+                            includes,
+                            f"{what}.{member.name}",
+                        )
+                    )
+            if not values:
+                return f"{dictionary.name} {{}}"
+            separator = ",\n                    "
+            return f"""{dictionary.name} {{
+                    {separator.join(values)},
+                }}"""
+
+        return aggregate(dictionary)
+    if is_window_proxy(idl_type):
+        includes.add("LibWeb/HTML/WindowProxy.h")
+        return f"GC::Ref {{ *HTML::WindowProxy::from_object(*JS::HostABI::object_from_abi(reinterpret_cast<JSObject*>({slot}))) }}"
+    named_interface = cpp_interface(idl_type, context)
+    if named_interface is not None:
+        includes.add(implementation_header_for_interface(named_interface))
+        cpp_class = fully_qualified_name_for_interface(named_interface)
+        if receives_dom_node_handles(interface, context) and node_class_name(named_interface, context) is not None:
+            return f"GC::Ref {{ static_cast<{cpp_class}&>(*reinterpret_cast<DOM::Node*>({slot})) }}"
+        includes.add("LibWeb/Bindings/Wrappable.h")
+        # NB: The Rust bindings have checked that the wrapper is one of an object of the interface.
+        return f"GC::Ref {{ static_cast<{cpp_class}&>(*Bindings::wrappable_impl_from(JS::HostABI::object_from_abi(reinterpret_cast<JSObject*>({slot})))) }}"
+    named_rust_interface = rust_interface(idl_type, context)
+    if named_rust_interface is not None:
+        # NB: The slot holds the cell of the object, as the C++ class of the interface names it, which is that of an
+        #     object of an interface that inherits from it too.
+        includes.add(implementation_header_for_interface(named_rust_interface))
+        cpp_class = fully_qualified_name_for_interface(named_rust_interface)
+        return f"GC::Ref {{ *GC::static_cell_cast<{cpp_class}>(reinterpret_cast<GC::Cell*>({slot})) }}"
+    raise UnsupportedByRustBindings(f"{what} has the type {idl_type}, which the C++ steps do not read yet")
+
+
+def base_slot(offset: Offset) -> str:
+    return f"slots[{offset}]"
+
+
+def cpp_slot_assignment(
+    value: SlotValue,
+    target: str,
+    offset: Offset,
+    interface: Interface,
+    context: GenerationContext,
+    includes: GeneratedIncludes,
+    what: str,
+) -> str:
+    """The statement that assigns a value from its slots to a C++ variable of its type."""
+    if not value.has_presence:
+        return f"{target} = {cpp_core_slot_value(value.core_type, offset, interface, context, includes, what)};"
+    inner = cpp_core_slot_value(value.core_type, plus(offset, 1), interface, context, includes, what)
+    return f"if (slots[{offset}]) {target} = {inner};"
+
+
+def cpp_slot_expression(
+    value: SlotValue,
+    declared_type: str,
+    offset: Offset,
+    interface: Interface,
+    context: GenerationContext,
+    includes: GeneratedIncludes,
+    what: str,
+) -> str:
+    """The C++ value of the declared type that the slots hold."""
+    if not value.has_presence:
+        return cpp_core_slot_value(value.core_type, offset, interface, context, includes, what)
+    inner = cpp_core_slot_value(value.core_type, plus(offset, 1), interface, context, includes, what)
+    return f"(slots[{offset}] ? {declared_type} {{ {inner} }} : {declared_type} {{}})"
+
+
+def cpp_slot_declaration(
+    value: SlotValue,
+    name: str,
+    declared_type: str,
+    offset: int,
+    interface: Interface,
+    context: GenerationContext,
+    includes: GeneratedIncludes,
+    what: str,
+) -> str:
+    """The declaration of a C++ variable that holds a value read from its slots."""
+    if not value.has_presence:
+        return f"auto {name} = {cpp_core_slot_value(value.core_type, offset, interface, context, includes, what)};"
+    return f"{declared_type} {name} {{}};\n            {cpp_slot_assignment(value, name, offset, interface, context, includes, what)}"
+
+
+def operation_parameter_cpp_type(parameter: OperationParameter, context: GenerationContext) -> str:
+    """The C++ type of the variable that holds the IDL value of a parameter, which the C++ steps receive."""
+    if parameter.variadic:
+        cpp_type = cpp_type_for_idl_type_details(
+            parameter.type,
+            context,
+            extended_attributes=parameter.extended_attributes,
+        )
+        storage_type_name = cpp_type.contained_storage_type.value
+        return f"{storage_type_name}<{cpp_type.name}>"
+
+    if parameter.optional:
+        return cpp_type_for_idl_type(
+            parameter.type,
+            context,
+            optionality=TypeOptionality.OptionalArgument,
+            extended_attributes=parameter.extended_attributes,
+        )
+
+    return cpp_value_type(parameter, context)
+
+
+def cpp_receiver(interface: Interface, context: GenerationContext, includes: GeneratedIncludes) -> str:
+    """The C++ object that the export runs the steps on, from what the Rust bindings hand it, see
+    write_rust_cpp_steps_export_declaration()."""
+    cpp_class = fully_qualified_name_for_interface(interface)
+    if node_class_name(interface, context) is not None:
+        base = "DOM::Node"
+    elif range_interface_name(interface, context) is not None:
+        includes.add("LibWeb/DOM/AbstractRange.h")
+        base = "DOM::AbstractRange"
+    elif interface.name == "EventTarget" or global_scope_event_target_flag(interface) is not None:
+        base = "DOM::EventTarget"
+    elif interface.name == "Event":
+        base = "DOM::Event"
+    else:
+        includes.add("LibWeb/Bindings/Wrappable.h")
+        # NB: The Rust bindings have checked that the wrapper is one of an object of the interface, so the export finds
+        #     that object without checking its class again.
+        return f"&static_cast<{cpp_class}&>(*Bindings::wrappable_impl_from(JS::HostABI::object_from_abi(static_cast<JSObject*>(receiver))))"
+    return f"&static_cast<{cpp_class}&>(*static_cast<{base}*>(receiver))"
+
+
+def static_operation_call(
+    interface: Interface, operation: Operation, arguments: str, includes: GeneratedIncludes
+) -> str:
+    """The call of the C++ steps of a static operation."""
+    if "ImplementedInBindings" in operation.extended_attributes:
+        includes.add(bindings_glue_header_for_interface(interface))
+        return bindings_operation_call(operation, arguments, has_this_object=False)
+    callee = fully_qualified_name_for_interface(interface)
+    method = idl_implementation_cpp_name(operation)
+    if "NeedsCallerRealm" in operation.extended_attributes:
+        return f"{callee}::{method}({f'realm, {arguments}' if arguments else 'realm'})"
+    arguments_with_vm = f"vm, {arguments}" if arguments else "vm"
+    return f"""[&]<typename Implementation = {callee}> {{
+                return Web::Bindings::invoke_first_available_static<Implementation>(
+                    [&]<typename StaticImplementation>() -> decltype(StaticImplementation::{method}({arguments})) {{ return StaticImplementation::{method}({arguments}); }},
+                    [&]<typename StaticImplementation>() -> decltype(StaticImplementation::{method}({arguments_with_vm})) {{ return StaticImplementation::{method}({arguments_with_vm}); }});
+            }}()"""
+
+
+def write_cpp_steps_export(
+    out: TextIO, context: GenerationContext, includes: GeneratedIncludes, interface: Interface
+) -> None:
+    """The export through which the Rust bindings of the [RustBindings] members of an interface run their C++ steps."""
+    members = cpp_steps_members(interface)
+    if not members:
+        return
+    includes.add("LibJS/HostClassBuilder.h")
+    includes.add("LibWeb/WebIDL/ExceptionOrUtils.h")
+    receiver = cpp_receiver(interface, context, includes)
+
+    export = cpp_steps_export(interface)
+    functions = []
+    for number, entry in enumerate(members):
+        member = entry.member
+        is_static = entry.kind == "static operation"
+        is_constructor = entry.kind == "constructor"
+        realm_argument = (
+            "realm"
+            if isinstance(member, Constructor)
+            else member_realm_expr(member, interface=interface, is_static=is_static)
+        )
+        # NB: A static operation runs on no object, and the Rust bindings pass it none. A constructor receives the
+        #     prototype of the new object instead.
+        lines = [] if is_static or is_constructor else [f"[[maybe_unused]] auto* idl_object = {receiver};"]
+        if entry.kind == "getter":
+            assert isinstance(member, Attribute)
+            call = implementation_attribute_getter_call(interface, member, realm_argument)
+            if "ImplementedInBindings" in member.extended_attributes:
+                includes.add(bindings_glue_header_for_interface(interface))
+                call = bindings_attribute_getter_call(member, realm_argument)
+            result = (
+                "R"
+                if "ReturnsJSValue" in member.extended_attributes
+                else to_javascript_value(member.type, "R", includes, context, realm_argument)
+            )
+            lines.append(
+                f"[[maybe_unused]] auto R = TRY(WebIDL::throw_dom_exception_if_needed(vm, realm, [&] {{ return {call}; }}));"
+            )
+            lines.append(f"return {result};")
+        elif entry.kind == "setter":
+            assert isinstance(member, Attribute)
+            what = f"{interface.name}.{member.name}"
+            value = SlotValue(member.type, 1 if member.type.nullable else 0)
+            add_header_includes_for_idl_type(member.type, includes, context)
+            lines.append(
+                cpp_slot_declaration(
+                    value, "idl_value", cpp_type(member, context), 0, interface, context, includes, what
+                )
+            )
+            call = implementation_attribute_setter_call(context, interface, member, realm_argument)
+            if "ImplementedInBindings" in member.extended_attributes:
+                includes.add(bindings_glue_header_for_interface(interface))
+                call = bindings_attribute_setter_call(context, member, realm_argument)
+            lines.append(f"TRY(WebIDL::throw_dom_exception_if_needed(vm, realm, [&] {{ return {call}; }}));")
+            lines.append("return JS::js_undefined();")
+        else:
+            assert isinstance(member, (Operation, Constructor))
+            what = (
+                f"the constructor of {interface.name}"
+                if isinstance(member, Constructor)
+                else f"{interface.name}.{member.name}()"
+            )
+            offset = 0
+            for parameter in member.parameters:
+                if parameter.variadic:
+                    raise UnsupportedByRustBindings(f"{what} is variadic, which the C++ steps do not read yet")
+                value = parameter_slot_value(parameter)
+                add_header_includes_for_idl_type(parameter.type, includes, context)
+                declared_type = operation_parameter_cpp_type(parameter, context)
+                lines.append(
+                    cpp_slot_declaration(
+                        value,
+                        idl_identifier_cpp_name(parameter),
+                        declared_type,
+                        offset,
+                        interface,
+                        context,
+                        includes,
+                        f"the parameter {parameter.name} of {what}",
+                    )
+                )
+                offset += slot_count(value, context, what)
+            arguments = ", ".join(idl_identifier_cpp_name(parameter) for parameter in member.parameters)
+            if is_constructor:
+                assert isinstance(member, Constructor)
+                lines.append("auto& prototype = *JS::HostABI::object_from_abi(static_cast<JSObject*>(receiver));")
+                lines.extend(cpp_construction_steps(context, includes, interface, member))
+            elif is_static:
+                assert isinstance(member, Operation)
+                call = static_operation_call(interface, member, arguments, includes)
+                lines.append(
+                    f"[[maybe_unused]] auto R = TRY(WebIDL::throw_dom_exception_if_needed(vm, realm, [&] {{ return {call}; }}));"
+                )
+                lines.append(
+                    f"return {to_javascript_value(member.return_type, 'R', includes, context, realm_argument)};"
+                )
+            elif "CreatesPromise" in member.extended_attributes:
+                assert isinstance(member, Operation)
+                includes.add("LibWeb/WebIDL/Promise.h")
+                call = implementation_operation_call(
+                    interface, member, arguments, realm_argument, extra_argument="promise"
+                )
+                lines.append(f"auto promise = WebIDL::create_promise({realm_argument});")
+                lines.append(f"TRY(WebIDL::throw_dom_exception_if_needed(vm, realm, [&] {{ return {call}; }}));")
+                lines.append("return promise->promise();")
+            else:
+                assert isinstance(member, Operation)
+                call = implementation_operation_call(interface, member, arguments, realm_argument)
+                if "ImplementedInBindings" in member.extended_attributes:
+                    includes.add(bindings_wrapper_header_for_operation(context, interface, member))
+                    call = bindings_operation_call(
+                        member, arguments, has_this_object=True, realm_argument=realm_argument
+                    )
+                lines.append(
+                    f"[[maybe_unused]] auto R = TRY(WebIDL::throw_dom_exception_if_needed(vm, realm, [&] {{ return {call}; }}));"
+                )
+                lines.append(
+                    f"return {to_javascript_value(member.return_type, 'R', includes, context, realm_argument)};"
+                )
+        body = "".join(f"        {line}\n" for line in lines)
+        function = f"{export}_{number}"
+        functions.append(function)
+        out.write(
+            f"""static JSCompletion {function}([[maybe_unused]] void* receiver, JS::Realm& this_object_realm, [[maybe_unused]] u64 const* slots)
+{{
+    auto& vm = this_object_realm.vm();
+    [[maybe_unused]] auto& realm = *vm.current_realm();
+    auto steps = [&]() -> JS::ThrowCompletionOr<JS::Value> {{
+{body}    }};
+    return JS::HostABI::completion_to_abi(steps());
+}}
+
+"""
+        )
+
+    table = "".join(f"    {function},\n" for function in functions)
+    out.write(
+        f"""// NB: The Rust bindings of the [RustBindings] members of {interface.name} run their C++ steps here, by the number of
+//     the member, with the IDL values of their arguments in slots, see Meta/Generators/libweb_bindings/rust_cpp_steps.py.
+//     The steps of each member are a function of their own, which the export calls through a table, so that the stack
+//     frame of a call holds only the values of that member: the garbage collector scans the stack conservatively, and
+//     a frame that all members shared would keep the stale values of earlier calls, and so the cells they point to,
+//     alive.
+extern "C" WEB_API JSCompletion {export}(void* receiver, void* this_realm, u16 member, u64 const* slots);
+JSCompletion {export}(void* receiver, void* this_realm, u16 member, u64 const* slots)
+{{
+    static constexpr JSCompletion (*steps[])(void*, JS::Realm&, u64 const*) = {{
+{table}    }};
+    VERIFY(member < array_size(steps));
+    return steps[member](receiver, *static_cast<JS::Realm*>(this_realm), slots);
+}}
+
+"""
+    )
+
+
+def key_of_member(kind: str, member: Union[Attribute, Operation, Constructor]) -> MemberKey:
+    if kind in ("operation", "static operation"):
+        assert isinstance(member, Operation)
+        return operation_key(member, kind)
+    if kind == "constructor":
+        assert isinstance(member, Constructor)
+        return (kind, "", tuple(f"{parameter.type}{parameter.optional}" for parameter in member.parameters))
+    assert isinstance(member, (Attribute, Operation))
+    return (kind, member.name, ())
+
+
+def rust_parameter_values(operation: Union[Operation, Constructor]) -> List[Tuple[SlotValue, str, bool]]:
+    """The values of the parameters of an operation or a constructor, as rust_cpp_steps_call() takes them."""
+    return [
+        (parameter_slot_value(parameter), f"&{rust_local_name(parameter.name)}", True)
+        for parameter in operation.parameters
+    ]

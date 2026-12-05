@@ -66,7 +66,7 @@ public:
                     }
                     HTTP::Header header { name.to_byte_string(), value.as_string().to_byte_string() };
                     // Byte ranges and validators are owned by FileDownloader.
-                    if (HTTP::is_forbidden_request_header(header) || header.name.equals_ignoring_ascii_case("Range"sv)
+                    if (HTTP::is_forbidden_request_header(header.name, header.value) || header.name.equals_ignoring_ascii_case("Range"sv)
                         || header.name.equals_ignoring_ascii_case("If-Range"sv) || header.name.equals_ignoring_ascii_case("If-Match"sv)
                         || header.name.equals_ignoring_ascii_case("If-None-Match"sv) || header.name.equals_ignoring_ascii_case("If-Modified-Since"sv)
                         || header.name.equals_ignoring_ascii_case("If-Unmodified-Since"sv)) {

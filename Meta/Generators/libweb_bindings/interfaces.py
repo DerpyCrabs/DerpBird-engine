@@ -12,22 +12,34 @@ from Generators.libweb_bindings import constants
 from Generators.libweb_bindings import constructors
 from Generators.libweb_bindings import global_mixins
 from Generators.libweb_bindings import interface_declaration
-from Generators.libweb_bindings import iterables
 from Generators.libweb_bindings import named_and_indexed_properties
-from Generators.libweb_bindings import namespaces
 from Generators.libweb_bindings import operations
+from Generators.libweb_bindings import overload_resolution
 from Generators.libweb_bindings.context import GenerationContext
 from Generators.libweb_bindings.cpp_types import fully_qualified_name_for_interface
+from Generators.libweb_bindings.cpp_types import idl_implementation_cpp_name
 from Generators.libweb_bindings.cpp_types import implementation_header_for_interface
 from Generators.libweb_bindings.includes import GeneratedIncludes
 from Generators.libweb_bindings.named_and_indexed_properties import interface_supports_named_properties
 from Generators.libweb_bindings.named_and_indexed_properties import legacy_platform_object_info_functions
 from Generators.libweb_bindings.overload_resolution import parameter_list_length
+from Generators.libweb_bindings.rust_cpp_steps import write_cpp_steps_export
+from Generators.libweb_bindings.rust_event_handlers import DEFINE_EVENT_HANDLER_ATTRIBUTE_DECLARATION
+from Generators.libweb_bindings.rust_event_handlers import is_event_handler_in_rust
 from Generators.libweb_bindings.rust_reflection import DEFINE_REFLECTED_ATTRIBUTE_ENTRY_POINT
 from Generators.libweb_bindings.rust_reflection import is_reflected_in_rust
+from Generators.libweb_bindings.rust_types import cpp_constructors
+from Generators.libweb_bindings.rust_types import cpp_defines_rust_attribute
+from Generators.libweb_bindings.rust_types import cpp_getter_attributes
+from Generators.libweb_bindings.rust_types import cpp_getter_export
+from Generators.libweb_bindings.rust_types import rust_attribute_function
+from Generators.libweb_bindings.rust_types import rust_cpp_constructor_entry_point
 from Generators.libweb_bindings.rust_types import rust_implemented_members
 from Generators.libweb_bindings.rust_types import rust_member_definition_entry_point
-from Generators.libweb_bindings.security_checks import interface_needs_security_check
+from Generators.libweb_bindings.rust_types import rust_static_operation_definition_entry_point
+from Generators.libweb_bindings.rust_types import without_rust_bindings
+from Generators.libweb_bindings.rust_types import wrapper_host_class_checks_this
+from Generators.libweb_bindings.rust_types import wrapper_host_class_pointer_symbol
 from Generators.libweb_bindings.wrappers import create_wrapper_function_name
 from Generators.libweb_bindings.wrappers import interface_and_inherited_interfaces
 from Generators.libweb_bindings.wrappers import interface_needs_wrapper
@@ -45,22 +57,6 @@ GENERATED_GLOBAL_SCOPE_EXPOSURE_PREFIXES = {
     "DedicatedWorkerGlobalScope": "DedicatedWorker",
     "SharedWorkerGlobalScope": "SharedWorker",
 }
-
-
-def interface_needs_impl_from(interface: Interface) -> bool:
-    return (
-        bool(interface.regular_attributes)
-        or bool(interface.regular_operations)
-        or interface.stringifier is not None
-        or interface.indexed_property_getter is not None
-        or interface.named_property_getter is not None
-        or interface.named_property_setter is not None
-        or interface.named_property_deleter is not None
-        or interface.maplike is not None
-        or interface.setlike is not None
-        or interface.iterable is not None
-        or interface.async_iterable is not None
-    )
 
 
 def write_wrapper_host_class(
@@ -95,6 +91,54 @@ def write_wrapper_host_class(
 
 """
     )
+    if wrapper_host_class_checks_this(interface, context) or interface.name == "Event":
+        symbol = wrapper_host_class_pointer_symbol(interface)
+        out.write(
+            f"""// NB: The Rust bindings of the members of {interface.name} check their this value against the host class.
+extern "C" JSHostClass const* const {symbol};
+JSHostClass const* const {symbol} = &{wrapper_host_class_name(interface)};
+
+"""
+        )
+
+
+def write_cpp_getter_export(
+    out: TextIO, context: GenerationContext, includes: GeneratedIncludes, interface: Interface
+) -> None:
+    """The export through which the Rust bindings of the [CppGetter] attributes of a node interface get the objects that
+    their C++ getters return, by the number of the attribute among them."""
+    attributes = cpp_getter_attributes(interface)
+    if not attributes:
+        return
+    includes.add("LibWeb/Bindings/RustInterface.h")
+    for attribute in attributes:
+        includes.add(implementation_header_for_interface(context.interfaces[attribute.type.name]))
+    export = cpp_getter_export(interface)
+    cases = "".join(
+        f"    case {number}:\n        return cell_of(implementation.{idl_implementation_cpp_name(attribute)}());\n"
+        for number, attribute in enumerate(attributes)
+    )
+    out.write(
+        f"""// NB: The Rust bindings of the [CppGetter] attributes of {interface.name} get their objects here, as the start of
+//     their cells.
+extern "C" void* {export}(DOM::Node*, u8 attribute);
+void* {export}(DOM::Node* node, u8 attribute)
+{{
+    auto cell_of = [](auto const& object) -> void* {{
+        auto const* pointer = object.ptr();
+        if constexpr (IsBaseOf<GC::Cell, RemoveCVReference<decltype(*pointer)>>)
+            return const_cast<GC::Cell*>(static_cast<GC::Cell const*>(pointer));
+        else
+            return const_cast<Bindings::RustInterfaceCell*>(static_cast<Bindings::RustInterfaceCell const*>(pointer));
+    }};
+    auto& implementation = static_cast<{fully_qualified_name_for_interface(interface)}&>(*node);
+    switch (attribute) {{
+{cases}    }}
+    VERIFY_NOT_REACHED();
+}}
+
+"""
+    )
 
 
 def write_create_wrapper_function(out: TextIO, context: GenerationContext, interface: Interface) -> None:
@@ -125,7 +169,7 @@ def write_create_wrapper_function(out: TextIO, context: GenerationContext, inter
             continue
         out.write(f"    {interface_in_chain.prototype_class}::define_unforgeable_attributes(realm, *wrapper);\n")
     if interface.name == "Location":
-        out.write("    initialize_location_object(realm, *wrapper);\n")
+        out.write("    web_html_initialize_location_object(JS::HostABI::object_to_abi(wrapper.ptr()));\n")
     out.write(
         """    return wrapper;
 }
@@ -145,57 +189,6 @@ def write_wrapper_implementation(
     named_and_indexed_properties.write_legacy_platform_object_hook_implementations(out, context, includes, interface)
     named_and_indexed_properties.write_named_item_value_implementation(out, context, includes, interface)
     write_create_wrapper_function(out, context, interface)
-
-
-def write_impl_from(out: TextIO, includes: GeneratedIncludes, context: GenerationContext, interface: Interface) -> None:
-    if not interface_needs_impl_from(interface):
-        return
-
-    window_proxy_special_case = ""
-    if interface.name in ("EventTarget", "Window"):
-        window_proxy_special_case = """
-    if (auto* window_proxy = js_value.is_object() ? HTML::WindowProxy::from_object(js_value.as_object()) : nullptr; window_proxy && window_proxy->window())
-        return window_proxy->window().ptr();
-"""
-
-    if interface_needs_wrapper(interface):
-        includes.add("LibWeb/Bindings/Wrappable.h")
-
-    includes.add("LibWeb/HTML/CrossOrigin/AbstractOperations.h")
-    security_check = ""
-    if not interface_needs_security_check(context, interface):
-        security_check = """
-    // NB: This runs after the check above, which no Window or Location object passes.
-    TRY(HTML::perform_a_security_check(vm, js_value, identifier, type));
-"""
-
-    object_conversion = (
-        f"Web::Bindings::impl_from<{fully_qualified_name_for_interface(interface)}>(&js_value.as_object())"
-    )
-
-    out.write(
-        f"""// https://webidl.spec.whatwg.org/#implementation-check-an-object
-[[maybe_unused]] static JS::ThrowCompletionOr<{fully_qualified_name_for_interface(interface)}*> impl_from(JS::VM& vm, JS::Value js_value, [[maybe_unused]] Utf16View const& identifier, [[maybe_unused]] HTML::SecurityCheckType type)
-{{
-{window_proxy_special_case}
-    if (js_value.is_object()) {{
-        if (auto* impl = {object_conversion})
-            return impl;
-    }}
-{security_check}
-    return vm.throw_completion<JS::TypeError>(JS::ErrorType::NotAnObjectOfType, "{interface.namespaced_name}");
-}}
-
-[[maybe_unused]] static JS::ThrowCompletionOr<{fully_qualified_name_for_interface(interface)}*> impl_from(JS::VM& vm, Utf16View const& identifier, HTML::SecurityCheckType type)
-{{
-    auto this_value = vm.this_value();
-    if (this_value.is_nullish())
-        this_value = &vm.current_realm()->global_object();
-    return impl_from(vm, this_value, identifier, type);
-}}
-
-"""
-    )
 
 
 def write_declaration(
@@ -218,8 +211,12 @@ def write_implementation(
         return
 
     if interface.is_namespace:
-        namespaces.write_namespace_implementation(out, context, includes, interface)
-        return
+        raise without_rust_bindings(interface, "its members, as a namespace,")
+
+    if interface.async_iterable is not None:
+        raise RuntimeError(
+            f"Async iterable declarations are only supported on Rust interfaces, not on '{interface.name}'"
+        )
 
     includes.add("LibJS/Runtime/ValueInlines.h")
     includes.add("LibWeb/Bindings/Intrinsics.h")
@@ -234,12 +231,6 @@ def write_implementation(
         parent_interface = context.interface(IDLType(interface.parent_name))
         includes.add_binding(parent_interface.implemented_name if parent_interface else interface.parent_name)
     includes.add(implementation_header_for_interface(interface))
-    if interface_needs_impl_from(interface):
-        includes.add("LibJS/Runtime/Error.h")
-        includes.add("LibWeb/WebIDL/ExceptionOrUtils.h")
-    if interface.name in ("EventTarget", "Window") and interface_needs_impl_from(interface):
-        includes.add("LibWeb/HTML/Window.h")
-        includes.add("LibWeb/HTML/WindowProxy.h")
     if interface.constructors:
         includes.add("LibJS/Runtime/AbstractOperations.h")
         includes.add("LibJS/Runtime/Realm.h")
@@ -297,6 +288,14 @@ namespace Web::Bindings {{
             parameter_list_length(constructor.parameters) for constructor in interface.constructors
         )
 
+    rust_members = rust_implemented_members(interface)
+    if rust_members is not None and rust_members.static_operations:
+        for operations_of_set in overload_resolution.operation_overload_sets(rust_members, static=True).values():
+            out.write(
+                f'extern "C" void {rust_static_operation_definition_entry_point(interface, operations_of_set[0])}(void* vm, void* realm, void* constructor);\n'
+            )
+        out.write("\n")
+
     out.write(f"""void {interface.constructor_class}::initialize(JS::Realm& realm, JS::NativeFunction& object)
 {{
     auto& vm = realm.vm();
@@ -310,32 +309,38 @@ namespace Web::Bindings {{
     constants.define_the_constants(out, context, includes, interface)
     attributes.define_the_static_attributes(out, includes, interface)
     operations.define_the_static_operations(out, includes, interface)
+    out.write("}\n\n")
+    if cpp_constructors(interface):
+        out.write(
+            f'extern "C" JSCompletion {rust_cpp_constructor_entry_point(interface)}(JSVM*, JSObject* constructor, JSObject* new_target);\n\n'
+        )
     out.write(
-        f"""}}
-
-JS::ThrowCompletionOr<GC::Ref<JS::Object>> {interface.constructor_class}::construct([[maybe_unused]] JS::HostFunction& constructor, [[maybe_unused]] JS::FunctionObject& new_target)
+        f"""JS::ThrowCompletionOr<GC::Ref<JS::Object>> {interface.constructor_class}::construct([[maybe_unused]] JS::HostFunction& constructor, [[maybe_unused]] JS::FunctionObject& new_target)
 {{
 """
     )
-    if interface.constructors:
-        if len(interface.constructors) == 1:
-            constructors.write_constructor_steps(out, context, includes, interface, interface.constructors[0])
-        else:
-            constructors.write_constructor_overload_arbiter(out, context, includes, interface)
+    if cpp_constructors(interface):
+        # NB: The Rust bindings convert the arguments and call the C++ steps, see write_rust_cpp_constructors().
+        includes.add("LibJS/HostClassBuilder.h")
+        out.write(
+            f"""    auto object = TRY(JS::HostABI::completion_from_abi<JS::Value>({rust_cpp_constructor_entry_point(interface)}(JS::HostABI::vm_to_abi(constructor.vm()), JS::HostABI::object_to_abi(&constructor), JS::HostABI::object_to_abi(&new_target))));
+    return GC::Ref {{ object.as_object() }};
+"""
+        )
+    elif interface.constructors:
+        constructors.write_html_constructor_steps(out, interface, interface.constructors[0], includes)
     else:
         out.write(
             f'    return constructor.vm().throw_completion<JS::TypeError>(JS::ErrorType::NotAConstructor, "{interface.name}");\n'
         )
     out.write("}\n\n")
 
-    if len(interface.constructors) > 1:
-        for overload_index, constructor in enumerate(interface.constructors):
-            constructors.write_constructor_function(out, context, includes, interface, constructor, overload_index)
-
     if any(is_reflected_in_rust(interface, attribute, context) for attribute in interface.regular_attributes):
         out.write(
             f'extern "C" void {DEFINE_REFLECTED_ATTRIBUTE_ENTRY_POINT}(void* vm, void* realm, void* prototype, size_t number);\n\n'
         )
+    if any(is_event_handler_in_rust(interface, attribute, context) for attribute in interface.regular_attributes):
+        out.write(DEFINE_EVENT_HANDLER_ATTRIBUTE_DECLARATION)
 
     rust_members = rust_implemented_members(interface)
     if rust_members is not None:
@@ -343,10 +348,19 @@ JS::ThrowCompletionOr<GC::Ref<JS::Object>> {interface.constructor_class}::constr
         if rust_members.stringifier is not None:
             members.append(rust_members.stringifier)
         for member in members:
+            if member in rust_members.regular_attributes and cpp_defines_rust_attribute(member):
+                kinds = ["getter", "setter"] if attributes.attribute_has_setter(member) else ["getter"]
+                for kind in kinds:
+                    out.write(
+                        f'extern "C" JS::NativeFunctionPointer const {rust_attribute_function(interface, member, kind)};\n'
+                    )
+                continue
             out.write(
                 f'extern "C" void {rust_member_definition_entry_point(interface, member)}(void* vm, void* realm, void* prototype);\n'
             )
         out.write("\n")
+        write_cpp_getter_export(out, context, includes, interface)
+    write_cpp_steps_export(out, context, includes, interface)
 
     out.write(f"""void {interface.prototype_class}::initialize(JS::Realm& realm, JS::Object& object)
 {{
@@ -370,9 +384,6 @@ JS::ThrowCompletionOr<GC::Ref<JS::Object>> {interface.constructor_class}::constr
         )
         out.write("}\n\n")
 
-        write_impl_from(out, includes, context, interface)
-        operations.write_static_operations(out, context, includes, interface)
-        attributes.write_static_attribute_getters(out, context, includes, interface)
         named_and_indexed_properties.write_named_properties_object_implementation(out, includes, interface)
         global_mixins.write_global_mixin_implementation(out, context, includes, interface)
         return
@@ -380,10 +391,12 @@ JS::ThrowCompletionOr<GC::Ref<JS::Object>> {interface.constructor_class}::constr
     operations.define_the_regular_operations(out, includes, interface)
     operations.define_the_stringifier(out, includes, interface)
     named_and_indexed_properties.define_the_indexed_property_getter(out, includes, interface)
-    iterables.define_the_pair_iterable_declaration(out, includes, interface)
-    iterables.define_the_async_iterable_declaration(out, interface)
-    iterables.define_the_maplike_declaration(out, includes, interface)
-    iterables.define_the_setlike_declaration(out, includes, interface)
+    if (
+        (interface.iterable is not None and interface.iterable.key_type is not None)
+        or interface.maplike
+        or interface.setlike
+    ):
+        raise without_rust_bindings(interface, "the declarations of its pair iterable, maplike or setlike")
     named_and_indexed_properties.define_the_named_property_getter(out, context, interface)
     named_and_indexed_properties.define_the_named_property_setter(out, context, interface)
     named_and_indexed_properties.define_the_named_property_deleter(out, context, interface)
@@ -406,21 +419,4 @@ void {interface.prototype_class}::define_unforgeable_attributes(JS::Realm& realm
     operations.define_the_stringifier(out, includes, interface, unforgeable=True)
     out.write("}\n\n")
 
-    write_impl_from(out, includes, context, interface)
-    operations.write_static_operations(out, context, includes, interface)
-    attributes.write_static_attribute_getters(out, context, includes, interface)
-    attributes.write_attribute_getters(out, context, includes, interface)
-    attributes.write_attribute_setters(out, context, includes, interface)
-    operations.write_regular_operations(out, context, includes, interface)
-    operations.write_stringifier(out, context, includes, interface)
-    named_and_indexed_properties.write_indexed_property_getter(out, context, includes, interface)
-    iterables.write_pair_iterable_declaration_functions(out, context, includes, interface)
-    iterables.write_iterator_prototype_implementation(out, includes, interface)
-    iterables.write_async_iterable_declaration_functions(out, context, includes, interface)
-    iterables.write_async_iterator_prototype_implementation(out, includes, interface)
-    iterables.write_maplike_declaration_functions(out, context, includes, interface)
-    iterables.write_setlike_declaration_functions(out, context, includes, interface)
-    named_and_indexed_properties.write_named_property_getter(out, context, includes, interface)
-    named_and_indexed_properties.write_named_property_setter(out, context, includes, interface)
-    named_and_indexed_properties.write_named_property_deleter(out, context, includes, interface)
     global_mixins.write_global_mixin_implementation(out, context, includes, interface)

@@ -102,13 +102,27 @@ void Application::set_ui_info(Hub::UIInfo info)
     }
 }
 
-View& Application::create_view(View::InitialState initial_state, Optional<WebView::CanonicalTraversable&> traversable)
+View& Application::create_view(View::InitialState initial_state, WebView::CanonicalTraversable& traversable)
 {
     auto view = make<View>(move(initial_state));
     auto& view_reference = *view;
     m_views.set(view->view_id(), move(view));
-    view_reference.initialize(traversable);
+    // Only opening a page can fail, and a view of an existing traversable opens none.
+    MUST(view_reference.initialize(traversable));
     return view_reference;
+}
+
+View* Application::create_view_for_new_tab(View::InitialState initial_state)
+{
+    auto view = make<View>(move(initial_state));
+    auto& view_reference = *view;
+    m_views.set(view->view_id(), move(view));
+    if (auto result = view_reference.initialize({}); result.is_error()) {
+        warnln("Failed to open a page for a new tab: {}", result.error());
+        m_views.remove(view_reference.view_id());
+        return nullptr;
+    }
+    return &view_reference;
 }
 
 void Application::notify_webdriver_window_created(String const& handle)
@@ -156,12 +170,14 @@ Optional<WebView::ViewImplementation&> Application::open_blank_new_tab(Web::HTML
         initial_state = static_cast<View const&>(*related_view).initial_state_for_related_view();
     else if (auto active_view = active_web_view(); active_view.has_value())
         initial_state = static_cast<View&>(*active_view).initial_state_for_related_view();
-    auto& view = const_cast<Application&>(*this).create_view(move(initial_state));
+    auto* view = const_cast<Application&>(*this).create_view_for_new_tab(move(initial_state));
+    if (!view)
+        return {};
     Optional<u64> source_view_id;
     if (related_view)
         source_view_id = related_view->view_id();
-    ui->async_app_open_view_in_new_tab(view.view_id(), source_view_id, view.is_private(), activate_tab);
-    return view;
+    ui->async_app_open_view_in_new_tab(view->view_id(), source_view_id, view->is_private(), activate_tab);
+    return *view;
 }
 
 // NB: Which window a tab goes to must not depend on what is active once the UI reads the message. A tab must stay in
@@ -404,12 +420,12 @@ NonnullOwnPtr<WebView::DefaultBrowser> Application::create_default_browser()
     return WebView::Application::create_default_browser();
 }
 
-NonnullOwnPtr<WebView::MicrophoneAuthorizer> Application::create_microphone_authorizer()
+NonnullOwnPtr<WebView::CaptureAuthorizer> Application::create_capture_authorizer()
 {
-    // NB: The UI tells of no authorization where the system has no say over the microphone.
-    if (auto const* info = ui_info(); info && info->microphone_authorization.has_value())
-        return make<MicrophoneAuthorizerInUI>(*info->microphone_authorization);
-    return WebView::Application::create_microphone_authorizer();
+    // NB: The UI tells of no authorization where the system has no say over capture devices.
+    if (auto const* info = ui_info(); info && info->microphone_authorization.has_value() && info->camera_authorization.has_value())
+        return make<CaptureAuthorizerInUI>(*info->microphone_authorization, *info->camera_authorization);
+    return WebView::Application::create_capture_authorizer();
 }
 
 NonnullOwnPtr<WebView::NotificationBackend> Application::create_notification_backend()

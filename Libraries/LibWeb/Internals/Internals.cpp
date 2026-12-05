@@ -39,14 +39,13 @@
 #include <LibJS/Runtime/Intrinsics.h>
 #include <LibJS/Runtime/Object.h>
 #include <LibJS/Runtime/VM.h>
+#include <LibJS/Runtime/ValueInlines.h>
 #include <LibMedia/Demuxer.h>
 #include <LibMedia/DemuxerRegistry.h>
 #include <LibMedia/IncrementallyPopulatedStream.h>
 #include <LibMediaClient/Client.h>
 #include <LibMediaCodecs/CodedFrame.h>
 #include <LibURL/Parser.h>
-#include <LibWeb/ARIA/AriaData.h>
-#include <LibWeb/ARIA/StateAndProperties.h>
 #include <LibWeb/Animations/RecordHandles.h>
 #include <LibWeb/Bindings/Internals.h>
 #include <LibWeb/Bindings/Intrinsics.h>
@@ -910,9 +909,10 @@ void Internals::mouse_event_through_ui_process(Bindings::MouseEventThroughUIProc
     send_mouse_events_through_ui_process(move(events), promise);
 }
 
-void Internals::wheel_through_ui_process(double x, double y, double delta_x, double delta_y, bool precise, Bindings::ScrollGesturePhase phase, Bindings::WheelTicks const& ticks, GC::Ref<WebIDL::Promise> promise)
+void Internals::wheel_through_ui_process(double x, double y, double delta_x, double delta_y, bool precise, Bindings::ScrollGesturePhase phase, Bindings::WheelTicks const& ticks, WebIDL::UnsignedShort modifiers, GC::Ref<WebIDL::Promise> promise)
 {
     auto event = mouse_event_through_ui_process_at(Web::MouseEvent::Type::MouseWheel, x, y);
+    event.modifiers = static_cast<Web::UIEvents::KeyModifier>(modifiers);
     event.wheel_delta_x = delta_x;
     event.wheel_delta_y = delta_y;
     event.wheel_delta_precision = wheel_delta_precision_from(precise);
@@ -1269,6 +1269,12 @@ WebIDL::ExceptionOr<void> Internals::set_clipboard_file(Utf16String const& name,
     // NB: This stands in for another application writing to the clipboard, so no origin wrote it.
     page().client().page_did_insert_clipboard_item({ { move(item) } }, "unspecified"sv, {});
     return {};
+}
+
+void Internals::set_clipboard_text(Utf16String const& text)
+{
+    Clipboard::SystemClipboardRepresentation item { "text/plain"_string, MUST(text.utf16_view().to_byte_string()) };
+    page().client().page_did_insert_clipboard_item({ { move(item) } }, "unspecified"sv, {});
 }
 
 Optional<Utf16String> Internals::generate_text_fragment_url(DOM::Range& range, Utf16String const& current_url)
@@ -1885,7 +1891,6 @@ namespace {
 struct EncodedVideoFilePlayer final : public RefCounted<EncodedVideoFilePlayer> {
     Vector<Media::CodedFrame> frames;
     size_t next_frame_index { 0 };
-    AK::Duration elapsed;
     // NB: The source's tracks keep the source alive, and it keeps the player alive.
     WeakPtr<MediaCapture::EncodedVideoSource> source;
     RefPtr<Core::Timer> timer;
@@ -1902,10 +1907,9 @@ struct EncodedVideoFilePlayer final : public RefCounted<EncodedVideoFilePlayer> 
         strong_source->deliver({
             .codec_id = frame.codec_id(),
             .is_key_frame = frame.is_keyframe(),
-            .timestamp = elapsed,
+            .captured_at = MonotonicTime::now(),
             .data = frame.data(),
         });
-        elapsed += frame.duration();
         timer->restart(frame.duration());
     }
 };
@@ -1988,8 +1992,13 @@ Utf16String Internals::get_computed_label(DOM::Element& element)
 
 Utf16String Internals::get_computed_aria_level(DOM::Element& element)
 {
-    auto aria_data = MUST(ARIA::AriaData::build_data(element));
-    return MUST(ARIA::state_or_property_to_string_value(ARIA::StateAndProperties::AriaLevel, *aria_data));
+    // NB: This is how the aria-level state serializes: its integer value, or the empty string when it has none.
+    auto aria_level = element.aria_level_or_default_semantics();
+    if (!aria_level.has_value())
+        return {};
+    if (auto level = aria_level->to_number<i32>(); level.has_value())
+        return Utf16String::number(*level);
+    return {};
 }
 
 void Internals::set_accessibility_focus_target(DOM::Element& element)
@@ -2263,7 +2272,10 @@ String Internals::dump_accessibility_node_data(GC::Ref<DOM::Node> node)
     for (size_t i = 0; i < order.size(); ++i) {
         auto const& data = nodes[order[i]];
         builder.append_repeated("  "sv, depths[i]);
-        builder.appendff("n{} {}", i, data.role.is_empty() ? "(no role)"sv : data.role.bytes_as_string_view());
+        if (data.role.is_empty())
+            builder.appendff("n{} (no role)", i);
+        else
+            builder.appendff("n{} {}", i, data.role);
         auto field = [&](StringView name, auto const& value) { builder.appendff(" {}={}", name, value); };
         if (!data.name.is_empty())
             field("name"sv, quoted(data.name));
@@ -2704,7 +2716,7 @@ GC::Ref<WebIDL::Promise> Internals::flush_session_history_traversal_queue()
     navigable->page().history_executor().request_history_operation(
         FlushSessionHistoryTraversalQueueOperationParameters {},
         {
-            .on_complete = GC::create_function(heap(), GC::captures(realm, promise), [](auto& realm, auto& promise) {
+            .on_complete = GC::create_function(heap(), GC::captures(realm, promise), [](auto& realm, auto& promise, HistoryOperationOutcome) {
                 HTML::TemporaryExecutionContext execution_context { realm };
                 WebIDL::resolve_promise(promise);
             }),
@@ -2850,6 +2862,11 @@ void Internals::set_next_permission_prompt_outcome(Utf16String const& name, Utf1
     page().client().page_did_set_next_permission_prompt_outcome_for_testing(name.to_utf8(), outcome.to_utf8(), held);
 }
 
+void Internals::set_paste_popup_answer(Utf16String const& answer, u32 reads)
+{
+    page().client().page_did_set_paste_confirmation_answer_for_testing(answer.to_utf8(), reads);
+}
+
 void Internals::set_system_microphone_authorization(Utf16String const& authorization, Utf16String const& answer, bool held)
 {
     page().client().page_did_set_system_microphone_authorization_for_testing(authorization.to_utf8(), answer.to_utf8(), held);
@@ -2863,6 +2880,21 @@ void Internals::release_system_microphone_answer()
 Utf16String Internals::microphone_state()
 {
     return Utf16String::from_utf8(page().client().page_did_request_microphone_state_for_testing());
+}
+
+void Internals::set_system_camera_authorization(Utf16String const& authorization, Utf16String const& answer, bool held)
+{
+    page().client().page_did_set_system_camera_authorization_for_testing(authorization.to_utf8(), answer.to_utf8(), held);
+}
+
+void Internals::release_system_camera_answer()
+{
+    page().client().page_did_release_system_camera_answer_for_testing();
+}
+
+Utf16String Internals::camera_state()
+{
+    return Utf16String::from_utf8(page().client().page_did_request_camera_state_for_testing());
 }
 
 bool Internals::audio_capture_is_pending()
@@ -2944,29 +2976,48 @@ GC::Ref<WebIDL::Promise> Internals::wait_for_media_session_artwork()
     return promise;
 }
 
-static WebIDL::ExceptionOr<Bindings::MediaSessionActionDetails> media_session_action_details(HTML::Window& window, Bindings::MediaSessionAction action, GC::Ptr<JS::Object> details)
+struct MediaSessionActionDetails {
+    Optional<double> seek_offset;
+    Optional<double> seek_time;
+    Optional<bool> fast_seek;
+};
+
+// The members of a MediaSessionActionDetails dictionary that the details have, converted as the dictionary converts them.
+static WebIDL::ExceptionOr<MediaSessionActionDetails> media_session_action_details(HTML::Window& window, GC::Ptr<JS::Object> details)
 {
-    auto& realm = HTML::relevant_realm(window);
+    MediaSessionActionDetails converted;
+    if (!details)
+        return converted;
     auto& vm = window.vm();
-    auto dictionary = JS::Object::create(realm, nullptr);
-    dictionary->define_direct_property("action"_utf16_fly_string, JS::PrimitiveString::create(vm, Bindings::idl_enum_to_string(action)), JS::default_attributes);
-    if (details) {
-        for (auto const& name : { "seekOffset"_utf16_fly_string, "seekTime"_utf16_fly_string, "fastSeek"_utf16_fly_string })
-            dictionary->define_direct_property(name, TRY(details->get(name)), JS::default_attributes);
-    }
-    return TRY(Bindings::convert_to_idl_value_for_media_session_action_details(vm, dictionary));
+    auto seek_offset = TRY(details->get("seekOffset"_utf16_fly_string));
+    auto seek_time = TRY(details->get("seekTime"_utf16_fly_string));
+    auto fast_seek = TRY(details->get("fastSeek"_utf16_fly_string));
+    if (!fast_seek.is_undefined())
+        converted.fast_seek = fast_seek.to_boolean();
+    auto to_double = [&](JS::Value value, Optional<double>& member) -> WebIDL::ExceptionOr<void> {
+        if (value.is_undefined())
+            return {};
+        auto number = TRY(value.to_double(vm));
+        if (!isfinite(number))
+            return WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, "MediaSessionActionDetails member is not a finite number"_utf16 };
+        member = number;
+        return {};
+    };
+    TRY(to_double(seek_offset, converted.seek_offset));
+    TRY(to_double(seek_time, converted.seek_time));
+    return converted;
 }
 
 WebIDL::ExceptionOr<void> Internals::trigger_media_session_action(Bindings::MediaSessionAction action, GC::Ptr<JS::Object> details)
 {
-    auto converted = TRY(media_session_action_details(window(), action, details));
+    auto converted = TRY(media_session_action_details(window(), details));
     window().page().handle_media_session_action(action, converted.seek_offset, converted.seek_time, converted.fast_seek);
     return {};
 }
 
 WebIDL::ExceptionOr<void> Internals::trigger_now_playing_action_for_testing(Bindings::MediaSessionAction action, GC::Ptr<JS::Object> details)
 {
-    auto converted = TRY(media_session_action_details(window(), action, details));
+    auto converted = TRY(media_session_action_details(window(), details));
     window().page().client().page_did_trigger_now_playing_action_for_testing(action, converted.seek_offset, converted.seek_time, converted.fast_seek);
     return {};
 }
@@ -4196,6 +4247,12 @@ static Utf16String context_menu_kind_to_string(Page::ContextMenuRequest::Kind ki
         return "media"_utf16;
     }
     VERIFY_NOT_REACHED();
+}
+
+bool Internals::select_word_for_dictionary_lookup(double x, double y)
+{
+    auto& page = this->page();
+    return page.select_word_for_dictionary_lookup(page.css_to_device_point({ x, y }));
 }
 
 GC::Ptr<JS::Object> Internals::take_context_menu_request()

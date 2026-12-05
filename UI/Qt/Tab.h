@@ -51,6 +51,7 @@ class BrowserWindow;
 enum class ChromeIcon;
 class DerpBirdDialog;
 class MessagePopover;
+class PastePopover;
 
 class HyperlinkLabel final : public QLabel {
 public:
@@ -196,7 +197,7 @@ signals:
     void title_changed(int id, QString const&);
     void favicon_changed(int id, QIcon const&);
     void audio_state_changed(int id);
-    void microphone_in_use_changed();
+    void capture_in_use_changed();
     void loading_changed();
     void performance_stats_changed();
     void loaded();
@@ -221,7 +222,6 @@ private:
     void show_zoom_popover(QAction& zoom_level);
     void show_translation_menu();
 
-    void recreate_location_edit_icons();
     void update_chrome_style();
     void update_tab_title();
     void leave_report_review();
@@ -238,12 +238,12 @@ private:
     void set_screen_wake_lock_state(Web::ScreenWakeLockState);
 
     QPointer<MessagePopover> m_private_session_popover;
+    QPointer<PastePopover> m_paste_popover;
     QPointer<SiteSettingsPopover> m_site_settings_popover;
     // The site the open popover shows, which its changes apply to whatever the tab shows by then.
     Optional<URL::Origin> m_site_settings_popover_origin;
     QTimer* m_content_blocking_update_timer { nullptr };
     QPointer<Popover> m_zoom_popover;
-    QPointer<QAction> m_translate_action;
     QPointer<QMenu> m_translation_menu;
     QPointer<BookmarkPopover> m_bookmark_popover;
     QPointer<Tab> m_tab_to_activate_on_close;

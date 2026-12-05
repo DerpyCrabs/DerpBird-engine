@@ -268,15 +268,9 @@ ErrorOr<void> CacheEntryWriter::flush_impl(NonnullRefPtr<HeaderList> request_hea
     TRY(FileSystem::move_file(m_path->string(), m_temporary_path->string()));
     remove_temporary_file.disarm();
 
-    int body_fd = -1;
-    ArmedScopeGuard close_body_fd = [&] {
-        if (body_fd != -1)
-            (void)Core::System::close(body_fd);
-    };
     if (body_file) {
         auto opened_body_file = TRY(Core::File::open(m_path->string(), Core::File::OpenMode::Read));
-        body_fd = TRY(Core::System::dup(opened_body_file->fd()));
-        body_file->fd = body_fd;
+        body_file->handle = opened_body_file->leak_handle();
         body_file->offset = m_data_offset;
         body_file->size = m_cache_footer.data_size;
     }
@@ -292,7 +286,6 @@ ErrorOr<void> CacheEntryWriter::flush_impl(NonnullRefPtr<HeaderList> request_hea
     m_disk_cache.remove_entries_exceeding_cache_limit();
 
     dbgln_if(HTTP_DISK_CACHE_DEBUG, "\033[36m[disk]\033[0m \033[34;1mFinished caching\033[0m {} ({} bytes)", m_url, m_cache_footer.data_size);
-    close_body_fd.disarm();
     return {};
 }
 
@@ -314,7 +307,6 @@ ErrorOr<NonnullOwnPtr<CacheEntryReader>> CacheEntryReader::create(DiskCache& dis
     auto path = path_for_cache_entry(disk_cache.cache_directory(), cache_key, vary_key);
 
     auto file = TRY(Core::File::open(path.string(), Core::File::OpenMode::Read));
-    auto fd = file->fd();
 
     CacheHeader cache_header;
     size_t cache_header_size { 0 };
@@ -364,15 +356,14 @@ ErrorOr<NonnullOwnPtr<CacheEntryReader>> CacheEntryReader::create(DiskCache& dis
 
     auto data_offset = cache_header_size + cache_header.url_size + cache_header.reason_phrase_size + cache_header.canonical_names_size;
 
-    auto reader = adopt_own(*new CacheEntryReader { disk_cache, index, cache_key, vary_key, move(url), move(path), move(file), fd, cache_header, move(reason_phrase), move(response_headers), data_offset, data_size });
+    auto reader = adopt_own(*new CacheEntryReader { disk_cache, index, cache_key, vary_key, move(url), move(path), move(file), cache_header, move(reason_phrase), move(response_headers), data_offset, data_size });
     reader->m_canonical_host_names = move(canonical_names);
     return reader;
 }
 
-CacheEntryReader::CacheEntryReader(DiskCache& disk_cache, CacheIndex& index, CacheDigest const& cache_key, CacheDigest const& vary_key, String url, LexicalPath path, NonnullOwnPtr<Core::File> file, int fd, CacheHeader cache_header, Optional<String> reason_phrase, NonnullRefPtr<HeaderList> response_headers, u64 data_offset, u64 data_size)
+CacheEntryReader::CacheEntryReader(DiskCache& disk_cache, CacheIndex& index, CacheDigest const& cache_key, CacheDigest const& vary_key, String url, LexicalPath path, NonnullOwnPtr<Core::File> file, CacheHeader cache_header, Optional<String> reason_phrase, NonnullRefPtr<HeaderList> response_headers, u64 data_offset, u64 data_size)
     : CacheEntry(disk_cache, index, cache_key, vary_key, move(url), move(path), cache_header)
     , m_file(move(file))
-    , m_fd(fd)
     , m_reason_phrase(move(reason_phrase))
     , m_response_headers(move(response_headers))
     , m_data_offset(data_offset)
@@ -408,24 +399,23 @@ void CacheEntryReader::revalidation_failed()
     close_and_destroy_cache_entry();
 }
 
-void CacheEntryReader::send_to(int socket_fd, Function<void(u64)> on_complete, Function<void(u64)> on_error)
+void CacheEntryReader::send_to(TransferBody transfer_body, NonnullRefPtr<Core::Notifier> writable_notifier, Function<void(u64)> on_complete, Function<void(u64)> on_error)
 {
-    VERIFY(m_socket_fd == -1);
-    m_socket_fd = socket_fd;
+    VERIFY(!m_transfer_body);
+    m_transfer_body = move(transfer_body);
 
     m_on_send_complete = move(on_complete);
     m_on_send_error = move(on_error);
 
+    writable_notifier->set_enabled(false);
     if (m_marked_for_deletion) {
         send_error(Error::from_string_literal("Cache entry has been deleted"));
         return;
     }
 
-    m_socket_write_notifier = Core::Notifier::construct(m_socket_fd, Core::NotificationType::Write);
-    m_socket_write_notifier->set_enabled(false);
-
-    m_socket_write_notifier->on_activation = [this]() {
-        m_socket_write_notifier->set_enabled(false);
+    m_writable_notifier = move(writable_notifier);
+    m_writable_notifier->on_activation = [this]() {
+        m_writable_notifier->set_enabled(false);
         send_without_blocking();
     };
 
@@ -445,14 +435,39 @@ ErrorOr<CacheEntryBodyFile> CacheEntryReader::take_body_file()
         return result.release_error();
     }
 
-    auto fd = TRY(Core::System::dup(m_fd));
+    auto handle = TRY(m_file->handle().duplicate());
     m_index.update_last_access_time(m_cache_key, m_vary_key);
 
     return CacheEntryBodyFile {
-        .fd = fd,
+        .handle = move(handle),
         .offset = m_data_offset,
         .size = m_data_size,
     };
+}
+
+ErrorOr<ByteBuffer> CacheEntryReader::read_body_prefix(size_t max_size)
+{
+    ArmedScopeGuard close_entry = [&]() { close_and_destroy_cache_entry(); };
+
+    if (m_marked_for_deletion)
+        return Error::from_string_literal("Cache entry has been deleted");
+
+    auto prefix = TRY(ByteBuffer::create_uninitialized(min(static_cast<u64>(max_size), m_data_size)));
+
+    auto result = [&]() -> ErrorOr<void> {
+        TRY(m_file->seek(m_data_offset, SeekMode::SetPosition));
+        TRY(m_file->read_until_filled(prefix));
+        return {};
+    }();
+
+    if (result.is_error()) {
+        dbgln_if(HTTP_DISK_CACHE_DEBUG, "\033[36m[disk]\033[0m \033[31;1mUnable to read cache entry for\033[0m {}: {}", m_url, result.error());
+        remove();
+        return result.release_error();
+    }
+
+    close_entry.disarm();
+    return prefix;
 }
 
 void CacheEntryReader::send_without_blocking()
@@ -462,13 +477,13 @@ void CacheEntryReader::send_without_blocking()
         return;
     }
 
-    auto result = Core::System::transfer_file_through_socket(m_fd, m_socket_fd, m_data_offset + m_bytes_sent, m_data_size - m_bytes_sent);
+    auto result = m_transfer_body(m_file->handle(), m_data_offset + m_bytes_sent, m_data_size - m_bytes_sent);
 
     if (result.is_error()) {
-        if (result.error().code() != EAGAIN && result.error().code() != EWOULDBLOCK)
+        if (!result.error().is_errno() || (result.error().code() != EAGAIN && result.error().code() != EWOULDBLOCK))
             send_error(result.release_error());
         else
-            m_socket_write_notifier->set_enabled(true);
+            m_writable_notifier->set_enabled(true);
 
         return;
     }
@@ -503,7 +518,7 @@ void CacheEntryReader::send_complete()
 
 void CacheEntryReader::send_error(Error error)
 {
-    dbgln_if(HTTP_DISK_CACHE_DEBUG, "\033[36m[disk]\033[0m \033[31;1mError transferring cache to socket for\033[0m {}: {}", m_url, error);
+    dbgln_if(HTTP_DISK_CACHE_DEBUG, "\033[36m[disk]\033[0m \033[31;1mError transferring cache to client for\033[0m {}: {}", m_url, error);
 
     // FIXME: We may not want to actually remove the cache file for all errors. For now, let's assume the file is not
     //        useable at this point and remove it.

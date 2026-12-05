@@ -11,9 +11,6 @@
 #include <AK/WeakPtr.h>
 #include <LibFetch/Fetch/Engine/FetchByteChannel.h>
 #include <LibFetch/Fetch/Engine/FetchExecutor.h>
-#include <LibFetch/Fetch/Engine/Ids.h>
-#include <LibFetch/Fetch/Engine/NetworkActivity.h>
-#include <LibFetch/Fetch/Engine/NetworkInterception.h>
 #include <LibFetch/Fetch/Infrastructure/FetchControlBlock.h>
 #include <LibFetch/Fetch/Infrastructure/FetchTimingInfo.h>
 #include <LibFetch/Fetch/Infrastructure/NetworkObservation.h>
@@ -28,6 +25,9 @@
 #include <LibWeb/Forward.h>
 #include <LibWeb/HTML/EventLoop/Task.h>
 #include <LibWeb/HTML/StructuredSerializeTypes.h>
+#include <LibWebCommon/Fetch/Engine/Ids.h>
+#include <LibWebCommon/Fetch/Engine/NetworkActivity.h>
+#include <LibWebCommon/Fetch/Engine/NetworkInterception.h>
 
 namespace Web::Fetch::Infrastructure {
 
@@ -60,7 +60,6 @@ public:
     void when_body_ends(Engine::DeliveryId, GC::Ptr<GC::Function<void(HighResolutionTime::DOMHighResTimeStamp)>> steps);
     void did_end_body(Engine::Event::EndOfBody const&);
     void did_end_fetch();
-    [[nodiscard]] NonnullRefPtr<FetchTimingInfo> extract_full_timing_info() const;
     void abort(JS::Realm&, Optional<JS::Value>);
     Optional<HTML::IPCSerializationRecord> const& serialized_abort_reason() const { return m_serialized_abort_reason; }
     void terminate();
@@ -88,14 +87,13 @@ public:
     // The network observation of the request the controller's fetch params were created with.
     [[nodiscard]] RefPtr<NetworkObservation> const& network_observation() const { return m_network_observation; }
 
-    // The network observation of one of the fetch's CORS preflights, which the controller keeps from the preflight's
-    // first network event on.
-    [[nodiscard]] NonnullRefPtr<NetworkObservation> cors_preflight_network_observation(Engine::CorsPreflightId);
-
     // The fetch's own request as its latest network event reported it, or as it was when main fetch handed the fetch to
     // its engine.
     [[nodiscard]] Optional<Engine::Event::ObservedRequest> const& observed_request() const { return m_observed_request; }
     void set_observed_request(Engine::Event::ObservedRequest observed_request) { m_observed_request = move(observed_request); }
+
+    [[nodiscard]] bool has_reported_network_activity() const { return m_has_reported_network_activity; }
+    void set_has_reported_network_activity() { m_has_reported_network_activity = true; }
 
     [[nodiscard]] TaskDestination const& task_destination() const { return m_task_destination; }
     void set_task_destination(TaskDestination task_destination) { m_task_destination = move(task_destination); }
@@ -138,8 +136,8 @@ private:
     RefPtr<Request> m_request;
     GC::Ptr<JS::Realm> m_realm;
     RefPtr<NetworkObservation> m_network_observation;
-    HashMap<Engine::CorsPreflightId, NonnullRefPtr<NetworkObservation>> m_cors_preflight_network_observations;
     Optional<Engine::Event::ObservedRequest> m_observed_request;
+    bool m_has_reported_network_activity { false };
 
     // https://fetch.spec.whatwg.org/#fetch-controller-report-timing-steps
     // report timing steps (default null)

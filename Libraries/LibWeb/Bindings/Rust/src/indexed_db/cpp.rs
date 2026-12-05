@@ -15,7 +15,6 @@ use libjs_rust::api::{EmbedderCell, Gc, Object, Realm, Trace, Vm};
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::{CallContext, Exception};
-use crate::indexed_db::internal::database::Database;
 use crate::indexed_db::internal::function::{Function, FunctionCell, call_function};
 use crate::indexed_db::internal::key::{Key, KeyValue};
 use crate::indexed_db::internal::mutation_log::{TransactionChange, TransactionChanges};
@@ -25,18 +24,10 @@ unsafe extern "C" {
     fn web_indexed_db_dom_exception_from_value(value: u64) -> *mut c_void;
     fn web_indexed_db_wrap_dom_exception(realm: *mut c_void, exception: *mut c_void) -> *mut c_void;
     fn web_indexed_db_queue_a_database_task(cell: *mut c_void, steps: unsafe extern "C" fn(*mut c_void, *mut c_void));
-    fn web_indexed_db_run_in_parallel(cell: *mut c_void, steps: unsafe extern "C" fn(*mut c_void, *mut c_void));
-    fn web_indexed_db_commit(realm: *mut c_void, name: ak::Span<'_, u8>, revision: i64, snapshot: ak::Span<'_, u8>) -> bool;
-    fn web_indexed_db_catalog(realm: *mut c_void, target: *mut c_void, receive: unsafe extern "C" fn(*mut c_void, ak::Span<'_, u8>)) -> i64;
-    fn web_indexed_db_read(
-        realm: *mut c_void,
-        name: ak::Span<'_, u8>,
-        target: *mut c_void,
-        receive: unsafe extern "C" fn(*mut c_void, ak::Span<'_, u8>),
-    ) -> i64;
     fn web_indexed_db_current_event_loop() -> *mut c_void;
-    fn web_indexed_db_enqueue_check_pending_connection_wait(database: *mut c_void);
     fn web_indexed_db_devtools_client_is_active(realm: *mut c_void) -> bool;
+    fn web_indexed_db_responsible_document_is_fully_active(realm: *mut c_void) -> bool;
+    fn web_indexed_db_enqueue_close_collected_connections();
     fn web_indexed_db_create_transaction_changes() -> *mut c_void;
     fn web_indexed_db_append_transaction_change(
         changes: *mut c_void,
@@ -52,48 +43,6 @@ unsafe extern "C" {
     fn web_indexed_db_json_null() -> *mut c_void;
     fn web_indexed_db_json_array() -> *mut c_void;
     fn web_indexed_db_json_array_append(array: *mut c_void, value: *mut c_void);
-}
-
-pub(crate) fn stored_database_infos(realm: Gc<Realm>) -> Result<Option<Vec<(Utf16String, u64)>>, ()> {
-    unsafe extern "C" fn receive(target: *mut c_void, bytes: ak::Span<'_, u8>) {
-        // SAFETY: target borrows the caller's result for the synchronous callback.
-        let entries = unsafe { &mut *target.cast::<Result<Vec<(Utf16String, u64)>, ()>>() };
-        if let Ok(list) = entries {
-            if let Some(entry) = crate::indexed_db::internal::snapshot::catalog_entry(bytes.as_slice()) {
-                list.push(entry);
-            } else {
-                *entries = Err(());
-            }
-        }
-    }
-    let mut entries: Result<Vec<(Utf16String, u64)>, ()> = Ok(Vec::new());
-    // SAFETY: All callback arguments are live until the read returns.
-    match unsafe { web_indexed_db_catalog(realm.as_ptr().cast(), (&raw mut entries).cast(), receive) } {
-        0 => entries.map(Some),
-        -2 => Ok(None),
-        _ => Err(()),
-    }
-}
-
-pub(crate) fn commit_database(realm: Gc<Realm>, name: &Utf16String, revision: i64, snapshot: &[u8]) -> bool {
-    let name: Vec<u8> = name.to_utf16().iter().flat_map(|unit| unit.to_le_bytes()).collect();
-    // SAFETY: The realm and both byte slices are live for the synchronous write.
-    unsafe { web_indexed_db_commit(realm.as_ptr().cast(), ak::Span::new(&name), revision, ak::Span::new(snapshot)) }
-}
-
-pub(crate) fn read_database(realm: Gc<Realm>, name: &Utf16String) -> (i64, Vec<u8>) {
-    unsafe extern "C" fn receive(target: *mut c_void, bytes: ak::Span<'_, u8>) {
-        // SAFETY: The synchronous caller lends its output vector for the callback.
-        unsafe { &mut *target.cast::<Vec<u8>>() }.extend_from_slice(bytes.as_slice());
-    }
-
-    let name: Vec<u8> = name.to_utf16().iter().flat_map(|unit| unit.to_le_bytes()).collect();
-    let mut bytes = Vec::new();
-    // SAFETY: All borrowed arguments stay live until the synchronous call returns.
-    let revision = unsafe {
-        web_indexed_db_read(realm.as_ptr().cast(), ak::Span::new(&name), (&raw mut bytes).cast(), receive)
-    };
-    (revision, bytes)
 }
 
 /// A WebIDL::DOMException of LibWeb.
@@ -160,29 +109,27 @@ pub(crate) fn queue_a_task_on_the_database_access_task_source(_: &Vm, steps: Fun
     unsafe { web_indexed_db_queue_a_database_task(steps.cell_as_ptr(), run_function) };
 }
 
-/// Runs the function from a deferred invocation, as the C++ ran steps "in parallel".
-pub(crate) fn run_in_parallel(_: &Vm, steps: Function) {
-    // SAFETY: The function is live, and the deferred invocation keeps it alive until it runs.
-    unsafe { web_indexed_db_run_in_parallel(steps.cell_as_ptr(), run_function) };
-}
-
 /// https://html.spec.whatwg.org/multipage/webappapis.html#main-thread-event-loop
 pub(crate) fn current_event_loop() -> CppCell {
     // SAFETY: LibWeb returns the live event loop.
     unsafe { CppCell::from_raw(web_indexed_db_current_event_loop()) }
 }
 
-/// Checks the database's pending connection wait after the collection that runs a finalizer, if the database is still
-/// alive then. Must not allocate a cell.
-pub(crate) fn enqueue_post_gc_task(database: crate::indexed_db::internal::database::DatabaseRef) {
-    // SAFETY: The database is live while LibGC finalizes the connection.
-    unsafe { web_indexed_db_enqueue_check_pending_connection_wait(database.as_ptr().cast()) };
+/// Closes the connections that the garbage collector finalized once the collection is over. Must not allocate a cell.
+pub(crate) fn enqueue_close_collected_connections() {
+    // SAFETY: LibWeb only enqueues a task.
+    unsafe { web_indexed_db_enqueue_close_collected_connections() };
 }
 
-/// Runs the check that enqueue_post_gc_task() enqueued.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_indexed_db_check_pending_connection_wait(vm: &Vm, database: Gc<EmbedderCell<Database>>) {
-    database.check_pending_connection_wait(vm);
+pub extern "C" fn web_rust_indexed_db_close_collected_connections() {
+    crate::indexed_db::remote::close_collected_connections();
+}
+
+/// A worker has no responsible document, and counts as fully active.
+pub(crate) fn responsible_document_is_fully_active(realm: Gc<Realm>) -> bool {
+    // SAFETY: The realm is live.
+    unsafe { web_indexed_db_responsible_document_is_fully_active(realm.as_ptr().cast()) }
 }
 
 pub(crate) fn devtools_client_is_active(realm: Gc<Realm>) -> bool {

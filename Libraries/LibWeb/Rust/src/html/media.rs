@@ -113,9 +113,6 @@ pub const MEDIA_CURRENT_RESOURCE_SELECTION_IS_EXPLICIT: u32 = 1 << 14;
 /// Whether the MediaStream the element plays has been active.
 /// https://w3c.github.io/mediacapture-main/#mediastreams-in-media-elements
 pub const MEDIA_STREAM_HAS_BEEN_ACTIVE: u32 = 1 << 15;
-/// Whether the MediaStream the element plays became inactive since play() was last called.
-/// https://w3c.github.io/mediacapture-main/#mediastreams-in-media-elements
-pub const MEDIA_STREAM_BECAME_INACTIVE_SINCE_PLAY: u32 = 1 << 16;
 /// Whether the audio track that the playback manager prefers has been enabled for the current media resource.
 pub const MEDIA_HAS_ENABLED_PREFERRED_AUDIO_TRACK: u32 = 1 << 17;
 /// Whether the video track that the playback manager prefers has been selected for the current media resource.
@@ -154,7 +151,6 @@ const _: () = {
         MEDIA_WAITING_FOR_AN_IMPLEMENTATION_DEFINED_EVENT,
         MEDIA_CURRENT_RESOURCE_SELECTION_IS_EXPLICIT,
         MEDIA_STREAM_HAS_BEEN_ACTIVE,
-        MEDIA_STREAM_BECAME_INACTIVE_SINCE_PLAY,
         MEDIA_HAS_ENABLED_PREFERRED_AUDIO_TRACK,
         MEDIA_HAS_SELECTED_PREFERRED_VIDEO_TRACK,
         MEDIA_HAS_MEDIA_STREAM_PROVIDER,
@@ -234,19 +230,41 @@ pub(crate) fn media_core(element: &NodeRef) -> &MediaCore {
 
 impl MediaCore {
     #[inline(always)]
-    fn has(&self, flag: u32) -> bool {
+    pub(crate) fn has(&self, flag: u32) -> bool {
         self.flags.get() & flag != 0
     }
 
     #[inline(always)]
-    fn set(&self, flag: u32, value: bool) {
+    pub(crate) fn set(&self, flag: u32, value: bool) {
         let flags = self.flags.get();
         self.flags.set(if value { flags | flag } else { flags & !flag });
     }
 
     #[inline(always)]
-    fn paused(&self) -> bool {
+    pub(crate) fn paused(&self) -> bool {
         self.has(MEDIA_PAUSED)
+    }
+
+    /// https://html.spec.whatwg.org/multipage/media.html#effective-media-volume
+    pub(crate) fn effective_media_volume(&self) -> f64 {
+        // 1. If the user has indicated that the user agent is to override the volume of the element, then return the
+        //    volume desired by the user.
+        // NB: The user mutes a tab in the AudioServer, which a compromised renderer can't bypass.
+
+        // 2. If the element's audio output is muted, then return zero.
+        if self.has(MEDIA_MUTED) {
+            return 0.0;
+        }
+
+        // 3. Let volume be the playback volume of the audio portions of the media element, in range 0.0 (silent) to
+        //    1.0 (loudest).
+        let volume = self.volume.get().clamp(0.0, 1.0);
+
+        // 4. Return volume, interpreted relative to the range 0.0 to 1.0, with 0.0 being silent, and 1.0 being the
+        //    loudest setting, values in between increasing in loudness. The range need not be linear. The loudest
+        //    setting may be lower than the system's loudest possible setting; for example the user could have set a
+        //    maximum volume.
+        volume
     }
 
     /// https://html.spec.whatwg.org/multipage/media.html#blocked-media-element
@@ -286,16 +304,16 @@ fn has_content_attribute(main_thread: &mut MainThread<'_>, element: NodeRef, nam
 }
 
 #[inline(always)]
-fn step(main_thread: &mut MainThread<'_>, element: NodeRef, step: MediaStep) -> bool {
+pub(crate) fn step(main_thread: &mut MainThread<'_>, element: NodeRef, step: MediaStep) -> bool {
     hooks::media_step(main_thread, element, step, 0.0)
 }
 
 #[inline(always)]
-fn queue_task(main_thread: &mut MainThread<'_>, element: NodeRef, task: MediaTask) {
+pub(crate) fn queue_task(main_thread: &mut MainThread<'_>, element: NodeRef, task: MediaTask) {
     hooks::queue_media_element_task(main_thread, element, task, 0);
 }
 
-fn set_network_state(main_thread: &mut MainThread<'_>, element: NodeRef, network_state: u8) {
+pub(crate) fn set_network_state(main_thread: &mut MainThread<'_>, element: NodeRef, network_state: u8) {
     media_core(&element).network_state.set(network_state);
     step(main_thread, element, MediaStep::UpdatePendingActivity);
 }
@@ -305,7 +323,7 @@ fn set_can_autoplay(main_thread: &mut MainThread<'_>, element: NodeRef, can_auto
     step(main_thread, element, MediaStep::UpdatePendingActivity);
 }
 
-fn set_delaying_the_load_event(main_thread: &mut MainThread<'_>, element: NodeRef, delaying: bool) {
+pub(crate) fn set_delaying_the_load_event(main_thread: &mut MainThread<'_>, element: NodeRef, delaying: bool) {
     hooks::media_step(
         main_thread,
         element,
@@ -314,7 +332,7 @@ fn set_delaying_the_load_event(main_thread: &mut MainThread<'_>, element: NodeRe
     );
 }
 
-fn set_official_playback_position(main_thread: &mut MainThread<'_>, element: NodeRef, position: f64) {
+pub(crate) fn set_official_playback_position(main_thread: &mut MainThread<'_>, element: NodeRef, position: f64) {
     hooks::media_step(main_thread, element, MediaStep::SetOfficialPlaybackPosition, position);
 }
 
@@ -326,7 +344,7 @@ fn invalidate_style(main_thread: &mut MainThread<'_>, element: NodeRef, step: Me
     hooks::media_step(main_thread, element, step, f64::from(u8::from(flag)));
 }
 
-fn set_show_poster(main_thread: &mut MainThread<'_>, element: NodeRef, show_poster: bool) {
+pub(crate) fn set_show_poster(main_thread: &mut MainThread<'_>, element: NodeRef, show_poster: bool) {
     let core = media_core(&element);
     if core.has(MEDIA_SHOW_POSTER) == show_poster {
         return;
@@ -401,7 +419,7 @@ fn set_seeking(main_thread: &mut MainThread<'_>, element: NodeRef, seeking: bool
 }
 
 /// https://html.spec.whatwg.org/multipage/media.html#eligible-for-autoplay
-fn is_eligible_for_autoplay(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
+pub(crate) fn is_eligible_for_autoplay(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
     let core = media_core(&element);
     // A media element is said to be eligible for autoplay when all of the following conditions are met:
     // Its can autoplay flag is true.
@@ -434,13 +452,12 @@ fn has_ended_playback(
     // https://w3c.github.io/mediacapture-main/#mediastreams-in-media-elements
     if core.has(MEDIA_PLAYS_MEDIA_STREAM) {
         // The MediaStream state is inactive after having been active, or
-        if !step(main_thread, element, MediaStep::MediaStreamIsActive) {
-            return media_core(&element).has(MEDIA_STREAM_HAS_BEEN_ACTIVE);
-        }
         // The MediaStream state is active after having been inactive after having been active after play() was last
         // called, and autoplay is false.
-        return media_core(&element).has(MEDIA_STREAM_BECAME_INACTIVE_SINCE_PLAY)
-            && !has_content_attribute(main_thread, element, "autoplay");
+        // NB: The playback's tracks all end when the stream stops being active, so the playback manager has ended once
+        //     their media has played out. It stays ended until play() resumes it, or autoplay does once the stream is
+        //     active again.
+        return step(main_thread, element, MediaStep::PlaybackManagerHasEnded);
     }
 
     // Either:
@@ -499,7 +516,7 @@ fn notify_about_playing(main_thread: &mut MainThread<'_>, element: NodeRef) {
 }
 
 /// https://html.spec.whatwg.org/multipage/media.html#ready-states:media-element-3
-fn set_ready_state(main_thread: &mut MainThread<'_>, element: NodeRef, ready_state: u8) {
+pub(crate) fn set_ready_state(main_thread: &mut MainThread<'_>, element: NodeRef, ready_state: u8) {
     let core = media_core(&element);
     if core.ready_state.get() == ready_state {
         return;
@@ -699,18 +716,10 @@ fn play_element(main_thread: &mut MainThread<'_>, element: NodeRef) {
     if media_core(&element).has(MEDIA_WAITING_FOR_AN_IMPLEMENTATION_DEFINED_EVENT) {
         // NB: This is an implementation-defined event. See the NB in
         //     wait_for_an_implementation_defined_event_before_fetching_the_resource().
-        step(
+        crate::html::media_data::continue_fetching_the_resource_after_an_implementation_defined_event(
             main_thread,
             element,
-            MediaStep::ContinueFetchingTheResourceAfterAnImplementationDefinedEvent,
         );
-    }
-
-    // NB: A MediaStream's playback is ended by it having become inactive after play() was last called.
-    //     https://w3c.github.io/mediacapture-main/#mediastreams-in-media-elements
-    if media_core(&element).has(MEDIA_PLAYS_MEDIA_STREAM) {
-        media_core(&element).set(MEDIA_STREAM_BECAME_INACTIVE_SINCE_PLAY, false);
-        upon_has_ended_playback_possibly_changed(main_thread, element);
     }
 
     // 2. If the playback has ended and the direction of playback is forwards, seek to the earliest possible position
@@ -798,6 +807,11 @@ fn pause_element(main_thread: &mut MainThread<'_>, element: NodeRef) {
         let position = current_playback_position(main_thread, element);
         set_official_playback_position(main_thread, element, position);
     }
+}
+
+/// https://html.spec.whatwg.org/multipage/media.html#dom-media-seek
+pub(crate) fn seek_element_accurately(main_thread: &mut MainThread<'_>, element: NodeRef, playback_position: f64) {
+    seek_element(main_thread, element, playback_position, SeekMode::Accurate);
 }
 
 /// https://html.spec.whatwg.org/multipage/media.html#dom-media-seek
@@ -989,7 +1003,7 @@ fn set_muted(main_thread: &mut MainThread<'_>, element: NodeRef, muted: bool) {
 }
 
 /// https://html.spec.whatwg.org/multipage/media.html#dom-media-defaultplaybackrate
-fn set_default_playback_rate(main_thread: &mut MainThread<'_>, element: NodeRef, new_value: f64) {
+pub(crate) fn set_default_playback_rate(main_thread: &mut MainThread<'_>, element: NodeRef, new_value: f64) {
     // NB: For a MediaStream, any attempt to alter it MUST be ignored, which also means that the ratechange event will
     //     not fire. https://w3c.github.io/mediacapture-main/#mediastreams-in-media-elements
     let core = media_core(&element);
@@ -1009,7 +1023,7 @@ fn set_default_playback_rate(main_thread: &mut MainThread<'_>, element: NodeRef,
 }
 
 /// https://html.spec.whatwg.org/multipage/media.html#dom-media-playbackrate
-fn set_playback_rate(main_thread: &mut MainThread<'_>, element: NodeRef, new_value: f64) -> MediaException {
+pub(crate) fn set_playback_rate(main_thread: &mut MainThread<'_>, element: NodeRef, new_value: f64) -> MediaException {
     // NB: For a MediaStream, any attempt to alter it MUST be ignored, which also means that the ratechange event will
     //     not fire. https://w3c.github.io/mediacapture-main/#mediastreams-in-media-elements
     let core = media_core(&element);
@@ -1046,7 +1060,7 @@ fn set_playback_rate(main_thread: &mut MainThread<'_>, element: NodeRef, new_val
 }
 
 /// https://html.spec.whatwg.org/multipage/media.html#durationChange
-fn set_duration(
+pub(crate) fn set_duration(
     main_thread: &mut MainThread<'_>,
     element: NodeRef,
     duration: f64,
@@ -1737,7 +1751,7 @@ pub unsafe extern "C" fn rust_html_media_resume_source_selection(element: &NodeC
 ///
 /// The node must be a live media element, and the call must be made on the main thread.
 #[inline(always)]
-unsafe fn media_element(element: &NodeCell) -> (MainThread<'static>, NodeRef) {
+pub(crate) unsafe fn media_element(element: &NodeCell) -> (MainThread<'static>, NodeRef) {
     // SAFETY: Guaranteed by the caller.
     let main_thread = unsafe { main_thread() };
     // SAFETY: The node is live.
@@ -1889,26 +1903,6 @@ pub unsafe extern "C" fn rust_html_media_set_muted(element: &NodeCell, muted: bo
     // SAFETY: Guaranteed by the caller.
     let (mut main_thread, element) = unsafe { media_element(element) };
     set_muted(&mut main_thread, element, muted);
-}
-
-/// # Safety
-///
-/// As for [`media_element`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_media_set_default_playback_rate(element: &NodeCell, new_value: f64) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { media_element(element) };
-    set_default_playback_rate(&mut main_thread, element, new_value);
-}
-
-/// # Safety
-///
-/// As for [`media_element`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_media_set_playback_rate(element: &NodeCell, new_value: f64) -> MediaException {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { media_element(element) };
-    set_playback_rate(&mut main_thread, element, new_value)
 }
 
 /// Sets the duration of `element` to `duration`, where the current playback position before the change was
@@ -2063,6 +2057,10 @@ pub unsafe extern "C" fn rust_html_media_element_task_ran(element: &NodeCell, ta
         MediaTask::FinishSeeking => finish_seeking_element(&mut main_thread, element),
         MediaTask::PauseIfEndedPlayback => pause_if_ended_playback(&mut main_thread, element),
         MediaTask::NotifyAboutTextTrackChange => notify_about_text_track_change(&mut main_thread, element),
-        _ => unreachable!("C++ runs the steps of {task:?}"),
+        _ => {
+            if !crate::html::media_data::media_data_task_ran(&mut main_thread, element, task, argument) {
+                unreachable!("C++ runs the steps of {task:?}");
+            }
+        }
     }
 }

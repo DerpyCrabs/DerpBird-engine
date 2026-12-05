@@ -15,9 +15,9 @@ set(SOURCES
     GeolocationAuthorization.cpp
     GeolocationProvider.cpp
     ImmutableBytes.cpp
+    InheritedHandles.cpp
     MimeData.cpp
     Notifier.cpp
-    ReportTime.cpp
     Resource.cpp
     ResourceImplementation.cpp
     ResourceImplementationFile.cpp
@@ -25,7 +25,6 @@ set(SOURCES
     SocketAddress.cpp
     StandardPaths.cpp
     StatsLog.cpp
-    SystemServerTakeover.cpp
     ThreadEventQueue.cpp
     Timer.cpp
     TimeZone.cpp
@@ -45,11 +44,11 @@ if (WIN32)
         AnonymousBufferWindows.cpp
         EventLoopImplementationWindows.cpp
         FileWindows.cpp
+        HandleWindows.cpp
         LocalServerWindows.cpp
         MappedFileWindows.cpp
         ProcessWindows.cpp
         SocketWindows.cpp
-        SocketpairWindows.cpp
         SystemWindows.cpp
         TCPServerWindows.cpp
         UDPServerWindows.cpp
@@ -59,6 +58,7 @@ else()
         AnonymousBuffer.cpp
         EventLoopImplementationUnix.cpp
         FilePosix.cpp
+        Handle.cpp
         LocalServer.cpp
         MappedFile.cpp
         Process.cpp
@@ -169,6 +169,7 @@ endif()
 
 if (WIN32)
     target_link_libraries(LibCore PRIVATE ntdll.dll)
+    ladybird_delay_load(LibCore user32.dll)
     find_path(DIRENT_INCLUDE_DIR dirent.h REQUIRED)
     target_include_directories(LibCore PRIVATE ${DIRENT_INCLUDE_DIR})
 endif()
@@ -178,7 +179,9 @@ if (ANDROID)
 endif()
 
 if ((APPLE AND NOT IOS) OR LINUX)
-    target_sources(LibCore PRIVATE CrashHandlerPOSIX.cpp)
+    target_sources(LibCore PRIVATE CrashHandler.cpp CrashHandlerPOSIX.cpp)
+elseif (WIN32)
+    target_sources(LibCore PRIVATE CrashHandler.cpp CrashHandlerWindows.cpp CrashReportDataWindows.cpp)
 else()
     target_sources(LibCore PRIVATE CrashHandlerUnimplemented.cpp)
 endif()

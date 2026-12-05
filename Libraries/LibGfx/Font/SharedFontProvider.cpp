@@ -38,7 +38,7 @@ ErrorOr<NonnullOwnPtr<SharedFontProvider>> SharedFontProvider::create_from_catal
         return create_empty(generation, move(callbacks));
     }
 
-    auto mapping = Core::MappedFile::map_from_fd_range_and_close(file.take_fd(), "font catalog"sv, 0, static_cast<size_t>(size));
+    auto mapping = Core::MappedFile::map_from_shared_memory(file.take_handle(), "font catalog"sv, static_cast<size_t>(size));
     if (mapping.is_error()) {
         dbgln("SharedFontProvider: Unable to map font catalog: {}. Using an empty catalog.", mapping.error());
         return create_empty(generation, move(callbacks));
@@ -58,8 +58,8 @@ ErrorOr<NonnullOwnPtr<SharedFontProvider>> SharedFontProvider::create_empty(u64 
     auto serialized = TRY(builder->serialize());
     auto buffer = TRY(Core::AnonymousBuffer::create_with_size(serialized.size()));
     serialized.bytes().copy_to({ buffer.data<u8>(), buffer.size() });
-    auto file = TRY(IPC::File::clone_fd(buffer.fd()));
-    auto mapping = TRY(Core::MappedFile::map_from_fd_range_and_close(file.take_fd(), "empty font catalog"sv, 0, serialized.size()));
+    auto file = IPC::File::adopt_handle(TRY(buffer.handle().duplicate()));
+    auto mapping = TRY(Core::MappedFile::map_from_shared_memory(file.take_handle(), "empty font catalog"sv, serialized.size()));
     return create(move(mapping), generation, move(callbacks));
 }
 
@@ -124,17 +124,18 @@ static ShapeFeatures default_shape_features()
     };
 }
 
-RefPtr<Gfx::Font> SharedFontProvider::get_font(FlyString const& family, float point_size, unsigned weight, unsigned width, unsigned slope, Optional<FontVariationSettings> const& variation_settings, Optional<Gfx::ShapeFeatures> const& shape_features)
+RefPtr<Gfx::Font> SharedFontProvider::get_font(Utf16FlyString const& family, float point_size, unsigned weight, unsigned width, unsigned slope, Optional<FontVariationSettings> const& variation_settings, Optional<Gfx::ShapeFeatures> const& shape_features)
 {
     MutexLocker locker(m_mutex);
     if (auto resource_font = m_resource_fonts.get_font(family, point_size, weight, width, slope, variation_settings, shape_features))
         return resource_font;
 
     RefPtr<Typeface> typeface;
-    if (auto face = m_catalog->match_style(family.bytes_as_string_view(), weight, width, slope); face.has_value()) {
+    auto family_name = MUST(family.view().to_utf8());
+    if (auto face = m_catalog->match_style(family_name, weight, width, slope); face.has_value()) {
         typeface = load_catalog_face(*face);
     } else if (m_callbacks.match_font) {
-        typeface = load_brokered_font(m_callbacks.match_font(family.to_string(), weight, width, slope));
+        typeface = load_brokered_font(m_callbacks.match_font(family_name, weight, width, slope));
     }
     if (!typeface)
         return nullptr;
@@ -143,14 +144,14 @@ RefPtr<Gfx::Font> SharedFontProvider::get_font(FlyString const& family, float po
 }
 
 // NB: The callback runs with m_mutex held, so it must not ask this provider anything.
-void SharedFontProvider::for_each_typeface_with_family_name(FlyString const& family, Function<void(Typeface const&)> callback)
+void SharedFontProvider::for_each_typeface_with_family_name(Utf16FlyString const& family, Function<void(Typeface const&)> callback)
 {
     MutexLocker locker(m_mutex);
     m_resource_fonts.for_each_typeface_with_family_name(family, [&](Typeface const& typeface) {
         callback(typeface);
     });
 
-    auto family_name = family.bytes_as_string_view();
+    auto family_name = MUST(family.view().to_utf8());
     auto count = m_catalog->family_face_count(family_name);
     for (size_t index = 0; index < count; ++index) {
         auto face = m_catalog->family_face_at(family_name, index);
@@ -195,7 +196,7 @@ RefPtr<Gfx::Font> SharedFontProvider::get_font_for_code_point(u32 code_point, fl
     return typeface->font(point_size, {});
 }
 
-Optional<FlyString> SharedFontProvider::resolve_generic_family(StringView family_name, u16 weight, u8 slope)
+Optional<Utf16FlyString> SharedFontProvider::resolve_generic_family(StringView family_name, u16 weight, u8 slope)
 {
     MutexLocker locker(m_mutex);
     if (!m_callbacks.resolve_generic_family)
@@ -268,7 +269,7 @@ RefPtr<Typeface> SharedFontProvider::load_font_file(u64 face_id, u32 ttc_index, 
     if (m_failed_face_ids.contains(face_id))
         return nullptr;
 
-    auto mapped_file = Core::MappedFile::map_from_fd_and_close(file.take_fd(), "brokered font"sv);
+    auto mapped_file = Core::MappedFile::map_from_handle(file.take_handle(), "brokered font"sv);
     if (mapped_file.is_error()) {
         m_failed_face_ids.set(face_id);
         return nullptr;

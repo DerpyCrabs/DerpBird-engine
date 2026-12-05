@@ -1897,6 +1897,35 @@
         "category": "sync"
     },
     {
+        "name": "glGetInteger64i_vRobustANGLE",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLuint",
+                "name": "index"
+            },
+            {
+                "type": "GLsizei",
+                "name": "bufSize"
+            },
+            {
+                "type": "GLsizei*",
+                "name": "length",
+                "out": true
+            },
+            {
+                "type": "GLint64*",
+                "name": "data",
+                "out": true,
+                "payload": "bufSize * sizeof(GLint64)"
+            }
+        ],
+        "category": "sync"
+    },
+    {
         "name": "glGetIntegerv",
         "args": [
             {
@@ -2756,12 +2785,36 @@
         "category": "sync"
     },
     {
+        "name": "glIsQuery",
+        "return": "GLboolean",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "id",
+                "object": true
+            }
+        ],
+        "category": "sync"
+    },
+    {
         "name": "glIsRenderbuffer",
         "return": "GLboolean",
         "args": [
             {
                 "type": "GLuint",
                 "name": "renderbuffer",
+                "object": true
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glIsSampler",
+        "return": "GLboolean",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "sampler",
                 "object": true
             }
         ],
@@ -2786,6 +2839,18 @@
             {
                 "type": "GLuint",
                 "name": "texture",
+                "object": true
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glIsTransformFeedback",
+        "return": "GLboolean",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "id",
                 "object": true
             }
         ],

@@ -429,7 +429,8 @@ impl<'a> GraphBuilder<'a, '_> {
     }
 
     /// The tagged result of `Math.<op>(integer)` of a `Repr::Int32`
-    /// `integer`: itself for the functions that round, and the absolute
+    /// `integer`: itself for the functions that round, where it may stand
+    /// for the result (see `may_stand_for_result()`), and the absolute
     /// value but for the smallest int32, whose absolute value is no int32
     /// and goes to a slow path of `slow_paths`.
     fn build_int32_math_function(
@@ -439,7 +440,11 @@ impl<'a> GraphBuilder<'a, '_> {
         integer: NodeId,
     ) -> NodeId {
         match op {
-            Float64UnaryOp::Floor | Float64UnaryOp::Ceil | Float64UnaryOp::Round => self.tagged(integer),
+            Float64UnaryOp::Floor | Float64UnaryOp::Ceil | Float64UnaryOp::Round
+                if crate::passes::may_stand_for_result(&self.graph, integer) =>
+            {
+                self.tagged(integer)
+            }
             // NB: Negating the smallest int32 overflows, and exits.
             Float64UnaryOp::Abs if self.may_speculate(ExitKind::Overflow) => {
                 let zero = self.int32_constant(0);
@@ -458,7 +463,11 @@ impl<'a> GraphBuilder<'a, '_> {
                 let result = self.emit(Op::Int32Abs, &[integer], Some(Repr::Int32));
                 self.tagged(result)
             }
-            Float64UnaryOp::Sqrt | Float64UnaryOp::Negate => {
+            Float64UnaryOp::Sqrt
+            | Float64UnaryOp::Negate
+            | Float64UnaryOp::Floor
+            | Float64UnaryOp::Ceil
+            | Float64UnaryOp::Round => {
                 let double = self.int32_to_float64(integer);
                 let result = self.emit(Op::Float64Unary { op }, &[double], Some(Repr::Float64));
                 self.emit(Op::BoxFloat64, &[result], Some(Repr::Tagged))
@@ -532,7 +541,7 @@ impl<'a> GraphBuilder<'a, '_> {
         let string = self.branch_to_slow_path(&mut slow_paths, BranchCondition::String, &[string], true);
         let address = self.emit(Op::StringAddress, &[string], Some(Repr::Pointer));
         let readable = self.branch_to_slow_path(&mut slow_paths, BranchCondition::ResolvedString, &[address], true);
-        let length = self.emit(Op::StringLength, &[address], Some(Repr::Int32));
+        let length = self.string_length_bounding_indices(&mut slow_paths, address);
         let index = self.branch_to_slow_path(&mut slow_paths, BranchCondition::IndexInBounds, &[index, length], true);
         let code_unit = self.emit(Op::LoadStringCodeUnit, &[readable, index], Some(Repr::Int32));
         let mask = self.int32_constant(SURROGATE_MASK);
@@ -583,9 +592,24 @@ impl<'a> GraphBuilder<'a, '_> {
         let string = self.branch_to_slow_path(slow_paths, BranchCondition::String, &[string], true);
         let address = self.emit(Op::StringAddress, &[string], Some(Repr::Pointer));
         let readable = self.branch_to_slow_path(slow_paths, BranchCondition::ResolvedString, &[address], true);
-        let length = self.emit(Op::StringLength, &[address], Some(Repr::Int32));
+        let length = self.string_length_bounding_indices(slow_paths, address);
         let index = self.branch_to_slow_path(slow_paths, BranchCondition::IndexInBounds, &[index, length], true);
         self.emit(Op::LoadStringCodeUnit, &[readable, index], Some(Repr::Int32))
+    }
+
+    /// The length of the string at `address`, taking a slow path of
+    /// `slow_paths` for a length of 2^31 or more: The bounds check compares
+    /// the index as unsigned, so a negative int32 index passes it only
+    /// against a length that large.
+    fn string_length_bounding_indices(&mut self, slow_paths: &mut SlowPaths<'a>, address: NodeId) -> NodeId {
+        let length = self.emit(Op::StringLength, &[address], Some(Repr::Int32));
+        let zero = self.int32_constant(0);
+        self.branch_to_slow_path(
+            slow_paths,
+            BranchCondition::Int32(Comparison::GreaterThanEquals),
+            &[length, zero],
+            true,
+        )
     }
 
     /// The VM's string of `code_unit`, taking a slow path of `slow_paths`

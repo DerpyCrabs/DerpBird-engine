@@ -22,7 +22,6 @@
 #include <LibWeb/DOM/BindingsGlue.h>
 #include <LibWeb/CSS/ImageStyleValueResourceKey.h>
 #include <AK/HashMap.h>
-#include <LibWeb/DOM/TreeWalker.h>
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/DOM/IDLEventListener.h>
 #include <LibWeb/HTML/BrowsingContext.h>
@@ -35,8 +34,7 @@
 #include <LibWeb/HTML/WindowProxy.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Page/DerpBirdIsolatedScriptlets.h>
-#include <LibWeb/ResizeObserver/ResizeObserver.h>
-#include <LibWeb/IntersectionObserver/IntersectionObserver.h>
+#include <LibWeb/Layout/RenderDocument.h>
 #include <LibWeb/Page/DerpBirdScriptWorld.h>
 #include <LibWeb/Page/DerpBirdCredentialFields.h>
 #include <LibWeb/Page/DerpBirdCredentialSession.h>
@@ -132,6 +130,7 @@ TEST_CASE(derpbird_script_world_isolates_globals_prototypes_and_dom_expandos)
     client->m_page = page.ptr();
     auto traversable = Web::HTML::LocalTraversableNavigable::create_a_new_top_level_traversable(page, nullptr, {});
     page->set_top_level_traversable(traversable);
+    traversable->set_viewport_size({ 800, 600 });
     auto document = GC::Ref { *traversable->active_document() };
     auto& main_realm = document->window()->principal_realm();
     vm.pop_execution_context();
@@ -203,20 +202,29 @@ TEST_CASE(derpbird_script_world_isolates_globals_prototypes_and_dom_expandos)
         probe.setAttribute('data-observe', 'changed');
         true;
     )JS"_utf16);
-    Web::HTML::main_thread_event_loop().perform_a_microtask_checkpoint();
+    Web::HTML::perform_a_microtask_checkpoint();
     check(*world, "mutationIsolated === true"_utf16);
+    auto deliver_resize_observations = [&](u64 serial) {
+        Web::Layout::ForcedReadScope read { *document };
+        document->update_layout(Web::DOM::UpdateLayoutReason::HTMLEventLoopRenderingUpdate);
+        document->gather_active_resize_observations_at_depth(0, serial);
+        if (document->has_active_resize_observations())
+            (void)document->broadcast_active_resize_observations(read);
+    };
     auto resize_result = TRY_OR_FAIL(world->run(R"JS(
         globalThis.resizeIsolated = false;
+        probe.style.width = '10px';
+        probe.style.height = '10px';
         globalThis.resizeObserver = new ResizeObserver(function(records, delivered) {
             resizeIsolated = Object.getPrototypeOf(records) === Array.prototype
                 && delivered === resizeObserver && this === resizeObserver;
             probe.setAttribute('data-resize-callback', 'ran');
-        }); resizeObserver;
+        });
+        resizeObserver.observe(probe);
+        resizeObserver;
     )JS"_utf16));
     VERIFY(!resize_result.is_abrupt());
-    auto* resize = Web::Bindings::impl_from<Web::ResizeObserver::ResizeObserver>(&resize_result.value().as_object());
-    VERIFY(resize);
-    Web::ResizeObserver::invoke_resize_observer_callback(*resize, {});
+    deliver_resize_observations(1);
     check(*world, "resizeIsolated === true"_utf16);
 
     auto intersection_result = TRY_OR_FAIL(world->run(R"JS(
@@ -225,13 +233,18 @@ TEST_CASE(derpbird_script_world_isolates_globals_prototypes_and_dom_expandos)
             intersectionIsolated = Object.getPrototypeOf(records) === Array.prototype
                 && delivered === intersectionObserver && this === intersectionObserver;
             probe.setAttribute('data-intersection-callback', 'ran');
-        }); intersectionObserver;
+        });
+        intersectionObserver.observe(probe);
+        intersectionObserver;
     )JS"_utf16));
     VERIFY(!intersection_result.is_abrupt());
-    auto* intersection = Web::Bindings::impl_from<Web::IntersectionObserver::IntersectionObserver>(&intersection_result.value().as_object());
-    VERIFY(intersection);
-    Vector<GC::Root<Web::IntersectionObserver::IntersectionObserverEntry>> intersection_entries;
-    Web::IntersectionObserver::invoke_intersection_observer_callback(*intersection, intersection_entries);
+    document->run_the_update_intersection_observations_steps(0);
+    for (size_t turn = 0; turn < 64; ++turn) {
+        auto delivered = MUST(world->run("intersectionIsolated"_utf16));
+        VERIFY(!delivered.is_abrupt());
+        if (delivered.value().as_bool()) break;
+        Web::HTML::main_thread_event_loop().process();
+    }
     check(*world, "intersectionIsolated === true"_utf16);
 
     auto performance_result = TRY_OR_FAIL(world->run(R"JS(
@@ -268,7 +281,7 @@ TEST_CASE(derpbird_script_world_isolates_globals_prototypes_and_dom_expandos)
         walker;
     )JS"_utf16));
     VERIFY(!walker_result.is_abrupt());
-    GC::Root<Web::DOM::TreeWalker> walker = Web::Bindings::impl_from<Web::DOM::TreeWalker>(&walker_result.value().as_object());
+    GC::Root<JS::Object> walker = walker_result.value().as_object();
     VERIFY(walker);
     check(*world, "filterIsolated === true"_utf16);
 
@@ -289,13 +302,20 @@ TEST_CASE(derpbird_script_world_isolates_globals_prototypes_and_dom_expandos)
     )JS"_utf16);
     EXPECT(world->run("true"_utf16).is_error());
     page_run("document.getElementById('probe').removeAttribute('data-filter-callback')"_utf16);
-    auto closed_filter_result = Web::Bindings::next_node(main_realm, *walker);
-    VERIFY(closed_filter_result.is_error());
-    auto exception_value = closed_filter_result.release_error().value();
-    VERIFY(exception_value.is_object());
-    auto* exception = Web::Bindings::impl_from<Web::WebIDL::DOMException>(&exception_value.as_object());
-    VERIFY(exception);
-    EXPECT_EQ(exception->name(), "InvalidStateError"_utf16_fly_string);
+    {
+        auto& settings = Web::Bindings::principal_host_defined_environment_settings_object(main_realm);
+        vm.push_execution_context(settings.realm_execution_context());
+        ScopeGuard pop_context = [&] { vm.pop_execution_context(); };
+        auto tree_walker_ctor = MUST(main_realm.global_object().get("TreeWalker"_utf16_fly_string));
+        auto tree_walker_proto = MUST(tree_walker_ctor.as_object().get("prototype"_utf16_fly_string));
+        auto next_node_fn = MUST(tree_walker_proto.as_object().get("nextNode"_utf16_fly_string));
+        auto closed_filter_result = JS::call(vm, next_node_fn, walker.ptr());
+        VERIFY(closed_filter_result.is_error());
+        auto exception_value = closed_filter_result.release_error().value();
+        VERIFY(exception_value.is_object());
+        auto exception_name = MUST(exception_value.as_object().get("name"_utf16_fly_string));
+        EXPECT_EQ(MUST(exception_name.to_utf16_string(vm)), "InvalidStateError"_utf16);
+    }
     EXPECT(page_run("!document.getElementById('probe').hasAttribute('data-filter-callback')"_utf16).as_bool());
     EXPECT(page_run(R"JS(
         document.getElementById('probe').removeAttribute('data-callback');
@@ -305,11 +325,13 @@ TEST_CASE(derpbird_script_world_isolates_globals_prototypes_and_dom_expandos)
     page_run(R"JS(
         for (const name of ['resize', 'intersection', 'performance'])
             document.getElementById('probe').removeAttribute('data-' + name + '-callback');
+        document.getElementById('probe').style.width = '40px';
+        document.getElementById('probe').style.display = 'none';
     )JS"_utf16);
-    Web::ResizeObserver::invoke_resize_observer_callback(*resize, {});
-    Web::IntersectionObserver::invoke_intersection_observer_callback(*intersection, intersection_entries);
+    deliver_resize_observations(2);
+    document->run_the_update_intersection_observations_steps(100);
     for (size_t turn = 0; turn < 64; ++turn) Web::HTML::main_thread_event_loop().process();
-    Web::HTML::main_thread_event_loop().perform_a_microtask_checkpoint();
+    Web::HTML::perform_a_microtask_checkpoint();
     EXPECT(page_run("!document.getElementById('probe').hasAttribute('data-closed-job')"_utf16).as_bool());
     EXPECT(page_run("document.getElementById('probe').getAttribute('data-page-job') === 'ran'"_utf16).as_bool());
     EXPECT(page_run(R"JS(
@@ -530,7 +552,7 @@ TEST_CASE(derpbird_script_world_isolates_globals_prototypes_and_dom_expandos)
     EXPECT_EQ(value_callbacks.size(), 1u);
     auto encoded_value = MUST(Web::encode_derpbird_value(vm, JS::Value(42)));
     value_callbacks.take_first()(MUST(ValueProtocol::encode(ValueProtocol::Response { ValueProtocol::Kind::Value, {}, move(encoded_value), {}, 0 })));
-    Web::HTML::main_thread_event_loop().perform_a_microtask_checkpoint();
+    Web::HTML::perform_a_microtask_checkpoint();
     EXPECT(page_run("document.getElementById('probe').getAttribute('data-value')==='42' && typeof GM==='undefined'"_utf16).as_bool());
     check(*with_provider->entries()[0].world, "GM.getValue('key').then(()=>document.getElementById('probe').setAttribute('data-value-late','ran')); true;"_utf16);
     EXPECT_EQ(value_callbacks.size(), 1u);
@@ -538,7 +560,7 @@ TEST_CASE(derpbird_script_world_isolates_globals_prototypes_and_dom_expandos)
     with_provider->reconcile(value_registry);
     EXPECT(!with_provider->entries()[0].world);
     value_callbacks.take_first()(Error::from_string_literal("late"));
-    Web::HTML::main_thread_event_loop().perform_a_microtask_checkpoint();
+    Web::HTML::perform_a_microtask_checkpoint();
     EXPECT(page_run("!document.getElementById('probe').hasAttribute('data-value-late')"_utf16).as_bool());
     with_provider->close();
     without_provider->close();
@@ -599,7 +621,7 @@ TEST_CASE(derpbird_script_world_isolates_globals_prototypes_and_dom_expandos)
     page_run("document.getElementById('probe').dispatchEvent(new Event('session-event'))"_utf16);
     EXPECT(page_run("!document.getElementById('probe').hasAttribute('data-session-event') && !document.getElementById('probe').hasAttribute('data-session-idle')"_utf16).as_bool());
     page_run("document.getElementById('probe').dispatchEvent(new Event('lifecycle-test'))"_utf16);
-    Web::HTML::main_thread_event_loop().perform_a_microtask_checkpoint();
+    Web::HTML::perform_a_microtask_checkpoint();
     EXPECT(page_run("!document.getElementById('probe').hasAttribute('data-lifecycle-event') && !document.getElementById('probe').hasAttribute('data-lifecycle-job')"_utf16).as_bool());
 }
 
@@ -614,6 +636,7 @@ TEST_CASE(derpbird_script_world_revocation_releases_queued_web_lock)
     client->m_page = page.ptr();
     auto traversable = Web::HTML::LocalTraversableNavigable::create_a_new_top_level_traversable(page, nullptr, {});
     page->set_top_level_traversable(traversable);
+    traversable->set_viewport_size({ 800, 600 });
     auto document = GC::Ref { *traversable->active_document() };
     auto address = URL::Parser::basic_parse("https://example.com/locks"sv).release_value();
     document->set_url(address);
@@ -651,7 +674,7 @@ TEST_CASE(derpbird_script_world_revocation_releases_queued_web_lock)
     )JS"_utf16);
     for (size_t turn = 0; turn < 64; ++turn)
         Web::HTML::main_thread_event_loop().process();
-    Web::HTML::main_thread_event_loop().perform_a_microtask_checkpoint();
+    Web::HTML::perform_a_microtask_checkpoint();
     EXPECT(run("!document.getElementById('lock-probe').hasAttribute('data-revoked')"_utf16).as_bool());
     EXPECT(run("pageLockAcquired"_utf16).as_bool());
 }
@@ -667,6 +690,7 @@ TEST_CASE(derpbird_credential_fields_revalidate_forms_documents_and_script_mutat
     client->m_page = page.ptr();
     auto traversable = Web::HTML::LocalTraversableNavigable::create_a_new_top_level_traversable(page, nullptr, {});
     page->set_top_level_traversable(traversable);
+    traversable->set_viewport_size({ 800, 600 });
     auto document = GC::Ref { *traversable->active_document() };
     auto address = URL::Parser::basic_parse("https://example.com/login"sv).release_value();
     document->set_url(address);
@@ -823,6 +847,7 @@ TEST_CASE(derpbird_credential_submitted_form_selects_login_and_new_password)
     client->m_page = page.ptr();
     auto traversable = Web::HTML::LocalTraversableNavigable::create_a_new_top_level_traversable(page, nullptr, {});
     page->set_top_level_traversable(traversable);
+    traversable->set_viewport_size({ 800, 600 });
     auto document = GC::Ref { *traversable->active_document() };
     auto address = URL::Parser::basic_parse("https://example.com/login"sv).release_value();
     document->set_url(address);
@@ -922,6 +947,7 @@ TEST_CASE(derpbird_credential_submission_requires_activation_and_valid_form)
     client->m_page = page.ptr();
     auto traversable = Web::HTML::LocalTraversableNavigable::create_a_new_top_level_traversable(page, nullptr, {});
     page->set_top_level_traversable(traversable);
+    traversable->set_viewport_size({ 800, 600 });
     auto document = GC::Ref { *traversable->active_document() };
     auto address = URL::Parser::basic_parse("https://example.com/login"sv).release_value();
     document->set_url(address);
@@ -1022,6 +1048,7 @@ TEST_CASE(derpbird_add_style_before_document_element_and_after_revocation)
     client->m_page = page.ptr();
     auto traversable = Web::HTML::LocalTraversableNavigable::create_a_new_top_level_traversable(page, nullptr, {});
     page->set_top_level_traversable(traversable);
+    traversable->set_viewport_size({ 800, 600 });
     auto document = GC::Ref { *traversable->active_document() };
     document->set_url(*URL::Parser::basic_parse("https://example.com/early-style"sv));
     auto& main_realm = document->window()->principal_realm();
@@ -1053,7 +1080,7 @@ TEST_CASE(derpbird_add_style_before_document_element_and_after_revocation)
         if (revoke)
             session->close();
         page_run("document.appendChild(document.createElement('html'));"_utf16);
-        Web::HTML::main_thread_event_loop().perform_a_microtask_checkpoint();
+        Web::HTML::perform_a_microtask_checkpoint();
         EXPECT_EQ(page_run("document.getElementsByTagName('style').length"_utf16).as_i32(), revoke ? 0 : 1);
         EXPECT_EQ(page_run("getComputedStyle(document.documentElement).getPropertyValue('--early-style').trim()==='active'"_utf16).as_bool(), !revoke);
         EXPECT(page_run("typeof GM_addStyle==='undefined'"_utf16).as_bool());
@@ -1072,6 +1099,7 @@ TEST_CASE(derpbird_raw_world_uses_page_objects_without_publishing_capabilities)
     client->m_page = page.ptr();
     auto traversable = Web::HTML::LocalTraversableNavigable::create_a_new_top_level_traversable(page, nullptr, {});
     page->set_top_level_traversable(traversable);
+    traversable->set_viewport_size({ 800, 600 });
     auto document = GC::Ref { *traversable->active_document() };
     vm.pop_execution_context();
     auto world = TRY_OR_FAIL(Web::DerpBirdScriptWorld::create(*document));
@@ -1115,6 +1143,7 @@ TEST_CASE(derpbird_userscript_insertion_is_grant_and_document_bound)
     client->m_page = page.ptr();
     auto traversable = Web::HTML::LocalTraversableNavigable::create_a_new_top_level_traversable(page, nullptr, {});
     page->set_top_level_traversable(traversable);
+    traversable->set_viewport_size({ 800, 600 });
     auto document = GC::Ref { *traversable->active_document() };
     vm.pop_execution_context();
     auto world = TRY_OR_FAIL(Web::DerpBirdScriptWorld::create(*document));

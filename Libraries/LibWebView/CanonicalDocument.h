@@ -20,6 +20,7 @@
 #include <LibWebCommon/HTML/EmbedderPolicy.h>
 #include <LibWebCommon/HTML/SandboxingFlagSet.h>
 #include <LibWebCommon/PermissionsPolicy/PermissionsPolicy.h>
+#include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/Forward.h>
 
@@ -80,6 +81,12 @@ public:
     void set_permissions_policy(Web::PermissionsPolicy::PermissionsPolicy permissions_policy) { m_permissions_policy = move(permissions_policy); }
     bool is_allowed_to_use(Web::PermissionsPolicy::PolicyControlledFeature) const;
 
+    // https://html.spec.whatwg.org/multipage/dom.html#internal-ancestor-origin-objects-list-creation-steps
+    // The iframe referrer policy that the process hosting the document creates its internal ancestor origin objects
+    // list with. Processes that host a descendant of the document but not the document itself rebuild the list from it.
+    Web::ReferrerPolicy::ReferrerPolicy iframe_referrer_policy() const { return m_iframe_referrer_policy; }
+    void set_iframe_referrer_policy(Web::ReferrerPolicy::ReferrerPolicy policy) { m_iframe_referrer_policy = policy; }
+
     // https://html.spec.whatwg.org/multipage/dom.html#completely-loaded
     bool is_completely_loaded() const { return m_completely_loaded; }
     void set_completely_loaded() { m_completely_loaded = true; }
@@ -111,7 +118,7 @@ public:
     // Whether this is local file content, whose process may read local files: a document created from a file: URL, or
     // from a blob: URL whose entry local file content added.
     bool is_local_file_content() const { return m_is_local_file_content; }
-    void determine_whether_it_is_local_file_content(BlobURLStore const*);
+    void determine_whether_it_is_local_file_content(BlobURLStore const*, URL::Origin const& resource_origin);
 
     // The host of the WebUI the document displays, if it was created from the about: URL of a page with a channel to
     // the UI process.
@@ -147,6 +154,7 @@ private:
     Web::HTML::OpenerPolicy m_opener_policy;
     Web::HTML::EmbedderPolicy m_embedder_policy;
     Web::PermissionsPolicy::PermissionsPolicy m_permissions_policy { Web::PermissionsPolicy::PermissionsPolicy::empty_permissions_policy() };
+    Web::ReferrerPolicy::ReferrerPolicy m_iframe_referrer_policy { Web::ReferrerPolicy::ReferrerPolicy::EmptyString };
     bool m_completely_loaded { false };
     u32 m_unload_counter { 0 };
     bool m_is_local_file_content { false };

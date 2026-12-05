@@ -6,7 +6,7 @@
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
 #include <LibURL/Parser.h>
-#include <UI/Qt/Actions.h>
+#include <QAction>
 #include <LibWebView/BrowsingSession.h>
 #include <UI/Qt/SessionStore.h>
 #include <LibWebView/Profile.h>
@@ -27,6 +27,7 @@
 #include <QKeyEvent>
 #include <QUuid>
 #include <UI/Qt/Application.h>
+#include <UI/Qt/Bookmarks.h>
 #include <UI/Qt/BrowserWindow.h>
 #include <UI/Qt/DerpBirdChrome.h>
 #include <UI/Qt/DerpBirdTabPolicy.h>
@@ -56,22 +57,6 @@
 #include <UI/Qt/WebContentView.h>
 
 namespace Ladybird {
-
-class NavigationObserver final : public Action::Observer {
-public:
-    explicit NavigationObserver(DerpBirdChrome& chrome)
-        : m_chrome(&chrome)
-    {
-    }
-    void on_enabled_state_changed(Action&) override
-    {
-        if (m_chrome)
-            m_chrome->queue_snapshot();
-    }
-
-private:
-    QPointer<DerpBirdChrome> m_chrome;
-};
 
 static String tab_id(Tab const& tab)
 {
@@ -970,12 +955,8 @@ void DerpBirdChrome::observe_tab(Tab& tab)
             if (target && target == m_transition_target_tab)
                 maybe_finish_tab_transition();
         });
-        auto back = make<NavigationObserver>(*this);
-        observation.back = back.ptr();
-        tab.view().navigate_back_action().add_observer(AK::move(back));
-        auto forward = make<NavigationObserver>(*this);
-        observation.forward = forward.ptr();
-        tab.view().navigate_forward_action().add_observer(AK::move(forward));
+        connect(&tab.view().navigate_back_action(), &QAction::changed, scope, [this] { queue_snapshot(); });
+        connect(&tab.view().navigate_forward_action(), &QAction::changed, scope, [this] { queue_snapshot(); });
         WebView::ViewImplementation::NavigationListener listener;
         listener.on_load_start = [self = QPointer(this), view = QPointer(&tab.view())](auto const&) { if (self && self->m_autofill_view == view) self->clear_autofill(); };
         listener.on_load_finish = [self = QPointer(this), target = QPointer(&tab)](auto const&) {
@@ -1023,10 +1004,6 @@ void DerpBirdChrome::release_observation(Tab* tab)
         view->on_derpbird_credential_focus = nullptr;
         view->removeEventFilter(this);
         view->on_derpbird_credential_submission = nullptr;
-        if (observation.back)
-            view->navigate_back_action().remove_observer(*observation.back);
-        if (observation.forward)
-            view->navigate_forward_action().remove_observer(*observation.forward);
         if (observation.navigation_listener.has_value())
             view->remove_navigation_listener(*observation.navigation_listener);
     }
@@ -1661,9 +1638,9 @@ JsonValue DerpBirdChrome::snapshot(bool delta)
         }
         entry.set("loading"sv, tab.is_loading());
         entry.set("canGoBack"sv,
-            tab.is_loaded() && tab.view().navigate_back_action().enabled());
+            tab.is_loaded() && tab.view().navigate_back_action().isEnabled());
         entry.set("canGoForward"sv,
-            tab.is_loaded() && tab.view().navigate_forward_action().enabled());
+            tab.is_loaded() && tab.view().navigate_forward_action().isEnabled());
         entry.set("zoom"sv, tab.is_loaded() ? tab.view().zoom_level() : 1.0);
         entry.set("pinned"sv, tab.is_pinned());
         if (auto* parent = tree_parent(tab)) entry.set("parentId"sv, tab_id(*parent));
@@ -2270,11 +2247,15 @@ ErrorOr<void> DerpBirdChrome::command(JsonValue const& value)
                 data.get_string("agentId"sv).has_value() ? qstring_from_ak_string(*data.get_string("agentId"sv)) : QString {});
         } else if (!url.has_value()) {
             m_window.open_new_tab();
-        } else {
+        } else if (type == "tab.create-input"sv) {
             auto* previous = m_window.current_tab();
-            auto& created = m_window.new_tab_from_url(*parsed, Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::at_index(new_tab_index()));
-            if (type == "tab.create-input"sv)
-                record_return_opener(created, previous, true);
+            bool empty_start_page = *parsed == WebView::Settings::default_new_tab_page_url();
+            auto& created = m_window.create_new_tab(Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::at_index(new_tab_index()), empty_start_page);
+            created.view().set_next_history_visit_transition(WebView::HistoryVisitTransition::Omnibox);
+            created.navigate(*parsed);
+            record_return_opener(created, previous, true);
+        } else {
+            m_window.new_tab_from_url(*parsed, Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::at_index(new_tab_index()));
         }
         return {};
     }
@@ -2334,7 +2315,10 @@ ErrorOr<void> DerpBirdChrome::command(JsonValue const& value)
         if (!input.has_value() || input->bytes().size() > 4096 || !query.has_value()) return Error::from_string_literal("Invalid address query");
         m_suggestion_query = *query;
         if (input->is_empty()) { m_autocomplete->cancel_pending_query(); m_address_suggestions = JsonValue {}; }
-        else m_autocomplete->query_autocomplete_engine(*query, *input, 8);
+        else {
+            auto bookmarks = Application::bookmarks().suggestions_for(*input, 8);
+            m_autocomplete->query_autocomplete_engine(*query, *input, 8, AK::move(bookmarks));
+        }
         return {};
     }
     Tab* tab = nullptr;

@@ -33,10 +33,11 @@ use crate::bindings::conversions::implements_cpp_interface;
 use crate::bindings::realm_data::wrapper_world_of;
 use crate::bindings::services::{
     web_bindings_define_unforgeable_attributes, web_bindings_ensure_web_constructor, web_bindings_ensure_web_prototype,
-    web_bindings_perform_a_security_check, web_bindings_realm_exposes_experimental_member,
-    web_bindings_realm_is_secure_context, web_bindings_realm_is_window, web_bindings_report_an_exception,
+    web_bindings_realm_exposes_experimental_member, web_bindings_realm_is_secure_context, web_bindings_realm_is_window,
     web_bindings_rust_wrapper_for, web_bindings_set_rust_wrapper, web_bindings_with_temporary_execution_context,
+    web_bindings_wrap_constructed_object,
 };
+use crate::html::{cross_origin, exception_reporting};
 
 /// What an implementation can tell the bindings about its objects, as a C++ implementation object does by overriding
 /// the virtual functions of Web::Bindings::Wrappable.
@@ -225,9 +226,8 @@ impl<T: Interface> ConstructedObject<T> for Ref<T> {
     }
 }
 
-/// HTML::SecurityCheckType.
+/// The kind of member that a security check is performed for.
 #[derive(Clone, Copy)]
-#[repr(u8)]
 pub(crate) enum SecurityCheckType {
     Method,
     Getter,
@@ -241,19 +241,7 @@ pub(crate) fn perform_a_security_check(
     identifier: &str,
     check_type: SecurityCheckType,
 ) -> ThrowCompletionOr<()> {
-    let realm = vm.current_realm().expect("a native function runs in a realm");
-    // SAFETY: The realm is live, the value is live while the native function runs, and the identifier is lent for the
-    //         call.
-    unsafe {
-        web_bindings_perform_a_security_check(
-            realm.as_ptr().cast(),
-            platform_object.to_raw(),
-            ak::Span::new(identifier.as_bytes()),
-            check_type as u8,
-        )
-    }
-    .into_completion()
-    .map(|_| ())
+    cross_origin::perform_a_security_check(vm, platform_object, identifier, check_type)
 }
 
 /// The object an attribute or an operation of an interface runs on, if it is a wrapper of the interface or of an
@@ -304,6 +292,45 @@ pub(crate) fn this_cpp_object(
             return Ok((object, object.shape().realm()));
         }
     }
+    // NB: This runs after the check above, which no Window or Location object passes.
+    perform_a_security_check(vm, this_value, identifier, check_type)?;
+    vm.throw_completion(ErrorKind::TypeError, ErrorType::NotAnObjectOfType, &[&name])
+}
+
+/// The wrapper that a member of an interface implemented in C++ runs on, if the this value is one of the host class, which
+/// only a wrapper of an object of the interface has, and the realm of the this value. A nullish this value stands for
+/// the global object of the current realm.
+#[inline(always)]
+pub(crate) fn this_object_of_host_class(
+    vm: &Vm,
+    host_class: &'static JSHostClass,
+    name: &str,
+    identifier: &str,
+    check_type: SecurityCheckType,
+) -> ThrowCompletionOr<(Gc<Object>, Gc<Realm>)> {
+    let mut this_value = vm.this_value();
+    if this_value.is_nullish() {
+        let current_realm = vm.current_realm().expect("a native function runs in a realm");
+        this_value = Value::from_object(current_realm.global_object());
+    }
+    if this_value.is_object() {
+        let object = this_value.as_object();
+        if is_host_instance_of(&object, host_class) {
+            return Ok((object, object.shape().realm()));
+        }
+    }
+    this_is_no_object_of_host_class(vm, this_value, name, identifier, check_type)
+}
+
+#[cold]
+#[inline(never)]
+fn this_is_no_object_of_host_class(
+    vm: &Vm,
+    this_value: Value,
+    name: &str,
+    identifier: &str,
+    check_type: SecurityCheckType,
+) -> ThrowCompletionOr<(Gc<Object>, Gc<Realm>)> {
     // NB: This runs after the check above, which no Window or Location object passes.
     perform_a_security_check(vm, this_value, identifier, check_type)?;
     vm.throw_completion(ErrorKind::TypeError, ErrorType::NotAnObjectOfType, &[&name])
@@ -398,6 +425,16 @@ pub(crate) fn wrap<T: Interface>(cx: &CallContext, object: Ref<T>) -> Gc<Object>
     wrapper.upcast()
 }
 
+/// The cell of a new object of an interface implemented in C++, which a C++ export created for its constructor.
+pub(crate) struct ConstructedCppCell(pub(crate) NonNull<c_void>);
+
+impl ConstructedCppObject for ConstructedCppCell {
+    #[inline(always)]
+    fn wrappable(&self) -> NonNull<c_void> {
+        self.0
+    }
+}
+
 /// The wrapper that a construction creates for the new object of the interface, with the prototype that the new
 /// target of the construction decides.
 pub(crate) fn construct_wrapper<T: Interface>(
@@ -419,6 +456,35 @@ pub(crate) fn construct_wrapper<T: Interface>(
         register_wrapper_outside_main_world(realm, object, wrapper);
     }
     wrapper
+}
+
+/// A new object of an interface implemented in C++ that the constructor steps of the interface create in Rust.
+pub(crate) trait ConstructedCppObject {
+    /// The start of the cell of the object, a Bindings::GCAllocatedWrappable.
+    fn wrappable(&self) -> NonNull<c_void>;
+}
+
+/// The wrapper that a construction creates for the new object of an interface implemented in C++, which the
+/// Web::Bindings::InterfaceName `interface_name` names, with the prototype that the new target of the construction
+/// decides.
+pub(crate) fn construct_cpp_wrapper(
+    realm: Gc<Realm>,
+    prototype: Gc<Object>,
+    object: impl ConstructedCppObject,
+    interface_name: u16,
+) -> Gc<Object> {
+    // SAFETY: The realm, the object and the prototype are live, and the object implements the interface.
+    let wrapper = unsafe {
+        web_bindings_wrap_constructed_object(
+            realm.as_ptr().cast(),
+            object.wrappable().as_ptr(),
+            prototype.as_ptr().cast(),
+            interface_name,
+        )
+    };
+    let wrapper = NonNull::new(wrapper.cast::<Object>()).expect("LibWeb returns the wrapper of the new object");
+    // SAFETY: LibWeb returns a live wrapper.
+    unsafe { Gc::from_non_null(wrapper) }
 }
 
 fn register_wrapper_outside_main_world<T: Interface>(realm: Gc<Realm>, object: Ref<T>, wrapper: Gc<HostObject>) {
@@ -485,6 +551,12 @@ impl InterfaceCell {
         unsafe { cell.as_ref() }
     }
 
+    /// The VM whose heap the cell lives in.
+    pub(crate) fn vm(&self) -> &Vm {
+        // SAFETY: An InterfaceCell is live for as long as the reference to it.
+        unsafe { crate::bindings::cpp_cell::vm_of_cell(core::ptr::from_ref(self).cast()) }
+    }
+
     /// The object of the interface whose cell this is.
     pub(crate) fn object<T: Interface>(&self) -> Ref<T> {
         self.object_if()
@@ -541,6 +613,30 @@ pub(crate) fn realm_is_window(realm: Gc<Realm>) -> bool {
     unsafe { web_bindings_realm_is_window(realm.as_ptr().cast()) }
 }
 
+/// The navigator compatibility mode, numbered as Web::NavigatorCompatibilityMode is.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NavigatorCompatibilityMode {
+    Chrome = 0,
+    Gecko = 1,
+    WebKit = 2,
+}
+
+unsafe extern "C" {
+    safe fn web_navigator_compatibility_mode() -> NavigatorCompatibilityMode;
+}
+
+/// The navigator compatibility mode of the user agent.
+pub(crate) fn navigator_compatibility_mode() -> NavigatorCompatibilityMode {
+    web_navigator_compatibility_mode()
+}
+
+/// Whether the user agent is in the navigator compatibility mode, which the [NavigatorCompatibilityMode] members are
+/// defined in.
+pub(crate) fn navigator_compatibility_mode_is(mode: NavigatorCompatibilityMode) -> bool {
+    navigator_compatibility_mode() == mode
+}
+
 /// Whether the realm is a secure context, which the [SecureContext] members are defined for.
 pub(crate) fn realm_is_secure_context(realm: Gc<Realm>) -> bool {
     // SAFETY: The realm is live.
@@ -553,10 +649,26 @@ pub(crate) fn realm_exposes_experimental_member(realm: Gc<Realm>, name: &str) ->
     unsafe { web_bindings_realm_exposes_experimental_member(realm.as_ptr().cast(), ak::Span::new(name.as_bytes())) }
 }
 
-/// https://html.spec.whatwg.org/multipage/webappapis.html#report-an-exception
+/// https://html.spec.whatwg.org/multipage/webappapis.html#report-the-exception
 pub(crate) fn report_an_exception(realm: Gc<Realm>, exception: Value) {
-    // SAFETY: The realm and the exception are live.
-    unsafe { web_bindings_report_an_exception(realm.as_ptr().cast(), exception.to_raw()) }
+    // SAFETY: The realm is live.
+    let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(realm.as_ptr().cast()) };
+    exception_reporting::report_the_exception(vm, exception, realm);
+}
+
+/// https://html.spec.whatwg.org/multipage/webappapis.html#report-an-exception
+/// Reports the exception to the global object of the realm, which fires an error event at it.
+pub(crate) fn report_an_exception_to_global_object(realm: Gc<Realm>, exception: Value) {
+    // SAFETY: The realm is live.
+    let vm = unsafe { crate::bindings::cpp_cell::vm_of_cell(realm.as_ptr().cast()) };
+    exception_reporting::report_an_exception(
+        vm,
+        realm.global_object(),
+        exception,
+        None,
+        exception_reporting::OmitError::No,
+        None,
+    );
 }
 
 /// Runs the steps while an execution context of the realm is on the stack, for steps that can run script but that do not
@@ -772,6 +884,27 @@ pub(crate) fn define_operation(
         behaviour,
         length,
         PropertyAttributes::new(Attribute::WRITABLE | Attribute::ENUMERABLE | Attribute::CONFIGURABLE),
+        None,
+    );
+}
+
+/// Defines an unforgeable operation of an interface implemented in C++ on an object of the interface, which is not
+/// writable or configurable, as LibWeb's C++ bindings define it: https://webidl.spec.whatwg.org/#define-the-unforgeable-regular-operations
+pub(crate) fn define_unforgeable_operation(
+    vm: &Vm,
+    realm: Gc<Realm>,
+    object: Gc<Object>,
+    name: &str,
+    behaviour: RawNativeFunctionPointer,
+    length: i32,
+) {
+    object.define_native_function(
+        vm,
+        realm,
+        &PropertyKey::from_utf8(name),
+        behaviour,
+        length,
+        PropertyAttributes::new(Attribute::ENUMERABLE),
         None,
     );
 }

@@ -36,8 +36,6 @@
 #include <LibWeb/Crypto/Crypto.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/EventTiming/PerformanceEventTiming.h>
-#include <LibWeb/Fetch/BindingsGlue.h>
-#include <LibWeb/Fetch/FetchMethod.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/Canvas/PredefinedColorSpace.h>
 #include <LibWeb/HTML/CanvasRenderingContext2D.h>
@@ -46,11 +44,9 @@
 #include <LibWeb/HTML/ImageData.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/OffscreenCanvas.h>
-#include <LibWeb/HTML/PromiseRejectionEvent.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
 #include <LibWeb/HTML/Scripting/ClassicScript.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HTML/Scripting/ExceptionReporter.h>
 #include <LibWeb/HTML/Scripting/Fetching.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/StructuredSerialize.h>
@@ -123,7 +119,6 @@ void WindowOrWorkerGlobalScopeMixin::visit_edges(JS::Cell::Visitor& visitor)
     visitor.visit(m_crypto);
     visitor.visit(m_cache_storage);
     visitor.visit(m_trusted_type_policy_factory);
-    visitor.visit(m_about_to_be_notified_rejected_promises_list);
 }
 
 void WindowOrWorkerGlobalScopeMixin::finalize()
@@ -195,19 +190,6 @@ WebIDL::ExceptionOr<Utf16String> WindowOrWorkerGlobalScopeMixin::atob(Utf16View 
     return builder.to_string();
 }
 
-// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#dom-queuemicrotask
-void WindowOrWorkerGlobalScopeMixin::queue_microtask(WebIDL::CallbackType& callback)
-{
-    GC::Ptr<DOM::Document> document;
-    if (is<Window>(this_impl()))
-        document = &static_cast<Window&>(this_impl()).associated_document();
-
-    // The queueMicrotask(callback) method must queue a microtask to invoke callback with « » and "report".
-    HTML::queue_a_microtask(document, GC::create_function(GC::Heap::the(), GC::captures(callback), [](auto& callback) {
-        (void)WebIDL::invoke_callback(callback, {}, WebIDL::ExceptionBehavior::Report, {});
-    }));
-}
-
 // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#dom-createimagebitmap
 void WindowOrWorkerGlobalScopeMixin::create_image_bitmap(JS::Realm& realm, ImageBitmapSource image, ImageBitmapOptions options, GC::Ref<WebIDL::Promise> promise) const
 {
@@ -225,20 +207,10 @@ extern "C" {
 bool web_canvas_2d_read_back_video_frame(void* video_wrapper, Optional<Gfx::DecodedImageFrame>* out_frame);
 // Defined in Bindings/Rust/src/html/exports.rs.
 void web_rust_event_source_forcibly_close_all(JSVM*, void* realm);
-JSCompletion web_rust_structured_clone(JSVM*, void* realm, JSValue, JSObject* const* transfer, size_t count);
 // Defined in Bindings/Rust/src/performance_timeline/exports.rs.
 HighResolutionTime::Performance* web_rust_performance_timeline_performance(JSVM*, void* realm);
 void web_rust_performance_timeline_queue_performance_entry(JSVM*, void* realm, PerformanceTimeline::PerformanceEntry*);
 void web_rust_performance_timeline_add_performance_entry(JSVM*, void* realm, PerformanceTimeline::PerformanceEntry*, bool check_if_performance_buffer_is_full);
-}
-
-// https://html.spec.whatwg.org/multipage/structured-data.html#dom-structuredclone
-WebIDL::ExceptionOr<JS::Value> WindowOrWorkerGlobalScopeMixin::structured_clone(JS::Realm& realm, JS::Value value, Bindings::StructuredSerializeOptions const& options)
-{
-    Vector<JSObject*> transfer;
-    for (auto const& object : options.transfer)
-        transfer.append(JS::HostABI::object_to_abi(object.ptr()));
-    return TRY(JS::HostABI::completion_from_abi<JS::Value>(web_rust_structured_clone(JS::HostABI::vm_to_abi(realm.vm()), &realm, JS::HostABI::value_to_abi(value), transfer.data(), transfer.size())));
 }
 
 static Compositor::CompositorHost* compositor_host_for(JS::Object& global_object)
@@ -902,15 +874,13 @@ WebIDL::ExceptionOr<i32> WindowOrWorkerGlobalScopeMixin::run_timer_initializatio
     // 2. Let thisArg be global if that is a WorkerGlobalScope object; otherwise let thisArg be the WindowProxy that corresponds to global.
 
     // 3. If previousId was given, let id be previousId; otherwise, let id be an implementation-defined integer that is greater than zero and does not already exist in global's map of setTimeout and setInterval IDs.
-    auto id = previous_id.has_value() ? previous_id.value() : m_timer_id_allocator.allocate();
+    auto id = previous_id.has_value() ? previous_id.value() : allocate_timer_id();
 
     // 4. If the surrounding agent's event loop's currently running task is a task that was created by this algorithm,
     //    then let nesting level be the task's timer nesting level. Otherwise, let nesting level be 0.
     // NB: Only a task created by this algorithm, or a microtask run in such a task's checkpoint, carries a nonzero
     //     timer nesting level — so reading the level of whatever task is running covers both cases.
-    u32 nesting_level = 0;
-    if (auto currently_running_task = relevant_agent(relevant_global_object(*this)).event_loop->currently_running_task())
-        nesting_level = currently_running_task->timer_nesting_level();
+    u32 nesting_level = relevant_agent(relevant_global_object(*this)).event_loop->timer_nesting_level_of_currently_running_task();
 
     // 5. If timeout is less than 0, then set timeout to 0.
     if (timeout < 0)
@@ -974,7 +944,7 @@ WebIDL::ExceptionOr<i32> WindowOrWorkerGlobalScopeMixin::run_timer_initializatio
                     }
                     return Bindings::wrap(world, realm, GC::Ref { self.this_impl() });
                 }();
-                (void)WebIDL::invoke_callback(*callback, this_value, WebIDL::ExceptionBehavior::Report, arguments);
+                WebIDL::web_webidl_invoke_callback_and_report(callback->vm(), *callback, this_value, arguments.data(), arguments.size());
             },
             // 6. Otherwise:
             [&](Utf16String const& source) {
@@ -1117,16 +1087,6 @@ void WindowOrWorkerGlobalScopeMixin::close_all_idb_connections()
     IndexedDB::close_all_database_connections(relevant_realm(*this));
 }
 
-void WindowOrWorkerGlobalScopeMixin::register_web_socket(Badge<WebSockets::WebSocket>, GC::Ref<WebSockets::WebSocket> web_socket)
-{
-    m_registered_web_sockets.append(web_socket);
-}
-
-void WindowOrWorkerGlobalScopeMixin::unregister_web_socket(Badge<WebSockets::WebSocket>, GC::Ref<WebSockets::WebSocket> web_socket)
-{
-    m_registered_web_sockets.remove(web_socket);
-}
-
 void WindowOrWorkerGlobalScopeMixin::set_has_pending_activity(DOM::EventTarget& object, bool has_pending_activity)
 {
     if (has_pending_activity)
@@ -1140,22 +1100,33 @@ bool WindowOrWorkerGlobalScopeMixin::has_pending_activity(DOM::EventTarget const
     return m_objects_with_pending_activity.contains(const_cast<DOM::EventTarget&>(object));
 }
 
+// Defined in Bindings/Rust/src/web_sockets/web_socket.rs.
+extern "C" bool web_web_socket_make_disappear_all(JSVM*, void* realm);
+
 WindowOrWorkerGlobalScopeMixin::AffectedAnyWebSockets WindowOrWorkerGlobalScopeMixin::make_disappear_all_web_sockets()
 {
-    auto affected_any_web_sockets = AffectedAnyWebSockets::No;
+    // NB: The WebSockets of the realm are in Rust, which makes them disappear.
+    if (web_web_socket_make_disappear_all(JS::HostABI::vm_to_abi(JS::VM::the()), &relevant_realm(*this)))
+        return AffectedAnyWebSockets::Yes;
+    return AffectedAnyWebSockets::No;
+}
 
-    for (auto& web_socket : m_registered_web_sockets) {
-        web_socket.make_disappear();
-        affected_any_web_sockets = AffectedAnyWebSockets::Yes;
+// Timer IDs count up from 1, wrapping at the largest i32 and skipping any still in use, since pages clear "every timer"
+// by counting down from the ID of a new one.
+i32 WindowOrWorkerGlobalScopeMixin::allocate_timer_id()
+{
+    for (;;) {
+        auto id = m_next_timer_id;
+        m_next_timer_id = id == NumericLimits<i32>::max() ? 1 : id + 1;
+        if (!m_timers.contains(id) && !m_internal_timer_ids.contains(id))
+            return id;
     }
-
-    return affected_any_web_sockets;
 }
 
 // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#run-steps-after-a-timeout
 i32 WindowOrWorkerGlobalScopeMixin::run_steps_after_a_timeout(u64 timeout, GC::Ref<GC::Function<void()>> completion_step)
 {
-    auto timer_key = m_timer_id_allocator.allocate();
+    auto timer_key = allocate_timer_id();
     m_internal_timer_ids.set(timer_key);
     run_internal_timer(timer_key, timeout, completion_step);
     return timer_key;
@@ -1231,7 +1202,7 @@ void WindowOrWorkerGlobalScopeMixin::run_steps_after_a_timeout_impl(i32 timeout,
         }
     } else {
         // 2. If timerKey is not given, then set it to a new unique non-numeric value.
-        timer_key = m_timer_id_allocator.allocate();
+        timer_key = allocate_timer_id();
     }
 
     // FIXME: 3. Let startTime be the current high resolution time given global.
@@ -1394,86 +1365,6 @@ void WindowOrWorkerGlobalScopeMixin::document_audio_play_state_changed(Badge<DOM
     realign_timers();
 }
 
-void WindowOrWorkerGlobalScopeMixin::push_onto_outstanding_rejected_promises_weak_set(GC::Ptr<JS::Promise> promise)
-{
-    m_outstanding_rejected_promises_weak_set.append(promise);
-}
-
-bool WindowOrWorkerGlobalScopeMixin::remove_from_outstanding_rejected_promises_weak_set(GC::Ptr<JS::Promise> promise)
-{
-    return m_outstanding_rejected_promises_weak_set.remove_first_matching([&](auto const& promise_in_set) {
-        return promise == promise_in_set.ptr();
-    });
-}
-
-void WindowOrWorkerGlobalScopeMixin::push_onto_about_to_be_notified_rejected_promises_list(GC::Ref<JS::Promise> promise)
-{
-    if (!m_about_to_be_notified_rejected_promises_list)
-        m_about_to_be_notified_rejected_promises_list = GC::Heap::the().allocate<GC::HeapVector<GC::Ref<JS::Promise>>>();
-    m_about_to_be_notified_rejected_promises_list->elements().append(promise);
-}
-
-bool WindowOrWorkerGlobalScopeMixin::remove_from_about_to_be_notified_rejected_promises_list(GC::Ref<JS::Promise> promise)
-{
-    if (!m_about_to_be_notified_rejected_promises_list)
-        return false;
-    return m_about_to_be_notified_rejected_promises_list->elements().remove_first_matching([&](auto& promise_in_list) {
-        return promise == promise_in_list;
-    });
-}
-
-// https://html.spec.whatwg.org/multipage/webappapis.html#notify-about-rejected-promises
-void WindowOrWorkerGlobalScopeMixin::notify_about_rejected_promises(Badge<EventLoop>)
-{
-    // 1. Let list be a copy of settings object's about-to-be-notified rejected promises list.
-    auto list = m_about_to_be_notified_rejected_promises_list;
-
-    // 2. If list is empty, return.
-    if (!list || list->elements().is_empty())
-        return;
-
-    // 3. Clear settings object's about-to-be-notified rejected promises list.
-    m_about_to_be_notified_rejected_promises_list = nullptr;
-
-    // 4. Let global be settings object's global object.
-    auto& global = this_impl();
-    auto& global_object = relevant_global_object(*this);
-
-    // 5. Queue a global task on the DOM manipulation task source given global to run the following substep:
-    queue_global_task(Task::Source::DOMManipulation, global_object, GC::create_function(GC::Heap::the(), GC::captures(global, move(list)), [](auto& global, auto& list) {
-        auto& self = as<WindowOrWorkerGlobalScopeMixin>(global);
-        auto& realm = relevant_realm(self);
-
-        // NB: The weak set drops the promises that died once here, rather than each time a promise is added to it.
-        self.m_outstanding_rejected_promises_weak_set.remove_all_matching([](auto const& promise_in_set) { return !promise_in_set; });
-
-        // 1. For each promise p in list:
-        for (auto const& promise : list->elements()) {
-
-            // 1. If p's [[PromiseIsHandled]] internal slot is true, continue to the next iteration of the loop.
-            if (promise->is_handled())
-                continue;
-
-            // 2. Let notHandled be the result of firing an event named unhandledrejection at global, using PromiseRejectionEvent, with the cancelable attribute initialized to true,
-            //    the promise attribute initialized to p, and the reason attribute initialized to the value of p's [[PromiseResult]] internal slot.
-            auto promise_rejection_event = create_promise_rejection_event(realm, HTML::EventNames::unhandledrejection, { .cancelable = true }, *promise, promise->result());
-
-            bool not_handled = global.dispatch_event(*promise_rejection_event);
-
-            // 3. If notHandled is false, then the promise rejection is handled. Otherwise, the promise rejection is not handled.
-
-            // 4. If p's [[PromiseIsHandled]] internal slot is false, add p to settings object's outstanding rejected promises weak set.
-            if (!promise->is_handled())
-                self.push_onto_outstanding_rejected_promises_weak_set(promise);
-
-            // This algorithm results in promise rejections being marked as handled or not handled. These concepts parallel handled and not handled script errors.
-            // If a rejection is still not handled after this, then the rejection may be reported to a developer console.
-            if (not_handled)
-                HTML::report_exception_to_console(promise->result(), realm, ErrorInPromise::Yes);
-        }
-    }));
-}
-
 // https://w3c.github.io/hr-time/#dom-windoworworkerglobalscope-performance
 GC::Ref<HighResolutionTime::Performance> WindowOrWorkerGlobalScopeMixin::performance()
 {
@@ -1488,13 +1379,6 @@ GC::Ref<IndexedDB::IDBFactory> WindowOrWorkerGlobalScopeMixin::indexed_db()
     return *m_indexed_db;
 }
 
-// https://html.spec.whatwg.org/multipage/webappapis.html#dom-reporterror
-void WindowOrWorkerGlobalScopeMixin::report_error(JS::Value e)
-{
-    // The reportError(e) method steps are to report an exception e for this.
-    report_an_exception(relevant_global_object(*this), e);
-}
-
 // https://w3c.github.io/webcrypto/#dom-windoworworkerglobalscope-crypto
 GC::Ref<Crypto::Crypto> WindowOrWorkerGlobalScopeMixin::crypto()
 {
@@ -1507,7 +1391,7 @@ GC::Ref<Crypto::Crypto> WindowOrWorkerGlobalScopeMixin::crypto()
 GC::Ref<ServiceWorker::CacheStorage> WindowOrWorkerGlobalScopeMixin::caches()
 {
     if (!m_cache_storage)
-        m_cache_storage = GC::Heap::the().allocate<ServiceWorker::CacheStorage>();
+        m_cache_storage = ServiceWorker::CacheStorage::create();
     return GC::Ref { *m_cache_storage };
 }
 
@@ -1573,17 +1457,26 @@ bool WindowOrWorkerGlobalScopeMixin::expose_experimental_interface(EnvironmentSe
 
 }
 
-namespace Web::Bindings {
-
-WebIDL::ExceptionOr<GC::Ref<WebIDL::Promise>> fetch(JS::Realm& realm, HTML::WindowOrWorkerGlobalScopeMixin& global_scope, Fetch::RequestInfo const& input, RequestInit const& init)
-{
-    (void)global_scope;
-    return Fetch::fetch(realm, input, init);
-}
-
-}
-
 namespace Web::HTML {
+
+extern "C" DOM::EventTarget* web_html_set_in_error_reporting_mode(JSObject* global_object, bool enter);
+
+// Sets the in error reporting mode of the global object, if it is a Window or a WorkerGlobalScope. When entering the
+// mode, returns its EventTarget if it was not in the mode already, and null otherwise.
+DOM::EventTarget* web_html_set_in_error_reporting_mode(JSObject* global_object, bool enter)
+{
+    auto* global_scope = window_or_worker_global_scope_from_global_object(*JS::HostABI::object_from_abi(global_object));
+    if (!global_scope)
+        return nullptr;
+    if (!enter) {
+        global_scope->set_in_error_reporting_mode(false);
+        return nullptr;
+    }
+    if (global_scope->is_in_error_reporting_mode())
+        return nullptr;
+    global_scope->set_in_error_reporting_mode(true);
+    return &global_scope->this_impl();
+}
 
 extern "C" void web_html_window_or_worker_global_scope_register_permission_status(JSObject* global_object, DOM::EventTarget* status);
 

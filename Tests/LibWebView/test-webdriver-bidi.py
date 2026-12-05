@@ -147,6 +147,8 @@ class ReloadServer(webdriver_helpers.LocalHTTPServer):
         )
         self.held_body: bytes = b"BiDi held body\n" * 64
         self.release_held_body: threading.Event = threading.Event()
+        self.held_navigation_received: threading.Event = threading.Event()
+        self.release_held_navigation: threading.Event = threading.Event()
 
 
 class ReloadHandler(http.server.BaseHTTPRequestHandler):
@@ -256,6 +258,26 @@ class ReloadHandler(http.server.BaseHTTPRequestHandler):
                 self.wfile.write(body)
             except (BrokenPipeError, ConnectionResetError):
                 pass
+            return
+        if self.path == "/held-navigation":
+            server.held_navigation_received.set()
+            if not server.release_held_navigation.wait(30):
+                raise TimeoutError("The test did not release the held navigation")
+            body = b"<!doctype html><title>Held navigation</title>"
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+        if self.path == "/empty-http-error":
+            self.send_response(404)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
             return
         if self.path.startswith("/network-held-body/"):
             body = server.held_body
@@ -1703,7 +1725,7 @@ def check_network_intercepted_adopted_navigation(bidi, context, server, action):
             wait_for_value("document.URL", url)
             # The URL changes when the document is created, before the parser reaches its title.
             wait_for_value("document.title", "Provided document")
-        # A failed navigation settles too, with an error document, before the next navigation starts.
+        # A failed navigation answers before its error document replaces the page, which the next navigation follows.
         result = bidi.response(navigation)
         if action != "fail":
             assert result["type"] == "success", result
@@ -2235,6 +2257,47 @@ def check_network_adopted_navigation_events(bidi, context, server):
         if sys.exc_info()[0] is None:
             bidi.command("session.unsubscribe", {"subscriptions": [subscription]})
             bidi.command("browsingContext.navigate", {"context": context, "url": "about:blank", "wait": "complete"})
+
+
+def check_empty_http_error_navigation(bidi, context, server):
+    # The error page shown for an empty HTTP error response is the navigation's document.
+    url = f"http://127.0.0.1:{server.server_port}/empty-http-error"
+    subscription = bidi.command(
+        "session.subscribe",
+        {"events": ["browsingContext.navigationCommitted", "browsingContext.load"], "contexts": [context]},
+    )["subscription"]
+    try:
+        navigation = bidi.command("browsingContext.navigate", {"context": context, "url": url, "wait": "complete"})[
+            "navigation"
+        ]
+        assert navigation is not None
+        committed = bidi.event("browsingContext.navigationCommitted")
+        assert committed["context"] == context and committed["navigation"] == navigation, committed
+        loaded = bidi.event("browsingContext.load")
+        assert loaded["context"] == context and loaded["navigation"] == navigation, loaded
+    finally:
+        if sys.exc_info()[0] is None:
+            bidi.command("session.unsubscribe", {"subscriptions": [subscription]})
+            bidi.command("browsingContext.navigate", {"context": context, "url": "about:blank", "wait": "complete"})
+
+
+def check_stopped_navigation_ends_navigate(bidi, context, server):
+    # A navigate command ends when script stops its navigation while the response is awaited.
+    origin = f"http://127.0.0.1:{server.server_port}"
+    bidi.command("browsingContext.navigate", {"context": context, "url": f"{origin}/reload", "wait": "complete"})
+    server.held_navigation_received.clear()
+    server.release_held_navigation.clear()
+    try:
+        navigate = bidi.send(
+            "browsingContext.navigate", {"context": context, "url": f"{origin}/held-navigation", "wait": "complete"}
+        )
+        assert server.held_navigation_received.wait(10), "The navigation did not request its document"
+        bidi.evaluate(context, "window.stop(); 0")
+        result = bidi.response(navigate)
+        assert result["type"] == "error" and result["error"] == "unknown error", result
+        assert bidi.evaluate(context, "document.URL")["result"]["value"] == f"{origin}/reload"
+    finally:
+        server.release_held_navigation.set()
 
 
 def check_network_abort_before_transport(bidi, context, server):
@@ -3168,6 +3231,8 @@ def run_test(
             check_network_interception(bidi, context, server, network_interception_case)
             check_network_download_events(bidi, context, server, downloads)
             check_network_adopted_navigation_events(bidi, context, server)
+            check_empty_http_error_navigation(bidi, context, server)
+            check_stopped_navigation_ends_navigate(bidi, context, server)
             check_network_adopted_frame_events(bidi, context, server)
             check_network_refused_frame_events(bidi, context, server)
             check_network_abort_before_transport(bidi, context, server)

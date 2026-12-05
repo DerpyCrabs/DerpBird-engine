@@ -72,6 +72,11 @@
 #include <QWidget>
 #include <QWindow>
 
+#if defined(AK_OS_WINDOWS)
+#    include <AK/Windows.h>
+#    include <dwmapi.h>
+#endif
+
 namespace Ladybird {
 
 static constexpr int LADYBIRD_MENU_WIDTH = 280;
@@ -380,7 +385,7 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
     setWindowFlag(Qt::NoTitleBarBackgroundHint);
     setAttribute(Qt::WA_ContentsMarginsRespectsSafeArea, false);
 #else
-    setWindowFlag(Qt::FramelessWindowHint, !is_app_window() && client_side_decorations_requested());
+    set_client_side_decoration_flags(!is_app_window() && client_side_decorations_requested());
 
     // Wayland uses the window mask for input only, so the corners also need a transparent background.
     if (QGuiApplication::platformName().startsWith("wayland"))
@@ -404,6 +409,9 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
     qApp->installEventFilter(this);
     update_window_border();
 
+    m_tabs_container->on_vertical_tabs_toggle_requested = [this] {
+        toggle_sidebar();
+    };
     update_tabs_display();
 
     m_screen_observer = new WindowScreenObserver(*this);
@@ -418,7 +426,7 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
         if (m_derpbird_chrome)
             m_derpbird_chrome->update_display_metadata(m_screen_observer->device_pixel_ratio(), m_screen_observer->display_id(), m_screen_observer->refresh_rate());
         for_each_tab([this](auto& tab) {
-            tab.view().set_display_metadata(m_screen_observer->display_id(), m_screen_observer->refresh_rate(), m_screen_observer->screen_shows_high_dynamic_range());
+            tab.view().set_display_metadata(m_screen_observer->display_id(), m_screen_observer->refresh_rate(), m_screen_observer->high_dynamic_range_headroom());
         });
     };
 
@@ -531,32 +539,7 @@ void BrowserWindow::initialize_application_actions()
     auto& application = Application::the();
 
     // Add all actions to the window itself. This allows shortcuts to activate when the system menu bar is not visible.
-    addAction(application.new_tab_action());
-    addAction(application.new_window_action());
-    addAction(application.new_private_window_action());
-    addAction(application.reopen_recently_closed_tab_action());
-    addAction(application.close_current_tab_action());
-    addAction(application.open_next_tab_action());
-    addAction(application.open_previous_tab_action());
-    addAction(application.search_tabs_action());
-    addAction(application.move_focus_action());
-    addAction(application.open_file_action());
-    addAction(application.open_settings_action());
-    addAction(application.open_downloads_action());
-    addAction(application.toggle_bookmark_bar_action());
-    addAction(application.toggle_sidebar_action());
-    addAction(application.open_location_action());
-    addAction(application.navigate_back_action());
-    addAction(application.navigate_forward_action());
-    addAction(application.reload_action());
-    addAction(application.reload_bypassing_cache_action());
-    addAction(application.find_in_page_action());
-    addAction(application.find_next_action());
-    addAction(application.find_previous_action());
-    addAction(application.zoom_in_action());
-    addAction(application.zoom_out_action());
-    addAction(application.reset_zoom_action());
-    addAction(application.quit_action());
+    application.add_global_application_actions(*this);
 
     // On Linux, Alt+number is the conventional shortcut for selecting a tab.
     Vector<Qt::KeyboardModifier, 2> tab_selection_modifiers { Qt::ControlModifier };
@@ -636,18 +619,10 @@ void BrowserWindow::initialize_ladybird_menu()
 
     m_ladybird_menu->addMenu(application.history_menu());
     m_ladybird_menu->addMenu(application.bookmarks_menu());
-    auto* downloads_action = m_ladybird_menu->addAction("Downloads");
-    downloads_action->setShortcutVisibleInContextMenu(true);
-    // NB: The application's own downloads action owns the shortcut. This item only shows it.
-#if defined(AK_OS_MACOS)
-    downloads_action->setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_L));
-#else
-    downloads_action->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_J));
-#endif
-    downloads_action->setShortcutContext(Qt::WidgetShortcut);
-    QObject::connect(downloads_action, &QAction::triggered, this, [this] {
+    auto* downloads_action = add_menu_action(*m_ladybird_menu, "Downloads"sv, [this] {
         toolbar().show_downloads_popover();
     });
+    set_shortcut_hint(*downloads_action, *application.open_downloads_action());
     m_ladybird_menu->addSeparator();
 
     m_ladybird_menu_zoom_row = new MenuZoomRow(*m_ladybird_menu, *application.zoom_out_action(), *application.reset_zoom_action(), *application.zoom_in_action(), toolbar().zoom_level_action());
@@ -742,12 +717,33 @@ void BrowserWindow::show_window_context_menu(QPoint global_position)
 void BrowserWindow::update_tabs_display()
 {
     auto const& settings = Application::settings().tab_settings();
-    m_tabs_container->set_vertical_tabs_enabled(settings.vertical_tabs_enabled);
-    m_tabs_container->set_vertical_tabs_expanded(settings.vertical_tabs_expanded);
-    m_tabs_container->set_vertical_tabs_expand_on_hover(settings.vertical_tabs_expand_on_hover);
+
+    // Each window's sidebar stays open or collapsed as the user left it there. The setting is the state a new window
+    // starts in, and every window takes it again when the layout changes, since that can open the sidebar to show it.
     // NB: With everything in the sidebar, the sidebar is on the left, beside the traffic lights.
-    m_tabs_container->set_vertical_tabs_position(settings.everything_in_sidebar ? WebView::VerticalTabsPosition::Left : settings.vertical_tabs_position);
+    auto position = settings.everything_in_sidebar ? WebView::VerticalTabsPosition::Left : settings.vertical_tabs_position;
+    SidebarLayout layout { settings.vertical_tabs_enabled, settings.everything_in_sidebar, position };
+    if (m_sidebar_layout != layout) {
+        m_sidebar_layout = layout;
+        m_sidebar_expanded = settings.vertical_tabs_expanded;
+    }
+
+    m_tabs_container->set_vertical_tabs_enabled(settings.vertical_tabs_enabled);
+    m_tabs_container->set_vertical_tabs_expanded(m_sidebar_expanded);
+    m_tabs_container->set_vertical_tabs_expand_on_hover(settings.vertical_tabs_expand_on_hover);
+    m_tabs_container->set_vertical_tabs_position(position);
     m_tabs_container->set_everything_in_sidebar(settings.everything_in_sidebar);
+}
+
+void BrowserWindow::toggle_sidebar()
+{
+    m_sidebar_expanded = !m_sidebar_expanded;
+    m_tabs_container->set_vertical_tabs_expanded(m_sidebar_expanded);
+    Application::the().update_vertical_tabs_action();
+
+    auto tab_settings = Application::settings().tab_settings();
+    tab_settings.vertical_tabs_expanded = m_sidebar_expanded;
+    Application::settings().set_tab_settings(tab_settings);
 }
 
 void BrowserWindow::rebuild_bookmarks_menu()
@@ -985,8 +981,8 @@ void BrowserWindow::initialize_tab(Tab* tab)
     QObject::connect(tab, &Tab::title_changed, this, &BrowserWindow::tab_title_changed);
     QObject::connect(tab, &Tab::favicon_changed, this, &BrowserWindow::tab_favicon_changed);
     QObject::connect(tab, &Tab::audio_state_changed, this, &BrowserWindow::tab_audio_state_changed);
-    QObject::connect(tab, &Tab::microphone_in_use_changed, this, [this] {
-        m_tabs_container->tab_bar()->update_microphone_indicators();
+    QObject::connect(tab, &Tab::capture_in_use_changed, this, [this] {
+        m_tabs_container->tab_bar()->update_capture_indicators();
     });
     QObject::connect(tab, &Tab::loading_changed, this, [this] {
         m_tabs_container->tab_bar()->update_loading_ring_animation();
@@ -1083,7 +1079,7 @@ void BrowserWindow::adopt_tab(Tab& tab, int index)
 
     if (tab.is_loaded()) {
         tab.view().set_device_pixel_ratio(m_screen_observer->device_pixel_ratio());
-        tab.view().set_display_metadata(m_screen_observer->display_id(), m_screen_observer->refresh_rate(), m_screen_observer->screen_shows_high_dynamic_range());
+        tab.view().set_display_metadata(m_screen_observer->display_id(), m_screen_observer->refresh_rate(), m_screen_observer->high_dynamic_range_headroom());
     }
 
     m_tabs_container->set_current_tab(&tab);
@@ -1817,7 +1813,7 @@ void BrowserWindow::update_window_decoration_state()
         auto was_fullscreen = isFullScreen();
         auto was_maximized = isMaximized();
 
-        setWindowFlag(Qt::FramelessWindowHint, should_be_frameless);
+        set_client_side_decoration_flags(should_be_frameless);
 
         if (was_visible) {
             if (was_fullscreen)
@@ -1863,6 +1859,10 @@ void BrowserWindow::set_always_on_top(bool always_on_top)
     overrideWindowFlags(flags);
     if (auto* handle = windowHandle())
         handle->setFlags(flags);
+#if defined(AK_OS_WINDOWS)
+    // Qt gives the native window the styles of the flags, which leave out the frame's.
+    give_frameless_window_native_frame_styles();
+#endif
 }
 
 void BrowserWindow::tab_audio_state_changed(int index)
@@ -2068,6 +2068,10 @@ void BrowserWindow::exit_fullscreen()
 
 bool BrowserWindow::event(QEvent* event)
 {
+#if defined(AK_OS_WINDOWS)
+    if (event->type() == QEvent::WinIdChange)
+        give_frameless_window_native_frame_styles();
+#endif
 #if defined(AK_OS_MACOS)
     // NB: Qt sends the show event before the native window appears, so it never shows with its controls unmoved.
     if (event->type() == QEvent::Show) {
@@ -2424,19 +2428,82 @@ void BrowserWindow::config_variable_changed(WebView::ConfigVariableID variable)
         update_window_decoration_state();
 }
 
+void BrowserWindow::set_client_side_decoration_flags(bool enabled)
+{
+    setWindowFlag(Qt::FramelessWindowHint, enabled);
+#if defined(AK_OS_WINDOWS)
+    give_frameless_window_native_frame_styles();
+#endif
+}
+
+#if defined(AK_OS_WINDOWS)
+// Windows gives a window with the styles of a resizable frame its shadow and its rounded corners. Qt leaves those
+// styles off a frameless window, but answers for it that the whole window is its client area, so that there is no
+// frame to see: the window keeps Qt's geometry, and the chrome still finds the edges to resize the window by itself.
+void BrowserWindow::give_frameless_window_native_frame_styles()
+{
+    if (!windowFlags().testFlag(Qt::FramelessWindowHint) || internalWinId() == 0)
+        return;
+    auto window = reinterpret_cast<HWND>(internalWinId());
+    static constexpr LONG_PTR frame_styles = WS_THICKFRAME | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+    auto style = GetWindowLongPtrW(window, GWL_STYLE);
+    if ((style & frame_styles) != frame_styles) {
+        SetWindowLongPtrW(window, GWL_STYLE, style | frame_styles);
+        SetWindowPos(window, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    }
+    // A window that started out as a popup is not rounded unless it asks to be.
+    DWM_WINDOW_CORNER_PREFERENCE corner_preference = DWMWCP_ROUND;
+    DwmSetWindowAttribute(window, DWMWA_WINDOW_CORNER_PREFERENCE, &corner_preference, sizeof(corner_preference));
+}
+
+// A maximized window with the styles of a resizable frame hangs past the edges of the work area by as much as the frame
+// would be thick. With no frame there to hide, the contents stay inside the work area. A full screen window covers the
+// whole screen instead, though it stays maximized as well.
+QMargins BrowserWindow::maximized_window_overhang() const
+{
+    if (!windowFlags().testFlag(Qt::FramelessWindowHint) || !isMaximized() || isFullScreen() || internalWinId() == 0)
+        return {};
+    auto window = reinterpret_cast<HWND>(internalWinId());
+    RECT window_rect {};
+    MONITORINFO monitor_info {};
+    monitor_info.cbSize = sizeof(monitor_info);
+    if (!GetWindowRect(window, &window_rect) || !GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor_info))
+        return {};
+    auto const& work_area = monitor_info.rcWork;
+    auto to_logical = [&](LONG overhang) { return qCeil(max<LONG>(overhang, 0) / devicePixelRatioF()); };
+    return QMargins(to_logical(work_area.left - window_rect.left), to_logical(work_area.top - window_rect.top),
+        to_logical(window_rect.right - work_area.right), to_logical(window_rect.bottom - work_area.bottom));
+}
+#endif
+
 bool BrowserWindow::should_draw_window_border() const
 {
+#if defined(AK_OS_WINDOWS)
+    // Windows draws the border of the window itself.
+    return false;
+#else
     return windowFlags().testFlag(Qt::FramelessWindowHint) && !isFullScreen() && !isMaximized();
+#endif
 }
 
 void BrowserWindow::update_window_border()
 {
+#if defined(AK_OS_WINDOWS)
+    // A minimized window lies far off the screen, so it would seem to hang far past the work area. It keeps the margins
+    // it had.
+    if (isMinimized())
+        return;
+#endif
     auto draw_border = should_draw_window_border();
 
     // The rectangular contents must fit inside the inner edge of the rounded outline. Child widgets paint after us,
     // and native page surfaces on Wayland are not clipped by the window mask.
     auto contents_inset = draw_border ? qCeil(WINDOW_CORNER_RADIUS - ((WINDOW_CORNER_RADIUS - 1) / AK::sqrt(2.0))) : 0;
-    setContentsMargins(contents_inset, contents_inset, contents_inset, contents_inset);
+    auto contents_margins = QMargins(contents_inset, contents_inset, contents_inset, contents_inset);
+#if defined(AK_OS_WINDOWS)
+    contents_margins += maximized_window_overhang();
+#endif
+    setContentsMargins(contents_margins);
 
     if (draw_border) {
         QPainterPath outline;

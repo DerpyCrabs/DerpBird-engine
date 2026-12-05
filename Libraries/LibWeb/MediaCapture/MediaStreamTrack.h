@@ -55,14 +55,14 @@ using MediaTrackConstraints = Bindings::MediaTrackConstraints;
 using MediaTrackSettings = Bindings::MediaTrackSettings;
 using ULongRange = Bindings::ULongRange;
 
-// Receives interleaved float32 PCM on the producing thread. Implementations must hand it off
-// without blocking or touching GC-managed objects.
+// Receives interleaved float32 PCM on the producing thread, with the time its first frame was captured at.
+// Implementations must hand it off without blocking or touching GC-managed objects.
 struct AudioFrameSink final : public AtomicRefCounted<AudioFrameSink> {
-    void deliver(float const* samples, size_t frames, u8 channels, u32 rate)
+    void deliver(float const* samples, size_t frames, u8 channels, u32 rate, MonotonicTime captured_at)
     {
         MutexLocker locker(m_mutex);
         if (on_frames)
-            on_frames(samples, frames, channels, rate);
+            on_frames(samples, frames, channels, rate, captured_at);
     }
     void deactivate() const
     {
@@ -70,7 +70,7 @@ struct AudioFrameSink final : public AtomicRefCounted<AudioFrameSink> {
         on_frames = nullptr;
     }
     mutable Mutex m_mutex;
-    mutable Function<void(float const* samples, size_t frame_count, u8 channel_count, u32 sample_rate)> on_frames;
+    mutable Function<void(float const* samples, size_t frame_count, u8 channel_count, u32 sample_rate, MonotonicTime captured_at)> on_frames;
 };
 
 // Atomically ref-counted because backend callbacks may outlive the GC-managed track.
@@ -84,7 +84,7 @@ public:
     // https://w3c.github.io/mediacapture-main/#dfn-enabled
     void set_silenced(bool silenced) { m_silenced.store(silenced, AK::MemoryOrder::memory_order_relaxed); }
 
-    void deliver(float const* samples, size_t frame_count, u8 channel_count, u32 sample_rate);
+    void deliver(float const* samples, size_t frame_count, u8 channel_count, u32 sample_rate, MonotonicTime captured_at);
 
 private:
     Mutex m_mutex;
@@ -102,13 +102,9 @@ class VideoTrackEncoder;
 struct EncodedVideoFrame {
     Media::CodecID codec_id { Media::CodecID::Unknown };
     bool is_key_frame { false };
-    // Advances at the rate the frames were captured at, from an arbitrary start.
-    AK::Duration timestamp;
+    MonotonicTime captured_at;
     ReadonlyBytes data;
 };
-
-// Returns the video size for key frames of supported codecs.
-Optional<Gfx::IntSize> key_frame_size(EncodedVideoFrame const&);
 
 // Receives a track's video on the main thread, starting from a key frame and without gaps that would keep the frames
 // from being decoded.
@@ -119,6 +115,9 @@ struct VideoFrameSink final : public RefCounted<VideoFrameSink> {
     // The codec the sink takes frames in, from a track that encodes for its sinks; any, if there is none. Set before
     // the sink is added to a track. A track that carries frames as its source encoded them gives every sink those.
     Optional<Media::CodecID> codec;
+    // Called when the track's output is enabled or disabled, or it is muted, unmuted or ended, and while the track is
+    // disabled, when the size of its source's pictures changes.
+    Function<void()> on_output_change;
 };
 
 // Spec: https://w3c.github.io/mediacapture-main/#mediastreamtrack
@@ -142,13 +141,9 @@ public:
     bool muted() const { return m_muted; }
     // For the track's source to say whether it has media to give at the moment.
     void set_muted(bool);
-
-    void set_onmute(WebIDL::CallbackType*);
-    WebIDL::CallbackType* onmute();
-    void set_onunmute(WebIDL::CallbackType*);
-    WebIDL::CallbackType* onunmute();
-    void set_onended(WebIDL::CallbackType*);
-    WebIDL::CallbackType* onended();
+    // https://w3c.github.io/webrtc-pc/#dom-rtcrtpsender-track
+    // the track's output is disabled, i.e. the track is disabled and/or muted
+    bool output_is_disabled() const { return !m_enabled || m_muted; }
 
     MediaStreamTrackState track_ready_state() const { return m_state; }
 
@@ -176,6 +171,13 @@ public:
     MediaTrackSettings const& get_settings() const;
     GC::Ref<WebIDL::Promise> apply_constraints(JS::Object const& relevant_global_object, Optional<MediaTrackConstraints> constraints);
     void set_settings(MediaTrackSettings settings);
+    // The size of the latest picture from a source that gives pictures, which it does whether or not it is enabled.
+    Optional<Gfx::IntSize> video_picture_size() const
+    {
+        if (!m_last_video_picture)
+            return {};
+        return Gfx::IntSize { static_cast<int>(m_last_video_picture->width()), static_cast<int>(m_last_video_picture->height()) };
+    }
 
     Optional<Utf16String> device_id() const;
     u32 sample_rate_hz() const;
@@ -186,7 +188,7 @@ public:
     void add_audio_sink(NonnullRefPtr<AudioFrameSink>);
     void remove_audio_sink(AudioFrameSink const&);
 
-    void deliver_audio_frames(float const* samples, size_t frame_count, u8 channel_count, u32 sample_rate);
+    void deliver_audio_frames(float const* samples, size_t frame_count, u8 channel_count, u32 sample_rate, MonotonicTime captured_at);
 
     void add_video_sink(NonnullRefPtr<VideoFrameSink>);
     void remove_video_sink(VideoFrameSink const&);
@@ -202,7 +204,7 @@ public:
     // The source has permanently stopped giving pictures.
     // https://w3c.github.io/mediacapture-main/#track-ended
     void video_source_ended();
-    void deliver_video_picture(NonnullRefPtr<Media::I420Picture>);
+    void deliver_video_picture(NonnullRefPtr<Media::I420Picture>, MonotonicTime captured_at);
 
 protected:
     explicit MediaStreamTrack();
@@ -245,24 +247,20 @@ private:
     Vector<NonnullRefPtr<VideoFrameSink>> m_video_sinks;
 
     void video_enabled_state_changed();
-    void start_black_video_for_encoded_source();
-    void encode_last_video_picture();
+    void notify_video_sinks_of_output_change();
+    // A picture that the source has just given is stamped with when it was captured, and one given again with now.
+    void encode_last_video_picture(Optional<MonotonicTime> captured_at = {});
     void deliver_encoded_video_picture(EncodedVideoFrame const&);
+    // Each sink takes frames from a key frame on. Returns whether a sink is waiting for one.
+    bool give_video_frame_to_sinks(EncodedVideoFrame const&, bool is_rendering, Optional<Media::CodecID> codec_of_sinks);
     void stop_unwanted_video_encoders();
     void remove_detached_video_sinks();
     void stop_video_encoders();
 
     RefPtr<VideoPictureSource> m_video_picture_source;
     RefPtr<EncodedVideoSource> m_encoded_video_source;
-    // Kept so that a sink that needs a key frame gets one though the source has nothing new to show. For a source that
-    // encodes its own frames, it is the black picture that the track gives while it is disabled.
+    // Kept so that a sink that needs a key frame gets one though the source has nothing new to show.
     RefPtr<Media::I420Picture> m_last_video_picture;
-    RefPtr<Media::I420Picture> m_black_video_picture;
-    // The size of the pictures that a source which encodes its own frames last gave, and when it gave its last frame.
-    Optional<Gfx::IntSize> m_encoded_video_size;
-    Optional<AK::Duration> m_last_encoded_video_timestamp;
-    MonotonicTime m_last_encoded_video_time { MonotonicTime::now() };
-    Optional<MonotonicTime> m_first_video_picture_time;
     MonotonicTime m_last_video_encode_time { MonotonicTime::now() };
     RefPtr<Core::Timer> m_video_refresh_timer;
     // One for each codec that the track's sinks take its pictures in.

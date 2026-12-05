@@ -17,7 +17,7 @@ use libjs_rust::api::{
     Array, ArrayBuffer, ArrayBufferOrder, ArrayBufferShared, DataView, ErrorKind, ErrorType, FunctionObject, Gc,
     IntegrityLevel, MarkedVec, Must, Object, PrimitiveString, PropertyKey, ThrowCompletionOr, Trace, TypedArrayBase,
     TypedArrayKind, Value, Vm, create_typed_array_on_buffer, get_iterator_from_method_impl, get_view_byte_length,
-    is_typed_array_out_of_bounds, is_view_out_of_bounds, iterator_step_value,
+    host_class_of, is_typed_array_out_of_bounds, is_view_out_of_bounds, iterator_step_value,
     make_data_view_with_buffer_witness_record, make_typed_array_with_buffer_witness_record, to_well_formed,
     typed_array_byte_length,
 };
@@ -27,18 +27,26 @@ use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::interface::{Interface, Ref, create_dictionary_object, wrap};
 use crate::bindings::promise::WebIdlPromise;
 use crate::bindings::services::{
-    web_bindings_cell_of_wrapper, web_bindings_object_implements_interface, web_bindings_object_is_window_proxy,
-    web_bindings_window_proxy_object_in_realm,
+    web_bindings_cell_of_wrapper, web_bindings_object_implements_interface, web_bindings_window_proxy_object_in_realm,
 };
 use crate::bindings::{CallContext, WebIdlResult};
+use crate::html::window_proxy::web_html_window_proxy_hooks;
 
-/// A USVString, a string without lone surrogates. Its UTF-16 code units are always well-formed.
+/// A USVString, a string without lone surrogates. Its UTF-16 code units are always well-formed. It is one word, which
+/// the C++ steps of a [RustBindings] member read as the AK::Utf16String in a sequence of them.
+#[repr(transparent)]
 #[derive(Clone, Eq, PartialEq, Trace)]
 pub(crate) struct UsvString(Utf16String);
 
 impl UsvString {
     pub(crate) fn from_ascii(string: &[u8]) -> Self {
         Self(Utf16String::from_ascii(string))
+    }
+
+    /// The string, which is ASCII, such as the serialization of a URL.
+    pub(crate) fn from_ascii_string(string: Utf16String) -> Self {
+        debug_assert!(matches!(string.as_units(), Utf16StringUnits::Ascii(_)));
+        Self(string)
     }
 
     pub(crate) fn units(&self) -> Utf16StringUnits<'_> {
@@ -306,6 +314,13 @@ pub(crate) fn to_long(vm: &Vm, value: Value) -> ThrowCompletionOr<i32> {
     value.to_i32(vm)
 }
 
+/// A JS value converted to an octet, https://webidl.spec.whatwg.org/#js-octet
+pub(crate) fn to_octet(vm: &Vm, value: Value) -> ThrowCompletionOr<u8> {
+    // 1. Let x be ? ConvertToInt(V, 8, "unsigned").
+    // 2. Return the IDL octet value that represents the same numeric value as x.
+    value.to_u8(vm)
+}
+
 /// https://webidl.spec.whatwg.org/#js-short
 pub(crate) fn to_short(vm: &Vm, value: Value) -> ThrowCompletionOr<i16> {
     // 1. Let x be ? ConvertToInt(V, 16, "signed").
@@ -449,6 +464,16 @@ fn to_integer_clamping(vm: &Vm, value: Value, lower_bound: f64, upper_bound: f64
 )]
 pub(crate) fn to_long_long_clamping(vm: &Vm, value: Value) -> ThrowCompletionOr<i64> {
     Ok(to_integer_clamping(vm, value, -MAX_SAFE_INTEGER, MAX_SAFE_INTEGER)? as i64)
+}
+
+/// A JS value converted to an unsigned short with [Clamp], https://webidl.spec.whatwg.org/#js-unsigned-short
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the value is an integer within the bounds of the type"
+)]
+pub(crate) fn to_unsigned_short_clamping(vm: &Vm, value: Value) -> ThrowCompletionOr<u16> {
+    Ok(to_integer_clamping(vm, value, 0.0, f64::from(u16::MAX))? as u16)
 }
 
 /// A JS value converted to an unsigned long with [Clamp], https://webidl.spec.whatwg.org/#js-unsigned-long
@@ -1249,6 +1274,13 @@ impl ToJs for WebIdlPromise {
     }
 }
 
+/// https://webidl.spec.whatwg.org/#js-octet
+impl ToJs for u8 {
+    fn to_js(self, _: &CallContext) -> ThrowCompletionOr<Value> {
+        Ok(Value::from_i32(i32::from(self)))
+    }
+}
+
 /// https://webidl.spec.whatwg.org/#js-short
 impl ToJs for i16 {
     fn to_js(self, _: &CallContext) -> ThrowCompletionOr<Value> {
@@ -1457,8 +1489,10 @@ pub(crate) fn to_cpp_interface_in_union(
 
 /// The WindowProxy whose exotic object this is, if any.
 pub(crate) fn window_proxy_from_object(object: Gc<Object>) -> Option<CppInterface> {
-    // SAFETY: The object is live.
-    unsafe { web_bindings_object_is_window_proxy(object.as_ptr().cast()) }.then_some(CppInterface(object))
+    // NB: The internal methods of a WindowProxy are those of its host class, which no other host class shares.
+    host_class_of(&object)
+        .is_some_and(|host_class| core::ptr::eq(host_class.hooks, (&raw const web_html_window_proxy_hooks).cast()))
+        .then_some(CppInterface(object))
 }
 
 /// A WindowProxy converted from a JS value, https://webidl.spec.whatwg.org/#js-interface

@@ -11,8 +11,8 @@
 #include <AK/ThreadSafeWeakable.h>
 #include <LibFetch/Export.h>
 #include <LibFetch/Fetch/Engine/FetchBodyDeliveryGate.h>
-#include <LibFetch/Fetch/Engine/Ids.h>
 #include <LibRequests/Request.h>
+#include <LibWebCommon/Fetch/Engine/Ids.h>
 
 namespace Web::Fetch::Engine {
 
@@ -49,7 +49,6 @@ public:
     void post_stop();
     [[nodiscard]] bool is_stop_requested() const { return m_stop_requested; }
     void post_release_navigation_hold();
-    void post_release_navigation_hold_up_to(u64 byte_count);
 
     // Runs in the first post_stop(), unless it was taken before.
     void set_on_stop_requested(Function<void()>);

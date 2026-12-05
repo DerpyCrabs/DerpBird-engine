@@ -89,6 +89,7 @@ private:
         Requests::CacheSizes estimate_storage_size_accessed_since(UnixDateTime since) const;
 
         auto take_dirty_cookies() { return move(m_dirty_cookies); }
+        void restore_dirty_cookie(CookieStorageKey, HTTP::Cookie::Cookie);
 
         template<typename Callback>
         void for_each_cookie(Callback callback)
@@ -117,7 +118,7 @@ private:
     };
 
     struct WEBVIEW_API PersistedStorage {
-        void insert_cookie(HTTP::Cookie::Cookie const& cookie);
+        ErrorOr<void> insert_cookie(HTTP::Cookie::Cookie const& cookie);
         TransientStorage::Cookies select_all_cookies();
 
         NonnullRefPtr<Database::Database> database;

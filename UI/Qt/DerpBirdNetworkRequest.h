@@ -65,7 +65,7 @@ public:
                 }
                 HTTP::Header header { name.to_byte_string(), value.as_string().to_byte_string() };
                 bytes += header.name.length() + header.value.length();
-                if (bytes > 65536 || HTTP::is_forbidden_request_header(header)) {
+                if (bytes > 65536 || HTTP::is_forbidden_request_header(header.name, header.value)) {
                     error = Error::from_string_literal("Forbidden or oversized userscript request header"); return;
                 }
                 m_headers->append(move(header));

@@ -45,10 +45,12 @@ static ErrorOr<struct stat> stat_path(StringView path)
     return Core::File::stat(path);
 }
 
+#ifndef AK_OS_WINDOWS
 static ErrorOr<struct stat> stat_fd(int fd)
 {
     return Core::File::fstat(fd);
 }
+#endif
 
 // LibFileSystem is the portable home for path operations, so it is the one place
 // (outside LibCore's own backends) still allowed to reach for platform primitives.
@@ -59,9 +61,22 @@ static ErrorOr<struct stat> stat_fd(int fd)
 static ErrorOr<void> remove_file(StringView path)
 {
     ByteString path_string = path;
-    if (::_unlink(path_string.characters()) < 0)
-        return Error::from_syscall("unlink"sv, errno);
-    return {};
+    if (::_unlink(path_string.characters()) == 0)
+        return {};
+    auto error = errno;
+    if (error != EACCES)
+        return Error::from_syscall("unlink"sv, error);
+
+    auto wide_path = TRY(to_wide_string(path));
+    auto attributes = GetFileAttributesW(wide_path.data());
+    if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_READONLY) || (attributes & FILE_ATTRIBUTE_REPARSE_POINT)
+        || !SetFileAttributesW(wide_path.data(), attributes & ~FILE_ATTRIBUTE_READONLY))
+        return Error::from_syscall("unlink"sv, error);
+    if (::_unlink(path_string.characters()) == 0)
+        return {};
+    error = errno;
+    SetFileAttributesW(wide_path.data(), attributes);
+    return Error::from_syscall("unlink"sv, error);
 }
 
 static ErrorOr<void> remove_directory(StringView path)
@@ -127,10 +142,12 @@ bool exists(StringView path)
     return !stat_path(path).is_error();
 }
 
+#ifndef AK_OS_WINDOWS
 bool exists(int fd)
 {
     return !stat_fd(fd).is_error();
 }
+#endif
 
 bool is_regular_file(StringView path)
 {
@@ -141,6 +158,7 @@ bool is_regular_file(StringView path)
     return S_ISREG(st.st_mode);
 }
 
+#ifndef AK_OS_WINDOWS
 bool is_regular_file(int fd)
 {
     auto st_or_error = stat_fd(fd);
@@ -149,6 +167,7 @@ bool is_regular_file(int fd)
     auto st = st_or_error.release_value();
     return S_ISREG(st.st_mode);
 }
+#endif
 
 bool is_directory(StringView path)
 {
@@ -159,6 +178,7 @@ bool is_directory(StringView path)
     return S_ISDIR(st.st_mode);
 }
 
+#ifndef AK_OS_WINDOWS
 bool is_directory(int fd)
 {
     auto st_or_error = stat_fd(fd);
@@ -167,6 +187,7 @@ bool is_directory(int fd)
     auto st = st_or_error.release_value();
     return S_ISDIR(st.st_mode);
 }
+#endif
 
 #ifdef AK_OS_WINDOWS
 bool is_link(StringView path)

@@ -27,9 +27,7 @@
 #include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/HTMLVideoElement.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HTML/Scripting/ExceptionReporter.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
-#include <LibWeb/HTML/VideoPlaybackQuality.h>
 #include <LibWeb/HTML/VideoTrack.h>
 #include <LibWeb/HTML/VideoTrackList.h>
 #include <LibWeb/HTML/Window.h>
@@ -49,7 +47,7 @@ namespace Web::HTML {
 
 // NB: The video element is not to grow.
 #if defined(AK_OS_LINUX)
-static_assert(sizeof(HTMLVideoElement) == 1408 + sizeof(RefPtr<DerpBirdInsertionAuthority>));
+static_assert(sizeof(HTMLVideoElement) == 1080);
 #endif
 
 HTMLVideoElement::HTMLVideoElement(DOM::RustMadePrefix prefix)
@@ -531,26 +529,6 @@ void HTMLVideoElement::run_disable_picture_in_picture_steps()
         document().page().picture_in_picture_controller().enqueue_exit(document(), nullptr);
 }
 
-WebIDL::CallbackType* HTMLVideoElement::onenterpictureinpicture()
-{
-    return event_handler_attribute(HTML::EventNames::enterpictureinpicture);
-}
-
-void HTMLVideoElement::set_onenterpictureinpicture(WebIDL::CallbackType* event_handler)
-{
-    set_event_handler_attribute(HTML::EventNames::enterpictureinpicture, event_handler);
-}
-
-WebIDL::CallbackType* HTMLVideoElement::onleavepictureinpicture()
-{
-    return event_handler_attribute(HTML::EventNames::leavepictureinpicture);
-}
-
-void HTMLVideoElement::set_onleavepictureinpicture(WebIDL::CallbackType* event_handler)
-{
-    set_event_handler_attribute(HTML::EventNames::leavepictureinpicture, event_handler);
-}
-
 // https://wicg.github.io/video-rvfc/#dom-htmlvideoelement-requestvideoframecallback
 WebIDL::UnsignedLong HTMLVideoElement::request_video_frame_callback(GC::Ref<WebIDL::CallbackType> callback)
 {
@@ -659,9 +637,8 @@ void HTMLVideoElement::run_the_video_frame_request_callbacks(HighResolutionTime:
             continue;
 
         // 2. Invoke entry with « now, metadata » and "report".
-        auto result = WebIDL::invoke_callback(*callback, {}, { { JS::Value(now), metadata } });
-        if (result.is_error())
-            report_exception(result, realm);
+        JS::Value arguments[] { JS::Value(now), metadata };
+        WebIDL::web_webidl_invoke_callback_and_report_exception_in_realm(realm.vm(), *callback, arguments, 2, realm);
     }
 }
 
@@ -674,22 +651,28 @@ void HTMLVideoElement::request_rendering_update_for_video_frame_callbacks()
         document().page().client().request_frame();
 }
 
-// https://w3c.github.io/media-playback-quality/#dom-htmlvideoelement-getvideoplaybackquality
-GC::Ref<VideoPlaybackQuality> HTMLVideoElement::get_video_playback_quality()
-{
-    auto frame_counts = video_frame_counts_since_last_load();
-    auto clamp_count = [](u64 count) { return static_cast<WebIDL::UnsignedLong>(min(count, NumericLimits<WebIDL::UnsignedLong>::max())); };
+// The current high resolution time of the relevant global object of a video element and its video frame counts since
+// it last loaded, which getVideoPlaybackQuality() in html_video_element.rs makes its VideoPlaybackQuality of.
+struct VideoPlaybackQualityValues {
+    double current_time;
+    u64 presented_frames;
+    u64 dropped_frames;
+};
+static_assert(offsetof(VideoPlaybackQualityValues, presented_frames) == 8 && sizeof(VideoPlaybackQualityValues) == 24);
 
-    // 1. Let playbackQuality be a new instance of VideoPlaybackQuality.
-    // 2. Set playbackQuality.creationTime to the current high resolution time.
-    // 3. Set playbackQuality.totalVideoFrames to the current value of the total video frame count.
-    // 4. Set playbackQuality.droppedVideoFrames to the current value of the dropped video frame count.
-    // 5. [DEPRECATED] Set playbackQuality.corruptedVideoFrames to the current value of the corrupted video frame count.
-    // 6. Return playbackQuality.
-    return VideoPlaybackQuality::create(
-        HighResolutionTime::current_high_resolution_time(relevant_global_object(*this)),
-        clamp_count(frame_counts.dropped),
-        clamp_count(frame_counts.presented + frame_counts.dropped));
+extern "C" {
+// Called by Bindings/Rust/src/html/html_video_element.rs.
+WEB_API VideoPlaybackQualityValues web_html_video_element_playback_quality_values(HTMLVideoElement*);
+}
+
+VideoPlaybackQualityValues web_html_video_element_playback_quality_values(HTMLVideoElement* video)
+{
+    auto frame_counts = video->video_frame_counts_since_last_load();
+    return {
+        .current_time = HighResolutionTime::current_high_resolution_time(relevant_global_object(*video)),
+        .presented_frames = frame_counts.presented,
+        .dropped_frames = frame_counts.dropped,
+    };
 }
 
 }

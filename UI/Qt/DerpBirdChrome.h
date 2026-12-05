@@ -4,7 +4,7 @@
 #include <AK/JsonValue.h>
 #include <AK/WeakPtr.h>
 #include <LibWebView/ViewImplementation.h>
-#include <UI/Qt/Actions.h>
+#include <QAction>
 #include <UI/Qt/RemoteDownloads.h>
 #include <LibWebView/Settings.h>
 #include <LibWebView/Autocomplete.h>
@@ -204,8 +204,6 @@ private:
     struct Observation {
         QObject* scope { nullptr };
         QPointer<WebContentView> view {};
-        Action::Observer* back { nullptr };
-        Action::Observer* forward { nullptr };
         Optional<u64> navigation_listener {};
     };
     QHash<Tab*, Observation> m_observed_tabs;

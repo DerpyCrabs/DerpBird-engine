@@ -99,7 +99,8 @@ void CanvasCaptureSource::capture()
         return;
     }
 
-    m_last_capture_time = MonotonicTime::now();
+    auto captured_at = MonotonicTime::now();
+    m_last_capture_time = captured_at;
 
     auto size = canvas->bitmap_size_for_canvas();
     if (size.is_empty())
@@ -138,7 +139,7 @@ void CanvasCaptureSource::capture()
     set_tracks_muted(*canvas, false);
     if (!has_tracks())
         return;
-    deliver(picture.release_value());
+    deliver(picture.release_value(), captured_at);
 }
 
 GC::Ref<CanvasCaptureMediaStreamTrack> CanvasCaptureMediaStreamTrack::create(HTML::HTMLCanvasElement& canvas, NonnullRefPtr<CanvasCaptureSource> source)
@@ -175,6 +176,32 @@ void CanvasCaptureMediaStreamTrack::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
     visitor.visit(m_canvas);
+}
+
+// The steps of the members of CanvasCaptureMediaStreamTrack that the Rust bindings run in C++, see
+// Bindings/Rust/src/media_capture/canvas_capture_media_stream_track.rs.
+enum class CanvasCaptureMediaStreamTrackSteps : u8 {
+    Canvas,
+    RequestFrame,
+};
+
+extern "C" {
+
+WEB_API DOM::Node* web_canvas_capture_media_stream_track_steps(MediaStreamTrack*, CanvasCaptureMediaStreamTrackSteps);
+
+// Returns the canvas of the track for Canvas, and null otherwise.
+DOM::Node* web_canvas_capture_media_stream_track_steps(MediaStreamTrack* track, CanvasCaptureMediaStreamTrackSteps steps)
+{
+    auto& canvas_track = static_cast<CanvasCaptureMediaStreamTrack&>(*track);
+    switch (steps) {
+    case CanvasCaptureMediaStreamTrackSteps::Canvas:
+        return canvas_track.canvas().ptr();
+    case CanvasCaptureMediaStreamTrackSteps::RequestFrame:
+        canvas_track.request_frame();
+        return nullptr;
+    }
+    VERIFY_NOT_REACHED();
+}
 }
 
 }

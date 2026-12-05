@@ -14,7 +14,6 @@ endpoint RequestServer
 {
 
     // Test if a specific protocol is supported, e.g "http"
-    is_supported_protocol(ByteString protocol) => (bool supported)
     get_client_id() => (int client_id)
 
     resolve_canonical_url_policy(u64 request_id, u64 generation, bool allowed, bool background) =|

@@ -28,8 +28,6 @@
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WindowProxy.h>
 #include <LibWeb/Page/Page.h>
-#include <LibWeb/ResizeObserver/ResizeObserver.h>
-#include <LibWeb/IntersectionObserver/IntersectionObserver.h>
 #include <LibWeb/Page/DerpBirdScriptWorld.h>
 #include <LibWeb/Platform/FontPlugin.h>
 

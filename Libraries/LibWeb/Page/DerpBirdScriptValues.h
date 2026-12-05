@@ -12,6 +12,7 @@
 #include <LibJS/Runtime/Error.h>
 #include <LibJS/Runtime/NativeFunction.h>
 #include <LibJS/Runtime/PrimitiveString.h>
+#include <LibJS/HostClassBuilder.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/Scripting/ExceptionReporter.h>
 #include <LibWeb/Page/DerpBirdValueCodec.h>
@@ -188,7 +189,7 @@ public:
         arguments.append(JS::Value(event.remote));
         found->value->revision = event.revision;
         auto result = JS::call(m_realm->vm(), JS::Value(callback.ptr()), JS::js_undefined(), arguments.span());
-        if (result.is_error()) HTML::report_exception(result, *m_realm);
+        if (result.is_error()) web_html_report_the_exception(m_realm.ptr(), JS::HostABI::value_to_abi(result.release_error().value()));
         return true;
 
     }

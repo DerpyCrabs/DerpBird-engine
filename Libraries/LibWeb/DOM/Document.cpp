@@ -13,7 +13,6 @@
 #include <AK/AnyOf.h>
 #include <AK/CharacterTypes.h>
 #include <AK/Debug.h>
-#include <AK/GenericLexer.h>
 #include <AK/InsertionSort.h>
 #include <AK/JsonObjectSerializer.h>
 #include <AK/NeverDestroyed.h>
@@ -26,7 +25,6 @@
 #include <AK/Utf8View.h>
 #include <LibCore/Timer.h>
 #include <LibFetch/Fetch/Engine/NetworkTransportHandle.h>
-#include <LibFetch/Fetch/Fetching/Checks.h>
 #include <LibFetch/Fetch/Infrastructure/FetchTimingInfo.h>
 #include <LibFetch/Loader/ContentBlocker.h>
 #include <LibGC/Heap.h>
@@ -117,14 +115,12 @@
 #include <LibWeb/DOM/LiveNodeList.h>
 #include <LibWeb/DOM/MutationObserver.h>
 #include <LibWeb/DOM/MutationType.h>
-#include <LibWeb/DOM/NodeIterator.h>
 #include <LibWeb/DOM/Position.h>
 #include <LibWeb/DOM/ProcessingInstruction.h>
 #include <LibWeb/DOM/Range.h>
 #include <LibWeb/DOM/SelectorQuery.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/DOM/Text.h>
-#include <LibWeb/DOM/TreeWalker.h>
 #include <LibWeb/DOM/Utils.h>
 #include <LibWeb/DOMURL/DOMURL.h>
 #include <LibWeb/Dump.h>
@@ -154,14 +150,12 @@
 #include <LibWeb/HTML/HTMLAnchorElement.h>
 #include <LibWeb/HTML/HTMLAreaElement.h>
 #include <LibWeb/HTML/HTMLBaseElement.h>
-#include <LibWeb/HTML/HTMLBodyElement.h>
 #include <LibWeb/HTML/HTMLCanvasElement.h>
 #include <LibWeb/HTML/HTMLDocument.h>
 #include <LibWeb/HTML/HTMLElement.h>
 #include <LibWeb/HTML/HTMLEmbedElement.h>
 #include <LibWeb/HTML/HTMLFieldSetElement.h>
 #include <LibWeb/HTML/HTMLFormElement.h>
-#include <LibWeb/HTML/HTMLFrameSetElement.h>
 #include <LibWeb/HTML/HTMLHeadElement.h>
 #include <LibWeb/HTML/HTMLHtmlElement.h>
 #include <LibWeb/HTML/HTMLIFrameElement.h>
@@ -195,8 +189,6 @@
 #include <LibWeb/HTML/MessagePort.h>
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/HTML/Navigation.h>
-#include <LibWeb/HTML/NavigationActivation.h>
-#include <LibWeb/HTML/NavigationHistoryEntry.h>
 #include <LibWeb/HTML/NavigationParams.h>
 #include <LibWeb/HTML/Navigator.h>
 #include <LibWeb/HTML/Numbers.h>
@@ -207,7 +199,6 @@
 #include <LibWeb/HTML/Scripting/Agent.h>
 #include <LibWeb/HTML/Scripting/ClassicScript.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HTML/Scripting/ExceptionReporter.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/Scripting/WindowEnvironmentSettingsObject.h>
 #include <LibWeb/HTML/Scripting/WindowRealm.h>
@@ -248,8 +239,6 @@
 #include <LibWeb/Painting/SvgPaintResources.h>
 #include <LibWeb/PictureInPicture/PictureInPictureController.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
-#include <LibWeb/ResizeObserver/ResizeObserver.h>
-#include <LibWeb/ResizeObserver/ResizeObserverEntry.h>
 #include <LibWeb/SVG/SMILTimeContainer.h>
 #include <LibWeb/SVG/SVGAnimateMotionElement.h>
 #include <LibWeb/SVG/SVGAnimationElement.h>
@@ -262,7 +251,6 @@
 #include <LibWeb/SVG/SVGSVGElement.h>
 #include <LibWeb/SVG/SVGScriptElement.h>
 #include <LibWeb/SVG/SVGStyleElement.h>
-#include <LibWeb/SVG/SVGTitleElement.h>
 #include <LibWeb/SVG/SVGUseElement.h>
 #include <LibWeb/SVG/TagNames.h>
 #include <LibWeb/Selection/Selection.h>
@@ -274,10 +262,9 @@
 #include <LibWeb/UIEvents/FocusEvent.h>
 #include <LibWeb/UIEvents/KeyboardEvent.h>
 #include <LibWeb/UIEvents/MouseEvent.h>
-#include <LibWeb/UIEvents/PointerEvent.h>
 #include <LibWeb/UIEvents/PointerTypes.h>
 #include <LibWeb/UIEvents/TextEvent.h>
-#include <LibWeb/UIEvents/TouchEvent.h>
+#include <LibWeb/UIEvents/Touch.h>
 #include <LibWeb/ViewTransition/ViewTransition.h>
 #include <LibWeb/WebDriver/BiDi/BiDi.h>
 #include <LibWeb/WebIDL/AbstractOperations.h>
@@ -287,7 +274,6 @@
 #include <LibWeb/WebIDL/Promise.h>
 #include <LibWeb/WebLocks/AbstractOperations.h>
 #include <LibWeb/WebRTC/WebRTCAgent.h>
-#include <LibWeb/XPath/XPath.h>
 #include <LibWebCommon/CSS/SystemColor.h>
 #include <LibWebCommon/ContentSecurityPolicy/Policy.h>
 #include <LibWebCommon/ContentSecurityPolicy/PolicyList.h>
@@ -313,6 +299,20 @@ extern "C" {
 
 // Defined in Bindings/Rust/src/animations/animation.rs.
 void web_animation_dispatch_pending_animation_events(JSVM*, Document*, Animations::RustFFI::DocumentAnimations*, Animations::RustFFI::FfiTreeOrder, PendingAnimationEventHost const*);
+
+// Defined in Bindings/Rust/src/resize_observer/document_resize_observers.rs.
+bool web_rust_document_resize_observers_is_empty(GC::ForeignCell*);
+bool web_rust_document_resize_observers_gather_active_observations_at_depth(GC::ForeignCell*, size_t depth, u64 rendering_update_serial);
+bool web_rust_document_resize_observers_has_active_observations(GC::ForeignCell*);
+bool web_rust_document_resize_observers_has_skipped_observations(GC::ForeignCell*);
+size_t web_rust_document_resize_observers_broadcast_active_observations(JSVM*, GC::ForeignCell*, Layout::BegunRead const*);
+void web_rust_document_resize_observers_document_was_destroyed(JSVM*, GC::ForeignCell*);
+
+// Defined in Bindings/Rust/src/intersection_observer/document_intersection_observers.rs.
+bool web_rust_document_intersection_observers_has_observers(GC::ForeignCell*);
+bool web_rust_document_intersection_observers_has_observation_targets(GC::ForeignCell*);
+bool web_rust_document_intersection_observers_run_update_steps(JSVM*, void* document, GC::ForeignCell*, double time, MonotonicTime const* visual_animation_sample_time);
+void web_rust_document_intersection_observers_visit(GC::ForeignCell*, void* context, void (*on_observer)(void*, Web::IntersectionObserver::ObserverView const*), void (*on_target)(void*, void*));
 }
 
 void Document::PendingScrollEvent::visit_edges(GC::Cell::Visitor& visitor) const
@@ -377,7 +377,7 @@ struct KeptAccessibilityNodeData {
         data.is_visited = is_visited;
     }
 
-    FlyString role;
+    Utf16FlyString role;
     String name;
     WebView::AccessibilityShared<WebView::AccessibilityNodeDetails> details;
     WebView::AccessibilityShared<WebView::AccessibilityTextStyle> text_style;
@@ -478,106 +478,79 @@ static CSS::ComputedValuesFFI::FfiUtf16View ffi_utf16_view(Utf16View view)
 }
 
 // https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
-WebIDL::ExceptionOr<GC::Ref<Document>> Document::create_and_initialize(Type type, Utf16FlyString content_type, HTML::NavigationParams const& navigation_params)
+WebIDL::ExceptionOr<GC::Ref<Document>> Document::create_and_initialize(Type type, Utf16FlyString content_type, HTML::NavigationParams const& navigation_params, RefPtr<Fetch::Engine::NetworkTransportHandle> inline_content_body_delivery)
 {
     // 1. Let unsafeNavigationStartTime be the unsafe shared current time.
     // AD-HOC: Taken before navigable's active document unloads, as the document is created after that.
     auto unsafe_navigation_start_time = navigation_params.unsafe_navigation_start_time.value_or(HighResolutionTime::unsafe_shared_current_time());
 
     // 3. Let browsingContext be the result of obtaining a browsing context to use for a navigation response given navigationParams.
-    // AD-HOC: The navigation obtained it when its response arrived. The document is created once navigable's active
-    //         document is unloaded, which destroys that document, and the document's link to its browsing context
-    //         with it.
+    // NB: The navigation obtained the browsing context during population.
     GC::Ref browsing_context = *navigation_params.browsing_context;
 
-    // 4. Let permissionsPolicy be the result of creating a permissions policy from a response given navigationParams's
-    //    navigable's container, navigationParams's origin, and navigationParams's response.
-    // NB: The UI process creates it for navigation params it handled, from the documents and headers it holds. Only a
-    //     document that this process creates alone, such as from a javascript: URL or for inline content, creates it
-    //     here.
-    auto permissions_policy = navigation_params.permissions_policy;
-    if (!permissions_policy.has_value())
-        permissions_policy = navigation_params.navigable->create_a_permissions_policy_from_a_response(navigation_params.origin, navigation_params.response->header_list());
+    auto const& initialization = navigation_params.initialization;
 
+    // 4. Let permissionsPolicy be the result of creating a permissions policy from a response given navigable's
+    //    container, navigationParams's origin, and navigationParams's response.
     // 5. Let creationURL be navigationParams's response's URL.
-    auto creation_url = navigation_params.response->url();
-
     // 6. If navigationParams's request is non-null, then set creationURL to navigationParams's request's current URL.
-    if (navigation_params.request) {
-        creation_url = navigation_params.request->current_url();
-    }
+    // NB: These steps ran when navigationParams's initialization was prepared.
+    auto const& creation_url = initialization.creation_url;
 
     // 7. Let fetchTimingInfo be null.
-    RefPtr<Fetch::Infrastructure::FetchTimingInfo> fetch_timing_info;
-
     // 8. If navigationParams's fetch controller is not null, then set fetchTimingInfo to the result of extracting the
     //    full timing info from navigationParams's fetch controller.
-    fetch_timing_info = navigation_params.fetch_timing_info;
+    auto fetch_timing_info = navigation_params.fetch_timing_info;
 
     // 9. Let window be null.
-    GC::Ptr<HTML::Window> window;
+    // 10. If browsingContext's active document's is initial about:blank is true, and browsingContext's active
+    //     document's origin is same origin-domain with navigationParams's origin, then set window to browsingContext's
+    //     active window.
+    // NB: These steps ran when navigationParams was prepared.
+    auto window = navigation_params.window_to_reuse;
 
-    // 10. If browsingContext's active document's is initial about:blank is true,
-    //     and browsingContext's active document's origin is same origin-domain with navigationParams's origin,
-    //     then set window to browsingContext's active window.
-    VERIFY(browsing_context->active_document());
-    if (browsing_context->active_document()->is_initial_about_blank()
-        && browsing_context->active_document()->origin().is_same_origin_domain(navigation_params.origin)) {
-        window = browsing_context->active_window();
-    }
     // 11. Otherwise:
-    else {
-        // NB: The UI process performs steps 1 through 4 and passes the selected agent cluster's properties.
+    if (!window) {
+        auto const& new_window = initialization.window.get<HTML::NewWindow>();
 
-        // 4. Let agent be the result of obtaining a similar-origin window agent given navigationParams's origin, browsingContext's group, and requestsOAC.
-        // NB: The UI process obtains the agent, and names its agent cluster.
-        auto agent_cluster_id = navigation_params.agent_cluster_id;
-        auto agent_cluster_cross_origin_isolation_mode = navigation_params.agent_cluster_cross_origin_isolation_mode;
+        // 1. Let oacHeader be the result of getting a structured field value given `Origin-Agent-Cluster` and "item"
+        //    from navigationParams's response's header list.
+        // 2. Let requestsOAC be true if oacHeader is not null and oacHeader[0] is the boolean true; otherwise false.
+        // 3. If navigationParams's reserved environment is a non-secure context, then set requestsOAC to false.
+        // 4. Let agent be the result of obtaining a similar-origin window agent given navigationParams's origin,
+        //    browsingContext's group, and requestsOAC.
+        // NB: These steps ran when navigationParams's initialization was prepared.
 
         // 5. Let realmExecutionContext be the result of creating a new realm given agent and the following customizations:
-        auto realm_execution_context = HTML::create_window_realm(window, *browsing_context, agent_cluster_cross_origin_isolation_mode);
+        auto realm_execution_context = HTML::create_window_realm(window, *browsing_context, new_window.cross_origin_isolation_mode);
 
         // 6. Set window to the global object of realmExecutionContext's Realm component.
         window = HTML::window_from_global_object(realm_execution_context->realm()->global_object());
         VERIFY(window);
 
         // 7. Let topLevelCreationURL be creationURL.
-        Optional<URL::URL> top_level_creation_url = creation_url.copy();
-
         // 8. Let topLevelOrigin be navigationParams's origin.
-        auto top_level_origin = navigation_params.origin;
+        // 9. If navigable's container is not null:
+        //    1. Let parentEnvironment be navigable's container's relevant settings object.
+        //    2. Set topLevelCreationURL to parentEnvironment's top-level creation URL.
+        //    3. Set topLevelOrigin to parentEnvironment's top-level origin.
+        // NB: These steps ran when navigationParams's initialization was prepared.
 
-        // 9. If navigable's container is not null, then:
-        // NB: The container's relevant settings object is that of the parent navigable's active document, which the
-        //     parent navigable provides even when the container is hosted in another process.
-        if (auto parent = navigation_params.navigable->parent()) {
-            // 1. Let parentEnvironment be navigable's container's relevant settings object.
-            // 2. Set topLevelCreationURL to parentEnvironment's top-level creation URL.
-            top_level_creation_url = parent->active_document_top_level_creation_url();
-
-            // 3. Set topLevelOrigin to parentEnvironment's top-level origin.
-            top_level_origin = parent->active_document_top_level_origin().value();
-        }
-
-        // 10. Set up a window environment settings object with creationURL, realm execution context,
-        //    navigationParams's reserved environment, topLevelCreationURL, and topLevelOrigin.
-
-        // FIXME: Why do we assume `creation_url` is non-empty here? Is this a spec bug?
-        // FIXME: Why do we assume `top_level_creation_url` is non-empty here? Is this a spec bug?
+        // 10. Set up a window environment settings object with creationURL, realmExecutionContext,
+        //     navigationParams's reserved environment, topLevelCreationURL, and topLevelOrigin.
         HTML::WindowEnvironmentSettingsObject::setup(
             browsing_context->page(),
-            creation_url.value(),
+            creation_url,
             move(realm_execution_context),
-            navigation_params.reserved_environment,
-            top_level_creation_url.value(),
-            top_level_origin,
-            agent_cluster_id,
-            agent_cluster_cross_origin_isolation_mode,
-            navigation_params.environment_id);
+            navigation_params.reserved_environment_target_browsing_context,
+            new_window.top_level_creation_url,
+            new_window.top_level_origin,
+            new_window.agent_cluster_id,
+            new_window.cross_origin_isolation_mode,
+            initialization.environment_id);
     }
 
-    // NB: The UI process selects the window's agent even when an initial about:blank Window is reused.
-    as<HTML::WindowEnvironmentSettingsObject>(HTML::relevant_settings_object(*window)).set_agent_cluster_is_origin_keyed(navigation_params.agent_cluster_is_origin_keyed || navigation_params.origin.is_opaque() || navigation_params.agent_cluster_cross_origin_isolation_mode != HTML::CrossOriginIsolationMode::None);
+    as<HTML::WindowEnvironmentSettingsObject>(HTML::relevant_settings_object(*window)).set_agent_cluster_is_origin_keyed(initialization.agent_cluster_is_origin_keyed);
 
     // 12. Let loadTimingInfo be a new document load timing info.
     DOM::DocumentLoadTimingInfo load_timing_info;
@@ -602,7 +575,7 @@ WebIDL::ExceptionOr<GC::Ref<Document>> Document::create_and_initialize(Type type
     //     policy container: navigationParams's policy container
     //     permissions policy: permissionsPolicy
     //     active sandboxing flag set: navigationParams's final sandboxing flag set
-    //     FIXME: opener policy: navigationParams's opener policy
+    //     opener policy: navigationParams's cross-origin opener policy
     //     load timing info: loadTimingInfo
     //     was created via cross-origin redirects: true if navigationParams's response's redirect taint is not
     //     "same-origin"; otherwise false
@@ -616,13 +589,13 @@ WebIDL::ExceptionOr<GC::Ref<Document>> Document::create_and_initialize(Type type
     document->set_window(*window);
     document->set_document_type(type);
     document->m_content_type = move(content_type);
-    document->set_origin(navigation_params.origin);
+    document->set_origin(initialization.origin);
     document->set_browsing_context(browsing_context);
     document->m_navigable_awaiting_activation = navigation_params.navigable.ptr();
     document->m_policy_container = navigation_params.policy_container;
-    document->set_opener_policy(navigation_params.opener_policy);
-    document->m_permissions_policy = permissions_policy.release_value();
-    document->m_active_sandboxing_flag_set = navigation_params.final_sandboxing_flag_set;
+    document->set_opener_policy(initialization.opener_policy);
+    document->m_permissions_policy = initialization.permissions_policy;
+    document->m_active_sandboxing_flag_set = initialization.sandboxing_flags;
     document->m_navigation_id = navigation_params.id;
 
     // INTEROP: A document that a reload or a traversal populates has no navigation ID, and other engines give its load
@@ -632,8 +605,8 @@ WebIDL::ExceptionOr<GC::Ref<Document>> Document::create_and_initialize(Type type
     document->set_load_timing_info(load_timing_info);
     document->m_was_created_via_cross_origin_redirects = navigation_params.response->redirect_taint() != Fetch::Infrastructure::RedirectTaint::SameOrigin;
     document->m_about_base_url = navigation_params.about_base_url;
-    document->set_url(*creation_url);
-    document->set_id(navigation_params.document_id.has_value() ? *navigation_params.document_id : browsing_context->page().client().allocate_cross_process_id());
+    document->set_url(creation_url);
+    document->set_id(initialization.document_id);
 
     // AD-HOC: Record when the readiness becomes "loading" for PerformanceTiming's domLoading. The window is not yet
     //         associated with document, so relate the time to loadTimingInfo directly.
@@ -669,6 +642,7 @@ WebIDL::ExceptionOr<GC::Ref<Document>> Document::create_and_initialize(Type type
     // 17. Set document's internal ancestor origin objects list to the result of running the internal ancestor origin
     //     objects list creation steps given document and navigationParams's iframe element referrer policy.
     document->set_internal_ancestor_origin_objects_list(document->internal_ancestor_origin_objects_list_creation_steps(navigation_params.iframe_element_referrer_policy));
+    document->set_internal_ancestor_origin_objects_list_iframe_referrer_policy(navigation_params.iframe_element_referrer_policy);
 
     // 18. Set document's ancestor origins list to the result of running the ancestor origins list creation steps given
     //     document.
@@ -677,57 +651,33 @@ WebIDL::ExceptionOr<GC::Ref<Document>> Document::create_and_initialize(Type type
     // 19. Run CSP initialization for a Document given document.
     document->run_csp_initialization();
 
-    // 20. If navigationParams's request is non-null, then:
-    if (navigation_params.request) {
-        // 1. Set document's referrer to the empty string.
-        document->m_referrer = {};
+    // 20. If navigationParams's request is non-null:
+    //     1. Set document's referrer to the empty string.
+    //     2. Let referrer be navigationParams's request's referrer.
+    //     3. If referrer is a URL record, then set document's referrer to the serialization of referrer.
+    // NB: initialization holds the referrer only if the request is non-null and its referrer is a URL.
+    if (initialization.referrer.has_value())
+        document->m_referrer = utf16_string_from_url_ascii(initialization.referrer->serialize());
 
-        // 2. Let referrer be navigationParams's request's referrer.
-        auto const& referrer = navigation_params.request->referrer();
-
-        // 3. If referrer is a URL record, then set document's referrer to the serialization of referrer.
-        if (referrer.has<URL::URL>()) {
-            document->m_referrer = utf16_string_from_url_ascii(referrer.get<URL::URL>().serialize());
-        }
-
-        // https://wicg.github.io/scroll-to-text-fragment/#restricting-the-text-fragment
-        document->m_text_directive_user_activation = navigation_params.user_involvement == HTML::UserNavigationInvolvement::Activation
-            || navigation_params.user_involvement == HTML::UserNavigationInvolvement::BrowserUI
-            || navigation_params.request->text_directive_user_activation();
-        navigation_params.request->set_text_directive_user_activation(false);
-        document->m_browsing_context_group_has_remote_contexts = navigation_params.request->browsing_context_group_has_multiple_contexts();
-        if (auto cache_mode = navigation_params.request->cache_mode(); cache_mode == HTTP::CacheMode::Reload || cache_mode == HTTP::CacheMode::ForceCache)
-            document->m_navigation_cache_mode = cache_mode;
+    document->m_text_directive_user_activation = initialization.text_directive_user_activation;
+    document->m_browsing_context_group_has_remote_contexts = initialization.browsing_context_group_has_multiple_contexts;
+    if (initialization.navigation_cache_mode.has_value()) {
+        document->m_navigation_cache_mode = *initialization.navigation_cache_mode;
     } else if (navigation_params.navigable->parent()) {
-        // AD-HOC: A document that is not fetched, such as the one of a srcdoc iframe, loads the way its container
-        //         document does. Its requests use the same cache mode while it loads.
+        // AD-HOC: A document with no navigation request inherits its container's cache mode while loading.
         document->m_navigation_cache_mode = navigation_params.navigable->container_state().document_cache_mode_while_loading;
     }
+    document->m_created_for_a_history_traversal = navigation_params.navigation_timing_type == Bindings::NavigationTimingType::BackForward;
 
     // 21. If fetchTimingInfo is not null:
     if (fetch_timing_info) {
         // 1. Let redirectCount be 0.
-        u16 redirect_count = 0;
-
-        if (navigation_params.request) {
-            auto const& request = *navigation_params.request;
-
-            // 2. If navigationParams's response's redirect taint is "same-origin", or all of the following are true:
-            auto may_expose_redirect_count = navigation_params.response->redirect_taint() == Fetch::Infrastructure::RedirectTaint::SameOrigin;
-            if (!may_expose_redirect_count) {
-                // - navigationParams's request's client is null, or navigationParams's request's referrer is not "no-referrer", and
-                auto request_has_eligible_referrer = !request.referrer().has<Fetch::Infrastructure::Request::Referrer>()
-                    || request.referrer().get<Fetch::Infrastructure::Request::Referrer>() != Fetch::Infrastructure::Request::Referrer::NoReferrer;
-
-                // - navigation TAO check given navigationParams's response and navigationParams's origin returns success,
-                may_expose_redirect_count = (!request.client().has_value() || request_has_eligible_referrer)
-                    && Fetch::Fetching::navigation_tao_check(navigation_params.response->record(), navigation_params.origin);
-            }
-
-            // then set redirectCount to navigationParams's request's redirect count.
-            if (may_expose_redirect_count)
-                redirect_count = request.redirect_count();
-        }
+        // 2. If navigationParams's response's redirect taint is "same-origin", or all of the following are true:
+        //    - navigationParams's request's client is null, or navigationParams's request's referrer is not
+        //      "no-referrer", and
+        //    - navigation TAO check given navigationParams's response and navigationParams's origin returns success,
+        //    then set redirectCount to navigationParams's request's redirect count.
+        // NB: These steps ran when navigationParams's initialization was prepared.
 
         // 3. Create the navigation timing entry for document, given fetchTimingInfo, redirectCount, navigationParams's
         //    navigation timing type, navigationParams's response's service worker timing info, navigationParams's
@@ -735,7 +685,7 @@ WebIDL::ExceptionOr<GC::Ref<Document>> Document::create_and_initialize(Type type
         NavigationTiming::create_the_navigation_timing_entry(
             *document,
             fetch_timing_info.release_nonnull(),
-            redirect_count,
+            initialization.redirect_count,
             navigation_params.navigation_timing_type,
             navigation_params.response->cache_state(),
             navigation_params.response->body_info(),
@@ -763,9 +713,9 @@ WebIDL::ExceptionOr<GC::Ref<Document>> Document::create_and_initialize(Type type
 
     // AD-HOC: Retain the transport of the adopted response body, so aborting the document cancels its main resource,
     //         which is not in its fetch group.
-    document->m_ongoing_navigation_fetch = navigation_params.body_delivery();
+    document->m_ongoing_navigation_fetch = inline_content_body_delivery ? move(inline_content_body_delivery) : navigation_params.body_delivery();
 
-    // 23. If navigationParams's response has a `Refresh` header, then:
+    // 23. If navigationParams's response has a `Refresh` header:
     if (auto maybe_refresh = navigation_params.response->header_list()->get("Refresh"sv); maybe_refresh.has_value()) {
         // 1. Let value be the isomorphic decoding of the value of the header.
         auto value = TextCodec::isomorphic_decode_to_utf16(maybe_refresh.value());
@@ -778,10 +728,10 @@ WebIDL::ExceptionOr<GC::Ref<Document>> Document::create_and_initialize(Type type
     //        with document.
 
     // 25. Process link headers given document, navigationParams's response, and "pre-media".
-    HTML::HTMLLinkElement::process_link_headers(*document, navigation_params.response->header_list(), *creation_url, HTML::HTMLLinkElement::LinkHeaderPhase::PreMedia);
+    HTML::HTMLLinkElement::process_link_headers(*document, navigation_params.response->header_list(), creation_url, HTML::HTMLLinkElement::LinkHeaderPhase::PreMedia);
 
-    // FIXME: 26. If navigationParams's navigable is a top-level traversable, then process the `Speculation-Rules`
-    //        header given document and navigationParams's response .
+    // FIXME: 26. If navigable is a top-level traversable, then process the `Speculation-Rules` header given document
+    //        and navigationParams's response.
 
     // FIXME: 27. Potentially free deferred fetch quota for document.
 
@@ -1110,7 +1060,6 @@ void Document::visit_edges(Cell::Visitor& visitor)
     m_paint_timing_state.visit_edges(visitor);
     m_commit_messages->visit_edges(visitor);
     m_live_ranges.visit_edges(visitor);
-    m_node_iterators.visit_edges(visitor);
     for (auto const& import : m_pending_css_import_rules)
         import->visit_edges(visitor);
     visitor.visit(m_page);
@@ -1136,7 +1085,6 @@ void Document::visit_edges(Cell::Visitor& visitor)
     visitor.visit(m_implementation);
     visitor.visit(m_fragment_directive);
     visitor.visit(m_text_fragment_ranges);
-    visitor.visit(m_current_script);
     visitor.visit(m_associated_inert_template_document);
     visitor.visit(m_appropriate_template_contents_owner_document);
     visitor.visit(m_pending_parsing_blocking_script);
@@ -1147,13 +1095,6 @@ void Document::visit_edges(Cell::Visitor& visitor)
     visitor.visit(m_font_computer);
     visitor.visit(m_browsing_context);
 
-    visitor.visit(m_applets);
-    visitor.visit(m_anchors);
-    visitor.visit(m_images);
-    visitor.visit(m_embeds);
-    visitor.visit(m_links);
-    visitor.visit(m_forms);
-    visitor.visit(m_scripts);
     visitor.visit(m_all);
     visitor.visit(m_fonts);
     visitor.visit(m_highlight_registry);
@@ -1164,6 +1105,8 @@ void Document::visit_edges(Cell::Visitor& visitor)
     visitor.visit(m_first_base_element_with_target_in_tree_order);
     visitor.visit(m_parser);
     visitor.visit(m_lazy_load_intersection_observer);
+    visitor.visit(m_intersection_observers);
+    visitor.visit(m_resize_observers);
     visitor.visit(m_video_viewport_intersection_observer);
     visitor.visit(m_visual_viewport);
     visitor.visit(m_named_timelines);
@@ -1786,7 +1729,7 @@ WebIDL::ExceptionOr<Document*> Document::open(Optional<Utf16String> const&, Opti
     // AD-HOC: Record that this document was an initial about:blank before document.open() cleared the flag, so the
     //         Navigation API can keep entries and events disabled.
     if (is_initial_about_blank())
-        HTML::relevant_window(*this).navigation()->set_was_initial_about_blank_opened(true);
+        HTML::relevant_window(*this).navigation()->set_was_initial_about_blank_opened();
 
     // 13. Set document's is initial about:blank to false.
     set_is_initial_about_blank(false);
@@ -2018,18 +1961,10 @@ HTML::HTMLHeadElement* Document::head()
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#the-title-element-2
+// NB: libweb_rust finds the title element, see Rust/src/html/title.rs.
 GC::Ptr<HTML::HTMLTitleElement> Document::title_element()
 {
-    // The title element of a document is the first title element in the document (in tree order), if there is one, or
-    // null otherwise.
-    GC::Ptr<HTML::HTMLTitleElement> title_element = nullptr;
-
-    for_each_in_subtree_of_type<HTML::HTMLTitleElement>([&](auto& title_element_in_tree) {
-        title_element = title_element_in_tree;
-        return TraversalDecision::Break;
-    });
-
-    return title_element;
+    return static_cast<HTML::HTMLTitleElement*>(const_cast<Node*>(RustFFI::rust_html_document_title_element(this)));
 }
 
 void Document::update_has_mutation_listener()
@@ -2042,136 +1977,17 @@ void Document::update_has_mutation_listener()
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#the-body-element-2
+// NB: libweb_rust finds the body element, see Rust/src/html/title.rs.
 HTML::HTMLElement* Document::body()
 {
-    // The body element of a document is the first of the html element's children that is either
-    // a body element or a frameset element, or null if there is no such element.
-    auto* html = html_element();
-    if (!html)
-        return nullptr;
-    for (auto* child = html->first_child(); child; child = child->next_sibling()) {
-        if (is<HTML::HTMLBodyElement>(*child) || is<HTML::HTMLFrameSetElement>(*child))
-            return static_cast<HTML::HTMLElement*>(child);
-    }
-    return nullptr;
-}
-
-// https://html.spec.whatwg.org/multipage/dom.html#dom-document-body
-WebIDL::ExceptionOr<void> Document::set_body(HTML::HTMLElement* new_body)
-{
-    if (!is<HTML::HTMLBodyElement>(new_body) && !is<HTML::HTMLFrameSetElement>(new_body))
-        return WebIDL::HierarchyRequestError::create("Invalid document body element, must be 'body' or 'frameset'"_utf16);
-
-    auto* existing_body = body();
-    if (existing_body) {
-        (void)TRY(existing_body->parent()->replace_child(*new_body, *existing_body));
-        return {};
-    }
-
-    auto* document_element = this->document_element();
-    if (!document_element)
-        return WebIDL::HierarchyRequestError::create("Missing document element"_utf16);
-
-    (void)TRY(document_element->append_child(*new_body));
-    return {};
+    return static_cast<HTML::HTMLElement*>(const_cast<Node*>(RustFFI::rust_html_document_body_element(this)));
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#document.title
+// NB: libweb_rust works out the title, see Rust/src/html/title.rs.
 Utf16String Document::title() const
 {
-    Utf16String svg_title;
-    Optional<Utf16String> html_title;
-    Utf16View value = u""sv;
-
-    // 1. If the document element is an SVG svg element, then let value be the child text content of the first SVG title
-    //    element that is a child of the document element.
-    if (auto const* document_element = this->document_element(); is<SVG::SVGSVGElement>(document_element)) {
-        if (auto const* title_element = document_element->first_child_of_type<SVG::SVGTitleElement>()) {
-            svg_title = title_element->child_text_content();
-            value = svg_title.utf16_view();
-        }
-    }
-
-    // 2. Otherwise, let value be the child text content of the title element, or the empty string if the title element
-    //    is null.
-    else if (auto title_element = this->title_element()) {
-        html_title = title_element->text_content();
-        value = html_title.has_value() ? html_title->utf16_view() : u""sv;
-    }
-
-    // 3. Strip and collapse ASCII whitespace in value.
-    auto title = Infra::strip_and_collapse_whitespace(value);
-
-    // 4. Return value.
-    return title;
-}
-
-// https://html.spec.whatwg.org/multipage/dom.html#document.title
-WebIDL::ExceptionOr<void> Document::set_title(Utf16View title)
-{
-    auto* document_element = this->document_element();
-
-    // -> If the document element is an SVG svg element
-    if (is<SVG::SVGSVGElement>(document_element)) {
-        GC::Ptr<SVG::SVGTitleElement> element;
-
-        // 1. If there is an SVG title element that is a child of the document element, let element be the first such
-        //    element.
-        if (auto* title_element = document_element->first_child_of_type<SVG::SVGTitleElement>()) {
-            element = title_element;
-        }
-        // 2. Otherwise:
-        else {
-            // 1. Let element be the result of creating an element given the document element's node document, "title",
-            //    and the SVG namespace.
-            element = as<SVG::SVGTitleElement>(*TRY(DOM::create_element(*this, HTML::TagNames::title, Namespace::SVG)));
-
-            // 2. Insert element as the first child of the document element.
-            document_element->insert_before(*element, document_element->first_child());
-        }
-
-        // 3. String replace all with the given value within element.
-        element->set_text(title);
-    }
-
-    // -> If the document element is in the HTML namespace
-    else if (document_element && document_element->namespace_uri() == Namespace::HTML) {
-        auto title_element = this->title_element();
-        auto* head_element = this->head();
-
-        // 1. If the title element is null and the head element is null, then return.
-        if (title_element == nullptr && head_element == nullptr)
-            return {};
-
-        GC::Ptr<HTML::HTMLTitleElement> element;
-
-        // 2. If the title element is non-null, let element be the title element.
-        if (title_element) {
-            element = title_element;
-        }
-        // 3. Otherwise:
-        else {
-            // 1. Let element be the result of creating an element given the document element's node document, "title",
-            //    and the HTML namespace.
-            element = as<HTML::HTMLTitleElement>(*TRY(DOM::create_element(*this, HTML::TagNames::title, Namespace::HTML)));
-
-            // 2. Append element to the head element.
-            TRY(head_element->append_child(*element));
-        }
-
-        // 4. String replace all with the given value within element.
-        // NB: libweb_rust sets the text of the title element, see Rust/src/html/title.rs.
-        auto value = Utf16String::from_utf16(title);
-        RustFFI::rust_html_title_element_set_text(element.ptr(), value.raw_identity());
-    }
-
-    // -> Otherwise
-    else {
-        // Do nothing.
-        return {};
-    }
-
-    return {};
+    return Utf16String::adopt_raw(RustFFI::rust_html_document_title(this));
 }
 
 Compositing::RustFFI::NodeSlotId Document::layout_root_slot(Layout::BegunRead const& read) const
@@ -2437,7 +2253,7 @@ void Document::set_url(URL::URL const& url)
                     subscribed |= observer.observes_derpbird_url_changes();
                 if (!subscribed) return;
                 if (auto window = document->window())
-                    window->dispatch_event(DOM::Event::create(HTML::relevant_global_object(*window), "urlchange"_fly_string));
+                    window->dispatch_event(DOM::Event::create(HTML::relevant_global_object(*window), "urlchange"_utf16_fly_string));
             }));
     }
 
@@ -2680,11 +2496,14 @@ void Document::after_layout_commit(Layout::BegunRead const& read, LayoutTreeChan
     // Read before anything below writes the render state, while the main thread knows it from the round.
     bool const collects_boxes_with_auto_content_visibility = layout_tree_changed == LayoutTreeChanged::Yes
         && Layout::RustFFI::render_state_may_have_auto_content_visibility(layout_node_arena().host(), &read);
-    Layout::RustFFI::render_state_invalidate_searchable_text(layout_node_arena().host());
     // A committed layout may be stale relative to style changes made while its frame was in flight. This callback
     // reconciles caches against that committed tree, so use the node from the read rather than asking whether it is
     // the latest tree for the document.
-    if (auto* viewport = unsafe_layout_node(read))
+    // OPTIMIZATION: The node is read before the write below, as a read behind a write waits for the render state to
+    //               take the write in.
+    auto* viewport = unsafe_layout_node(read);
+    Layout::RustFFI::render_state_invalidate_searchable_text(layout_node_arena().host());
+    if (viewport)
         viewport->invalidate_searchable_text_cache();
 
     set_needs_to_record_display_list();
@@ -2713,17 +2532,365 @@ void Document::after_layout_commit(Layout::BegunRead const& read, LayoutTreeChan
     document().set_needs_repaint();
 }
 
-bool Document::is_clean_for_layout_geometry_read(Layout::BegunRead const& read) const
+// Each thing that can stand between what script wrote and the committed layout, or that makes it unsafe for a
+// geometry read to leave work pending. Document::geometry_read_concerns() is the one place that collects them, and
+// concern_stops_read() is the one place that says which read may go on in spite of which.
+enum class GeometryReadConcern : u32 {
+    None = 0,
+    // The document has not completed its first style update.
+    FirstStyleUpdate = 1 << 0,
+    // A style update computed off the main thread isn't applied yet.
+    FlownStyleUpdate = 1 << 1,
+    // The document has no layout node arena, so no layout tree either.
+    NoLayoutNodeArena = 1 << 2,
+    // A frame is still being rendered off the main thread, or a layout round rendered with it isn't taken in yet.
+    FrameInFlight = 1 << 3,
+    // The document reads its layout as a frame in flight left it.
+    ReadsLayoutAsItFlew = 1 << 4,
+    // Layout work is pending in the render state: boxes to lay out, or a layout tree to build.
+    LayoutWork = 1 << 5,
+    // Elements have style or SVG presentation attributes that are not synchronized yet.
+    DirtyStyleAttributes = 1 << 6,
+    // The style engine holds style input that no style update has taken in yet.
+    StyleTransaction = 1 << 7,
+    MediaRuleEvaluation = 1 << 8,
+    AnimatedStyleUpdate = 1 << 9,
+    // Size containers have to be evaluated again after the last layout.
+    SizeContainerEvaluation = 1 << 10,
+    TopLayerMembershipChange = 1 << 11,
+    ScrollContainerResnap = 1 << 12,
+    // CSS transitions may observe the style changes that a read leaves pending.
+    TransitionsMayObserveStyleChanges = 1 << 13,
+    // The root element is a style query container, so pending style may decide other styles.
+    RootIsStyleQueryContainer = 1 << 14,
+    // Scroll state queries make style depend on the scroll state that layout leaves.
+    ScrollStateQueryContainers = 1 << 15,
+    // A size container may decide a style, so style moves with the layout of the container.
+    StylesDecidedBySizeContainers = 1 << 16,
+    // A document up the container chain has a concern of its own that stops a read in a document it embeds.
+    EmbeddingDocument = 1 << 17,
+};
+AK_ENUM_BITWISE_OPERATORS(GeometryReadConcern);
+
+// The ways a geometry read can answer without running the pending work.
+enum class GeometryReadPath : u8 {
+    // Nothing is pending, so the committed layout is up to date.
+    TakeUpToDateLayout,
+    // Layout is up to date, and the pending style input cannot move it. The read leaves the style pending.
+    DeferPendingStyle,
+    // Layout work is pending, and layout proves that it cannot move what the read asks for. The read brings the style
+    // up to date and leaves the layout pending.
+    LeavePendingLayout,
+    // Not a read path of its own: the document embeds, directly or not, the document that is read.
+    EmbedReadDocument,
+};
+
+// Whether a geometry read on `path` has to stop for `concern` and take the usual path, which runs the pending work.
+// NB: The switch has no default on purpose. A new concern does not compile until it has an answer here, and the safe
+//     answer is `true`.
+static bool concern_stops_read(GeometryReadConcern concern, GeometryReadPath path)
 {
-    return m_has_completed_style_update
-        && layout_is_up_to_date()
-        && m_elements_with_dirty_style_attributes.is_empty()
-        && m_elements_with_dirty_svg_presentation_attribute_style.is_empty()
-        && !style_computer().style_engine().has_pending_transaction(read)
-        && !m_needs_media_rule_evaluation
-        && !m_needs_animated_style_update
-        && !has_size_containers_needing_evaluation_after_layout(read)
-        && m_elements_with_pending_top_layer_membership_change.is_empty();
+    switch (concern) {
+    case GeometryReadConcern::None:
+        return false;
+    case GeometryReadConcern::FirstStyleUpdate:
+    case GeometryReadConcern::FlownStyleUpdate:
+    case GeometryReadConcern::NoLayoutNodeArena:
+    case GeometryReadConcern::FrameInFlight:
+    case GeometryReadConcern::SizeContainerEvaluation:
+    case GeometryReadConcern::TopLayerMembershipChange:
+    case GeometryReadConcern::EmbeddingDocument:
+        return true;
+    case GeometryReadConcern::ReadsLayoutAsItFlew:
+        // NB: The layout as it flew is the up-to-date layout for such a document. No read may go by the marks of
+        //     pending layout work while it reads that layout.
+        return path == GeometryReadPath::LeavePendingLayout;
+    case GeometryReadConcern::LayoutWork:
+        return path != GeometryReadPath::LeavePendingLayout;
+    case GeometryReadConcern::DirtyStyleAttributes:
+    case GeometryReadConcern::StyleTransaction:
+        // NB: One path defers the pending style where it cannot move layout, and the other updates the style.
+        return path != GeometryReadPath::DeferPendingStyle && path != GeometryReadPath::LeavePendingLayout;
+    case GeometryReadConcern::MediaRuleEvaluation:
+    case GeometryReadConcern::AnimatedStyleUpdate:
+        // NB: The style update that this path runs takes these in.
+        return path != GeometryReadPath::LeavePendingLayout;
+    case GeometryReadConcern::ScrollContainerResnap:
+        // NB: A re-snap only scrolls the document it is pending in, so it does not stop the reads of embedded
+        //     documents.
+        return path != GeometryReadPath::EmbedReadDocument;
+    case GeometryReadConcern::TransitionsMayObserveStyleChanges:
+    case GeometryReadConcern::RootIsStyleQueryContainer:
+        return path == GeometryReadPath::DeferPendingStyle;
+    case GeometryReadConcern::ScrollStateQueryContainers:
+    case GeometryReadConcern::StylesDecidedBySizeContainers:
+        return path == GeometryReadPath::LeavePendingLayout;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+static bool concerns_stop_read(GeometryReadConcern concerns, GeometryReadPath path)
+{
+    for (auto remaining = to_underlying(concerns); remaining != 0; remaining &= remaining - 1) {
+        if (concern_stops_read(static_cast<GeometryReadConcern>(remaining & -remaining), path))
+            return true;
+    }
+    return false;
+}
+
+// The work this document has pending, without that of the documents that embed it.
+GeometryReadConcern Document::pending_work_concerns(Layout::BegunRead const& read) const
+{
+    auto concerns = GeometryReadConcern::None;
+    auto note = [&](bool holds, GeometryReadConcern concern) {
+        if (holds)
+            concerns |= concern;
+    };
+    auto& style_engine = style_computer().style_engine();
+
+    note(!m_has_completed_style_update, GeometryReadConcern::FirstStyleUpdate);
+    note(has_flown_style_update(), GeometryReadConcern::FlownStyleUpdate);
+    note(m_reads_layout_as_it_flew, GeometryReadConcern::ReadsLayoutAsItFlew);
+    // OPTIMIZATION: Layout that is up to date has no staleness to name, and that is what most reads find.
+    if (!layout_is_up_to_date()) {
+        switch (known_layout_staleness()) {
+        case KnownLayoutStaleness::FlownStyleUpdate:
+            concerns |= GeometryReadConcern::FlownStyleUpdate;
+            break;
+        case KnownLayoutStaleness::NoLayoutNodeArena:
+            concerns |= GeometryReadConcern::NoLayoutNodeArena;
+            break;
+        case KnownLayoutStaleness::FrameInFlight:
+            concerns |= GeometryReadConcern::FrameInFlight;
+            break;
+        case KnownLayoutStaleness::LayoutOutOfDate:
+        case KnownLayoutStaleness::LayoutTreeNeedsBuild:
+        case KnownLayoutStaleness::NoneKnown:
+            // NB: With none known, the host learned of the work by reading the render state.
+            concerns |= GeometryReadConcern::LayoutWork;
+            break;
+        }
+    }
+    note(!m_elements_with_dirty_style_attributes.is_empty() || !m_elements_with_dirty_svg_presentation_attribute_style.is_empty(), GeometryReadConcern::DirtyStyleAttributes);
+    note(style_engine.has_pending_transaction(read), GeometryReadConcern::StyleTransaction);
+    note(m_needs_media_rule_evaluation, GeometryReadConcern::MediaRuleEvaluation);
+    note(m_needs_animated_style_update, GeometryReadConcern::AnimatedStyleUpdate);
+    note(has_size_containers_needing_evaluation_after_layout(read), GeometryReadConcern::SizeContainerEvaluation);
+    note(!m_elements_with_pending_top_layer_membership_change.is_empty(), GeometryReadConcern::TopLayerMembershipChange);
+    note(has_pending_scroll_container_resnap(), GeometryReadConcern::ScrollContainerResnap);
+    return concerns;
+}
+
+// Everything that may stop a geometry read of this document from answering without the pending work. Each read path
+// asks concerns_stop_read() which of them stop it.
+GeometryReadConcern Document::geometry_read_concerns(Layout::BegunRead const& read) const
+{
+    auto concerns = pending_work_concerns(read);
+    auto stops_every_path = [&] {
+        return concerns_stop_read(concerns, GeometryReadPath::TakeUpToDateLayout)
+            && concerns_stop_read(concerns, GeometryReadPath::DeferPendingStyle)
+            && concerns_stop_read(concerns, GeometryReadPath::LeavePendingLayout);
+    };
+    // OPTIMIZATION: Where the concerns so far stop every path already, the rest adds nothing.
+    if (stops_every_path())
+        return concerns;
+
+    auto const* embedded_document = this;
+    while (auto navigable = embedded_document->navigable()) {
+        auto embedding_document = navigable->container_document();
+        if (!embedding_document || embedding_document.ptr() == embedded_document)
+            break;
+        // The embedding document's state is that document's own read.
+        Layout::ForcedReadScope embedding_read { *embedding_document };
+        if (concerns_stop_read(embedding_document->pending_work_concerns(embedding_read), GeometryReadPath::EmbedReadDocument)) {
+            concerns |= GeometryReadConcern::EmbeddingDocument;
+            break;
+        }
+        embedded_document = embedding_document.ptr();
+    }
+
+    // OPTIMIZATION: With nothing pending, every read takes the up-to-date layout. The concerns below only stop a read
+    //               that leaves something pending, so a read that is this common does not pay for them.
+    if (concerns == GeometryReadConcern::None || stops_every_path())
+        return concerns;
+
+    // The features of the document that make it unsafe to leave work pending.
+    auto& style_engine = style_computer().style_engine();
+    auto const* document_element = this->document_element();
+    if (style_engine.css_transitions_may_observe_style_changes())
+        concerns |= GeometryReadConcern::TransitionsMayObserveStyleChanges;
+    if (document_element && document_element->is_style_query_container())
+        concerns |= GeometryReadConcern::RootIsStyleQueryContainer;
+    if (m_scroll_state_query_containers.has_containers())
+        concerns |= GeometryReadConcern::ScrollStateQueryContainers;
+    if (CSS::StyleEngineFFI::style_engine_may_have_styles_decided_by_size_containers(style_engine.host(), &read))
+        concerns |= GeometryReadConcern::StylesDecidedBySizeContainers;
+    return concerns;
+}
+
+// Whether a geometry read with `concerns` finds layout up to date, with only style input pending that cannot move
+// layout. The read then leaves that input to the next style update.
+bool Document::settle_geometry_read_by_deferring_pending_style(Layout::BegunRead const& read, GeometryReadConcern concerns)
+{
+    if (concerns_stop_read(concerns, GeometryReadPath::DeferPendingStyle))
+        return false;
+    synchronize_dirty_style_attributes();
+    auto& style_engine = style_computer().style_engine();
+    // NB: Asking gives the nodes waiting to arrive their identities, whose layout tree update marks can make the layout
+    //     stale that was up to date above. An element that holds a mark no build answers, as a child of a shadow host
+    //     outside the flat tree does, did not pass the mark of a new child on when the child connected.
+    auto transaction_may_affect_layout_geometry = style_engine.pending_transaction_may_affect_layout_geometry(read);
+    if (transaction_may_affect_layout_geometry || !layout_is_up_to_date())
+        return false;
+    // A later inline transition declaration still needs the pending style as its before-change style, even though this
+    // geometry read can reuse the current layout.
+    if (style_engine.has_pending_transaction(read))
+        style_engine.defer_pending_transaction_for_geometry_read(read);
+    return true;
+}
+
+// How layout stands for a read of the element's geometry, once Document::prepare_geometry_read() brought the style up
+// to date where the read needs it.
+enum class LayoutForGeometryRead : u8 {
+    // The committed layout is up to date, or only style is pending that cannot move it.
+    UpToDate,
+    // Layout work is pending that the read may leave to the next rendering update, if layout proves that the work
+    // cannot move the answer.
+    Pending,
+    // The read has to take the usual path, which runs the pending work.
+    NeedsUpdate,
+    // The read updated the style, and has to run the rest of a layout update whatever is pending.
+    NeedsUpdateAfterStyleUpdate,
+};
+
+LayoutForGeometryRead Document::prepare_geometry_read(Element const& element, Layout::BegunRead const& read)
+{
+    // NB: The first steps are those of Document::update_layout_if_needed_for_node(), which a read that stops here
+    //     does not call.
+    if (!element.is_connected())
+        return LayoutForGeometryRead::UpToDate;
+    flush_throttled_animation_style_update_for_node(element);
+    auto concerns = geometry_read_concerns(read);
+    if (!concerns_stop_read(concerns, GeometryReadPath::TakeUpToDateLayout) || settle_geometry_read_by_deferring_pending_style(read, concerns))
+        return LayoutForGeometryRead::UpToDate;
+    if (concerns_stop_read(concerns, GeometryReadPath::LeavePendingLayout))
+        return LayoutForGeometryRead::NeedsUpdate;
+
+    // NB: The pending style may move layout or not. The style update tells which.
+    update_style();
+    concerns = geometry_read_concerns(read);
+    // NB: A style update that leaves no layout work can still change what a layout update does after it, such as a
+    //     transform that changes the scrollable overflow and so the range of the scroll offset. Only pending layout
+    //     work that layout proves things about may stay pending.
+    if (concerns_stop_read(concerns, GeometryReadPath::LeavePendingLayout) || has_flag(concerns, GeometryReadConcern::StyleTransaction) || !has_flag(concerns, GeometryReadConcern::LayoutWork))
+        return LayoutForGeometryRead::NeedsUpdateAfterStyleUpdate;
+    return LayoutForGeometryRead::Pending;
+}
+
+// Collects two chains of elements, from the element itself up: into `inherited_from`, those it inherits its style
+// through, and into `laid_out_in`, those of them that generate boxes, which its box is laid out in. Answers false where
+// one of them has no style yet or displays nothing.
+static bool collect_elements_box_is_laid_out_in(Element const& element, Vector<u32, 32>& inherited_from, Vector<u32, 32>& laid_out_in)
+{
+    for (Node const* chain_node = &element; chain_node; chain_node = chain_node->flat_tree_parent()) {
+        auto const* chain_element = as_if<Element>(*chain_node);
+        if (!chain_element)
+            continue;
+        auto style_node = chain_element->style_node_id();
+        auto const& installed = chain_element->installed_style();
+        if (style_node == 0 || !installed || !installed.groups())
+            return false;
+        inherited_from.append(style_node.value());
+        auto display = CSS::display_from_ffi_display(CSS::style_record_group<CSS::ComputedValues::BoxValues>(installed.groups()).display);
+        if (display.is_none())
+            return false;
+        if (!display.is_contents())
+            laid_out_in.append(style_node.value());
+    }
+    return true;
+}
+
+// The box that the committed layout left for the element, where layout work is pending that a read of its geometry may
+// leave to the next rendering update. Otherwise null, with layout brought up to date for the read as
+// update_layout_if_needed_for_node() does for `reason`. Fills the two chains as collect_elements_box_is_laid_out_in()
+// does.
+Layout::NodeWithStyle const* Document::committed_box_of_element(Element const& element, UpdateLayoutReason reason, Layout::BegunRead const& read, Vector<u32, 32>& inherited_from, Vector<u32, 32>& laid_out_in)
+{
+    auto layout = prepare_geometry_read(element, read);
+    if (layout == LayoutForGeometryRead::UpToDate)
+        return nullptr;
+    if (layout == LayoutForGeometryRead::NeedsUpdateAfterStyleUpdate) {
+        // NB: The style is up to date now, so update_layout_if_needed_for_node() may find nothing pending.
+        update_layout(reason, ThrottledAnimationSamplingScope::Element);
+        return nullptr;
+    }
+    if (layout == LayoutForGeometryRead::Pending && collect_elements_box_is_laid_out_in(element, inherited_from, laid_out_in)) {
+        // NB: The layout is not up to date, so this is the box as the committed layout left it. The proof that the
+        //     caller asks for checks that it is still the box of the element.
+        auto const* layout_node = element.unsafe_layout_node(read);
+        if (layout_node && Painting::has_committed_box(*layout_node))
+            return layout_node;
+    }
+    update_layout_if_needed_for_node(element, reason);
+    return nullptr;
+}
+
+// OPTIMIZATION: Layout says which sizes of a box follow from its style and its layout input alone, and which boxes have
+//               a change pending. Where the size of the box of an element holds whatever the pending layout does, the
+//               committed layout answers a read of the size, and the pending layout waits for the next rendering
+//               update.
+Layout::NodeWithStyle const* Document::box_whose_committed_size_answers_read(Element const& element, UpdateLayoutReason reason, Layout::BegunRead const& read)
+{
+    auto const reads_block_size = reason == UpdateLayoutReason::ElementClientHeight || reason == UpdateLayoutReason::HTMLElementOffsetHeight;
+    VERIFY(reads_block_size || reason == UpdateLayoutReason::ElementClientWidth || reason == UpdateLayoutReason::HTMLElementOffsetWidth);
+    Vector<u32, 32> inherited_from;
+    Vector<u32, 32> laid_out_in;
+    auto const* layout_node = committed_box_of_element(element, reason, read, inherited_from, laid_out_in);
+    if (!layout_node)
+        return nullptr;
+    auto viewport = viewport_rect();
+    auto navigable = this->navigable();
+    auto viewport_scroll_offset = navigable ? navigable->viewport_scroll_offset() : CSSPixelPoint {};
+    if (!Layout::RustFFI::render_state_committed_box_size_holds(m_layout_node_arena->host(), &read, Layout::Node::slot_id(layout_node),
+            laid_out_in.data(), laid_out_in.size(), inherited_from.data(), inherited_from.size(), viewport.width().raw_value(), viewport.height().raw_value(),
+            viewport_scroll_offset.x().raw_value(), viewport_scroll_offset.y().raw_value(), reads_block_size)) {
+        update_layout_if_needed_for_node(element, reason);
+        return nullptr;
+    }
+    return layout_node;
+}
+
+// OPTIMIZATION: Layout also says which boxes keep their place whatever changes after them or inside them. The committed
+//               layout answers a read of the client rects of an element where its border box holds with its place, the
+//               viewport keeps its scroll offset, and no other box transforms or scrolls it.
+Layout::NodeWithStyle const* Document::box_whose_committed_rect_answers_read(Element const& element, Layout::BegunRead const& read, CSSPixelPoint& viewport_scroll_offset_to_take_off)
+{
+    Vector<u32, 32> inherited_from;
+    Vector<u32, 32> laid_out_in;
+    auto const* layout_node = committed_box_of_element(element, UpdateLayoutReason::ElementGetClientRects, read, inherited_from, laid_out_in);
+    if (!layout_node)
+        return nullptr;
+    auto navigable = this->navigable();
+    auto viewport_scroll_offset = navigable ? navigable->viewport_scroll_offset() : CSSPixelPoint {};
+    auto viewport = viewport_rect();
+    bool place_is_in_scrolled_document = false;
+    if (!Layout::RustFFI::render_state_committed_box_rect_holds(m_layout_node_arena->host(), &read, Layout::Node::slot_id(layout_node),
+            laid_out_in.data(), laid_out_in.size(), inherited_from.data(), inherited_from.size(), viewport.width().raw_value(), viewport.height().raw_value(),
+            viewport_scroll_offset.x().raw_value(), viewport_scroll_offset.y().raw_value(), &place_is_in_scrolled_document)) {
+        update_layout_if_needed_for_node(element, UpdateLayoutReason::ElementGetClientRects);
+        return nullptr;
+    }
+    // NB: The committed rect is the place of the box in the document. A scrolled viewport shows it moved by the offset,
+    //     which the usual mapping snaps to device pixels. So the offset has to be a whole number of those.
+    if (place_is_in_scrolled_document) {
+        auto offset_in_device_pixels = viewport_scroll_offset.y().to_double() * page().client().device_pixels_per_css_pixel();
+        if (offset_in_device_pixels != AK::floor(offset_in_device_pixels)) {
+            update_layout_if_needed_for_node(element, UpdateLayoutReason::ElementGetClientRects);
+            return nullptr;
+        }
+        viewport_scroll_offset_to_take_off = viewport_scroll_offset;
+    }
+    return layout_node;
 }
 
 void Document::update_layout_if_needed_for_node(Node const& node, UpdateLayoutReason reason)
@@ -2740,56 +2907,17 @@ void Document::update_layout_if_needed_for_node(Node const& node, UpdateLayoutRe
         flush_throttled_animation_style_update_for_node(node);
 
     auto const reads_layout_geometry = reason_reads_layout_geometry(reason);
-    auto embedding_document_chain_is_clean = [&] {
-        auto const* embedded_document = this;
-        while (auto navigable = embedded_document->navigable()) {
-            auto embedding_document = navigable->container_document();
-            if (!embedding_document || embedding_document.ptr() == embedded_document)
-                return true;
-            // The embedding document's state is that document's own read.
-            Layout::ForcedReadScope embedding_read { *embedding_document };
-            if (!embedding_document->is_clean_for_layout_geometry_read(embedding_read))
-                return false;
-            embedded_document = embedding_document.ptr();
-        }
-        return true;
-    };
 
     // Nothing is waiting anywhere, so committed layout already answers the read and the pipeline
     // would find no work to do. A geometry read also seals the before-change style that a later CSS
     // transition starts from, but with no style input pending there is nothing left to seal, so a
     // document that declares transitions does not have to give up its clean reads over it either.
-    // A re-snap only scrolls the document it is pending in, so it does not stop the reads of embedded documents.
-    if (reads_layout_geometry && is_clean_for_layout_geometry_read(read) && !has_pending_scroll_container_resnap() && embedding_document_chain_is_clean())
-        return;
-
-    auto* document_element = this->document_element();
-    auto const may_have_style_query_dependencies = document_element && document_element->is_style_query_container();
-    if (reads_layout_geometry
-        && m_has_completed_style_update
-        && layout_is_up_to_date()
-        && !m_needs_media_rule_evaluation
-        && !m_needs_animated_style_update
-        && !has_size_containers_needing_evaluation_after_layout(read)
-        && m_elements_with_pending_top_layer_membership_change.is_empty()
-        && !has_pending_scroll_container_resnap()
-        && !style_computer().style_engine().css_transitions_may_observe_style_changes()
-        && !may_have_style_query_dependencies) {
-        if (embedding_document_chain_is_clean()) {
-            synchronize_dirty_style_attributes();
-            auto& style_engine = style_computer().style_engine();
-            // NB: Asking gives the nodes waiting to arrive their identities, whose layout tree update marks can make the
-            //     layout stale that was up to date above. An element that holds a mark no build answers, as a child of a
-            //     shadow host outside the flat tree does, did not pass the mark of a new child on when the child connected.
-            auto transaction_may_affect_layout_geometry = style_engine.pending_transaction_may_affect_layout_geometry(read);
-            if (!transaction_may_affect_layout_geometry && layout_is_up_to_date()) {
-                // A later inline transition declaration still needs the pending style as its
-                // before-change style, even though this geometry read can reuse the current layout.
-                if (style_engine.has_pending_transaction(read))
-                    style_engine.defer_pending_transaction_for_geometry_read(read);
-                return;
-            }
-        }
+    if (reads_layout_geometry) {
+        auto concerns = geometry_read_concerns(read);
+        if (!concerns_stop_read(concerns, GeometryReadPath::TakeUpToDateLayout))
+            return;
+        if (settle_geometry_read_by_deferring_pending_style(read, concerns))
+            return;
     }
 
     update_layout(reason, ThrottledAnimationSamplingScope::Element);
@@ -3713,18 +3841,14 @@ void Document::dispatch_boundary_events(GC::Ptr<Node> old_hovered_node, GC::Ptr<
         // Neither buttons nor touch/pen contact changed since last event
         options.button = -1;
         // https://w3c.github.io/pointerevents/#dom-pointerevent-pressure
-        options.pressure = options.buttons ? UIEvents::PointerEvent::ACTIVE_PRESSURE_DEFAULT_IN_ACTIVE_BUTTON_STATE : 0;
-        auto utf8_name = event_name.to_utf16_string().to_utf8();
-        return UIEvents::PointerEvent::create(
-            MUST(FlyString::from_utf8(utf8_name.bytes_as_string_view())), move(options),
+        options.pressure = options.buttons ? UIEvents::active_pressure_default_in_active_button_state : 0;
+        return UIEvents::create_pointer_event(event_name, options,
             page_offset.x().to_double(), page_offset.y().to_double(),
             offset.x().to_double(), offset.y().to_double(),
             current_event_time_stamp());
     };
     auto create_mouse_event = [&](Utf16FlyString const& event_name, UIEvents::MouseEventOptions const& options, CSSPixelPoint offset) {
-        auto utf8_name = event_name.to_utf16_string().to_utf8();
-        return UIEvents::MouseEvent::create(
-            MUST(FlyString::from_utf8(utf8_name.bytes_as_string_view())), options,
+        return UIEvents::create_mouse_event(event_name, options,
             page_offset.x().to_double(), page_offset.y().to_double(),
             offset.x().to_double(), offset.y().to_double(),
             current_event_time_stamp());
@@ -3865,82 +3989,12 @@ GC::Ref<NodeList> Document::get_elements_by_name(Utf16View name)
     }));
 }
 
-// https://html.spec.whatwg.org/multipage/obsolete.html#dom-document-applets
-GC::Ref<HTMLCollection> Document::applets()
-{
-    if (!m_applets)
-        m_applets = HTMLCollection::create(*this, HTMLCollection::Scope::Descendants, GC::create_function(GC::Heap::the(), [](Element const&) { return false; }), HTMLCollection::AttributeInvalidationType::None);
-    return *m_applets;
-}
-
-// https://html.spec.whatwg.org/multipage/obsolete.html#dom-document-anchors
-GC::Ref<HTMLCollection> Document::anchors()
-{
-    if (!m_anchors) {
-        m_anchors = HTMLCollection::create(*this, HTMLCollection::Scope::Descendants, GC::create_function(GC::Heap::the(), [](Element const& element) { return is<HTML::HTMLAnchorElement>(element) && element.name().has_value(); }), HTMLCollection::AttributeInvalidationType::Name);
-    }
-    return *m_anchors;
-}
-
-// https://html.spec.whatwg.org/multipage/dom.html#dom-document-images
-GC::Ref<HTMLCollection> Document::images()
-{
-    if (!m_images) {
-        m_images = HTMLCollection::create(*this, HTMLCollection::Scope::Descendants, GC::create_function(GC::Heap::the(), [](Element const& element) { return is<HTML::HTMLImageElement>(element); }), HTMLCollection::AttributeInvalidationType::None);
-    }
-    return *m_images;
-}
-
-// https://html.spec.whatwg.org/multipage/dom.html#dom-document-embeds
-GC::Ref<HTMLCollection> Document::embeds()
-{
-    if (!m_embeds) {
-        m_embeds = HTMLCollection::create(*this, HTMLCollection::Scope::Descendants, GC::create_function(GC::Heap::the(), [](Element const& element) { return is<HTML::HTMLEmbedElement>(element); }), HTMLCollection::AttributeInvalidationType::None);
-    }
-    return *m_embeds;
-}
-
-// https://html.spec.whatwg.org/multipage/dom.html#dom-document-plugins
-GC::Ref<HTMLCollection> Document::plugins()
-{
-    return embeds();
-}
-
-// https://html.spec.whatwg.org/multipage/dom.html#dom-document-links
-GC::Ref<HTMLCollection> Document::links()
-{
-    if (!m_links) {
-        m_links = HTMLCollection::create(*this, HTMLCollection::Scope::Descendants, GC::create_function(GC::Heap::the(), [](Element const& element) { return (is<HTML::HTMLAnchorElement>(element) || is<HTML::HTMLAreaElement>(element)) && element.has_attribute(HTML::AttributeNames::href); }), HTMLCollection::AttributeInvalidationType::Href);
-    }
-    return *m_links;
-}
-
-// https://html.spec.whatwg.org/multipage/dom.html#dom-document-forms
-GC::Ref<HTMLCollection> Document::forms()
-{
-    if (!m_forms) {
-        m_forms = HTMLCollection::create(*this, HTMLCollection::Scope::Descendants, GC::create_function(GC::Heap::the(), [](Element const& element) { return is<HTML::HTMLFormElement>(element); }), HTMLCollection::AttributeInvalidationType::None);
-    }
-    return *m_forms;
-}
-
-// https://html.spec.whatwg.org/multipage/dom.html#dom-document-scripts
-GC::Ref<HTMLCollection> Document::scripts()
-{
-    if (!m_scripts) {
-        m_scripts = HTMLCollection::create(*this, HTMLCollection::Scope::Descendants, GC::create_function(GC::Heap::the(), [](Element const& element) { return is<HTML::HTMLScriptElement>(element); }), HTMLCollection::AttributeInvalidationType::None);
-    }
-    return *m_scripts;
-}
-
 // https://html.spec.whatwg.org/multipage/dom.html#dom-document-all
 GC::Ref<HTML::HTMLAllCollection> Document::all()
 {
     if (!m_all) {
         // The all attribute must return an HTMLAllCollection rooted at the Document node, whose filter matches all elements.
-        m_all = HTML::HTMLAllCollection::create(*this, HTML::HTMLAllCollection::Scope::Descendants, [](Element const&) {
-            return true;
-        });
+        m_all = HTML::HTMLAllCollection::create(*this);
     }
     return *m_all;
 }
@@ -3965,24 +4019,6 @@ void Document::set_source(Utf16String source)
         return;
     }
     m_source = JS::SourceCode::create({}, move(source));
-}
-
-// https://html.spec.whatwg.org/multipage/obsolete.html#dom-document-clear
-void Document::clear()
-{
-    // Do nothing
-}
-
-// https://html.spec.whatwg.org/multipage/obsolete.html#dom-document-captureevents
-void Document::capture_events()
-{
-    // Do nothing
-}
-
-// https://html.spec.whatwg.org/multipage/obsolete.html#dom-document-releaseevents
-void Document::release_events()
-{
-    // Do nothing
 }
 
 Optional<Color> Document::normal_link_color() const
@@ -4032,19 +4068,6 @@ WebIDL::ExceptionOr<GC::Ref<Element>> Document::create_element(Utf16FlyString co
     return TRY(DOM::create_element(*this, move(normalized_local_name), move(namespace_), {}, move(is_value), true, registry));
 }
 
-WebIDL::ExceptionOr<GC::Ref<Element>> Document::create_element(Utf16FlyString const& local_name, Variant<Utf16String, ElementCreationOptions> const& options)
-{
-    ElementCreationOptions element_creation_options;
-    options.visit(
-        [&](Utf16String const& is) {
-            element_creation_options.is = is;
-        },
-        [&](ElementCreationOptions const& options) {
-            element_creation_options = options;
-        });
-    return create_element(local_name, element_creation_options);
-}
-
 // https://dom.spec.whatwg.org/#dom-document-createelementns
 // https://dom.spec.whatwg.org/#internal-createelementns-steps
 WebIDL::ExceptionOr<GC::Ref<Element>> Document::create_element_ns(Optional<Utf16String> const& namespace_, Utf16String const& qualified_name, ElementCreationOptions const& options)
@@ -4062,25 +4085,6 @@ WebIDL::ExceptionOr<GC::Ref<Element>> Document::create_element_ns(Optional<Utf16
 
     // 3. Return the result of creating an element given document, localName, namespace, prefix, is, true, and registry.
     return TRY(DOM::create_element(*this, extracted_qualified_name.local_name(), extracted_qualified_name.namespace_(), extracted_qualified_name.prefix(), move(is_value), true, registry));
-}
-
-WebIDL::ExceptionOr<GC::Ref<Element>> Document::create_element_ns(Optional<Utf16String> const& namespace_, Utf16String const& qualified_name, Variant<Utf16String, ElementCreationOptions> const& options)
-{
-    ElementCreationOptions element_creation_options;
-    options.visit(
-        [&](Utf16String const& is) {
-            element_creation_options.is = is;
-        },
-        [&](ElementCreationOptions const& options) {
-            element_creation_options = options;
-        });
-    return create_element_ns(namespace_, qualified_name, element_creation_options);
-}
-
-WebIDL::ExceptionOr<GC::Ref<Element>> Document::create_element_ns(Optional<Utf16FlyString> const& namespace_, Utf16String const& qualified_name, Variant<Utf16String, ElementCreationOptions> const& options)
-{
-    auto namespace_utf16 = namespace_.map([](auto const& value) { return value.to_utf16_string(); });
-    return create_element_ns(namespace_utf16, qualified_name, options);
 }
 
 GC::Ref<DocumentFragment> Document::create_document_fragment()
@@ -4148,44 +4152,44 @@ WebIDL::ExceptionOr<GC::Ref<Event>> Document::create_event(Utf16FlyString const&
     if (interface.equals_ignoring_ascii_case("beforeunloadevent"sv)) {
         event = HTML::create_before_unload_event(realm);
     } else if (interface.equals_ignoring_ascii_case("compositionevent"sv)) {
-        event = UIEvents::CompositionEvent::create(String {}, {}, time_stamp);
+        event = UIEvents::create_composition_event({}, {}, {}, time_stamp);
     } else if (interface.equals_ignoring_ascii_case("customevent"sv)) {
         event = create_custom_event(realm);
     } else if (interface.equals_ignoring_ascii_case("devicemotionevent"sv)) {
-        event = Event::create(FlyString {}, time_stamp); // FIXME: Create DeviceMotionEvent
+        event = Event::create(Utf16FlyString {}, time_stamp); // FIXME: Create DeviceMotionEvent
     } else if (interface.equals_ignoring_ascii_case("deviceorientationevent"sv)) {
-        event = Event::create(FlyString {}, time_stamp); // FIXME: Create DeviceOrientationEvent
+        event = Event::create(Utf16FlyString {}, time_stamp); // FIXME: Create DeviceOrientationEvent
     } else if (interface.equals_ignoring_ascii_case("dragevent"sv)) {
         event = HTML::create_drag_event_for_create_event(time_stamp);
     } else if (interface.equals_ignoring_ascii_case("event"sv)
         || interface.equals_ignoring_ascii_case("events"sv)) {
-        event = Event::create(FlyString {}, time_stamp);
+        event = Event::create(Utf16FlyString {}, time_stamp);
     } else if (interface.equals_ignoring_ascii_case("focusevent"sv)) {
-        event = UIEvents::FocusEvent::create(FlyString {}, {}, time_stamp);
+        event = UIEvents::create_focus_event({}, {}, nullptr, time_stamp);
     } else if (interface.equals_ignoring_ascii_case("hashchangeevent"sv)) {
         event = HTML::create_hash_change_event(realm);
     } else if (interface.equals_ignoring_ascii_case("htmlevents"sv)) {
-        event = Event::create(FlyString {}, time_stamp);
+        event = Event::create(Utf16FlyString {}, time_stamp);
     } else if (interface.equals_ignoring_ascii_case("keyboardevent"sv)) {
-        event = UIEvents::KeyboardEvent::create(Utf16FlyString {}, {}, time_stamp);
+        event = UIEvents::create_keyboard_event_for_create_event(time_stamp);
     } else if (interface.equals_ignoring_ascii_case("messageevent"sv)) {
         event = HTML::create_message_event(realm);
     } else if (interface.equals_ignoring_ascii_case("mouseevent"sv)
         || interface.equals_ignoring_ascii_case("mouseevents"sv)) {
-        event = UIEvents::MouseEvent::create(FlyString {}, UIEvents::MouseEventOptions {}, 0, 0, 0, 0, time_stamp);
+        event = UIEvents::create_mouse_event(Utf16FlyString {}, {}, 0, 0, 0, 0, time_stamp);
     } else if (interface.equals_ignoring_ascii_case("storageevent"sv)) {
         event = HTML::create_storage_event(realm);
     } else if (interface.equals_ignoring_ascii_case("svgevents"sv)) {
-        event = Event::create(FlyString {}, time_stamp);
+        event = Event::create(Utf16FlyString {}, time_stamp);
     } else if (interface.equals_ignoring_ascii_case("textevent"sv)) {
-        event = UIEvents::TextEvent::create(Utf16FlyString {}, time_stamp);
+        event = UIEvents::create_text_event({}, {}, {}, time_stamp);
     } else if (interface.equals_ignoring_ascii_case("touchevent"sv)) {
         // INTEROP: Blink gates this legacy factory on touch feature detection even though its constructor is exposed.
         if (HTML::Navigator::max_touch_points() > 0)
-            event = UIEvents::TouchEvent::create(FlyString {}, Bindings::TouchEventInit {}, time_stamp);
+            event = UIEvents::create_touch_event_for_create_event(time_stamp);
     } else if (interface.equals_ignoring_ascii_case("uievent"sv)
         || interface.equals_ignoring_ascii_case("uievents"sv)) {
-        event = UIEvents::UIEvent::create(FlyString {}, time_stamp);
+        event = UIEvents::UIEvent::create(Utf16FlyString {}, time_stamp);
     }
 
     // 3. If constructor is null, then throw a "NotSupportedError" DOMException.
@@ -4231,15 +4235,6 @@ HTML::HTMLOrSVGScriptElement& Document::take_pending_parsing_blocking_script(Bad
     return as<HTML::HTMLOrSVGScriptElement>(*script);
 }
 
-Variant<GC::Ref<HTML::HTMLScriptElement>, GC::Ref<SVG::SVGScriptElement>, Empty> Document::current_script_for_bindings() const
-{
-    if (auto* html_script_element = as_if<HTML::HTMLScriptElement>(m_current_script.ptr()))
-        return GC::Ref { *html_script_element };
-    if (auto* svg_script_element = as_if<SVG::SVGScriptElement>(m_current_script.ptr()))
-        return GC::Ref { *svg_script_element };
-    return Empty {};
-}
-
 void Document::add_script_to_execute_when_parsing_has_finished(Badge<HTML::HTMLOrSVGScriptElement>, HTML::HTMLOrSVGScriptElement& script)
 {
     m_scripts_to_execute_when_parsing_has_finished.append(script.as_element());
@@ -4270,21 +4265,6 @@ WebIDL::ExceptionOr<GC::Ref<Node>> Document::import_node(GC::Ref<Node> node, Imp
     // 6. Return the result of cloning a node given node with document set to this, subtree set to subtree, and
     //   fallbackRegistry set to registry.
     return node->clone_node(this, subtree, nullptr, registry);
-}
-
-WebIDL::ExceptionOr<GC::Ref<Node>> Document::import_node(GC::Ref<Node> node, Variant<bool, ImportNodeOptions> const& options)
-{
-    auto import_node_options = options.visit(
-        [](bool value) -> ImportNodeOptions {
-            return {
-                .custom_element_registry = nullptr,
-                .self_only = !value,
-            };
-        },
-        [](ImportNodeOptions const& options) {
-            return options;
-        });
-    return import_node(node, import_node_options);
 }
 
 // https://dom.spec.whatwg.org/#concept-node-adopt
@@ -4390,20 +4370,6 @@ void Document::adopt_node_from_other_document(Node& node, Document& old_document
             CSS::record_stylesheet_attached(sheet, shadow_root, nullptr);
             CSS::Invalidation::invalidate_style_after_adopting_style_sheet(shadow_root, sheet);
         });
-    }
-
-    // AD-HOC: Transfer NodeIterators rooted in `node`'s subtree from old_document to this document.
-    if (!old_document.m_node_iterators.is_empty()) {
-        GC::RootVector<GC::Ref<NodeIterator>> node_iterators_to_transfer;
-        old_document.m_node_iterators.for_each([&](NodeIterator& node_iterator) {
-            if (node_iterator.root()->is_shadow_including_inclusive_descendant_of(node))
-                node_iterators_to_transfer.append(node_iterator);
-        });
-
-        for (NodeIterator& node_iterator : node_iterators_to_transfer) {
-            old_document.m_node_iterators.remove(node_iterator);
-            m_node_iterators.add(*this, m_document_core.node_iterators, node_iterator);
-        }
     }
 
     // AD-HOC: Live ranges are registered with the document their boundary points belong to. The removal in step 2
@@ -5053,10 +5019,14 @@ void Document::scroll_to_the_fragment(bool allow_text_directive_scroll)
                 block_position,
                 Bindings::ScrollLogicalPosition::Nearest);
         } else {
-            Bindings::ScrollIntoViewOptions scroll_options;
+            HTML::ScrollIntoViewOptions scroll_options;
             scroll_options.block = block_position;
             scroll_options.inline_ = Bindings::ScrollLogicalPosition::Nearest;
             target->scroll_into_view(scroll_options, nullptr);
+            if (auto navigable = this->navigable(); navigable && !is_completely_loaded()) {
+                m_element_fragment_scrolled_to_while_loading = *target;
+                m_viewport_scroll_offset_after_element_fragment_scroll = navigable->viewport_scroll_offset();
+            }
         }
 
         // 11. Run the focusing steps for target, with the Document's viewport as the fallback
@@ -5139,6 +5109,24 @@ void Document::try_to_scroll_to_the_fragment([[maybe_unused]] bool allow_text_di
     // If a UA chooses not to scroll automatically, it must scroll a fallback element-id into
     // view, if provided, regardless of whether a text fragment was matched.
     scroll_to_the_fragment();
+}
+
+// AD-HOC: Without CSS scroll anchoring, content that loads above the element a fragment scrolled to, while the document
+//         loads, moves the element down and out of view. So once the load completes, scroll the element into view
+//         again, unless something has scrolled the viewport since.
+// https://drafts.csswg.org/css-scroll-anchoring/
+void Document::scroll_to_the_element_fragment_again_if_nothing_scrolled_since()
+{
+    GC::Ptr<Element> element = exchange(m_element_fragment_scrolled_to_while_loading, nullptr).ptr();
+    auto scroll_offset = exchange(m_viewport_scroll_offset_after_element_fragment_scroll, {});
+    auto navigable = this->navigable();
+    if (!element || element.ptr() != target_element() || !scroll_offset.has_value() || !navigable
+        || navigable->viewport_scroll_offset() != *scroll_offset)
+        return;
+    HTML::ScrollIntoViewOptions scroll_options;
+    scroll_options.block = Bindings::ScrollLogicalPosition::Start;
+    scroll_options.inline_ = Bindings::ScrollLogicalPosition::Nearest;
+    element->scroll_into_view(scroll_options, nullptr);
 }
 
 void Document::schedule_text_fragment_search_after_parser_progress(Badge<HTML::HTMLParser>)
@@ -5436,71 +5424,6 @@ bool Document::is_cookie_averse() const
         return true;
 
     return false;
-}
-
-Utf16String Document::fg_color() const
-{
-    if (auto* body_element = body(); body_element && !is<HTML::HTMLFrameSetElement>(*body_element))
-        return body_element->get_attribute_value(HTML::AttributeNames::text);
-    return {};
-}
-
-void Document::set_fg_color(Utf16View value)
-{
-    if (auto* body_element = body(); body_element && !is<HTML::HTMLFrameSetElement>(*body_element))
-        body_element->set_attribute_value(HTML::AttributeNames::text, value);
-}
-
-Utf16String Document::link_color() const
-{
-    if (auto* body_element = body(); body_element && !is<HTML::HTMLFrameSetElement>(*body_element))
-        return body_element->get_attribute_value(HTML::AttributeNames::link);
-    return {};
-}
-
-void Document::set_link_color(Utf16View value)
-{
-    if (auto* body_element = body(); body_element && !is<HTML::HTMLFrameSetElement>(*body_element))
-        body_element->set_attribute_value(HTML::AttributeNames::link, value);
-}
-
-Utf16String Document::vlink_color() const
-{
-    if (auto* body_element = body(); body_element && !is<HTML::HTMLFrameSetElement>(*body_element))
-        return body_element->get_attribute_value(HTML::AttributeNames::vlink);
-    return {};
-}
-
-void Document::set_vlink_color(Utf16View value)
-{
-    if (auto* body_element = body(); body_element && !is<HTML::HTMLFrameSetElement>(*body_element))
-        body_element->set_attribute_value(HTML::AttributeNames::vlink, value);
-}
-
-Utf16String Document::alink_color() const
-{
-    if (auto* body_element = body(); body_element && !is<HTML::HTMLFrameSetElement>(*body_element))
-        return body_element->get_attribute_value(HTML::AttributeNames::alink);
-    return {};
-}
-
-void Document::set_alink_color(Utf16View value)
-{
-    if (auto* body_element = body(); body_element && !is<HTML::HTMLFrameSetElement>(*body_element))
-        body_element->set_attribute_value(HTML::AttributeNames::alink, value);
-}
-
-Utf16String Document::bg_color() const
-{
-    if (auto* body_element = body(); body_element && !is<HTML::HTMLFrameSetElement>(*body_element))
-        return body_element->get_attribute_value(HTML::AttributeNames::bgcolor);
-    return {};
-}
-
-void Document::set_bg_color(Utf16View value)
-{
-    if (auto* body_element = body(); body_element && !is<HTML::HTMLFrameSetElement>(*body_element))
-        body_element->set_attribute_value(HTML::AttributeNames::bgcolor, value);
 }
 
 Utf16String Document::dump_dom_tree_as_json() const
@@ -5838,11 +5761,12 @@ bool Document::has_focus_for_bindings() const
 // https://html.spec.whatwg.org/multipage/interaction.html#has-focus-steps
 bool Document::has_focus() const
 {
+    // 1. If target's node navigable is null, then return false.
     auto navigable = this->navigable();
     if (!navigable)
         return false;
 
-    // 1. If target's node navigable's top-level traversable does not have system focus, then return false.
+    // 2. If target's node navigable's top-level traversable does not have system focus, then return false.
     if (!page().client().has_focus())
         return false;
 
@@ -5859,20 +5783,20 @@ bool Document::has_focus() const
         return focused_navigable && navigable->is_ancestor_of(*focused_navigable);
     };
 
-    // 2. Let candidate be target's node navigable's top-level traversable's active document.
+    // 3. Let candidate be target's node navigable's top-level traversable's active document.
     auto top_level_traversable = navigable->top_level_traversable();
     auto* local_top_level_traversable = as_if<HTML::LocalNavigable>(*top_level_traversable);
     if (!local_top_level_traversable)
         return walk_reaches_target_below(*top_level_traversable);
     auto candidate = local_top_level_traversable->active_document();
 
-    // 3. While true:
+    // 4. While true:
     while (candidate) {
-        // 3.1. If candidate is target, then return true.
+        // 4.1. If candidate is target, then return true.
         if (candidate.ptr() == this)
             return true;
 
-        // 3.2. If the focused area of candidate is a navigable container with a non-null content navigable,
+        // 4.2. If the focused area of candidate is a navigable container with a non-null content navigable,
         //      then set candidate to the active document of that navigable container's content navigable.
         auto focused_area = candidate->focused_area();
         if (auto* navigable_container = as_if<HTML::NavigableContainer>(focused_area.ptr())) {
@@ -5885,7 +5809,7 @@ bool Document::has_focus() const
             }
         }
 
-        // 3.3. Otherwise, return false.
+        // 4.3. Otherwise, return false.
         return false;
     }
 
@@ -5926,23 +5850,6 @@ void Document::set_parser(Badge<HTML::HTMLParser>, HTML::HTMLParser& parser)
 void Document::detach_parser()
 {
     m_parser = nullptr;
-}
-
-// https://dom.spec.whatwg.org/#dom-document-createnodeiterator
-GC::Ref<NodeIterator> Document::create_node_iterator(Node& root, unsigned what_to_show, GC::Ptr<NodeFilter> filter)
-{
-    return NodeIterator::create(root, what_to_show, filter);
-}
-
-// https://dom.spec.whatwg.org/#dom-document-createtreewalker
-GC::Ref<TreeWalker> Document::create_tree_walker(Node& root, unsigned what_to_show, GC::Ptr<NodeFilter> filter)
-{
-    return TreeWalker::create(root, what_to_show, filter);
-}
-
-void Document::register_node_iterator(Badge<NodeIterator>, NodeIterator& node_iterator)
-{
-    m_node_iterators.add(*this, m_document_core.node_iterators, node_iterator);
 }
 
 void Document::attach_range(Badge<Range>, Range& range)
@@ -6557,11 +6464,8 @@ void Document::destroy()
     m_has_been_destroyed = true;
     rendering_pending_document_changed(*this);
     rendering_pending_document_changed(*this);
-    for (auto& observer : m_resize_observers) {
-        if (observer)
-            observer->document_was_destroyed({});
-    }
-    m_resize_observers.clear();
+    if (m_resize_observers)
+        web_rust_document_resize_observers_document_was_destroyed(JS::HostABI::vm_to_abi(vm()), m_resize_observers.ptr());
 
     // 6. Set document's browsing context to null.
     m_browsing_context = nullptr;
@@ -6834,7 +6738,7 @@ void Document::abort_a_document_and_its_descendants()
         HTML::queue_global_task(HTML::Task::Source::NavigationAndTraversal, HTML::relevant_global_object(*descendant_navigable->active_window()), GC::create_function(GC::Heap::the(), GC::captures(*this, descendant_navigable), [](Document& self, HTML::LocalNavigable* descendant_navigable) {
             // NOTE: This is not in the spec but we need to abort ongoing navigations in all descendant navigables.
             //       See https://github.com/whatwg/html/issues/9711
-            descendant_navigable->set_ongoing_navigation({});
+            descendant_navigable->stop_ongoing_navigation();
 
             // 1. Abort descendantNavigable's active document.
             descendant_navigable->active_document()->abort();
@@ -6896,8 +6800,7 @@ void Document::ensure_style_engine_tracks_tree()
 }
 
 // https://html.spec.whatwg.org/multipage/document-lifecycle.html#unload-a-document
-// AD-HOC: A navigation's document is created once the document it replaces is unloaded. unload_of_replaced_document
-//         then stands in for newDocument, and keeps the unload's times until newDocument exists.
+// When the initial Window is reused, keep the unload times until its replacement Document can be created.
 void Document::unload(GC::Ptr<Document> new_document, Optional<UnloadOfReplacedDocument>* unload_of_replaced_document)
 {
     // FIXME: 1. Assert: this is running as part of a task queued on oldDocument's event loop.
@@ -7191,7 +7094,7 @@ AccessibilityChangeTracker::Change Document::build_accessibility_tree_change(Acc
     } else {
         WebView::AccessibilityNodeData root;
         root.id = static_cast<i64>(unique_id().value());
-        root.role = "document"_string;
+        root.role = "document"_utf16_fly_string;
         if (tracker.note(root, 0, 0))
             change.nodes.append(move(root));
     }
@@ -7213,7 +7116,7 @@ Vector<WebView::AccessibilityNodeData> Document::build_accessibility_node_data()
         // Empty document: synthesize a root document node.
         WebView::AccessibilityNodeData root;
         root.id = static_cast<i64>(unique_id().value());
-        root.role = "document"_string;
+        root.role = "document"_utf16_fly_string;
         nodes.append(move(root));
     }
 
@@ -7697,30 +7600,19 @@ void Document::inform_all_viewport_clients_about_the_current_viewport_rect()
         client->did_set_viewport_rect(viewport_rect());
 }
 
-void Document::register_intersection_observer(Badge<IntersectionObserver::IntersectionObserver>, IntersectionObserver::IntersectionObserver& observer)
-{
-    VERIFY(!m_intersection_observers.contains(observer));
-    m_intersection_observers.set(observer);
-}
-
 bool Document::has_intersection_observation_targets() const
 {
-    for (auto const& observer : m_intersection_observers) {
-        if (!observer.observation_targets().is_empty())
-            return true;
-    }
-    return false;
+    return m_intersection_observers && web_rust_document_intersection_observers_has_observation_targets(m_intersection_observers.ptr());
 }
 
-void Document::register_resize_observer(Badge<ResizeObserver::ResizeObserver>, ResizeObserver::ResizeObserver& observer)
+bool Document::has_intersection_observers() const
 {
-    if (!m_resize_observers.contains_slow(GC::Weak<ResizeObserver::ResizeObserver> { observer }))
-        m_resize_observers.append(observer);
+    return m_intersection_observers && web_rust_document_intersection_observers_has_observers(m_intersection_observers.ptr());
 }
 
-void Document::unregister_resize_observer(Badge<ResizeObserver::ResizeObserver>, ResizeObserver::ResizeObserver& observer)
+bool Document::has_resize_observers() const
 {
-    m_resize_observers.remove_all_matching([&](auto const& entry) { return !entry || entry.ptr().ptr() == &observer; });
+    return m_resize_observers && !web_rust_document_resize_observers_is_empty(m_resize_observers.ptr());
 }
 
 void Document::add_shadow_root_needing_slot_assignment(Badge<ShadowRoot>, ShadowRoot& shadow_root)
@@ -7739,267 +7631,23 @@ void Document::assign_slottables_if_needed()
         shadow_root->assign_slottables_if_needed();
 }
 
-// https://www.w3.org/TR/intersection-observer/#queue-an-intersection-observer-task
-void Document::queue_intersection_observer_task()
-{
-    auto window = this->window();
-    if (!window)
-        return;
-
-    // 1. If document’s IntersectionObserverTaskQueued flag is set to true, return.
-    if (m_intersection_observer_task_queued)
-        return;
-
-    // 2. Set document’s IntersectionObserverTaskQueued flag to true.
-    m_intersection_observer_task_queued = true;
-
-    // 3. Queue a task on the IntersectionObserver task source associated with the document's event loop to notify intersection observers.
-    HTML::queue_global_task(HTML::Task::Source::IntersectionObserver, HTML::relevant_global_object(*window), GC::create_function(GC::Heap::the(), GC::captures(*this), [](Document& self) {
-        // https://www.w3.org/TR/intersection-observer/#notify-intersection-observers
-        // 1. Set document’s IntersectionObserverTaskQueued flag to false.
-        self.m_intersection_observer_task_queued = false;
-
-        // 2. Let notify list be a list of all IntersectionObservers whose root is in the DOM tree of document.
-        GC::RootVector<GC::Ref<IntersectionObserver::IntersectionObserver>> notify_list;
-        for (auto& observer : self.m_intersection_observers)
-            notify_list.append(observer);
-
-        // 3. For each IntersectionObserver object observer in notify list, run these steps:
-        for (auto& observer : notify_list) {
-            // 2. Let queue be a copy of observer’s internal [[QueuedEntries]] slot.
-            // 3. Clear observer’s internal [[QueuedEntries]] slot.
-            auto queue = observer->take_records();
-
-            // 1. If observer’s internal [[QueuedEntries]] slot is empty, continue.
-            if (queue.is_empty())
-                continue;
-
-            // 4. Let callback be the value of observer’s internal [[callback]] slot.
-
-            // 5. Invoke callback with queue as the first argument, observer as the second argument, and observer as the callback this value. If this throws an exception, report the exception.
-            IntersectionObserver::invoke_intersection_observer_callback(*observer, queue);
-        }
-    }));
-}
-
-// https://www.w3.org/TR/intersection-observer/#queue-an-intersectionobserverentry
-void Document::queue_an_intersection_observer_entry(IntersectionObserver::IntersectionObserver& observer, HighResolutionTime::DOMHighResTimeStamp time, GC::Ref<Geometry::DOMRectReadOnly> root_bounds, GC::Ref<Geometry::DOMRectReadOnly> bounding_client_rect, GC::Ref<Geometry::DOMRectReadOnly> intersection_rect, bool is_intersecting, double intersection_ratio, GC::Ref<Element> target)
-{
-    // 1. Construct an IntersectionObserverEntry, passing in time, rootBounds, boundingClientRect, intersectionRect, isIntersecting, and target.
-    auto entry = IntersectionObserver::IntersectionObserverEntry::create(time, root_bounds, bounding_client_rect, intersection_rect, is_intersecting, intersection_ratio, target);
-
-    // 2. Append it to observer’s internal [[QueuedEntries]] slot.
-    observer.queue_entry({}, entry);
-
-    // 3. Queue an intersection observer task for document.
-    queue_intersection_observer_task();
-}
-
-static CSSPixelRect apply_observer_scroll_margin(void const* context, CSSPixelRect clip_rect)
-{
-    auto const& scroll_margin = static_cast<IntersectionObserver::IntersectionObserver const*>(context)->scroll_margin_values();
-    if (scroll_margin.is_empty())
-        return clip_rect;
-    clip_rect.inflate(
-        scroll_margin[0].to_px(clip_rect.height()),
-        scroll_margin[1].to_px(clip_rect.width()),
-        scroll_margin[2].to_px(clip_rect.height()),
-        scroll_margin[3].to_px(clip_rect.width()));
-    return clip_rect;
-}
-
-// https://www.w3.org/TR/intersection-observer/#compute-the-intersection
-static Optional<CSSPixelRect> compute_intersection(Layout::BegunRead const& read, GC::Ref<Element> target, CSSPixelRect target_rect, IntersectionObserver::IntersectionObserver const& observer, Layout::Box const* root_layout_box, CSSPixelRect const& root_bounds, MonotonicTime visual_animation_sample_time)
-{
-    auto& document = target->document();
-    CSSPixelRect rect;
-    auto intersects = Layout::RustFFI::layout_script_intersection_observer_intersection_rect(
-        document.layout_node_arena().host(), Layout::Node::slot_id(target->layout_node(read)), target_rect,
-        Layout::Node::slot_id(root_layout_box), root_bounds,
-        Painting::viewport_mapping_with_visual_animations_sampled_at(document, visual_animation_sample_time),
-        &observer, apply_observer_scroll_margin, &rect);
-    if (!intersects)
-        return {};
-    return rect;
-}
-
 // https://www.w3.org/TR/intersection-observer/#run-the-update-intersection-observations-steps
 void Document::run_the_update_intersection_observations_steps(HighResolutionTime::DOMHighResTimeStamp time)
 {
-    // 1. Let observer list be a list of all IntersectionObservers whose root is in the DOM tree of document.
-    //    For the top-level browsing context, this includes implicit root observers.
-    // 2. For each observer in observer list:
-
     // AD-HOC: With no observer there is nothing to observe, and nothing to prepare the paint state for: the rendering
     //         update prepares it when it paints.
-    if (m_intersection_observers.is_empty())
+    if (!m_intersection_observers)
         return;
-
-    // NOTE: We make a copy of the intersection observers list to avoid modifying it while iterating.
-    GC::RootVector<GC::Ref<IntersectionObserver::IntersectionObserver>> intersection_observers;
-    for (auto& observer : m_intersection_observers)
-        intersection_observers.append(observer);
 
     // Every document the observers read is mapped with the compositor's animations sampled at one time, as the screen
     // shows them then.
     auto const visual_animation_sample_time = MonotonicTime::now();
 
-    for (auto& observer : intersection_observers) {
-        observer->remove_dead_observation_targets();
-
-        auto intersection_root_node = observer->intersection_root_node();
-        // NB: The root and the targets may each be in another document than this one, and their boxes are reads of
-        //     the render state of their own documents.
-        Layout::ForcedReadScope root_read { intersection_root_node->document() };
-
-        // 1. Let rootBounds be observer’s root intersection rectangle.
-        if (!intersection_root_node->document().has_paint_state())
-            continue;
-        auto root_bounds = observer->root_intersection_rectangle(root_read, visual_animation_sample_time);
-
-        // Pre-compute per-observer values to avoid repeated work in the per-target loop.
-        // An inline element root has a committed box but no Layout::Box. No containing block chain passes
-        // through it, so it stops no walk.
-        Layout::Box const* root_layout_box = nullptr;
-        if (auto const* root_layout_node = intersection_root_node->layout_node(root_read); root_layout_node && Painting::has_committed_box(*root_layout_node))
-            root_layout_box = as_if<Layout::Box>(root_layout_node);
-        bool is_implicit_root = observer->is_implicit_root();
-        bool root_is_element = intersection_root_node->is_element();
-
-        // The top-level viewport shows none of an implicit root whose rect is empty, whereas an empty rect would
-        // still count the targets edge-adjacent to it.
-        bool root_is_hidden = is_implicit_root && root_bounds.is_empty();
-
-        // 2. For each target in observer’s internal [[ObservationTargets]] slot, processed in the same order that
-        //    observe() was called on each target:
-        for (auto& observed_target : observer->observation_targets()) {
-            // NB: A collection during this loop can clear a target that the pruning above kept.
-            auto maybe_target = observed_target.target.ptr();
-            if (!maybe_target)
-                continue;
-            GC::Ref<Element> target = *maybe_target;
-            // 1. Let:
-            // thresholdIndex be 0.
-            size_t threshold_index = 0;
-
-            // isIntersecting be false.
-            bool is_intersecting = false;
-
-            bool intersection_geometry_intersects = false;
-
-            // targetRect be a DOMRectReadOnly with x, y, width, and height set to 0.
-            CSSPixelRect target_rect { 0, 0, 0, 0 };
-
-            // intersectionRect be a DOMRectReadOnly with x, y, width, and height set to 0.
-            CSSPixelRect intersection_rect { 0, 0, 0, 0 };
-
-            // SPEC ISSUE: It doesn’t pass in intersection ratio to "queue an IntersectionObserverEntry" despite needing it.
-            //             This is default 0, as isIntersecting is default false, see step 9.
-            double intersection_ratio = 0.0;
-
-            // 2. If the intersection root is not the implicit root, and target is not in the same document as the intersection root, skip to step 11.
-            // 3. If the intersection root is an Element, and target is not a descendant of the intersection root in the containing block chain, skip to step 11.
-            // NOTE: Check if target has a layout node is not in the spec but required to match other browsers.
-            // AD-HOC: A target whose document was excluded from this rendering update has stale layout; treat it as
-            //         not intersecting like other engines instead of reading its geometry.
-            Layout::ForcedReadScope target_read { target->document() };
-            auto const* target_layout_node = target->document().layout_is_up_to_date() ? target->layout_node(target_read) : nullptr;
-            bool root_contains_target = !root_is_element;
-            if (root_is_element && root_layout_box && target_layout_node) {
-                for (auto const* containing_block = target_layout_node->containing_block(); containing_block; containing_block = containing_block->containing_block()) {
-                    if (containing_block == root_layout_box) {
-                        root_contains_target = true;
-                        break;
-                    }
-                }
-            }
-            if (!root_is_hidden && target_layout_node && (is_implicit_root || &target->document() == &intersection_root_node->document()) && root_contains_target) {
-                if (!target->document().has_paint_state())
-                    continue;
-
-                // 4. Set targetRect to the DOMRectReadOnly obtained by getting the bounding box for target.
-                target_rect = target->bounding_client_rect_assuming_layout_clean(target_read, visual_animation_sample_time);
-
-                // 5. Let intersectionRect be the result of running the compute the intersection algorithm on target and
-                //    observer’s intersection root.
-                auto maybe_intersection_rect = compute_intersection(target_read, target, target_rect, *observer, root_layout_box, root_bounds, visual_animation_sample_time);
-                if (maybe_intersection_rect.has_value())
-                    intersection_rect = *maybe_intersection_rect;
-
-                // 6. Let targetArea be targetRect’s area.
-                auto target_area = target_rect.width() * target_rect.height();
-
-                // 7. Let intersectionArea be intersectionRect’s area.
-                auto intersection_area = intersection_rect.size().area();
-
-                // 8. Let isIntersecting be true if targetRect and rootBounds intersect or are edge-adjacent, even if the
-                //    intersection has zero area (because rootBounds or targetRect have zero area).
-                // AD-HOC: By that step, a target that its ancestors clip away entirely is intersecting while it lies
-                //         within rootBounds. Check what is left of it after the clips instead, edge-inclusively.
-                intersection_geometry_intersects = maybe_intersection_rect.has_value();
-
-                // 9. If targetArea is non-zero, let intersectionRatio be intersectionArea divided by targetArea.
-                //    Otherwise, let intersectionRatio be 1 if isIntersecting is true, or 0 if isIntersecting is false.
-                if (target_area != 0.0)
-                    intersection_ratio = (intersection_area / target_area).to_double();
-                else
-                    intersection_ratio = intersection_geometry_intersects ? 1.0 : 0.0;
-
-                // 10. Set thresholdIndex to the index of the first entry in observer.thresholds whose value is greater
-                //     than intersectionRatio, or the length of observer.thresholds if intersectionRatio is greater than
-                //     or equal to the last entry in observer.thresholds.
-                // NB: Thresholds are sorted in ascending order, so we use binary search.
-                if (intersection_geometry_intersects) {
-                    auto const& thresholds = observer->thresholds();
-                    size_t lo = 0;
-                    size_t hi = thresholds.size();
-                    while (lo < hi) {
-                        size_t mid = lo + (hi - lo) / 2;
-                        if (thresholds[mid] > intersection_ratio)
-                            hi = mid;
-                        else
-                            lo = mid + 1;
-                    }
-                    threshold_index = lo;
-                }
-
-                // INTEROP: All other engines report isIntersecting as false when the intersection ratio is below the
-                //          first threshold. See https://github.com/w3c/IntersectionObserver/issues/432.
-                is_intersecting = threshold_index > 0;
-            }
-
-            // 11. Let intersectionObserverRegistration be the IntersectionObserverRegistration record in target’s
-            //     internal [[RegisteredIntersectionObservers]] slot whose observer property is equal to observer.
-            // NB: This implementation deviates from the spec's storage model. intersectionObserverRegistration here
-            //     aliases the observer-side observation target state, since target's registered observers only keep
-            //     the observer reference. This avoids an extra lookup through target on every update.
-            auto& intersection_observer_registration = observed_target;
-
-            // 12. Let previousThresholdIndex be the intersectionObserverRegistration’s previousThresholdIndex property.
-            auto previous_threshold_index = intersection_observer_registration.previous_threshold_index;
-
-            // 13. Let previousIsIntersecting be the intersectionObserverRegistration’s previousIsIntersecting property.
-            auto previous_is_intersecting = intersection_observer_registration.previous_is_intersecting;
-
-            // 14. If thresholdIndex does not equal previousThresholdIndex or if isIntersecting does not equal
-            //     previousIsIntersecting, queue an IntersectionObserverEntry, passing in observer, time,
-            //     rootBounds, targetRect, intersectionRect, isIntersecting, and target.
-            if (threshold_index != previous_threshold_index || is_intersecting != previous_is_intersecting) {
-                auto root_bounds_as_dom_rect = Geometry::DOMRectReadOnly::create(static_cast<double>(root_bounds.x()), static_cast<double>(root_bounds.y()), static_cast<double>(root_bounds.width()), static_cast<double>(root_bounds.height()));
-
-                // SPEC ISSUE: It doesn't pass in intersectionRatio, but it's required.
-                auto target_dom_rect = Geometry::DOMRectReadOnly::create(static_cast<double>(target_rect.x()), static_cast<double>(target_rect.y()), static_cast<double>(target_rect.width()), static_cast<double>(target_rect.height()));
-                auto intersection_dom_rect = Geometry::DOMRectReadOnly::create(static_cast<double>(intersection_rect.x()), static_cast<double>(intersection_rect.y()), static_cast<double>(intersection_rect.width()), static_cast<double>(intersection_rect.height()));
-                queue_an_intersection_observer_entry(observer, time, root_bounds_as_dom_rect, target_dom_rect, intersection_dom_rect, is_intersecting, intersection_ratio, target);
-            }
-
-            // 15. Assign thresholdIndex to intersectionObserverRegistration’s previousThresholdIndex property.
-            intersection_observer_registration.previous_threshold_index = threshold_index;
-
-            // 16. Assign isIntersecting to intersectionObserverRegistration’s previousIsIntersecting property.
-            intersection_observer_registration.previous_is_intersecting = is_intersecting;
-        }
-    }
+    // NB: The steps run in Bindings/Rust/src/intersection_observer, which reads the geometry of the observers through
+    //     IntersectionObserver/IntersectionObserver.cpp. A document whose intersection observers are all gone lets go
+    //     of their cell, so that its rendering updates make no call into Rust until another observer is registered.
+    if (!web_rust_document_intersection_observers_run_update_steps(JS::HostABI::vm_to_abi(JS::VM::the()), static_cast<GC::Cell*>(this), m_intersection_observers.ptr(), time, &visual_animation_sample_time))
+        m_intersection_observers = nullptr;
 }
 
 // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#start-intersection-observing-a-lazy-loading-element
@@ -8012,12 +7660,10 @@ void Document::start_intersection_observing_a_lazy_loading_element(Element& elem
 
     // 2. If doc's lazy load intersection observer is null, set it to a new IntersectionObserver instance, initialized as follows:
     if (!m_lazy_load_intersection_observer) {
-        auto options = IntersectionObserver::IntersectionObserverOptions {};
-        options.scroll_margin = "1250px 625px"_utf16;
-
         // The callback is these steps, with arguments entries and observer:
         auto wrapped_callback = IntersectionObserver::create_lazy_load_intersection_observer_callback(*this);
-        m_lazy_load_intersection_observer = IntersectionObserver::IntersectionObserver::create_with_implicit_root_document(wrapped_callback, options, *this).release_value_but_fixme_should_propagate_errors();
+        // The options is an IntersectionObserverInit dictionary with the following dictionary members: «[ "scrollMargin" → lazy load scroll margin ]»
+        m_lazy_load_intersection_observer = IntersectionObserver::IntersectionObserver::create_internal(*this, wrapped_callback, "0px"_utf16, "1250px 625px"_utf16);
     }
 
     // 3. Call doc's lazy load intersection observer's observe method with element as the argument.
@@ -8042,17 +7688,14 @@ void Document::start_observing_video_viewport_intersection(HTML::HTMLVideoElemen
 {
     VERIFY(&video.document() == this);
     if (!m_video_viewport_intersection_observer) {
-        auto options = IntersectionObserver::IntersectionObserverOptions {};
-        // Videos start decoding a little before they scroll into view, so that their frames are ready when they do.
-        options.root_margin = "250px"_utf16;
-
         // The sinks read the observations themselves, in the rendering update that made them.
         auto& realm = relevant_settings_object().realm();
         auto callback = JS::NativeFunction::create(realm, Utf16FlyString {}, GC::create_function(GC::Heap::the(), [](JS::VM&) -> JS::ThrowCompletionOr<JS::Value> {
             return JS::js_undefined();
         }));
         auto wrapped_callback = GC::Heap::the().allocate<WebIDL::CallbackType>(callback, realm);
-        m_video_viewport_intersection_observer = IntersectionObserver::IntersectionObserver::create_with_implicit_root_document(wrapped_callback, options, *this).release_value_but_fixme_should_propagate_errors();
+        // Videos start decoding a little before they scroll into view, so that their frames are ready when they do.
+        m_video_viewport_intersection_observer = IntersectionObserver::IntersectionObserver::create_internal(*this, wrapped_callback, "250px"_utf16, "0px"_utf16);
     }
     m_video_viewport_intersection_observer->observe(video);
 }
@@ -8067,42 +7710,36 @@ bool Document::video_intersects_viewport(HTML::HTMLVideoElement const& video) co
 {
     if (!m_video_viewport_intersection_observer)
         return false;
-    for (auto const& observation_target : m_video_viewport_intersection_observer->observation_targets()) {
-        if (observation_target.target.ptr().ptr() == &video)
-            return observation_target.previous_is_intersecting;
-    }
-    return false;
+    return m_video_viewport_intersection_observer->target_is_intersecting(const_cast<HTML::HTMLVideoElement&>(video));
 }
 
-void Document::process_lazy_load_intersection_observer_entries(ReadonlySpan<GC::Ref<IntersectionObserver::IntersectionObserverEntry>> entries)
+// NB: The steps for each entry of the callback of the lazy load intersection observer, which
+//     IntersectionObserver/IntersectionObserver.cpp iterates over.
+void Document::process_lazy_load_intersection_observer_entry(Element& target, bool is_intersecting)
 {
-    // For each entry in entries using a method of iteration which does not
-    // trigger developer-modifiable array accessors or iteration hooks:
-    for (auto entry : entries) {
-        // 1. Let resumptionSteps be null.
-        GC::Ptr<GC::Function<void()>> resumption_steps;
+    // 1. Let resumptionSteps be null.
+    GC::Ptr<GC::Function<void()>> resumption_steps;
 
-        // 2. If entry.isIntersecting is true, then set resumptionSteps to
-        // entry.target's lazy load resumption steps.
-        if (entry->is_intersecting()) {
-            // 5. Set entry.target's lazy load resumption steps to null.
-            VERIFY(entry->target()->is_lazy_loading());
-            resumption_steps = entry->target()->take_lazy_load_resumption_steps({});
-        }
-
-        // 3. If resumptionSteps is null, then continue.
-        if (!resumption_steps)
-            continue;
-
-        // 4. Stop intersection-observing a lazy loading element for entry.target.
-        stop_intersection_observing_a_lazy_loading_element(entry->target());
-
+    // 2. If entry.isIntersecting is true, then set resumptionSteps to
+    // entry.target's lazy load resumption steps.
+    if (is_intersecting) {
         // 5. Set entry.target's lazy load resumption steps to null.
-        entry->target()->take_lazy_load_resumption_steps({});
-
-        // 6. Invoke resumptionSteps.
-        resumption_steps->function()();
+        VERIFY(target.is_lazy_loading());
+        resumption_steps = target.take_lazy_load_resumption_steps({});
     }
+
+    // 3. If resumptionSteps is null, then continue.
+    if (!resumption_steps)
+        return;
+
+    // 4. Stop intersection-observing a lazy loading element for entry.target.
+    stop_intersection_observing_a_lazy_loading_element(target);
+
+    // 5. Set entry.target's lazy load resumption steps to null.
+    target.take_lazy_load_resumption_steps({});
+
+    // 6. Invoke resumptionSteps.
+    resumption_steps->function()();
 }
 
 // https://html.spec.whatwg.org/multipage/semantics.html#shared-declarative-refresh-steps
@@ -8117,114 +7754,25 @@ void Document::shared_declarative_refresh_steps(Utf16View input, GC::Ptr<HTML::H
     if (m_has_been_destroyed)
         return;
 
-    // 2. Let position point at the first code point of input.
-    Utf16GenericLexer lexer(input);
-
-    // 3. Skip ASCII whitespace within input given position.
-    lexer.ignore_while(Infra::is_ascii_whitespace);
-
-    // 4. Let time be 0.
+    // NB: Steps 2 to 11.1, up to the parsing of urlString, run in Rust/src/html/microsyntaxes.rs.
     u32 time = 0;
-
-    // 5. Collect a sequence of code points that are ASCII digits from input given position, and let timeString be the result.
-    auto time_string = lexer.consume_while(is_ascii_digit);
-
-    // 6. If timeString is the empty string, then:
-    if (time_string.is_empty()) {
-        // 1. If the code point in input pointed to by position is not U+002E (.), then return.
-        if (lexer.peek() != '.')
-            return;
-    }
-
-    // 7. Otherwise, set time to the result of parsing timeString using the rules for parsing non-negative integers.
-    auto maybe_time = Web::HTML::parse_non_negative_integer(time_string);
-
-    // FIXME: Since we only collected ASCII digits, this can only fail because of overflow. What do we do when that happens? For now, default to 0.
-    if (maybe_time.has_value() && maybe_time.value() < NumericLimits<int>::max() && !Checked<int>::multiplication_would_overflow(static_cast<int>(maybe_time.value()), 1000)) {
-        time = maybe_time.value();
-    }
-
-    // 8. Collect a sequence of code points that are ASCII digits and U+002E FULL STOP characters (.) from input given
-    //    position. Ignore any collected characters.
-    lexer.ignore_while([](auto c) {
-        return is_ascii_digit(c) || c == '.';
-    });
+    bool has_url_string = false;
+    size_t url_string_start = 0;
+    size_t url_string_length = 0;
+    bool should_refresh = input.has_latin1_storage()
+        ? RustFFI::rust_html_parse_declarative_refresh(input.latin1_span().data(), nullptr, input.length_in_code_units(), &time, &has_url_string, &url_string_start, &url_string_length)
+        : RustFFI::rust_html_parse_declarative_refresh(nullptr, reinterpret_cast<u16 const*>(input.utf16_span().data()), input.length_in_code_units(), &time, &has_url_string, &url_string_start, &url_string_length);
+    if (!should_refresh)
+        return;
 
     // 9. Let urlRecord be document's URL.
     auto url_record = url();
 
-    // 10. If position is not past the end of input, then:
-    if (!lexer.is_eof()) {
-        // 1. If the code point in input pointed to by position is not U+003B (;), U+002C (,), or ASCII whitespace, then return.
-        if (lexer.peek() != ';' && lexer.peek() != ',' && !Infra::is_ascii_whitespace(lexer.peek()))
-            return;
-
-        // 2. Skip ASCII whitespace within input given position.
-        lexer.ignore_while(Infra::is_ascii_whitespace);
-
-        // 3. If the code point in input pointed to by position is U+003B (;) or U+002C (,), then advance position to the next code point.
-        if (lexer.peek() == ';' || lexer.peek() == ',')
-            lexer.ignore(1);
-
-        // 4. Skip ASCII whitespace within input given position.
-        lexer.ignore_while(Infra::is_ascii_whitespace);
-    }
-
     // 11. If position is not past the end of input, then:
-    if (!lexer.is_eof()) {
-        // 1. Let urlString be the substring of input from the code point at position to the end of the string.
-        auto url_string = lexer.remaining();
-
-        // 2. If the code point in input pointed to by position is U+0055 (U) or U+0075 (u), then advance position to the next code point. Otherwise, jump to the step labeled skip quotes.
-        if (lexer.peek() == 'U' || lexer.peek() == 'u')
-            lexer.ignore(1);
-        else
-            goto skip_quotes;
-
-        // 3. If the code point in input pointed to by position is U+0052 (R) or U+0072 (r), then advance position to the next code point. Otherwise, jump to the step labeled parse.
-        if (lexer.peek() == 'R' || lexer.peek() == 'r')
-            lexer.ignore(1);
-        else
-            goto parse;
-
-        // 4. If the code point in input pointed to by position is U+004C (L) or U+006C (l), then advance position to the next code point. Otherwise, jump to the step labeled parse.
-        if (lexer.peek() == 'L' || lexer.peek() == 'l')
-            lexer.ignore(1);
-        else
-            goto parse;
-
-        // 5. Skip ASCII whitespace within input given position.
-        lexer.ignore_while(Infra::is_ascii_whitespace);
-
-        // 6. If the code point in input pointed to by position is U+003D (=), then advance position to the next code point. Otherwise, jump to the step labeled parse.
-        if (lexer.peek() == '=')
-            lexer.ignore(1);
-        else
-            goto parse;
-
-        // 7. Skip ASCII whitespace within input given position.
-        lexer.ignore_while(Infra::is_ascii_whitespace);
-
-    skip_quotes: {
-        // 8. Skip quotes: If the code point in input pointed to by position is U+0027 (') or U+0022 ("), then let
-        //    quote be that code point, and advance position to the next code point. Otherwise, let quote be the empty
-        //    string.
-        Optional<u16> quote;
-        if (lexer.peek() == '\'' || lexer.peek() == '"')
-            quote = lexer.consume();
-
-        // 9. Set urlString to the substring of input from the code point at position to the end of the string.
-        // 10. If quote is not the empty string, and there is a code point in urlString equal to quote, then truncate
-        //     urlString at that code point, so that it and all subsequent code points are removed.
-        url_string = lexer.consume_while([&quote](auto c) {
-            return !quote.has_value() || c != quote.value();
-        });
-    }
-
-    parse:
+    if (has_url_string) {
         // 11. Parse: Set urlRecord to the result of encoding-parsing a URL given urlString, relative to document.
         // 12. If urlRecord is failure, then return.
-        auto maybe_url_record = encoding_parse_url(url_string);
+        auto maybe_url_record = encoding_parse_url(input.substring_view(url_string_start, url_string_length));
         if (!maybe_url_record.has_value())
             return;
 
@@ -8326,10 +7874,10 @@ void Document::update_for_history_step_application(NonnullRefPtr<HTML::SessionHi
     auto documents_entry_changed = m_latest_entry != entry;
 
     // 3. Set document's history object's index to scriptHistoryIndex.
-    history()->m_index = script_history_index;
+    history()->set_index(script_history_index);
 
     // 4. Set document's history object's length to scriptHistoryLength.
-    history()->m_length = script_history_length;
+    history()->set_length(script_history_length);
 
     // https://wicg.github.io/scroll-to-text-fragment/#restricting-scroll-on-load
     // 5. Let scrollingBlockedInNewDocument be the result of getting the policy value for
@@ -8405,7 +7953,7 @@ void Document::update_for_history_step_application(NonnullRefPtr<HTML::SessionHi
             // FIXME: Initialise hasUAVisualTransition
             auto& relevant_global_object = HTML::relevant_global_object(*this);
             auto& window = HTML::relevant_window(*this);
-            auto pop_state_event = HTML::create_pop_state_event(HTML::relevant_realm(*this), HTML::EventNames::popstate, history()->state_value());
+            auto pop_state_event = HTML::create_pop_state_event(HTML::relevant_realm(*this), HTML::EventNames::popstate, history()->state());
             window.dispatch_event(pop_state_event);
 
             // 4. Restore persisted state given entry.
@@ -8450,39 +7998,8 @@ void Document::update_for_history_step_application(NonnullRefPtr<HTML::SessionHi
     //         NavigationActivation's entry attribute is not nullable. This matches Chrome and Safari.
     if (previous_entry_for_activation && navigation_type.has_value() && !navigation->has_entries_and_events_disabled()
         && (*navigation_type == HTML::NavigationType::Reload || previous_entry_for_activation->document_state()->document_id() != unique_id())) {
-        // 2. Let previousEntryIndex be the result of getting the navigation API entry index of previousEntryForActivation within navigation.
-        auto previous_entry_index = navigation->get_the_navigation_api_entry_index(*previous_entry_for_activation);
-
-        // 3. If previousEntryIndex is non-negative, then set activation's old entry to navigation's entry list[previousEntryIndex].
-        GC::Ptr<HTML::NavigationHistoryEntry> old_entry;
-        if (previous_entry_index >= 0) {
-            old_entry = navigation->entry_list()[previous_entry_index];
-        }
-        // 4. Otherwise, if all the following are true:
-        //    - navigationType is "replace";
-        //    - previousEntryForActivation's document state's origin is same origin with document's origin; and
-        //    - previousEntryForActivation's document's initial about:blank is false,
-        //    then set activation's old entry to a new NavigationHistoryEntry in navigation's relevant realm, whose
-        //    session history entry is previousEntryForActivation.
-        else if (auto previous_origin = previous_entry_for_activation->document_state()->origin();
-            *navigation_type == HTML::NavigationType::Replace
-            && previous_origin.has_value() && previous_origin->is_same_origin(origin())
-            && !previous_entry_for_activation_document_is_initial_about_blank) {
-            old_entry = HTML::NavigationHistoryEntry::create(HTML::relevant_window(*this), *previous_entry_for_activation);
-        }
-
-        // 1. If navigation's activation is null, then set navigation's activation to a new NavigationActivation object in navigation's relevant realm.
-        // 5. Set activation's new entry to navigation's current entry.
-        // 6. Set activation's navigation type to navigationType.
-        // NB: A NavigationActivation is created with its entries and navigation type, so the old entry is computed first.
-        auto current_entry = navigation->current_entry();
-        if (auto activation = navigation->activation()) {
-            activation->set_from(old_entry);
-            activation->set_entry(*current_entry);
-            activation->set_navigation_type(*navigation_type);
-        } else {
-            navigation->set_activation(HTML::NavigationActivation::create(old_entry, *current_entry, *navigation_type));
-        }
+        // NB: The navigation API runs the rest of these steps.
+        navigation->update_the_activation(*previous_entry_for_activation, *navigation_type, previous_entry_for_activation_document_is_initial_about_blank);
     }
 
     // 9. If documentIsNew is true, then:
@@ -8840,6 +8357,37 @@ struct CompositorAnimationUpdatePass {
     Layout::RustFFI::FfiViewportMapping viewport_mapping {};
     GC::RootVector<Animations::AnimationRef> animations;
     GC::RootHashMap<GC::Ptr<Element>, CSSPixelRect> observation_target_rect_cache;
+    // The intersection observers of the document that have observation targets, with their intersection roots and
+    // the ranges of their live targets in intersection_observation_targets.
+    struct ObserverWithTargets {
+        IntersectionObserver::ObserverView view;
+        size_t first_target { 0 };
+        size_t target_count { 0 };
+    };
+    Vector<ObserverWithTargets> intersection_observers;
+    GC::RootVector<GC::Ref<Node>> intersection_roots;
+    GC::RootVector<GC::Ref<Element>> intersection_observation_targets;
+    bool is_collecting_intersection_observer { false };
+
+    static void collect_intersection_observer(void* context, IntersectionObserver::ObserverView const* view)
+    {
+        auto& pass = of(context);
+        auto root = IntersectionObserver::intersection_root_node(*view);
+        pass.is_collecting_intersection_observer = !!root;
+        if (!root)
+            return;
+        pass.intersection_observers.append({ .view = *view, .first_target = pass.intersection_observation_targets.size(), .target_count = 0 });
+        pass.intersection_roots.append(*root);
+    }
+
+    static void collect_intersection_observation_target(void* context, void* target)
+    {
+        auto& pass = of(context);
+        if (!pass.is_collecting_intersection_observer)
+            return;
+        pass.intersection_observation_targets.append(*static_cast<Element*>(target));
+        ++pass.intersection_observers.last().target_count;
+    }
     GC::RootHashTable<GC::Ref<Element>> elements_with_intersection_observation_descendants;
     GC::RootHashTable<GC::Ref<Element>> elements_with_visibility_observation_descendants;
     // The target the keyframes of the compositor animation being built resolve their values against.
@@ -8857,14 +8405,14 @@ struct CompositorAnimationUpdatePass {
 
     Layout::Node* node(Compositing::RustFFI::NodeSlotId slot) const { return document->layout_node_arena().node_if_live(read, slot); }
 
-    bool transform_subtree_is_clipped_outside(Element const& animated_target, CSSPixelRect const& root_bounds, IntersectionObserver::IntersectionObserver const* observer = nullptr, Layout::Node const* intersection_root = nullptr) const
+    bool transform_subtree_is_clipped_outside(Element const& animated_target, CSSPixelRect const& root_bounds, IntersectionObserver::ObserverView const* observer = nullptr, Layout::Node const* intersection_root = nullptr) const
     {
         auto const* layout_node = animated_target.unsafe_layout_node(read);
         if (!layout_node)
             return false;
         return Layout::RustFFI::layout_script_transform_subtree_is_clipped_outside(
             layout_node->document_host(), Layout::Node::slot_id(layout_node), Layout::Node::slot_id(intersection_root), root_bounds,
-            viewport_mapping, observer, observer ? apply_observer_scroll_margin : nullptr);
+            viewport_mapping, observer, observer ? IntersectionObserver::apply_observer_scroll_margin : nullptr);
     }
 
     static Compositing::RustFFI::NodeSlotId layout_node(void* context, Animations::RustFFI::FfiCompositorTarget target)
@@ -9206,20 +8754,18 @@ bool CompositorAnimationUpdatePass::transform_affects_intersection_observation(v
         return false;
     };
 
-    for (auto const& observer : pass.document->m_intersection_observers) {
-        if (observer.observation_targets().is_empty())
-            continue;
-        auto root = observer.intersection_root_node();
+    for (size_t observer_index = 0; observer_index < pass.intersection_observers.size(); ++observer_index) {
+        auto const& observer = pass.intersection_observers[observer_index];
+        auto root = pass.intersection_roots[observer_index];
         if (root->is_element() && animated_target.is_shadow_including_inclusive_ancestor_of(*root))
             return true;
-        auto const* root_layout_node = !observer.is_implicit_root() && &root->document() == &animated_target.document()
+        bool is_implicit_root = !observer.view.root;
+        auto const* root_layout_node = !is_implicit_root && &root->document() == &animated_target.document()
             ? root->unsafe_layout_node(pass.read)
             : nullptr;
-        bool subtree_is_clipped_outside_root = pass.transform_subtree_is_clipped_outside(animated_target, observer.root_intersection_rectangle(pass.read), &observer, root_layout_node);
-        for (auto const& observation : observer.observation_targets()) {
-            auto target = observation.target.ptr();
-            if (!target)
-                continue;
+        bool subtree_is_clipped_outside_root = pass.transform_subtree_is_clipped_outside(animated_target, IntersectionObserver::root_intersection_rectangle(observer.view, *root, pass.read), &observer.view, root_layout_node);
+        for (size_t target_index = 0; target_index < observer.target_count; ++target_index) {
+            auto target = pass.intersection_observation_targets[observer.first_target + target_index];
             if (!animated_target.is_shadow_including_inclusive_ancestor_of(*target) || subtree_is_clipped_outside_root)
                 continue;
             if (query->only_translates_horizontally && ancestor_transform_can_map_horizontal_motion_to_vertical(*root)) {
@@ -9230,7 +8776,7 @@ bool CompositorAnimationUpdatePass::transform_affects_intersection_observation(v
                 auto const& target_rect = pass.observation_target_rect_cache.ensure(target, [&] {
                     return target->bounding_client_rect_assuming_layout_clean();
                 });
-                auto root_rect = observer.root_intersection_rectangle(pass.read);
+                auto root_rect = IntersectionObserver::root_intersection_rectangle(observer.view, *root, pass.read);
                 bool vertical_bands_are_disjoint = target_rect.bottom() < root_rect.top() || target_rect.top() > root_rect.bottom();
                 if (vertical_bands_are_disjoint)
                     continue;
@@ -9304,18 +8850,20 @@ void Document::update_compositor_animations(Layout::BegunRead const& read)
                 index.set(*element);
         }
     };
-    for (auto const& observer : m_intersection_observers) {
-        if (observer.observation_targets().is_empty())
-            continue;
-        auto root = observer.intersection_root_node();
+    if (m_intersection_observers) {
+        web_rust_document_intersection_observers_visit(m_intersection_observers.ptr(), &pass,
+            CompositorAnimationUpdatePass::collect_intersection_observer,
+            CompositorAnimationUpdatePass::collect_intersection_observation_target);
+    }
+    for (size_t observer_index = 0; observer_index < pass.intersection_observers.size(); ++observer_index) {
+        auto const& observer = pass.intersection_observers[observer_index];
+        auto root = pass.intersection_roots[observer_index];
         if (root->is_element())
             index_shadow_including_element_ancestors(*root, pass.elements_with_intersection_observation_descendants);
-        for (auto const& observation : observer.observation_targets()) {
-            auto target = observation.target.ptr();
-            if (!target)
-                continue;
+        for (size_t target_index = 0; target_index < observer.target_count; ++target_index) {
+            auto target = pass.intersection_observation_targets[observer.first_target + target_index];
             index_shadow_including_element_ancestors(*target, pass.elements_with_intersection_observation_descendants);
-            if (observer.track_visibility())
+            if (observer.view.track_visibility)
                 index_shadow_including_element_ancestors(*target, pass.elements_with_visibility_observation_descendants);
         }
     }
@@ -9858,91 +9406,23 @@ GC::Ptr<Element const> Document::scrolling_element() const
     return nullptr;
 }
 
-// https://html.spec.whatwg.org/multipage/dom.html#exposed
-static bool is_exposed(Element const& element)
-{
-    VERIFY(is<HTML::HTMLEmbedElement>(element) || is<HTML::HTMLObjectElement>(element));
-
-    // FIXME: An embed or object element is said to be exposed if it has no exposed object ancestor, and,
-    //        for object elements, is additionally either not showing its fallback content or has no object or embed descendants.
-    return true;
-}
-
+// https://html.spec.whatwg.org/multipage/dom.html#dom-document-nameditem
+// NB: libweb_rust works out the names, see Rust/src/html/named_properties.rs.
 Vector<Utf16FlyString> Document::supported_property_names() const
 {
-    // The supported property names of a Document object document at any moment consist of the following,
-    // in tree order according to the element that contributed them, ignoring later duplicates,
-    // and with values from id attributes coming before values from name attributes when the same element contributes both:
-    OrderedHashTable<Utf16FlyString> names;
-
-    for (auto const& element : m_potentially_named_elements) {
-        // NB: Values from id attributes come before values from name attributes when the same element contributes
-        //     both, so the id values are collected first.
-        // - the value of the id content attribute for all exposed object elements that have a non-empty id content attribute
-        //   and are in a document tree with document as their root; and
-        if (is<HTML::HTMLObjectElement>(*element) && is_exposed(element)) {
-            if (auto id = element->id(); id.has_value()) {
-                names.set(id.value());
-            }
-        }
-
-        // - the value of the id content attribute for all img elements that have both a non-empty id content attribute
-        //   and a non-empty name content attribute, and are in a document tree with document as their root.
-        if (is<HTML::HTMLImageElement>(*element)) {
-            if (auto id = element->id(); id.has_value() && element->name().has_value()) {
-                names.set(id.value());
-            }
-        }
-
-        // - the value of the name content attribute for all exposed embed, form, iframe, img, and exposed object elements
-        //   that have a non-empty name content attribute and are in a document tree with document as their root;
-        if ((is<HTML::HTMLEmbedElement>(*element) && is_exposed(element))
-            || is<HTML::HTMLFormElement>(*element)
-            || is<HTML::HTMLIFrameElement>(*element)
-            || is<HTML::HTMLImageElement>(*element)
-            || (is<HTML::HTMLObjectElement>(*element) && is_exposed(element))) {
-            if (auto name = element->name(); name.has_value()) {
-                names.set(name.value());
-            }
-        }
-    }
-
-    Vector<Utf16FlyString> result;
-    result.ensure_capacity(names.size());
-    for (auto const& name : names)
-        result.append(name);
-    return result;
+    Vector<Utf16FlyString> names;
+    static_assert(sizeof(GC::Ref<Element>) == sizeof(Node const*));
+    RustFFI::rust_html_document_supported_property_names(reinterpret_cast<Node const* const*>(m_potentially_named_elements.data()), m_potentially_named_elements.size(), &names, [](void* names, size_t name) {
+        static_cast<Vector<Utf16FlyString>*>(names)->append(Utf16FlyString::from_raw(name));
+    });
+    return names;
 }
 
+// https://html.spec.whatwg.org/multipage/dom.html#dom-document-nameditem-filter
+// NB: libweb_rust matches the element, see Rust/src/html/named_properties.rs.
 bool Document::is_named_element_with_name(Element const& element, Utf16FlyString const& name)
 {
-    // Named elements with the name name, for the purposes of the above algorithm, are those that are either:
-
-    // - Exposed embed, form, iframe, img, or exposed object elements that have a name content attribute whose value
-    //   is name, or
-    if ((is<HTML::HTMLEmbedElement>(element) && is_exposed(element))
-        || is<HTML::HTMLFormElement>(element)
-        || is<HTML::HTMLIFrameElement>(element)
-        || is<HTML::HTMLImageElement>(element)
-        || (is<HTML::HTMLObjectElement>(element) && is_exposed(element))) {
-        if (element.name() == name)
-            return true;
-    }
-
-    // - Exposed object elements that have an id content attribute whose value is name, or
-    if (is<HTML::HTMLObjectElement>(element) && is_exposed(element)) {
-        if (element.id() == name)
-            return true;
-    }
-
-    // - img elements that have an id content attribute whose value is name, and that have a non-empty name content
-    //   attribute present also.
-    if (is<HTML::HTMLImageElement>(element)) {
-        if (element.id() == name && element.name().has_value())
-            return true;
-    }
-
-    return false;
+    return RustFFI::rust_html_is_named_element_with_name(&element, name.raw_identity());
 }
 
 GC::RootVector<GC::Ref<DOM::Element>> Document::named_elements_with_name(Utf16FlyString const& name) const
@@ -9957,177 +9437,30 @@ GC::RootVector<GC::Ref<DOM::Element>> Document::named_elements_with_name(Utf16Fl
     return named_elements;
 }
 
-// https://drafts.csswg.org/resize-observer-1/#calculate-depth-for-node
-static size_t calculate_depth_for_node(Node const& node)
+// NB: The steps of the rendering update that gather and broadcast the resize observations are in
+//     Bindings/Rust/src/resize_observer/document_resize_observers.rs.
+void Document::gather_active_resize_observations_at_depth(size_t depth, u64 rendering_update_serial)
 {
-    // 1. Let p be the parent-traversal path from node to a root Element of this element’s flattened DOM tree.
-    // 2. Return number of nodes in p.
-
-    size_t depth = 0;
-    for (auto const* current = &node; current; current = current->parent())
-        ++depth;
-    return depth;
+    // NB: A document whose resize observers are all gone lets go of their cell, so that its rendering updates make no
+    //     call into Rust until another observer is registered.
+    if (m_resize_observers && !web_rust_document_resize_observers_gather_active_observations_at_depth(m_resize_observers.ptr(), depth, rendering_update_serial))
+        m_resize_observers = nullptr;
 }
 
-// https://drafts.csswg.org/resize-observer-1/#gather-active-observations-h
-void Document::gather_active_observations_at_depth(size_t depth, u64 rendering_update_serial)
-{
-    // 1. Let depth be the depth passed in.
-
-    // 2. For each observer in [[resizeObservers]] run these steps:
-    GC::RootVector<GC::Ref<ResizeObserver::ResizeObserver>> resize_observers;
-    for (auto const& observer : m_resize_observers) {
-        if (observer)
-            resize_observers.append(*observer);
-    }
-
-    for (auto const& observer : resize_observers) {
-        observer->remove_dead_observations();
-
-        // 1. Clear observer’s [[activeTargets]], and [[skippedTargets]].
-        observer->active_targets().clear();
-        observer->skipped_targets().clear();
-
-        // 2. For each observation in observer.[[observationTargets]] run this step:
-        for (auto& observation : observer->observation_targets()) {
-            // NB: An observation made beside a rendering update in flight is gathered by the rendering updates after it.
-            if (observation->first_rendering_update_to_gather() > rendering_update_serial)
-                continue;
-
-            // 1. If observation.isActive() is true
-            if (observation->is_active()) {
-                auto target = observation->target();
-                VERIFY(target);
-
-                // 1. Let targetDepth be result of calculate depth for node for observation.target.
-                auto target_depth = calculate_depth_for_node(*target);
-
-                // 2. If targetDepth is greater than depth then add observation to [[activeTargets]].
-                if (target_depth > depth) {
-                    observer->active_targets().append(observation);
-                } else {
-                    // 3. Else add observation to [[skippedTargets]].
-                    observer->skipped_targets().append(observation);
-                }
-            }
-        }
-    }
-}
-
-// https://drafts.csswg.org/resize-observer-1/#broadcast-active-resize-observations
 size_t Document::broadcast_active_resize_observations(Layout::BegunRead const& read)
 {
-    // 1. Let shallowestTargetDepth be ∞
-    auto shallowest_target_depth = NumericLimits<size_t>::max();
-
-    // 2. For each observer in document.[[resizeObservers]] run these steps:
-
-    // NOTE: We make a copy of the resize observers list to avoid modifying it while iterating.
-    GC::RootVector<GC::Ref<ResizeObserver::ResizeObserver>> resize_observers;
-    for (auto const& observer : m_resize_observers) {
-        if (observer)
-            resize_observers.append(*observer);
-    }
-
-    // Keep all gathered targets alive while resize observer callbacks run.
-    GC::RootVector<GC::Ref<Element>> active_targets;
-    for (auto const& observer : resize_observers) {
-        for (auto const& observation : observer->active_targets()) {
-            if (auto target = observation->target())
-                active_targets.append(*target);
-        }
-    }
-
-    for (auto const& observer : resize_observers) {
-        // 1. If observer.[[activeTargets]] slot is empty, continue.
-        if (observer->active_targets().is_empty()) {
-            continue;
-        }
-
-        // 2. Let entries be an empty list of ResizeObserverEntryies.
-        GC::RootVector<GC::Ref<ResizeObserver::ResizeObserverEntry>> entries;
-
-        // 3. For each observation in [[activeTargets]] perform these steps:
-        for (auto const& observation : observer->active_targets()) {
-            auto target = observation->target();
-            if (!target)
-                continue;
-
-            // 1. Let entry be the result of running create and populate a ResizeObserverEntry given observation.target.
-            auto entry = ResizeObserver::ResizeObserverEntry::create_and_populate(read, *target).release_value_but_fixme_should_propagate_errors();
-
-            // 2. Add entry to entries.
-            entries.append(entry);
-
-            // 3. Set observation.lastReportedSizes to matching entry sizes.
-            switch (observation->observed_box()) {
-            case ResizeObserver::ObservedBox::BorderBox:
-                // Matching sizes are entry.borderBoxSize if observation.observedBox is "border-box"
-                observation->set_last_reported_sizes(entry->border_box_size());
-                break;
-            case ResizeObserver::ObservedBox::ContentBox:
-                // Matching sizes are entry.contentBoxSize if observation.observedBox is "content-box"
-                observation->set_last_reported_sizes(entry->content_box_size());
-                break;
-            case ResizeObserver::ObservedBox::DevicePixelContentBox:
-                // Matching sizes are entry.devicePixelContentBoxSize if observation.observedBox is "device-pixel-content-box"
-                observation->set_last_reported_sizes(entry->device_pixel_content_box_size());
-                break;
-            }
-
-            // 4. Set targetDepth to the result of calculate depth for node for observation.target.
-            auto target_depth = calculate_depth_for_node(*target);
-
-            // 5. Set shallowestTargetDepth to targetDepth if targetDepth < shallowestTargetDepth
-            if (target_depth < shallowest_target_depth)
-                shallowest_target_depth = target_depth;
-        }
-
-        if (entries.is_empty()) {
-            observer->active_targets().clear();
-            continue;
-        }
-
-        // 4. Invoke observer.[[callback]] with entries.
-        ResizeObserver::invoke_resize_observer_callback(*observer, entries);
-
-        // 5. Clear observer.[[activeTargets]].
-        observer->active_targets().clear();
-    }
-
-    return shallowest_target_depth;
+    VERIFY(m_resize_observers);
+    return web_rust_document_resize_observers_broadcast_active_observations(JS::HostABI::vm_to_abi(vm()), m_resize_observers.ptr(), &read);
 }
 
-// https://drafts.csswg.org/resize-observer-1/#has-active-observations-h
 bool Document::has_active_resize_observations()
 {
-    // 1. For each observer in [[resizeObservers]] run this step:
-    for (auto const& observer : m_resize_observers) {
-        if (!observer)
-            continue;
-        // 1. If observer.[[activeTargets]] is not empty, return true.
-        if (!observer->active_targets().is_empty())
-            return true;
-    }
-
-    // 2. Return false.
-    return false;
+    return m_resize_observers && web_rust_document_resize_observers_has_active_observations(m_resize_observers.ptr());
 }
 
-// https://drafts.csswg.org/resize-observer-1/#has-skipped-observations-h
 bool Document::has_skipped_resize_observations()
 {
-    // 1. For each observer in [[resizeObservers]] run this step:
-    for (auto const& observer : m_resize_observers) {
-        if (!observer)
-            continue;
-        // 1. If observer.[[skippedTargets]] is not empty, return true.
-        if (!observer->skipped_targets().is_empty())
-            return true;
-    }
-
-    // 2. Return false.
-    return false;
+    return m_resize_observers && web_rust_document_resize_observers_has_skipped_observations(m_resize_observers.ptr());
 }
 
 GC::Ref<WebIDL::ObservableArray> Document::adopted_style_sheets() const
@@ -10720,14 +10053,25 @@ InputEventsTarget* Document::active_input_events_target(Node const* for_node)
     if (!focused_area)
         return nullptr;
 
+    auto* form_text_element = as_if<HTML::FormAssociatedTextControlElement>(*focused_area);
+    auto for_node_is_within_focused_area = [&] {
+        return !for_node || for_node->find_in_shadow_including_ancestry([&](Node const& it) { return &it == focused_area.ptr(); });
+    };
+
+    // NB: A focused text control edits its own value, even when it is also editable or an editing host (for example
+    //     <input contenteditable> or an <input> inside a contenteditable element). So we check for it first. Inputs
+    //     without a text editing cursor (such as checkboxes) leave editing to the editing host.
+    auto const* input_element = as_if<HTML::HTMLInputElement>(*focused_area);
+    bool const is_text_entry_control = form_text_element && (!input_element || input_element->can_have_text_editing_cursor());
+    if (is_text_entry_control && for_node_is_within_focused_area())
+        return form_text_element;
+
     if (focused_area->is_editable_or_editing_host()) {
         if (!for_node || m_editing_host_manager->is_within_active_contenteditable(*for_node))
             return m_editing_host_manager.ptr();
     }
-    if (auto* form_text_element = as_if<HTML::FormAssociatedTextControlElement>(*focused_area)) {
-        if (!for_node || for_node->find_in_shadow_including_ancestry([&](Node const& it) { return &it == focused_area.ptr(); }))
-            return form_text_element;
-    }
+    if (form_text_element && for_node_is_within_focused_area())
+        return form_text_element;
     return nullptr;
 }
 
@@ -11463,86 +10807,6 @@ WebIDL::ExceptionOr<Document::RegistryAndIs> Document::flatten_element_creation_
     return RegistryAndIs { registry, move(is) };
 }
 
-WebIDL::CallbackType* Document::onreadystatechange()
-{
-    return event_handler_attribute(HTML::EventNames::readystatechange);
-}
-
-void Document::set_onreadystatechange(WebIDL::CallbackType* value)
-{
-    set_event_handler_attribute(HTML::EventNames::readystatechange, value);
-}
-
-WebIDL::CallbackType* Document::onvisibilitychange()
-{
-    return event_handler_attribute(HTML::EventNames::visibilitychange);
-}
-
-void Document::set_onvisibilitychange(WebIDL::CallbackType* value)
-{
-    set_event_handler_attribute(HTML::EventNames::visibilitychange, value);
-}
-
-WebIDL::CallbackType* Document::onpointerlockchange()
-{
-    return event_handler_attribute(HTML::EventNames::pointerlockchange);
-}
-
-void Document::set_onpointerlockchange(WebIDL::CallbackType* value)
-{
-    set_event_handler_attribute(HTML::EventNames::pointerlockchange, value);
-}
-
-WebIDL::CallbackType* Document::onpointerlockerror()
-{
-    return event_handler_attribute(HTML::EventNames::pointerlockerror);
-}
-
-void Document::set_onpointerlockerror(WebIDL::CallbackType* value)
-{
-    set_event_handler_attribute(HTML::EventNames::pointerlockerror, value);
-}
-
-WebIDL::CallbackType* Document::onfullscreenchange()
-{
-    return event_handler_attribute(HTML::EventNames::fullscreenchange);
-}
-
-void Document::set_onfullscreenchange(WebIDL::CallbackType* value)
-{
-    set_event_handler_attribute(HTML::EventNames::fullscreenchange, value);
-}
-
-WebIDL::CallbackType* Document::onfullscreenerror()
-{
-    return event_handler_attribute(HTML::EventNames::fullscreenerror);
-}
-
-void Document::set_onfullscreenerror(WebIDL::CallbackType* value)
-{
-    set_event_handler_attribute(HTML::EventNames::fullscreenerror, value);
-}
-
-WebIDL::CallbackType* Document::onwebkitfullscreenchange()
-{
-    return event_handler_attribute(HTML::EventNames::webkitfullscreenchange);
-}
-
-void Document::set_onwebkitfullscreenchange(WebIDL::CallbackType* value)
-{
-    set_event_handler_attribute(HTML::EventNames::webkitfullscreenchange, value);
-}
-
-WebIDL::CallbackType* Document::onwebkitfullscreenerror()
-{
-    return event_handler_attribute(HTML::EventNames::webkitfullscreenerror);
-}
-
-void Document::set_onwebkitfullscreenerror(WebIDL::CallbackType* value)
-{
-    set_event_handler_attribute(HTML::EventNames::webkitfullscreenerror, value);
-}
-
 // https://drafts.csswg.org/css-view-transitions-1/#dom-document-startviewtransition
 GC::Ptr<ViewTransition::ViewTransition> Document::start_view_transition(GC::Ptr<WebIDL::CallbackType> update_callback, GC::Ref<WebIDL::Promise> ready_promise, GC::Ref<WebIDL::Promise> update_callback_done_promise, GC::Ref<WebIDL::Promise> finished_promise)
 {
@@ -11670,7 +10934,9 @@ GC::Ptr<HTML::CustomElementRegistry> Document::effective_global_custom_element_r
 
     // 1. If document’s custom element registry is a global custom element registry, then return document’s custom
     //    element registry.
-    if (HTML::is_a_global_custom_element_registry(custom_element_registry()))
+    // OPTIMIZATION: Whether the registry is a global custom element registry is kept when it is set, so that this does
+    //               not ask the registry each time an element looks its registry up.
+    if (m_document_core.custom_element_registry_is_global)
         return custom_element_registry();
 
     // 2. Return null.
@@ -11773,21 +11039,6 @@ Utf16String Document::dump_stacking_context_tree()
 HashMap<Utf16FlyString, CSS::CustomPropertyRegistration>& Document::registered_property_set()
 {
     return m_registered_property_set;
-}
-
-WebIDL::ExceptionOr<GC::Ref<XPath::XPathExpression>> Document::create_expression(Utf16String const& expression, GC::Ptr<XPath::XPathNSResolver> resolver)
-{
-    return XPath::create_expression(expression, resolver);
-}
-
-WebIDL::ExceptionOr<GC::Ref<XPath::XPathResult>> Document::evaluate(Utf16String const& expression, DOM::Node const& context_node, GC::Ptr<XPath::XPathNSResolver> resolver, WebIDL::UnsignedShort type, GC::Ptr<XPath::XPathResult> result)
-{
-    return XPath::evaluate(expression, context_node, resolver, type, result);
-}
-
-GC::Ref<DOM::Node> Document::create_ns_resolver(GC::Ref<DOM::Node> node_resolver)
-{
-    return node_resolver;
 }
 
 // https://drafts.css-houdini.org/css-properties-values-api/#determining-registration
@@ -11944,27 +11195,12 @@ void Document::ensure_cookie_version_index(URL::URL const& new_url, URL::URL con
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#internal-ancestor-origin-objects-list-creation-steps
-Vector<URL::Origin> Document::internal_ancestor_origin_objects_list_creation_steps(ReferrerPolicy::ReferrerPolicy referrer_policy) const
+// NB: These are steps 1 and 7 to 13. They take origins instead of documents, so that they also work for a container
+//     document that is hosted by another process.
+static Vector<URL::Origin> internal_ancestor_origin_objects_list_given_parent(URL::Origin const& document_origin, URL::Origin const& parent_origin, Vector<URL::Origin> const& ancestor_origins, ReferrerPolicy::ReferrerPolicy referrer_policy)
 {
     // 1. Let output be « ».
     Vector<URL::Origin> output;
-
-    // 2. Let parentDoc be document's container document.
-    auto parent_doc = container_document();
-
-    // 3. If parentDoc is null, then return output.
-    if (!parent_doc)
-        return output;
-
-    // 4. Assert: parentDoc is fully active.
-    VERIFY(parent_doc->is_fully_active());
-
-    // 5. Let ancestorOrigins be parentDoc's internal ancestor origin objects list.
-    auto ancestor_origins = parent_doc->internal_ancestor_origin_objects_list();
-
-    // 6. Let container be document's node navigable's container.
-    // AD-HOC: This isn't used, see https://github.com/whatwg/html/issues/12566
-    // auto container = navigable()->container();
 
     // 7. Let masked be false.
     auto masked = false;
@@ -11974,7 +11210,7 @@ Vector<URL::Origin> Document::internal_ancestor_origin_objects_list_creation_ste
         masked = true;
 
     // 9. Otherwise, if referrerPolicy is "same-origin" and parentDoc's origin is not same origin with document's origin, then set masked to true.
-    else if (referrer_policy == ReferrerPolicy::ReferrerPolicy::SameOrigin && !parent_doc->origin().is_same_origin(origin()))
+    else if (referrer_policy == ReferrerPolicy::ReferrerPolicy::SameOrigin && !parent_origin.is_same_origin(document_origin))
         masked = true;
 
     // 10. If masked is true, then append a new opaque origin to output.
@@ -11983,12 +11219,12 @@ Vector<URL::Origin> Document::internal_ancestor_origin_objects_list_creation_ste
 
     // 11. Otherwise, append parentDoc's origin to output.
     else
-        output.append(parent_doc->origin());
+        output.append(parent_origin);
 
     // 12. For each ancestorOrigin of ancestorOrigins:
-    for (auto const& ancestor_origin : ancestor_origins.value()) {
+    for (auto const& ancestor_origin : ancestor_origins) {
         // 1. If masked is true and ancestorOrigin is same origin with parentDoc's origin, then append a new opaque origin to output and continue.
-        if (masked && ancestor_origin.is_same_origin(parent_doc->origin())) {
+        if (masked && ancestor_origin.is_same_origin(parent_origin)) {
             output.append(URL::Origin::create_opaque());
             continue;
         }
@@ -12000,6 +11236,66 @@ Vector<URL::Origin> Document::internal_ancestor_origin_objects_list_creation_ste
 
     // 13. Return output.
     return output;
+}
+
+static URL::Origin active_document_origin_or_opaque(HTML::Navigable const& navigable)
+{
+    return navigable.active_document_origin().value_or_lazy_evaluated([] { return URL::Origin::create_opaque(); });
+}
+
+// AD-HOC: Returns the internal ancestor origin objects list of the active document of the given navigable. A document
+//         hosted by another process has no list here, so we rebuild it from the replicated origins of its ancestors
+//         and the iframe referrer policies that their lists were created with. Every document's list is created once,
+//         from the origins of its ancestors, which stay the same while it is active, so the rebuilt list is the one
+//         the hosting process created.
+static Vector<URL::Origin> internal_ancestor_origin_objects_list_of_active_document(HTML::Navigable const& navigable)
+{
+    auto referrer_policy = navigable.container_iframe_referrer_policy();
+    if (auto const* local_navigable = as_if<HTML::LocalNavigable>(navigable)) {
+        if (auto document = local_navigable->active_document(); document && document->internal_ancestor_origin_objects_list().has_value())
+            return *document->internal_ancestor_origin_objects_list();
+    } else if (auto const* remote_navigable = as_if<HTML::RemoteNavigable>(navigable)) {
+        // NB: The container's iframe referrer policy can have changed since the active document was created.
+        referrer_policy = remote_navigable->replicated_state().active_document_iframe_referrer_policy;
+    }
+    auto parent = navigable.parent();
+    if (!parent)
+        return {};
+    return internal_ancestor_origin_objects_list_given_parent(active_document_origin_or_opaque(navigable), active_document_origin_or_opaque(*parent), internal_ancestor_origin_objects_list_of_active_document(*parent), referrer_policy);
+}
+
+// https://html.spec.whatwg.org/multipage/dom.html#internal-ancestor-origin-objects-list-creation-steps
+Vector<URL::Origin> Document::internal_ancestor_origin_objects_list_creation_steps(ReferrerPolicy::ReferrerPolicy referrer_policy, GC::Ptr<Element> embedder) const
+{
+    // NB: Steps 1 and 7 to 13 are in internal_ancestor_origin_objects_list_given_parent().
+
+    // 2. Let parentDoc be document's container document.
+    // AD-HOC: A document that is being created is not the active document of a navigable yet, so it has no node
+    //         navigable. We use the navigable it will become active in. The first document of a new child navigable
+    //         has no navigable at all yet, so we use the node document of the embedder for it.
+    auto node_navigable = navigable() ? navigable() : navigable_awaiting_activation();
+    auto parent_doc = node_navigable ? node_navigable->container_document() : (embedder ? &embedder->document() : nullptr);
+
+    // AD-HOC: A container document hosted by another process is null here, but the document still has a parent. We get
+    //         the parent's origin and list from the navigable that represents it in this process.
+    if (auto remote_parent = !parent_doc && node_navigable ? node_navigable->parent() : nullptr)
+        return internal_ancestor_origin_objects_list_given_parent(origin(), active_document_origin_or_opaque(*remote_parent), internal_ancestor_origin_objects_list_of_active_document(*remote_parent), referrer_policy);
+
+    // 3. If parentDoc is null, then return output.
+    if (!parent_doc)
+        return {};
+
+    // 4. Assert: parentDoc is fully active.
+    VERIFY(parent_doc->is_fully_active());
+
+    // 5. Let ancestorOrigins be parentDoc's internal ancestor origin objects list.
+    // AD-HOC: A document that was not created in a browsing context, such as the document of an SVG image, has no list.
+    //         We treat it as a document without ancestors.
+    auto ancestor_origins = parent_doc->internal_ancestor_origin_objects_list().value_or({});
+
+    // 6. Assert: ancestorOrigins is not null.
+
+    return internal_ancestor_origin_objects_list_given_parent(origin(), parent_doc->origin(), ancestor_origins, referrer_policy);
 }
 
 // https://html.spec.whatwg.org/multipage/dom.html#ancestor-origins-list-creation-steps
@@ -12341,27 +11637,30 @@ WebIDL::ExceptionOr<GC::Root<DOM::Document>> parse_html_unsafe(JS::Realm& realm,
     return document;
 }
 
-static WebIDL::ExceptionOr<Utf16String> document_write_compliant_string(DOM::Document& document, Vector<TrustedTypes::TrustedHTMLOrString> const& text, TrustedTypes::InjectionSink sink)
+// NB: text is passed as two parallel spans: an entry is a TrustedHTML object if its pointer is not null, and the
+//     string at the same index otherwise.
+static WebIDL::ExceptionOr<Utf16String> document_write_compliant_string(DOM::Document& document, ReadonlySpan<TrustedTypes::TrustedHTML*> trusted_html, ReadonlySpan<Utf16String> strings, TrustedTypes::InjectionSink sink)
 {
     // 1. Let string be the empty string.
     Utf16StringBuilder string;
 
     // 2. Let isTrusted be false if text contains a string; otherwise true.
     auto is_trusted = true;
-    for (auto const& value : text) {
-        if (value.has<Utf16String>()) {
+    for (auto const* value : trusted_html) {
+        if (!value) {
             is_trusted = false;
             break;
         }
     }
 
     // 3. For each value of text:
-    for (auto const& value : text) {
-        string.append(value.visit(
-            // 1. If value is a TrustedHTML object, then append value's associated data to string.
-            [](GC::Root<TrustedTypes::TrustedHTML> const& value) { return value->to_string(); },
-            // 2. Otherwise, append value to string.
-            [](Utf16String const& value) { return value; }));
+    for (size_t i = 0; i < trusted_html.size(); ++i) {
+        // 1. If value is a TrustedHTML object, then append value's associated data to string.
+        if (auto const* value = trusted_html[i])
+            string.append(value->to_string());
+        // 2. Otherwise, append value to string.
+        else
+            string.append(strings[i]);
     }
 
     // 4. If isTrusted is false, set string to the result of invoking the Get Trusted Type compliant string algorithm
@@ -12380,14 +11679,14 @@ static WebIDL::ExceptionOr<Utf16String> document_write_compliant_string(DOM::Doc
     return string.to_string();
 }
 
-WebIDL::ExceptionOr<void> write(DOM::Document& document, Vector<TrustedTypes::TrustedHTMLOrString> const& text)
+WebIDL::ExceptionOr<void> write(DOM::Document& document, ReadonlySpan<TrustedTypes::TrustedHTML*> trusted_html, ReadonlySpan<Utf16String> strings)
 {
-    return document.write(TRY(document_write_compliant_string(document, text, TrustedTypes::InjectionSink::Document_write)));
+    return document.write(TRY(document_write_compliant_string(document, trusted_html, strings, TrustedTypes::InjectionSink::Document_write)));
 }
 
-WebIDL::ExceptionOr<void> writeln(DOM::Document& document, Vector<TrustedTypes::TrustedHTMLOrString> const& text)
+WebIDL::ExceptionOr<void> writeln(DOM::Document& document, ReadonlySpan<TrustedTypes::TrustedHTML*> trusted_html, ReadonlySpan<Utf16String> strings)
 {
-    return document.writeln(TRY(document_write_compliant_string(document, text, TrustedTypes::InjectionSink::Document_writeln)));
+    return document.writeln(TRY(document_write_compliant_string(document, trusted_html, strings, TrustedTypes::InjectionSink::Document_writeln)));
 }
 
 GC::Ptr<ViewTransition::ViewTransition> start_view_transition(DOM::Document& document, GC::Ptr<WebIDL::CallbackType> update_callback)
@@ -12423,6 +11722,21 @@ JS::Value document_named_item_value(WrapperWorld& wrapper_world, JS::Realm& real
     // 4. Otherwise return an HTMLCollection rooted at the Document node, whose filter matches only named elements with the name name.
     auto collection = DOM::HTMLCollection::create(*const_cast<DOM::Document*>(&document), DOM::HTMLCollection::Scope::Descendants, GC::create_function(document.heap(), GC::captures(name), [](auto const& name, DOM::Element const& element) { return DOM::Document::is_named_element_with_name(element, name); }), DOM::HTMLCollection::AttributeInvalidationType::IdOrName);
     return wrap(wrapper_world, realm, collection);
+}
+
+}
+
+namespace Web::DOM {
+
+extern "C" {
+
+// Called by the Rust bindings of Document, see Bindings/Rust/src/dom/document.rs.
+WEB_API Document* web_dom_document_create_for_constructor(JS::Realm*);
+
+Document* web_dom_document_create_for_constructor(JS::Realm* realm)
+{
+    return Document::create_for_constructor(realm->global_object()).ptr();
+}
 }
 
 }

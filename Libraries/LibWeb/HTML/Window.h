@@ -8,11 +8,11 @@
 #pragma once
 
 #include <AK/Badge.h>
-#include <AK/FlyString.h>
 #include <AK/Function.h>
 #include <AK/HashMap.h>
 #include <AK/IterationDecision.h>
 #include <AK/Optional.h>
+#include <AK/Utf16FlyString.h>
 #include <AK/Variant.h>
 #include <LibGC/Heap.h>
 #include <LibJS/Forward.h>
@@ -49,20 +49,12 @@ namespace Web::Bindings {
 
 class WrapperWorld;
 
-struct IdleRequestOptions;
-struct WindowPostMessageOptions;
-
 WEB_API HTML::Window* window_from_global_object(JS::Object&);
 WEB_API HTML::Window const* window_from_global_object(JS::Object const&);
 WEB_API JS::HostObject& platform_object_for_window(HTML::Window&);
 WEB_API JS::HostObject& platform_object_for_window(HTML::Window&, JS::Realm&);
 WEB_API WebIDL::ExceptionOr<void> initialize_window_web_interfaces(HTML::Window&);
 WEB_API WebIDL::ExceptionOr<void> initialize_window_web_interfaces(HTML::Window&, JS::Realm&);
-WEB_API WebIDL::ExceptionOr<void> post_message(JS::Realm&, HTML::Window&, JS::Value, WindowPostMessageOptions const&);
-WEB_API WebIDL::ExceptionOr<void> post_message(JS::Realm&, HTML::RemoteWindow&, JS::Value, WindowPostMessageOptions const&);
-WEB_API WebIDL::UnsignedLong request_animation_frame(HTML::Window&, WebIDL::CallbackType&);
-WEB_API WebIDL::ExceptionOr<WebIDL::UnsignedLong> request_animation_frame(HTML::DedicatedWorkerGlobalScope&, WebIDL::CallbackType&);
-WEB_API WebIDL::UnsignedLong request_idle_callback(HTML::Window&, WebIDL::CallbackType&, IdleRequestOptions const&);
 WEB_API void define_internals_property(JS::Realm&, HTML::Window&, JS::Object& global_object);
 WEB_API JS::Value window_named_item_value(WrapperWorld&, JS::Realm&, HTML::Window const&, Utf16FlyString const&);
 
@@ -72,7 +64,7 @@ namespace Web::HTML {
 
 class IdleCallback;
 using AnimationFrameCallbackHandler = GC::Ref<GC::Function<void(double)>>;
-using IdleCallbackHandler = GC::Ref<GC::Function<JS::Completion(GC::Ref<RequestIdleCallback::IdleDeadline>)>>;
+using IdleCallbackHandler = GC::Ref<GC::Function<void(GC::Ref<RequestIdleCallback::IdleDeadline>)>>;
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#specifier-resolution-record
 // A specifier resolution record is a struct. It has the following items:
@@ -152,7 +144,7 @@ public:
     DOM::Event const* current_event() const { return m_current_event.ptr(); }
     void set_current_event(DOM::Event* event);
 
-    CSS::Parser::ValueParserFFI::FfiMediaFeatureValue query_media_feature(CSS::MediaFeatureID) const;
+    void query_media_features(Span<CSS::Parser::ValueParserFFI::FfiMediaFeatureValue>) const;
 
     void fire_a_page_transition_event(Utf16FlyString const& event_name, bool persisted);
 
@@ -219,13 +211,6 @@ public:
     bool confirm(Optional<Utf16String> const& message);
     Optional<Utf16String> prompt(Optional<Utf16String> const& message, Optional<Utf16String> const& default_);
 
-    WebIDL::ExceptionOr<void> post_message(JS::Realm&, JS::Value message, Utf16String const&, GC::RootVector<GC::Ref<JS::Object>> const&);
-    struct PostMessageOptions {
-        StructuredSerializeOptions structured_serialize_options;
-        Utf16String target_origin;
-    };
-    WebIDL::ExceptionOr<void> post_message(JS::Realm&, JS::Value message, PostMessageOptions const&);
-    static WebIDL::ExceptionOr<void> window_post_message_steps(JS::Realm&, Variant<GC::Ref<Window>, GC::Ref<RemoteNavigable>> target_window, JS::Value, PostMessageOptions const&);
     void queue_posted_message(SerializedTransferRecord, Variant<Utf16String, URL::Origin> const& target_origin, URL::Origin const& source_origin, GC::Ptr<WindowProxy> source);
 
     Variant<GC::Ref<DOM::Event>, Empty> event() const;
@@ -246,7 +231,7 @@ public:
 
     double scroll_x() const;
     double scroll_y() const;
-    using ScrollToOptions = Bindings::ScrollToOptions;
+    using ScrollToOptions = HTML::ScrollToOptions;
     void scroll(ScrollToOptions const&, GC::Ptr<WebIDL::Promise>, Optional<CSSPixelPoint> relative_displacement = {});
     void scroll(double x, double y, GC::Ptr<WebIDL::Promise>, Optional<CSSPixelPoint> relative_displacement = {});
     void scroll_by(ScrollToOptions, GC::Ptr<WebIDL::Promise>);
@@ -264,8 +249,7 @@ public:
     WebIDL::UnsignedLong request_animation_frame(AnimationFrameCallbackHandler);
     void cancel_animation_frame(WebIDL::UnsignedLong handle);
 
-    using IdleRequestOptions = Bindings::IdleRequestOptions;
-    u32 request_idle_callback(IdleCallbackHandler, IdleRequestOptions const&);
+    u32 request_idle_callback(IdleCallbackHandler, Optional<u32> timeout);
     void cancel_idle_callback(u32 handle);
 
     GC::Ptr<Selection::Selection> get_selection() const;

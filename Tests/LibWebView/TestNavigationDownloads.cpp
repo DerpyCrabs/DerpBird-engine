@@ -17,6 +17,7 @@
 #include <LibTest/TestCase.h>
 #include <LibThreading/Thread.h>
 #include <LibURL/Parser.h>
+#include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/FileDownloader.h>
 #include <LibWebView/HeadlessWebView.h>
 #include <LibWebView/Utilities.h>
@@ -24,19 +25,26 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/socket.h>
+#include <zlib.h>
 
 namespace {
 
-// Answers a request for its page with a small document, and every other request with the same response, pausing
-// after the first pause_after bytes of its body when given.
+enum class AfterPause : u8 {
+    SendRest,
+    Close,
+    HoldRest,
+};
+
+// Answers page_url() and the first request for changing_url() with a small document, and others with the response.
 class TestHttpServer {
 public:
-    TestHttpServer(ByteString headers, ByteBuffer body, Optional<size_t> pause_after)
+    TestHttpServer(ByteString headers, ByteBuffer body, Optional<size_t> pause_after, AfterPause after_pause = AfterPause::SendRest)
         : m_headers(move(headers))
         , m_body(move(body))
         , m_pause_after(pause_after)
+        , m_after_pause(after_pause)
     {
-        m_socket = MUST(Core::System::socket(AF_INET, SOCK_STREAM, 0));
+        m_socket = MUST(Core::System::socket(AF_INET, SOCK_STREAM, 0)).release();
 
         int reuse_address = 1;
         MUST(Core::System::setsockopt(m_socket, SOL_SOCKET, SO_REUSEADDR, &reuse_address, sizeof(reuse_address)));
@@ -65,6 +73,8 @@ public:
         m_shutting_down.store(true);
         (void)m_thread->join();
         (void)Core::System::close(m_socket);
+        if (m_held_client >= 0)
+            (void)Core::System::close(m_held_client);
     }
 
     URL::URL page_url() const
@@ -77,6 +87,11 @@ public:
         return URL::Parser::basic_parse(ByteString::formatted("http://{}:{}/file", cross_site ? "localhost" : "127.0.0.1", m_port)).release_value();
     }
 
+    URL::URL changing_url(bool cross_site = false) const
+    {
+        return URL::Parser::basic_parse(ByteString::formatted("http://{}:{}/changing", cross_site ? "localhost" : "127.0.0.1", m_port)).release_value();
+    }
+
     URL::URL redirect_url() const
     {
         return URL::Parser::basic_parse(ByteString::formatted("http://127.0.0.1:{}/redirect", m_port)).release_value();
@@ -84,6 +99,15 @@ public:
 
     // The number of requests for url(), not counting the page.
     size_t request_count() const { return m_request_count.load(); }
+
+    // Sends the rest of the response held back by AfterPause::HoldRest.
+    void send_held_rest()
+    {
+        auto client = m_held_client.exchange(-1);
+        VERIFY(client >= 0);
+        (void)write_all(client, m_body.bytes().slice(*m_pause_after));
+        (void)Core::System::close(client);
+    }
 
 private:
     // A connection made to wake accept() can be lost to a signal, so poll and recheck for shutdown instead.
@@ -106,7 +130,8 @@ private:
             // Accepted sockets inherit O_NONBLOCK on some platforms.
             MUST(Core::System::fcntl(client, F_SETFL, 0));
             respond(client);
-            (void)Core::System::close(client);
+            if (m_held_client != client)
+                (void)Core::System::close(client);
         }
     }
 
@@ -121,7 +146,8 @@ private:
             request.append(StringView { buffer.span().trim(read.value()) });
         }
 
-        if (request.string_view().starts_with("GET /page "sv)) {
+        auto is_first_request_for_changing_url = request.string_view().starts_with("GET /changing "sv) && !m_served_changing_url.exchange(true);
+        if (request.string_view().starts_with("GET /page "sv) || is_first_request_for_changing_url) {
             auto page = "<!DOCTYPE html><title>Downloads</title>"sv;
             auto response = ByteString::formatted("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", page.length(), page);
             (void)write_all(client, response.bytes());
@@ -142,7 +168,13 @@ private:
         if (m_pause_after.has_value()) {
             if (!write_all(client, body.trim(*m_pause_after)))
                 return;
+            if (m_after_pause == AfterPause::HoldRest) {
+                m_held_client = client;
+                return;
+            }
             MUST(Core::System::sleep_ms(1000));
+            if (m_after_pause == AfterPause::Close)
+                return;
             body = body.slice(*m_pause_after);
         }
         (void)write_all(client, body);
@@ -162,24 +194,31 @@ private:
     ByteString m_headers;
     ByteBuffer m_body;
     Optional<size_t> m_pause_after;
+    AfterPause m_after_pause { AfterPause::SendRest };
     int m_socket { -1 };
     u16 m_port { 0 };
     RefPtr<Threading::Thread> m_thread;
     Atomic<bool> m_shutting_down { false };
     Atomic<size_t> m_request_count { 0 };
+    Atomic<bool> m_served_changing_url { false };
+    Atomic<int> m_held_client { -1 };
 };
 
 class FinishedDownloadRecorder final : public WebView::FileDownloaderObserver {
 public:
+    virtual void download_added(WebView::FileDownloader::Download const&) override { m_has_started = true; }
+
     virtual void download_updated(WebView::FileDownloader::Download const& download) override
     {
         if (!WebView::FileDownloader::status_is_active(download.status))
             m_finished = download;
     }
 
+    bool has_started() const { return m_has_started; }
     Optional<WebView::FileDownloader::Download> const& finished() const { return m_finished; }
 
 private:
+    bool m_has_started { false };
     Optional<WebView::FileDownloader::Download> m_finished;
 };
 
@@ -191,11 +230,21 @@ ByteBuffer make_body(size_t size)
     return body;
 }
 
-void load_page(WebView::HeadlessWebView& view, URL::URL const& url)
+// Stored uncompressed, so that a pause in the encoded body is a pause in the decoded one.
+ByteBuffer deflate_encode(ByteBuffer const& body)
+{
+    auto size = compressBound(body.size());
+    auto encoded = MUST(ByteBuffer::create_uninitialized(size));
+    VERIFY(compress2(encoded.data(), &size, body.data(), body.size(), Z_NO_COMPRESSION) == Z_OK);
+    encoded.resize(size);
+    return encoded;
+}
+
+void load_page(WebView::HeadlessWebView& view, URL::URL const& url, Function<void()> const& start)
 {
     IGNORE_USE_IN_ESCAPING_LAMBDA bool loaded = false;
-    view.on_load_finish = [&](URL::URL const&) { loaded = true; };
-    view.load_from_browser_ui(url);
+    view.on_load_finish = [&](URL::URL const& loaded_url) { loaded |= loaded_url == url; };
+    start();
 
     auto deadline = Core::Timer::create_single_shot(AK::Duration::from_seconds(30), [] { });
     deadline->start();
@@ -205,6 +254,16 @@ void load_page(WebView::HeadlessWebView& view, URL::URL const& url)
         warnln("FAIL: the page did not load within 30 seconds");
         VERIFY_NOT_REACHED();
     }
+}
+
+void load_page(WebView::HeadlessWebView& view, URL::URL const& url)
+{
+    load_page(view, url, [&] { view.load_from_browser_ui(url); });
+}
+
+void load_page_from_script(WebView::HeadlessWebView& view, URL::URL const& url)
+{
+    load_page(view, url, [&] { view.run_javascript(MUST(String::formatted("location.href = '{}'", url))); });
 }
 
 WebView::FileDownloader::Download download_navigation_response(WebView::HeadlessWebView& view, URL::URL const& url)
@@ -246,6 +305,14 @@ void expect_navigation_downloads_body(Core::AnonymousBuffer const& theme, String
     expect_download_holds_body(what, download_navigation_response(*view, server.url()), body);
 }
 
+void expect_navigation_downloads_decoded_body(Core::AnonymousBuffer const& theme, StringView what, ByteBuffer const& body, bool cross_site, Optional<size_t> pause_after = {})
+{
+    TestHttpServer server { "Content-Encoding: deflate\r\n"sv, deflate_encode(body), pause_after };
+    auto view = WebView::HeadlessWebView::create(theme, { 800, 600 });
+    load_page(*view, server.page_url());
+    expect_download_holds_body(what, download_navigation_response(*view, server.url(cross_site)), body);
+}
+
 void expect_navigation_downloads_cached_body(Core::AnonymousBuffer const& theme, StringView what, ByteString headers, ByteBuffer const& body)
 {
     TestHttpServer server { move(headers), body, {} };
@@ -270,7 +337,15 @@ void expect_cross_site_navigation_downloads_body(Core::AnonymousBuffer const& th
     auto view = WebView::HeadlessWebView::create(theme, { 800, 600 });
     load_page(*view, server.page_url());
     expect_download_holds_body(what, download_navigation_response(*view, redirect ? server.redirect_url() : server.url(true)), body);
-    EXPECT(!view->is_loading());
+
+    // The process that would have hosted the document ends the navigation.
+    auto deadline = Core::Timer::create_single_shot(AK::Duration::from_seconds(30), [] { });
+    deadline->start();
+    Core::EventLoop::current().spin_until([&] { return !view->is_loading() || !deadline->is_active(); });
+    if (view->is_loading()) {
+        warnln("FAIL: {}: the navigation did not end", what);
+        VERIFY_NOT_REACHED();
+    }
     EXPECT_EQ(view->url(), server.page_url());
 }
 
@@ -280,18 +355,241 @@ void expect_navigation_downloads_buffered_body(Core::AnonymousBuffer const& them
     auto view = WebView::HeadlessWebView::create(theme, { 800, 600 });
     load_page(*view, server.page_url());
 
-    // The UI process holds a blob's body, which the page's process downloads.
+    // The UI process holds a blob's body, which it downloads.
     FinishedDownloadRecorder recorder;
     view->run_javascript(R"(location.href = URL.createObjectURL(new Blob(["blob body"], { type: "application/octet-stream" })))"_string);
     auto deadline = Core::Timer::create_single_shot(AK::Duration::from_seconds(30), [] { });
     deadline->start();
     Core::EventLoop::current().spin_until([&] { return (recorder.finished().has_value() && !view->is_loading()) || !deadline->is_active(); });
-    expect_download_holds_body("a blob sniffed as unrenderable"sv, recorder.finished().value(), MUST(ByteBuffer::copy("blob body"sv.bytes())));
+    expect_download_holds_body("a blob of an unrenderable type"sv, recorder.finished().value(), MUST(ByteBuffer::copy("blob body"sv.bytes())));
     if (view->is_loading()) {
         warnln("FAIL: the navigation to a downloaded blob did not end");
         VERIFY_NOT_REACHED();
     }
     EXPECT_EQ(view->url(), server.page_url());
+}
+
+void expect_reload_downloads_body(Core::AnonymousBuffer const& theme, ByteBuffer const& body)
+{
+    TestHttpServer server { "Content-Type: application/octet-stream\r\n"sv, body, {} };
+    auto view = WebView::HeadlessWebView::create(theme, { 800, 600 });
+    load_page(*view, server.changing_url());
+
+    IGNORE_USE_IN_ESCAPING_LAMBDA bool crashed = false;
+    view->on_web_content_crashed = [&](auto) { crashed = true; };
+
+    // A reload populates the document through the history job, which hears that the response was downloaded.
+    FinishedDownloadRecorder recorder;
+    view->reload();
+    auto deadline = Core::Timer::create_single_shot(AK::Duration::from_seconds(30), [] { });
+    deadline->start();
+    Core::EventLoop::current().spin_until([&] { return (recorder.finished().has_value() && !view->is_loading()) || crashed || !deadline->is_active(); });
+    if (crashed) {
+        warnln("FAIL: reloading into a response of an unrenderable type crashed the page's process");
+        VERIFY_NOT_REACHED();
+    }
+    expect_download_holds_body("a reload into a response of an unrenderable type"sv, recorder.finished().value(), body);
+    if (view->is_loading()) {
+        warnln("FAIL: the reload into a response of an unrenderable type did not end");
+        VERIFY_NOT_REACHED();
+    }
+
+    // The page's process stays alive and keeps the document the reload did not replace.
+    load_page(*view, server.page_url());
+    if (crashed) {
+        warnln("FAIL: reloading into a response of an unrenderable type crashed the page's process");
+        VERIFY_NOT_REACHED();
+    }
+    view->on_web_content_crashed = nullptr;
+}
+
+ByteString name_of_download(StringView what, FinishedDownloadRecorder const& recorder)
+{
+    auto deadline = Core::Timer::create_single_shot(AK::Duration::from_seconds(30), [] { });
+    deadline->start();
+    Core::EventLoop::current().spin_until([&] { return recorder.finished().has_value() || !deadline->is_active(); });
+    if (!recorder.finished().has_value()) {
+        warnln("FAIL: {} did not download", what);
+        VERIFY_NOT_REACHED();
+    }
+    if (recorder.finished()->status != WebView::FileDownloader::DownloadStatus::Completed) {
+        warnln("FAIL: {}: the download ended with status {}", what, to_underlying(recorder.finished()->status));
+        VERIFY_NOT_REACHED();
+    }
+    return recorder.finished()->destination.basename();
+}
+
+void expect_inline_filename_is_used_if_the_source_document_is_same_origin(Core::AnonymousBuffer const& theme)
+{
+    auto headers = [](StringView filename) {
+        return ByteString::formatted("Content-Type: application/octet-stream\r\nContent-Disposition: inline; filename=\"{}\"\r\n", filename);
+    };
+    {
+        TestHttpServer server { headers("from-browser-ui.bin"sv), make_body(100), {} };
+        auto view = WebView::HeadlessWebView::create(theme, { 800, 600 });
+        FinishedDownloadRecorder recorder;
+        view->load_from_browser_ui(server.url());
+        EXPECT_EQ(name_of_download("a navigation from the browser's UI"sv, recorder), "from-browser-ui.bin"sv);
+    }
+    {
+        TestHttpServer server { headers("from-reload.bin"sv), make_body(100), {} };
+        auto view = WebView::HeadlessWebView::create(theme, { 800, 600 });
+        load_page(*view, server.page_url());
+        load_page_from_script(*view, server.changing_url(true));
+        FinishedDownloadRecorder recorder;
+        view->run_javascript("location.reload()"_string);
+        EXPECT_EQ(name_of_download("a reload of a document that a cross-site document navigated to"sv, recorder), "from-reload.bin"sv);
+    }
+    {
+        TestHttpServer server { headers("from-cross-site.bin"sv), make_body(100), {} };
+        auto view = WebView::HeadlessWebView::create(theme, { 800, 600 });
+        load_page(*view, server.page_url());
+        FinishedDownloadRecorder recorder;
+        view->run_javascript(MUST(String::formatted("location.href = '{}'", server.url(true))));
+        EXPECT_NE(name_of_download("a navigation from a cross-site document"sv, recorder), "from-cross-site.bin"sv);
+    }
+}
+
+void expect_response_that_fails_before_its_type_is_known_downloads_nothing(Core::AnonymousBuffer const& theme)
+{
+    // The connection closes after 500 bytes, before the bytes that decide the response's type have arrived.
+    TestHttpServer server { {}, make_body(1 * MiB), 500, AfterPause::Close };
+    auto view = WebView::HeadlessWebView::create(theme, { 800, 600 });
+    load_page(*view, server.page_url());
+
+    IGNORE_USE_IN_ESCAPING_LAMBDA bool crashed = false;
+    IGNORE_USE_IN_ESCAPING_LAMBDA bool loaded = false;
+    view->on_web_content_crashed = [&](auto) { crashed = true; };
+    view->on_load_finish = [&](URL::URL const&) { loaded = true; };
+
+    IGNORE_USE_IN_ESCAPING_LAMBDA size_t started_requests = 0;
+    IGNORE_USE_IN_ESCAPING_LAMBDA size_t failed_requests = 0;
+    view->did_connect_devtools_client();
+    view->on_network_request_started = [&](auto, auto const&, auto const&, auto const&, auto, auto, auto, auto, auto) { ++started_requests; };
+    view->on_network_request_finished = [&](auto, auto, auto const&, auto const& network_error) {
+        if (network_error.has_value())
+            ++failed_requests;
+    };
+
+    FinishedDownloadRecorder recorder;
+    view->load_from_browser_ui(server.url());
+    auto deadline = Core::Timer::create_single_shot(AK::Duration::from_seconds(30), [] { });
+    deadline->start();
+    Core::EventLoop::current().spin_until([&] { return loaded || crashed || !deadline->is_active(); });
+    if (crashed) {
+        warnln("FAIL: a response that failed before its type was known crashed the page's process");
+        VERIFY_NOT_REACHED();
+    }
+    if (!loaded) {
+        warnln("FAIL: the navigation to a response that failed before its type was known did not end");
+        VERIFY_NOT_REACHED();
+    }
+    if (recorder.has_started()) {
+        warnln("FAIL: a response that failed before its type was known was downloaded");
+        VERIFY_NOT_REACHED();
+    }
+    if (started_requests != 1 || failed_requests != 1) {
+        warnln("FAIL: DevTools saw {} requests start and {} fail for a response that failed before its type was known", started_requests, failed_requests);
+        VERIFY_NOT_REACHED();
+    }
+    view->did_disconnect_devtools_client();
+    view->on_network_request_started = nullptr;
+    view->on_network_request_finished = nullptr;
+    view->on_web_content_crashed = nullptr;
+    view->on_load_finish = nullptr;
+}
+
+enum class NavigationEnd : u8 {
+    NavigationAway,
+    WindowStop,
+    DocumentOpen,
+};
+
+StringView describe(NavigationEnd end)
+{
+    switch (end) {
+    case NavigationEnd::NavigationAway:
+        return "navigated away from"sv;
+    case NavigationEnd::WindowStop:
+        return "stopped by window.stop()"sv;
+    case NavigationEnd::DocumentOpen:
+        return "stopped by document.open()"sv;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+void expect_navigation_ended_while_the_type_is_unknown_downloads_nothing(Core::AnonymousBuffer const& theme, NavigationEnd end)
+{
+    // The bytes that decide the response's type come after the first 5.
+    TestHttpServer server { {}, make_body(16 * KiB), 5, AfterPause::HoldRest };
+    auto view = WebView::HeadlessWebView::create(theme, { 800, 600 });
+    load_page(*view, server.page_url());
+
+    IGNORE_USE_IN_ESCAPING_LAMBDA bool crashed = false;
+    view->on_web_content_crashed = [&](auto) { crashed = true; };
+
+    FinishedDownloadRecorder recorder;
+    view->load_from_browser_ui(server.url());
+    auto deadline = Core::Timer::create_single_shot(AK::Duration::from_seconds(30), [] { });
+    deadline->start();
+    Core::EventLoop::current().spin_until([&] { return server.request_count() > 0 || !deadline->is_active(); });
+    EXPECT_EQ(server.request_count(), 1uz);
+
+    // Nothing reports that the first bytes are being read, so leave the time to start reading them.
+    IGNORE_USE_IN_ESCAPING_LAMBDA bool waited = false;
+    auto timer = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(200), [&] { waited = true; });
+    timer->start();
+    Core::EventLoop::current().spin_until([&] { return waited; });
+    switch (end) {
+    case NavigationEnd::NavigationAway:
+        load_page(*view, server.changing_url());
+        break;
+    case NavigationEnd::WindowStop:
+        view->run_javascript("window.stop()"_string);
+        break;
+    case NavigationEnd::DocumentOpen:
+        view->run_javascript("document.open()"_string);
+        break;
+    }
+
+    // The navigation ends without waiting for the bytes that decide the response's type.
+    deadline = Core::Timer::create_single_shot(AK::Duration::from_seconds(30), [] { });
+    deadline->start();
+    Core::EventLoop::current().spin_until([&] { return !view->traversable().has_uncommitted_navigation() || !deadline->is_active(); });
+    if (view->traversable().has_uncommitted_navigation()) {
+        warnln("FAIL: a navigation {} while its type was unknown waited for its response's bytes", describe(end));
+        VERIFY_NOT_REACHED();
+    }
+
+    // Leave the time for the rest of the body to arrive.
+    server.send_held_rest();
+    waited = false;
+    timer = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(500), [&] { waited = true; });
+    timer->start();
+    Core::EventLoop::current().spin_until([&] { return waited; });
+    if (crashed) {
+        warnln("FAIL: a response {} while its type was unknown crashed the page's process", describe(end));
+        VERIFY_NOT_REACHED();
+    }
+    if (recorder.has_started()) {
+        warnln("FAIL: a response {} while its type was unknown was downloaded", describe(end));
+        VERIFY_NOT_REACHED();
+    }
+    EXPECT_EQ(view->url(), end == NavigationEnd::NavigationAway ? server.changing_url() : server.page_url());
+    view->on_web_content_crashed = nullptr;
+}
+
+void expect_navigation_renders_sniffed_html(Core::AnonymousBuffer const& theme)
+{
+    // The bytes that identify the document as HTML arrive in two parts, a second apart.
+    auto html = "<!DOCTYPE html><title>Sniffed</title>"sv;
+    TestHttpServer server { {}, MUST(ByteBuffer::copy(html.bytes())), 5 };
+    auto view = WebView::HeadlessWebView::create(theme, { 800, 600 });
+    load_page(*view, server.url());
+    if (view->title() != "Sniffed"sv) {
+        warnln("FAIL: a response sniffed as HTML has the title \"{}\"", view->title());
+        VERIFY_NOT_REACHED();
+    }
 }
 
 }
@@ -312,9 +610,19 @@ TEST_CASE(navigation_downloads)
 
     auto body = make_body(1 * MiB);
     expect_navigation_downloads_body(theme, "an attachment"sv, "Content-Disposition: attachment; filename=\"attachment.bin\"\r\n"sv, body);
-    expect_navigation_downloads_body(theme, "a response sniffed as unrenderable"sv, "Content-Type: application/octet-stream\r\n"sv, body);
-    expect_navigation_downloads_body(theme, "a response sniffed from bytes that arrive in parts"sv, "Content-Type: application/octet-stream\r\n"sv, body, 500);
-    expect_navigation_downloads_cached_body(theme, "a response sniffed from the disk cache"sv, "Cache-Control: max-age=3600\r\nContent-Type: application/octet-stream\r\n"sv, body);
+    expect_navigation_downloads_body(theme, "a response of an unrenderable type"sv, "Content-Type: application/octet-stream\r\n"sv, body);
+    expect_navigation_downloads_body(theme, "a response of an unrenderable type whose bytes arrive in parts"sv, "Content-Type: application/octet-stream\r\n"sv, body, 500);
+    expect_navigation_downloads_cached_body(theme, "a response of an unrenderable type from the disk cache"sv, "Cache-Control: max-age=3600\r\nContent-Type: application/octet-stream\r\n"sv, body);
+    expect_navigation_downloads_body(theme, "a response sniffed as unrenderable"sv, {}, body);
+    expect_navigation_downloads_body(theme, "a response sniffed from bytes that arrive in parts"sv, {}, body, 500);
+    expect_navigation_downloads_cached_body(theme, "a response sniffed from the disk cache"sv, "Cache-Control: max-age=3600\r\n"sv, body);
+    expect_navigation_downloads_body(theme, "a short response sniffed as unrenderable"sv, {}, make_body(100));
+    expect_navigation_downloads_body(theme, "a short response sniffed from bytes that arrive in parts"sv, {}, make_body(100), 50);
+    expect_navigation_downloads_decoded_body(theme, "an encoded response sniffed as unrenderable"sv, body, false);
+    expect_navigation_downloads_decoded_body(theme, "an encoded response sniffed from bytes that arrive in parts"sv, body, false, 500);
+    expect_navigation_downloads_decoded_body(theme, "a short encoded response sniffed as unrenderable"sv, make_body(100), false);
+    expect_navigation_downloads_decoded_body(theme, "a cross-site encoded response sniffed as unrenderable"sv, body, true);
+    expect_navigation_downloads_decoded_body(theme, "a cross-site encoded response sniffed from bytes that arrive in parts"sv, body, true, 500);
     expect_navigation_downloads_cached_body(theme, "an attachment from the disk cache"sv, "Cache-Control: max-age=3600\r\nContent-Disposition: attachment; filename=\"attachment.bin\"\r\n"sv, body);
 
     // The host of a response with an opaque origin adopts it through its client without a site.
@@ -322,10 +630,19 @@ TEST_CASE(navigation_downloads)
 
     for (bool redirect : { false, true }) {
         expect_cross_site_navigation_downloads_body(theme, "a cross-site attachment"sv, "Content-Disposition: attachment; filename=\"cross-site.bin\"\r\n"sv, body, redirect);
-        expect_cross_site_navigation_downloads_body(theme, "a cross-site response sniffed as unrenderable"sv, "Content-Type: application/octet-stream\r\n"sv, body, redirect);
+        expect_cross_site_navigation_downloads_body(theme, "a cross-site response of an unrenderable type"sv, "Content-Type: application/octet-stream\r\n"sv, body, redirect);
+        expect_cross_site_navigation_downloads_body(theme, "a cross-site response sniffed as unrenderable"sv, {}, body, redirect);
     }
     expect_cross_site_navigation_downloads_body(theme, "a cross-site response whose bytes arrive in parts"sv, "Content-Type: application/octet-stream\r\n"sv, body, false, 500);
+    expect_cross_site_navigation_downloads_body(theme, "a cross-site response sniffed from bytes that arrive in parts"sv, {}, body, false, 500);
     expect_navigation_downloads_buffered_body(theme);
+    expect_reload_downloads_body(theme, body);
+    expect_inline_filename_is_used_if_the_source_document_is_same_origin(theme);
+    expect_navigation_renders_sniffed_html(theme);
+    expect_response_that_fails_before_its_type_is_known_downloads_nothing(theme);
+    expect_navigation_ended_while_the_type_is_unknown_downloads_nothing(theme, NavigationEnd::NavigationAway);
+    expect_navigation_ended_while_the_type_is_unknown_downloads_nothing(theme, NavigationEnd::WindowStop);
+    expect_navigation_ended_while_the_type_is_unknown_downloads_nothing(theme, NavigationEnd::DocumentOpen);
 
     outln("PASS: navigation responses download byte for byte");
 }

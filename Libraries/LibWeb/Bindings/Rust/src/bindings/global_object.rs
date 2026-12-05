@@ -26,6 +26,7 @@ unsafe extern "C" {
     fn web_bindings_window_realm(window: *mut c_void) -> *mut c_void;
     fn web_bindings_window_page_id(window: *mut c_void) -> u64;
     fn web_bindings_window_pdf_viewer_supported(window: *mut c_void) -> bool;
+    fn web_bindings_window_has_sticky_activation(window: *mut c_void) -> bool;
     fn web_bindings_window_has_transient_activation(window: *mut c_void) -> bool;
     fn web_bindings_window_consume_user_activation(window: *mut c_void);
     fn web_bindings_window_give_transient_activation(window: *mut c_void);
@@ -34,6 +35,7 @@ unsafe extern "C" {
     fn web_bindings_window_as_event_target(window: *mut c_void) -> *mut c_void;
     fn web_bindings_worker_global_scope_from_global_object(global_object: *mut c_void) -> *mut c_void;
     fn web_bindings_worker_global_scope_is_closing(worker_global_scope: *mut c_void) -> bool;
+    fn web_bindings_worker_global_scope_url(worker_global_scope: *mut c_void) -> liburl_rust::RustUrl;
 }
 
 /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#window
@@ -169,6 +171,12 @@ impl CppWindow {
         unsafe { web_bindings_window_pdf_viewer_supported(self.0.as_ptr()) }
     }
 
+    /// https://html.spec.whatwg.org/multipage/interaction.html#sticky-activation
+    pub(crate) fn has_sticky_activation(&self) -> bool {
+        // SAFETY: The Window is live.
+        unsafe { web_bindings_window_has_sticky_activation(self.0.as_ptr()) }
+    }
+
     /// https://html.spec.whatwg.org/multipage/interaction.html#transient-activation
     pub(crate) fn has_transient_activation(&self) -> bool {
         // SAFETY: The Window is live.
@@ -195,6 +203,21 @@ impl CppWindow {
 }
 
 impl CppWorkerGlobalScope {
+    /// # Safety
+    ///
+    /// `worker_global_scope` must be a live WorkerGlobalScope.
+    pub(crate) unsafe fn from_raw(worker_global_scope: *mut c_void) -> Self {
+        // SAFETY: The caller passes a live WorkerGlobalScope.
+        Self(unsafe { CppCell::from_raw(worker_global_scope) })
+    }
+
+    /// https://html.spec.whatwg.org/multipage/workers.html#concept-workerglobalscope-url
+    pub(crate) fn url(&self) -> liburl_rust::Url {
+        // SAFETY: The WorkerGlobalScope is live, and LibWeb lends its URL, which this copies before the
+        //         WorkerGlobalScope can change it.
+        unsafe { web_bindings_worker_global_scope_url(self.0.as_ptr()).to_url() }
+    }
+
     /// https://html.spec.whatwg.org/multipage/workers.html#dom-workerglobalscope-closing
     pub(crate) fn is_closing(&self) -> bool {
         // SAFETY: The WorkerGlobalScope is live.

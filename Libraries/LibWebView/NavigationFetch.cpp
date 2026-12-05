@@ -27,6 +27,7 @@
 #include <LibFetch/Loader/DerpBirdResponsePolicy.h>
 #include <LibFetch/Loader/LoaderConfig.h>
 #include <LibFetch/Loader/LocalResources.h>
+#include <LibFetch/WebDriver/BiDiNetwork.h>
 #include <LibHTTP/Cache/Utilities.h>
 #include <LibHTTP/HSTSPreloadData.h>
 #include <LibHTTP/Header.h>
@@ -306,8 +307,8 @@ void NavigationNetworkLoader::load_local_file(Web::Fetch::Engine::NetworkLoadReq
             time_t modified_time { 0 };
         };
         auto read_local_file = [&] -> ErrorOr<LocalFile> {
-            auto file = TRY(Core::File::adopt_fd(TRY(open_local_file_for_renderer(path)).take_fd(), Core::File::OpenMode::Read));
-            if (TRY(Core::Directory::is_valid_directory(file->fd())))
+            auto file = TRY(Core::File::adopt_handle(TRY(open_local_file_for_renderer(path)).take_handle(), Core::File::OpenMode::Read));
+            if (TRY(Core::Directory::is_valid_directory(file->handle())))
                 return Error::from_errno(EISDIR);
             auto stat = TRY(file->stat());
             return LocalFile { TRY(file->read_until_eof()), stat.st_mtime };
@@ -456,9 +457,7 @@ NavigationFetch::NavigationFetch(BrowsingSession& session, NonnullRefPtr<Web::Fe
     , m_fetch_id(Web::Fetch::Engine::FetchEngineRecords::next_fetch_id())
     , m_callbacks(move(callbacks))
     , m_bidi_observation(BiDiObservedFetch::create({
-          .resolve_network_interception = [this](auto continuation, auto decision) { resolve_network_interception(continuation, move(decision)); },
-          .end_time = [this] { return m_fetch_params->control_block().end_time(); },
-          .set_end_time = [this](double end_time) { m_fetch_params->control_block().set_end_time(end_time); },
+          .resolve_network_interception = [this](auto continuation, auto decision, auto on_answered) { resolve_network_interception(continuation, move(decision), move(on_answered)); },
       }))
 {
 }
@@ -480,15 +479,17 @@ JsonValue NavigationFetch::webdriver_bidi_network_response(Web::Fetch::Infrastru
     return result.release_value();
 }
 
-void NavigationFetch::resolve_network_interception(Web::Fetch::Engine::ContinuationId continuation, Web::Fetch::Engine::NetworkDecision decision)
+void NavigationFetch::resolve_network_interception(Web::Fetch::Engine::ContinuationId continuation, Web::Fetch::Engine::NetworkDecision decision, Function<void(bool was_taken)> on_answered)
 {
-    if (m_cancelled)
-        return;
-    navigation_fetch_executor(m_session).post(Web::Fetch::Engine::Command::ResolveNetworkInterception {
-        .fetch_id = m_fetch_id,
-        .continuation_id = continuation,
-        .decision = move(decision),
-    });
+    if (!m_cancelled) {
+        navigation_fetch_executor(m_session).post(Web::Fetch::Engine::Command::ResolveNetworkInterception {
+            .fetch_id = m_fetch_id,
+            .continuation_id = continuation,
+            .decision = move(decision),
+        });
+    }
+    if (on_answered)
+        on_answered(!m_cancelled);
 }
 
 void NavigationFetch::handle_event(Web::Fetch::Engine::EngineEvent event)
@@ -510,14 +511,14 @@ void NavigationFetch::handle_event(Web::Fetch::Engine::EngineEvent event)
             if (!activity.cors_preflight_id.has_value())
                 m_observed_request = activity.request;
             if (auto* bidi = WebDriverBiDi::the()) {
-                bidi->receive_network_activity(*m_bidi_observation, activity);
+                bidi->receive_network_activity(*m_bidi_observation, activity, Web::WebDriver::BiDi::end_time_of(m_fetch_params->control_block(), activity));
                 return;
             }
             // NB: Only a WebDriver BiDi session intercepts requests, so one that went away lets the request go on.
             activity.activity.visit(
                 [&](OneOf<Web::Fetch::Engine::Event::FetchNetworkActivity::BeforeRequestSent, Web::Fetch::Engine::Event::FetchNetworkActivity::ResponseStarted, Web::Fetch::Engine::Event::FetchNetworkActivity::AuthRequired> auto const& phase) {
                     if (phase.interception.has_value())
-                        resolve_network_interception(*phase.interception, Web::Fetch::Engine::ContinueFetch {});
+                        resolve_network_interception(*phase.interception, Web::Fetch::Engine::ContinueFetch {}, {});
                 },
                 [](auto const&) { });
         },
@@ -614,7 +615,7 @@ void NavigationFetch::cancel()
     m_fetch_params->control_block().set_state(Web::Fetch::Infrastructure::FetchControlBlock::State::Stopped);
     navigation_fetch_executor(m_session).post(Web::Fetch::Engine::Command::Stop { m_fetch_id });
     if (auto* bidi = WebDriverBiDi::the())
-        bidi->network_fetch_stopped(*m_bidi_observation, m_observed_request, m_fetch_params->request()->done(), "The navigation was stopped"sv);
+        bidi->network_fetch_stopped(*m_bidi_observation, m_observed_request, m_fetch_params->request()->done(), "The navigation was stopped"sv, m_fetch_params->control_block().end_time());
 }
 
 }

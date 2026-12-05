@@ -97,6 +97,7 @@ ErrorOr<void> encode(Encoder& encoder, Web::HTML::ReplicatedNavigableState const
     TRY(encoder.encode(state.active_document_url));
     TRY(encoder.encode(state.active_document_origin));
     TRY(encoder.encode(state.active_document_sandboxing_flag_set));
+    TRY(encoder.encode(state.active_document_iframe_referrer_policy));
     TRY(encoder.encode(state.active_document_is_fully_active));
     TRY(encoder.encode(state.active_window_has_sticky_activation));
     TRY(encoder.encode(state.top_level_creation_url));
@@ -113,7 +114,6 @@ ErrorOr<void> encode(Encoder& encoder, Web::HTML::ReplicatedNavigableState const
     TRY(encoder.encode(state.is_closing));
     TRY(encoder.encode(state.container));
     TRY(encoder.encode(state.delays_the_load_event_of_its_container));
-    TRY(encoder.encode(state.has_session_history_entry_and_ready_for_navigation));
     TRY(encoder.encode(state.compositor_context_id));
     return {};
 }
@@ -126,6 +126,7 @@ ErrorOr<Web::HTML::ReplicatedNavigableState> decode(Decoder& decoder)
         .active_document_url = TRY(decoder.decode<URL::URL>()),
         .active_document_origin = TRY(decoder.decode<URL::Origin>()),
         .active_document_sandboxing_flag_set = TRY(decoder.decode<Web::HTML::SandboxingFlagSet>()),
+        .active_document_iframe_referrer_policy = TRY(decoder.decode<Web::ReferrerPolicy::ReferrerPolicy>()),
         .active_document_is_fully_active = TRY(decoder.decode<bool>()),
         .active_window_has_sticky_activation = TRY(decoder.decode<bool>()),
         .top_level_creation_url = TRY(decoder.decode<URL::URL>()),
@@ -142,7 +143,6 @@ ErrorOr<Web::HTML::ReplicatedNavigableState> decode(Decoder& decoder)
         .is_closing = TRY(decoder.decode<bool>()),
         .container = TRY(decoder.decode<Web::HTML::ReplicatedContainerState>()),
         .delays_the_load_event_of_its_container = TRY(decoder.decode<bool>()),
-        .has_session_history_entry_and_ready_for_navigation = TRY(decoder.decode<bool>()),
         .compositor_context_id = TRY(decoder.decode<Optional<Web::CompositorContextId>>()),
     };
 }

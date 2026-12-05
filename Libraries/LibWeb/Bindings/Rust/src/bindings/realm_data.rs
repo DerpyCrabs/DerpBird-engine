@@ -8,14 +8,16 @@
 //! hold, which every object of an interface in the realm of that global returns, and what the bindings ask LibWeb
 //! about the realm once.
 
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use libjs_rust::api::{
-    EmbedderCell, EmbedderClass, EmbedderValue, FunctionObject, Gc, GcRefCell, Object, Realm, Trace, Vm,
+    EmbedderCell, EmbedderClass, EmbedderValue, ForeignCellSlot, FunctionObject, Gc, GcRefCell, GcWeak, Object,
+    Promise, Realm, Trace, Vm,
 };
 
+use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::interface::Ref;
 
 use crate::bindings::services::web_bindings_wrapper_world;
@@ -44,14 +46,16 @@ impl WrapperWorld {
 pub(crate) struct RealmData {
     #[gc(untraced)]
     wrapper_world: Cell<Option<WrapperWorld>>,
+    /// https://html.spec.whatwg.org/multipage/webappapis.html#concept-realm-settings-object
+    settings_object: ForeignCellSlot,
     /// https://streams.spec.whatwg.org/#count-queuing-strategy-size-function
     pub(crate) count_queuing_strategy_size_function: Cell<Option<Gc<FunctionObject>>>,
     /// https://streams.spec.whatwg.org/#byte-length-queuing-strategy-size-function
     pub(crate) byte_length_queuing_strategy_size_function: Cell<Option<Gc<FunctionObject>>>,
-    /// The NativeError prototypes and constructors of WebAssembly.CompileError, LinkError and RuntimeError,
+    /// The NativeError prototypes and constructors of the WebAssembly error types,
     /// https://webassembly.github.io/spec/js-api/#error-objects
-    pub(crate) webassembly_error_prototypes: [Cell<Option<Gc<Object>>>; 3],
-    pub(crate) webassembly_error_constructors: [Cell<Option<Gc<Object>>>; 3],
+    pub(crate) webassembly_error_prototypes: [Cell<Option<Gc<Object>>>; 4],
+    pub(crate) webassembly_error_constructors: [Cell<Option<Gc<Object>>>; 4],
     /// The Tag object of the JavaScript exception tag, https://webassembly.github.io/spec/js-api/#javascript-exception-tag
     pub(crate) webassembly_js_tag: Cell<Option<Ref<Tag>>>,
     /// https://w3c.github.io/performance-timeline/#performance-timeline
@@ -66,9 +70,36 @@ pub(crate) struct RealmData {
     pub(crate) pdf_viewer_plugin_objects: GcRefCell<Vec<Ref<Plugin>>>,
     /// https://html.spec.whatwg.org/multipage/system-state.html#pdf-viewer-mime-type-objects
     pub(crate) pdf_viewer_mime_type_objects: GcRefCell<Vec<Ref<MimeType>>>,
+    /// The about-to-be-notified rejected promises list of the global object of the realm's settings object, if this
+    /// is the realm of that settings object,
+    /// https://html.spec.whatwg.org/multipage/webappapis.html#about-to-be-notified-rejected-promises-list
+    pub(crate) about_to_be_notified_rejected_promises: GcRefCell<Vec<Gc<Promise>>>,
+    /// https://html.spec.whatwg.org/multipage/webappapis.html#outstanding-rejected-promises-weak-set
+    #[gc(untraced)]
+    pub(crate) outstanding_rejected_promises_weak_set: RefCell<Vec<GcWeak<Promise>>>,
+    /// Whether the settings object of the realm is known to have no responsible document that is a decoded SVG
+    /// document, which only the realm of a window of a decoded SVG image has.
+    #[gc(untraced)]
+    pub(crate) has_no_decoded_svg_documents: Cell<bool>,
     /// The paths that the move() and remove() calls of FileSystemHandle objects that have yet to run hold.
     #[gc(untraced)]
     pub(crate) file_system_held_paths: HeldPaths,
+}
+
+impl RealmData {
+    /// The settings object of the realm, once LibWeb was asked for it.
+    #[inline]
+    pub(crate) fn settings_object(&self) -> Option<CppEnvironmentSettingsObject> {
+        // SAFETY: The slot only ever holds the realm's live settings object, which it keeps alive.
+        self.settings_object
+            .get()
+            .map(|settings_object| unsafe { CppEnvironmentSettingsObject::from_raw(settings_object.as_ptr()) })
+    }
+
+    pub(crate) fn set_settings_object(&self, settings_object: &CppEnvironmentSettingsObject) {
+        // SAFETY: The settings object is a live cell of the heap the realm is in.
+        unsafe { self.settings_object.set(NonNull::new(settings_object.as_ptr())) };
+    }
 }
 
 static REALM_DATA_CLASS: EmbedderClass<RealmData> = EmbedderClass::new("RealmData");

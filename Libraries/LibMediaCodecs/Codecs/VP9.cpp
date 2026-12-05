@@ -34,19 +34,55 @@ static bool profile_and_color_config_is_valid(u8 profile, u8 bit_depth, Subsampl
     }
 }
 
+Subsampling VP9::subsampling_of(ChromaSubsampling chroma_subsampling)
+{
+    switch (chroma_subsampling) {
+    case ChromaSubsampling::Vertical420:
+    case ChromaSubsampling::Colocated420:
+        return Subsampling::yuv420();
+    case ChromaSubsampling::Subsampled422:
+        return Subsampling::yuv422();
+    case ChromaSubsampling::NotSubsampled444:
+        return Subsampling::yuv444();
+    }
+    VERIFY_NOT_REACHED();
+}
+
+Optional<VP9::ChromaSubsampling> VP9::chroma_subsampling_of(Subsampling subsampling)
+{
+    // 4:2:0 is given as colocated with luma, which is how a codecs parameter defaults it.
+    if (subsampling == Subsampling::yuv420())
+        return ChromaSubsampling::Colocated420;
+    if (subsampling == Subsampling::yuv422())
+        return ChromaSubsampling::Subsampled422;
+    if (subsampling == Subsampling::yuv444())
+        return ChromaSubsampling::NotSubsampled444;
+    return {};
+}
+
 static Optional<Subsampling> subsampling_from_encoded_value(u8 value)
 {
-    switch (value) {
-    case 0:
-    case 1:
-        return Subsampling::yuv420();
-    case 2:
-        return Subsampling::yuv422();
-    case 3:
-        return Subsampling::yuv444();
-    default:
+    if (value > to_underlying(VP9::ChromaSubsampling::NotSubsampled444))
         return {};
-    }
+    return VP9::subsampling_of(static_cast<VP9::ChromaSubsampling>(value));
+}
+
+// https://www.webmproject.org/vp9/mp4/
+Array<u8, 8> VP9::configuration_record(Parameters const& parameters)
+{
+    auto const& cicp = parameters.color_parameters.cicp;
+    auto chroma_subsampling = chroma_subsampling_of(parameters.color_parameters.subsampling).value_or(ChromaSubsampling::Colocated420);
+    u8 full_range = cicp.video_full_range_flag() == VideoFullRangeFlag::Full ? 1 : 0;
+    return Array<u8, 8> {
+        parameters.profile,
+        parameters.level.value_or(0),
+        static_cast<u8>((parameters.bit_depth << 4) | (to_underlying(chroma_subsampling) << 1) | full_range),
+        static_cast<u8>(to_underlying(cicp.color_primaries())),
+        static_cast<u8>(to_underlying(cicp.transfer_characteristics())),
+        static_cast<u8>(to_underlying(cicp.matrix_coefficients())),
+        0,
+        0, // codecInitializationDataSize
+    };
 }
 
 // https://www.webmproject.org/vp9/mp4/

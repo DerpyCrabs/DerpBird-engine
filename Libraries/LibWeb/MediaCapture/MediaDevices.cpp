@@ -780,10 +780,7 @@ void MediaDevices::run_device_change_notification_steps(Vector<StoredDevice> con
     if (new_exposed_devices.size() == last_exposed_devices.size()) {
         bool exposed_devices_match = true;
         for (size_t i = 0; i < new_exposed_devices.size(); ++i) {
-            if (new_exposed_devices[i]->kind() != last_exposed_devices[i]->kind()
-                || new_exposed_devices[i]->device_id() != last_exposed_devices[i]->device_id()
-                || new_exposed_devices[i]->label() != last_exposed_devices[i]->label()
-                || new_exposed_devices[i]->group_id() != last_exposed_devices[i]->group_id()) {
+            if (!new_exposed_devices[i]->matches(*last_exposed_devices[i])) {
                 exposed_devices_match = false;
                 break;
             }
@@ -1135,17 +1132,6 @@ void MediaDevices::acquire_video_track(GC::Ref<WebIDL::Promise> promise, GC::Ref
         });
         PermissionsAPI::request_permission_with_user_prompt(camera_permission, settings_object, on_camera_permission_decided, device_is_named);
     }));
-}
-
-// https://w3c.github.io/mediacapture-main/#dom-mediadevices-ondevicechange
-WebIDL::CallbackType* MediaDevices::ondevicechange()
-{
-    return event_handler_attribute(HTML::EventNames::devicechange);
-}
-
-void MediaDevices::set_ondevicechange(WebIDL::CallbackType* event_handler)
-{
-    set_event_handler_attribute(HTML::EventNames::devicechange, event_handler);
 }
 
 Vector<MediaDevices::StoredDevice> MediaDevices::current_device_snapshot()

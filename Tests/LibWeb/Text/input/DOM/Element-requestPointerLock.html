@@ -1,10 +1,9 @@
 <!DOCTYPE html>
 <script src="../include.js"></script>
 <script>
-    promiseTest(async () => {
+    asyncTest(async done => {
         const iframe = document.createElement("iframe");
         document.body.append(iframe);
-
         const other = iframe.contentWindow;
         const element = other.document.createElement("div");
         const lockError = new Promise(resolve => other.document.onpointerlockerror = resolve);
@@ -21,5 +20,6 @@
         const event = await lockError;
         println(`error dispatched to requesting document: ${event.target === other.document}`);
         println(`pointer lock element after rejection: ${other.document.pointerLockElement}`);
+        done();
     });
 </script>

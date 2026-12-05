@@ -9,15 +9,18 @@
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
 #include <LibCore/EventLoop.h>
+#include <LibCore/Timer.h>
 #include <LibGC/Heap.h>
-#include <LibJS/Runtime/Map.h>
+#include <LibJS/HostClassBuilder.h>
 #include <LibJS/Runtime/Realm.h>
 #include <LibMedia/FFmpeg/FFmpegAudioConverter.h>
 #include <LibMedia/FFmpeg/FFmpegAudioDecoder.h>
 #include <LibMedia/FFmpeg/FFmpegAudioEncoder.h>
+#include <LibMedia/I420Picture.h>
 #include <LibMediaCodecs/AudioBlock.h>
 #include <LibMediaCodecs/CodecID.h>
 #include <LibMediaCodecs/CodedFrame.h>
+#include <LibWeb/Bindings/RTCIceCandidate.h>
 #include <LibWeb/Bindings/RTCPeerConnection.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/DOM/Event.h>
@@ -26,7 +29,6 @@
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
-#include <LibWeb/Infra/JSON.h>
 #include <LibWeb/MediaCapture/EncodedVideoSource.h>
 #include <LibWeb/MediaCapture/MediaStream.h>
 #include <LibWeb/MediaCapture/MediaStreamTrack.h>
@@ -35,23 +37,26 @@
 #include <LibWeb/WebIDL/ExceptionOr.h>
 #include <LibWeb/WebIDL/Promise.h>
 #include <LibWeb/WebRTC/RTCDataChannel.h>
-#include <LibWeb/WebRTC/RTCDataChannelEvent.h>
 #include <LibWeb/WebRTC/RTCEncodedAudioFrame.h>
-#include <LibWeb/WebRTC/RTCIceCandidate.h>
 #include <LibWeb/WebRTC/RTCPeerConnection.h>
-#include <LibWeb/WebRTC/RTCPeerConnectionIceEvent.h>
 #include <LibWeb/WebRTC/RTCRtpReceiver.h>
 #include <LibWeb/WebRTC/RTCRtpScriptTransform.h>
 #include <LibWeb/WebRTC/RTCRtpSender.h>
 #include <LibWeb/WebRTC/RTCRtpTransceiver.h>
 #include <LibWeb/WebRTC/RTCSctpTransport.h>
 #include <LibWeb/WebRTC/RTCSessionDescription.h>
-#include <LibWeb/WebRTC/RTCStatsReport.h>
-#include <LibWeb/WebRTC/RTCTrackEvent.h>
 #include <LibWeb/WebRTC/WebRTCAgent.h>
 #include <LibWebRTCClient/Client.h>
 
 namespace Web::WebRTC {
+
+extern "C" {
+// Defined in Bindings/Rust/src/web_rtc/.
+DOM::Event* web_rust_rtc_peer_connection_ice_event_create(JSVM*, JS::Realm*, FlatPtr candidate, FlatPtr sdp_mid, i32 sdp_m_line_index);
+DOM::Event* web_rust_rtc_data_channel_event_create(JSVM*, JS::Realm*, RTCDataChannel*);
+DOM::Event* web_rust_rtc_track_event_create(JSVM*, JS::Realm*, RTCRtpReceiver*, MediaCapture::MediaStreamTrack*, GC::Ref<MediaCapture::MediaStream> const* streams, size_t stream_count, RTCRtpTransceiver*);
+JS::Object* web_rust_rtc_stats_report_create(JSVM*, JS::Realm*, ReadonlyBytes reports);
+}
 
 GC_DEFINE_ALLOCATOR(RTCPeerConnection);
 
@@ -110,6 +115,10 @@ RTCPeerConnection::RTCPeerConnection(GC::Ref<DOM::EventTarget> relevant_global_o
 
 void RTCPeerConnection::finalize()
 {
+    // The black frame encoders' threads run until they are stopped. The tracks may be collected along with this
+    // connection, so they are left alone.
+    for (auto& [_, video] : m_outgoing_video)
+        stop_black_video(video);
     auto& agent = WebRTCAgent::the();
     if (!m_is_closed) {
         if (auto* client = agent.existing_client())
@@ -223,11 +232,8 @@ void RTCPeerConnection::close_the_connection_algorithm(bool disappear)
             pipeline->track->remove_audio_sink(*pipeline->sink);
     }
     m_outgoing_audio_pipelines.clear();
-    for (auto& [_, video] : m_outgoing_video) {
-        if (video.track && video.sink)
-            video.track->remove_video_sink(*video.sink);
-    }
-    m_outgoing_video.clear();
+    for (auto sender_id : m_outgoing_video.keys())
+        stop_outgoing_video_for_sender(sender_id);
     m_sender_video_codecs.clear();
     m_last_operation = nullptr;
     m_pending_void_requests.clear();
@@ -774,33 +780,26 @@ WebIDL::ExceptionOr<GC::Ref<RTCDataChannel>> RTCPeerConnection::create_data_chan
     if (m_is_closed)
         return WebIDL::InvalidStateError::create("RTCPeerConnection is closed"_utf16);
     // 3. Create an RTCDataChannel, channel.
-    auto channel = RTCDataChannel::create(m_global_object);
+    // NB: The channel is created with the slots that the steps below initialize, once they have checked them.
     // 4. Initialize channel.[[DataChannelLabel]] to the value of the first argument.
-    channel->set_label(label);
     // 5. If the UTF-8 representation of [[DataChannelLabel]] is longer than 65535 bytes, throw a TypeError.
     auto label_utf8 = label.to_well_formed_utf8();
     if (label_utf8.bytes().size() > 65535)
         return WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, "RTCDataChannel label exceeds 65535 bytes"_utf16 };
     // 6. Let options be the second argument.
     // 7. Initialize channel.[[MaxPacketLifeTime]] to option.maxPacketLifeTime, if present, otherwise null.
-    channel->set_max_packet_life_time(options.max_packet_life_time);
     // 8. Initialize channel.[[MaxRetransmits]] to option.maxRetransmits, if present, otherwise null.
-    channel->set_max_retransmits(options.max_retransmits);
     // 9. Initialize channel.[[Ordered]] to option.ordered.
-    channel->set_ordered(options.ordered);
     // 10. Initialize channel.[[DataChannelProtocol]] to option.protocol.
-    channel->set_protocol(options.protocol);
     // 11. If the UTF-8 representation of [[DataChannelProtocol]] is longer than 65535 bytes, throw a TypeError.
     auto protocol_utf8 = options.protocol.to_well_formed_utf8();
     if (protocol_utf8.bytes().size() > 65535)
         return WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, "RTCDataChannel protocol exceeds 65535 bytes"_utf16 };
     // 12. Initialize channel.[[Negotiated]] to option.negotiated.
-    channel->set_negotiated(options.negotiated);
     // 13. Initialize channel.[[DataChannelId]] to the value of option.id, if it is present and [[Negotiated]] is true, otherwise null.
+    Optional<u16> id;
     if (options.id.has_value() && options.negotiated)
-        channel->set_id(options.id);
-    else
-        channel->set_id({});
+        id = options.id;
     // 14. If [[Negotiated]] is true and [[DataChannelId]] is null, throw a TypeError.
     if (options.negotiated && !options.id.has_value())
         return WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, "RTCDataChannel: negotiated=true requires id"_utf16 };
@@ -813,6 +812,9 @@ WebIDL::ExceptionOr<GC::Ref<RTCDataChannel>> RTCPeerConnection::create_data_chan
         return WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, "RTCDataChannel id 65535 is reserved"_utf16 };
     // FIXME: 18. If the [[DataChannelId]] slot is null (due to no ID being passed into createDataChannel, or [[Negotiated]] being false), and the DTLS role of the SCTP transport has already been negotiated, then initialize [[DataChannelId]] to a value generated by the user agent, according to [RFC8832], and skip to the next step. If no available ID could be generated, or if the value of the [[DataChannelId]] slot is being used by an existing RTCDataChannel, throw an OperationError exception.
     // FIXME: 19. Let transport be connection.[[SctpTransport]]. If the [[DataChannelId]] slot is not null, transport is in the "connected" state and [[DataChannelId]] is greater or equal to transport.[[MaxChannels]], throw an OperationError.
+    auto& agent = WebRTCAgent::the();
+    auto channel_id = agent.next_channel_id();
+    auto channel = RTCDataChannel::create(relevant_realm(), channel_id, label, options.ordered, options.max_packet_life_time, options.max_retransmits, options.protocol, options.negotiated, id, Bindings::RTCDataChannelState::Connecting);
     // 20. If channel is the first RTCDataChannel created on connection, update the negotiation-needed flag for connection.
     if (m_data_channels.is_empty())
         update_negotiation_needed_flag();
@@ -820,9 +822,6 @@ WebIDL::ExceptionOr<GC::Ref<RTCDataChannel>> RTCPeerConnection::create_data_chan
     m_data_channels.append(channel);
     // 22. Return channel and continue the following steps in parallel.
     // 23. Create channel's associated underlying data transport and configure it according to the relevant properties of channel.
-    auto& agent = WebRTCAgent::the();
-    auto channel_id = agent.next_channel_id();
-    channel->set_channel_id(channel_id);
     m_data_channels_by_id.set(channel_id, channel);
     agent.register_data_channel(channel_id, channel);
     if (auto* client = agent.client()) {
@@ -851,6 +850,8 @@ GC::RootVector<GC::Ref<RTCRtpTransceiver>> RTCPeerConnection::collect_transceive
 // FIXME: https://www.w3.org/TR/webrtc/#update-the-negotiation-needed-flag
 void RTCPeerConnection::restart_ice()
 {
+    // FIXME: An offer created after restartIce() and before there is a local description fails with an OperationError,
+    //        as the WebRTC process has no ICE agent to restart yet.
     if (m_is_closed)
         return;
     m_restart_ice = true;
@@ -877,8 +878,8 @@ GC::Ref<WebIDL::Promise> RTCPeerConnection::get_stats(GC::Ptr<MediaCapture::Medi
     }
     auto* client = WebRTCAgent::the().existing_client();
     if (!client || m_is_closed) {
-        auto report = RTCStatsReport::create();
-        WebIDL::resolve_promise(relevant_realm(), promise, Bindings::wrap(Bindings::host_defined_wrapper_world(relevant_realm()), relevant_realm(), report));
+        auto* report = web_rust_rtc_stats_report_create(JS::HostABI::vm_to_abi(vm()), &relevant_realm(), "{}"sv.bytes());
+        WebIDL::resolve_promise(relevant_realm(), promise, report);
         return promise;
     }
     auto request_id = WebRTCAgent::the().next_request_id();
@@ -898,20 +899,12 @@ void RTCPeerConnection::on_stats_received(u64 request_id, String reports, String
         WebIDL::reject_promise(realm, **pending, WebIDL::OperationError::create(Utf16String::from_utf8(error)));
         return;
     }
-    auto parsed = Infra::parse_json_string_to_javascript_value(realm, Utf16String::from_utf8(reports));
-    if (parsed.is_exception() || !parsed.value().is_object()) {
+    auto* report = web_rust_rtc_stats_report_create(JS::HostABI::vm_to_abi(realm.vm()), &realm, reports.bytes());
+    if (!report) {
         WebIDL::reject_promise(realm, **pending, WebIDL::OperationError::create("Invalid RTC statistics report"_utf16));
         return;
     }
-    auto& object = parsed.value().as_object();
-    auto report = RTCStatsReport::create();
-    for (auto key : MUST(object.enumerable_own_property_names(JS::Object::PropertyKind::Key))) {
-        auto name = MUST(key.to_utf16_string(realm.vm()));
-        auto entry = MUST(object.get(name));
-        if (entry.is_object())
-            report->set_entry(move(name), entry.as_object());
-    }
-    WebIDL::resolve_promise(realm, **pending, Bindings::wrap(Bindings::host_defined_wrapper_world(realm), realm, report));
+    WebIDL::resolve_promise(realm, **pending, report);
 }
 
 static Optional<Bindings::RTCSignalingState> parse_signaling_state(StringView s)
@@ -997,10 +990,8 @@ void RTCPeerConnection::on_connection_state_event(String state)
         m_connection_state = *parsed;
         // Nothing that was sent before now went anywhere, and video can only be decoded from a key frame on.
         if (m_connection_state == Bindings::RTCPeerConnectionState::Connected) {
-            for (auto& [_, video] : m_outgoing_video) {
-                if (video.track)
-                    video.track->request_video_key_frame();
-            }
+            for (auto& [_, video] : m_outgoing_video)
+                request_key_frame_for_outgoing_video(video);
         }
         HTML::TemporaryExecutionContext context(relevant_realm());
         dispatch_event(DOM::Event::create(relevant_global_object(), HTML::EventNames::connectionstatechange));
@@ -1048,18 +1039,19 @@ void RTCPeerConnection::on_ice_candidate_received(Optional<String> candidate, Op
         });
         return;
     }
-    HTML::TemporaryExecutionContext context(relevant_realm());
-    RTCPeerConnectionIceEventInit init;
+    auto& realm = relevant_realm();
+    HTML::TemporaryExecutionContext context(realm);
+    FlatPtr candidate_string = 0;
+    FlatPtr candidate_sdp_mid = 0;
+    i32 candidate_sdp_m_line_index = -1;
     if (candidate.has_value()) {
-        RTCIceCandidateInit candidate_init;
-        candidate_init.candidate = Utf16String::from_utf8(*candidate);
+        candidate_string = Utf16String::from_utf8(*candidate).into_raw();
         if (sdp_mid.has_value())
-            candidate_init.sdp_mid = Utf16String::from_utf8(*sdp_mid);
+            candidate_sdp_mid = Utf16String::from_utf8(*sdp_mid).into_raw();
         if (sdp_mline_index.has_value())
-            candidate_init.sdp_m_line_index = static_cast<u16>(*sdp_mline_index);
-        init.candidate = RTCIceCandidate::create(candidate_init);
+            candidate_sdp_m_line_index = static_cast<u16>(*sdp_mline_index);
     }
-    dispatch_event(RTCPeerConnectionIceEvent::create(HTML::EventNames::icecandidate, init, HighResolutionTime::current_high_resolution_time(relevant_global_object())));
+    dispatch_event(*web_rust_rtc_peer_connection_ice_event_create(JS::HostABI::vm_to_abi(realm.vm()), &realm, candidate_string, candidate_sdp_mid, candidate_sdp_m_line_index));
 }
 
 void RTCPeerConnection::on_ice_candidate_error_received(Optional<String>, Optional<u16>, String, u16, String)
@@ -1322,12 +1314,8 @@ void RTCPeerConnection::on_remote_track_added(u64 receiver_id, u64 transceiver_i
         pair.stream->add_a_track(pair.track);
     for (auto& pair : remove_list)
         pair.stream->remove_a_track(pair.track);
-    for (auto& init : track_event_inits) {
-        auto event = RTCTrackEvent::create(HTML::EventNames::track,
-            init.receiver, init.track, move(init.streams), init.transceiver,
-            HighResolutionTime::current_high_resolution_time(relevant_global_object()));
-        dispatch_event(event);
-    }
+    for (auto& init : track_event_inits)
+        dispatch_event(*web_rust_rtc_track_event_create(JS::HostABI::vm_to_abi(realm.vm()), &realm, init.receiver.ptr(), init.track.ptr(), init.streams.data(), init.streams.size(), init.transceiver.ptr()));
     for (auto& track : mute_tracks)
         track->set_muted(true);
 
@@ -1383,6 +1371,10 @@ WebIDL::ExceptionOr<void> RTCPeerConnection::remove_track(GC::Ref<RTCRtpSender> 
 }
 
 static constexpr u32 VIDEO_CLOCK_RATE = 90'000;
+// Opus is sent at 48 kHz, which is also its RTP clock rate.
+static constexpr u32 AUDIO_CLOCK_RATE = 48'000;
+// Audio is sent in frames of 20 ms.
+static constexpr u32 AUDIO_SAMPLES_PER_FRAME = 960;
 
 static Optional<Media::CodecID> video_codec_from_name(StringView name);
 
@@ -1489,6 +1481,8 @@ void RTCPeerConnection::on_sender_transform_changed(RTCRtpSender& sender)
     });
 }
 
+static constexpr auto BLACK_FRAME_INTERVAL = AK::Duration::from_seconds(1);
+
 void RTCPeerConnection::start_outgoing_video_for_sender(GC::Ref<RTCRtpSender> sender)
 {
     auto sender_id = sender->sender_id();
@@ -1506,6 +1500,10 @@ void RTCPeerConnection::start_outgoing_video_for_sender(GC::Ref<RTCRtpSender> se
         if (auto self = weak_self.ptr())
             self->route_outgoing_video_frame(sender_id, frame);
     };
+    sink->on_output_change = [weak_self = GC::Weak { *this }, sender_id] {
+        if (auto self = weak_self.ptr())
+            self->update_black_video_for_sender(sender_id);
+    };
     OutgoingVideo video;
     video.sink = sink;
     video.track = track;
@@ -1514,6 +1512,66 @@ void RTCPeerConnection::start_outgoing_video_for_sender(GC::Ref<RTCRtpSender> se
     m_outgoing_video.set(sender_id, move(video));
     // The track gives a new sink a key frame to begin with.
     track->add_video_sink(sink);
+    update_black_video_for_sender(sender_id);
+}
+
+void RTCPeerConnection::stop_black_video(OutgoingVideo& video)
+{
+    if (auto timer = move(video.black_frame_timer))
+        timer->stop();
+    if (auto encoder = move(video.black_frame_encoder))
+        encoder->stop();
+}
+
+// https://w3c.github.io/webrtc-pc/#dom-rtcrtpsender-track
+void RTCPeerConnection::update_black_video_for_sender(u64 sender_id)
+{
+    auto video = m_outgoing_video.get(sender_id);
+    if (!video.has_value() || !video->track)
+        return;
+    auto& track = *video->track;
+
+    // If track is ended, or if the track's output is disabled, i.e. the track is disabled and/or muted, the
+    // RTCRtpSender MUST send black frames (video) and MUST NOT send (audio). In the case of video, the RTCRtpSender
+    // SHOULD send one black frame per second.
+    auto sends_black = track.output_is_disabled() || track.track_ready_state() == Bindings::MediaStreamTrackState::Ended;
+    if (!sends_black) {
+        if (!video->sends_black)
+            return;
+        video->sends_black = false;
+        stop_black_video(video.value());
+        // NB: The track's own frames go out again from a key frame.
+        video->sink->needs_key_frame = true;
+        track.request_video_key_frame();
+        return;
+    }
+
+    video->sends_black = true;
+    if (video->black_frame_encoder)
+        return;
+    // NB: Black frames are sent at the size of the track's latest key frame, or of the pictures of a track that hasn't
+    //     given one.
+    Optional<Gfx::IntSize> size;
+    if (video->key_frame_format_tracker)
+        size = video->key_frame_format_tracker->picture_size();
+    if (!size.has_value())
+        size = track.video_picture_size();
+    if (!size.has_value())
+        return;
+    auto picture = Media::I420Picture::create_black(size.value().width(), size.value().height());
+    if (picture.is_error())
+        return;
+    auto encoder = MediaCapture::VideoTrackEncoder::create(video->codec.codec, [weak_self = GC::Weak { *this }, sender_id](Media::CodecID codec_id, bool is_key_frame, MonotonicTime captured_at, ByteBuffer data) {
+        if (auto self = weak_self.ptr())
+            self->send_outgoing_video_frame(sender_id, { .codec_id = codec_id, .is_key_frame = is_key_frame, .captured_at = captured_at, .data = data });
+    });
+    auto timer = Core::Timer::create_repeating(BLACK_FRAME_INTERVAL, [encoder, picture = picture.release_value()] {
+        encoder->encode(picture, MonotonicTime::now());
+    });
+    timer->start();
+    timer->on_timeout();
+    video->black_frame_encoder = move(encoder);
+    video->black_frame_timer = move(timer);
 }
 
 void RTCPeerConnection::stop_outgoing_video_for_sender(u64 sender_id)
@@ -1521,8 +1579,11 @@ void RTCPeerConnection::stop_outgoing_video_for_sender(u64 sender_id)
     auto video = m_outgoing_video.take(sender_id);
     if (!video.has_value())
         return;
-    if (video->sink)
+    stop_black_video(video.value());
+    if (video->sink) {
         video->sink->on_frame = nullptr;
+        video->sink->on_output_change = nullptr;
+    }
     if (video->track && video->sink)
         video->track->remove_video_sink(*video->sink);
 }
@@ -1545,12 +1606,33 @@ void RTCPeerConnection::route_outgoing_video_frame(u64 sender_id, MediaCapture::
         return;
     }
 
+    // The parameter sets that give a size come with key frames, so the frames between them are left unread.
+    if (frame.is_key_frame) {
+        if (!video->key_frame_format_tracker)
+            video->key_frame_format_tracker = MUST(Media::Codecs::StreamFormatTracker::create(Media::ParsedCodec { frame.codec_id }, {}, Media::Codecs::NALUnitFraming::AnnexB));
+        (void)video->key_frame_format_tracker->apply_frame_data(frame.data);
+    }
+    if (video->sends_black) {
+        // The black frames start once a key frame has given their size.
+        update_black_video_for_sender(sender_id);
+        return;
+    }
+    send_outgoing_video_frame(sender_id, frame);
+}
+
+void RTCPeerConnection::send_outgoing_video_frame(u64 sender_id, MediaCapture::EncodedVideoFrame const& frame)
+{
+    auto video = m_outgoing_video.get(sender_id);
+    auto sender = find_sender(sender_id);
+    if (m_is_closed || !video.has_value() || !sender)
+        return;
+
     auto payload = ByteBuffer::copy(frame.data);
     if (payload.is_error())
         return;
-    if (!video->first_timestamp.has_value())
-        video->first_timestamp = frame.timestamp;
-    auto elapsed = frame.timestamp - *video->first_timestamp;
+    if (!video->first_captured_at.has_value())
+        video->first_captured_at = frame.captured_at;
+    auto elapsed = frame.captured_at - video->first_captured_at.value();
     EncodedFrame encoded_frame {
         .payload = payload.release_value(),
         .ssrc = sender->ssrc(),
@@ -1603,9 +1685,16 @@ void RTCPeerConnection::on_key_frame_requested(u64 sender_id)
 {
     if (m_is_closed)
         return;
-    auto video = m_outgoing_video.get(sender_id);
-    if (video.has_value() && video->track)
-        video->track->request_video_key_frame();
+    if (auto video = m_outgoing_video.get(sender_id); video.has_value())
+        request_key_frame_for_outgoing_video(video.value());
+}
+
+void RTCPeerConnection::request_key_frame_for_outgoing_video(OutgoingVideo& video)
+{
+    if (video.black_frame_encoder)
+        video.black_frame_encoder->request_key_frame();
+    else if (video.track)
+        video.track->request_video_key_frame();
 }
 
 void RTCPeerConnection::start_outgoing_audio_for_sender(GC::Ref<RTCRtpSender> sender)
@@ -1636,7 +1725,7 @@ void RTCPeerConnection::start_outgoing_audio_for_sender(GC::Ref<RTCRtpSender> se
     // Track sinks run on the producer thread; encoding and JS realm operations need the main loop.
     auto main_loop_weak = Core::EventLoop::current_weak();
     auto sink = adopt_ref(*new MediaCapture::AudioFrameSink);
-    sink->on_frames = [pc_id = m_pc_id, sender_id, producer, generation = pipeline->generation, main_loop_weak](float const* samples, size_t frame_count, u8 channels, u32 sample_rate) {
+    sink->on_frames = [pc_id = m_pc_id, sender_id, producer, generation = pipeline->generation, main_loop_weak](float const* samples, size_t frame_count, u8 channels, u32 sample_rate, MonotonicTime) {
         if (channels == 0 || frame_count == 0 || sample_rate == 0)
             return;
         constexpr size_t CHANNEL_COUNT = 2;
@@ -1675,17 +1764,29 @@ void RTCPeerConnection::start_outgoing_audio_for_sender(GC::Ref<RTCRtpSender> se
             accum.remove(0, INTERLEAVED_SAMPLES);
 
             auto strong = main_loop_weak->take();
-            if (!strong || producer->pending_frames.load() >= 5)
+            if (!strong)
                 continue;
+            if (producer->pending_frames.load() >= 5) {
+                producer->dropped_frames.fetch_add(1);
+                continue;
+            }
             producer->pending_frames.fetch_add(1);
             strong->deferred_invoke([pc_id, sender_id, producer, captured_at = MonotonicTime::now(), generation, buffer = move(buffer)]() mutable {
                 producer->pending_frames.fetch_sub(1);
                 auto self = WebRTCAgent::the().find_peer_connection(pc_id);
-                if (!self || self->m_is_closed || (MonotonicTime::now() - captured_at).to_milliseconds() > 200)
+                if (!self || self->m_is_closed)
                     return;
                 auto pipeline = self->m_outgoing_audio_pipelines.find(sender_id);
                 if (pipeline == self->m_outgoing_audio_pipelines.end() || pipeline->value->generation != generation)
                     return;
+                // Frames that are dropped are still in the audio's time, so that what is sent after them is timed as
+                // it was captured.
+                auto& next_rtp_timestamp = pipeline->value->next_rtp_timestamp;
+                next_rtp_timestamp += producer->dropped_frames.exchange(0) * AUDIO_SAMPLES_PER_FRAME;
+                if ((MonotonicTime::now() - captured_at).to_milliseconds() > 200) {
+                    next_rtp_timestamp += AUDIO_SAMPLES_PER_FRAME;
+                    return;
+                }
                 self->encode_and_route_outgoing_pcm(sender_id, move(buffer));
             });
         }
@@ -1706,14 +1807,24 @@ void RTCPeerConnection::encode_and_route_outgoing_pcm(u64 sender_id, ByteBuffer 
     if (!pipeline.encoder)
         return;
 
-    constexpr u32 SAMPLE_RATE = 48000;
+    constexpr u32 SAMPLE_RATE = AUDIO_CLOCK_RATE;
     constexpr size_t CHANNEL_COUNT = 2;
-    constexpr size_t SAMPLES_PER_FRAME = 960; // 20 ms
+    constexpr size_t SAMPLES_PER_FRAME = AUDIO_SAMPLES_PER_FRAME;
     constexpr size_t INTERLEAVED_SAMPLES = SAMPLES_PER_FRAME * CHANNEL_COUNT;
 
     auto sample_count = pcm_s16le.size() / sizeof(i16);
     if (sample_count != INTERLEAVED_SAMPLES) {
         dbgln_if(WEBRTC_DEBUG, "RTCPeerConnection: outgoing PCM frame has {} samples, expected {}", sample_count, INTERLEAVED_SAMPLES);
+        return;
+    }
+
+    // https://w3c.github.io/webrtc-pc/#dom-rtcrtpsender-track
+    // If track is ended, or if the track's output is disabled, i.e. the track is disabled and/or muted, the
+    // RTCRtpSender MUST send black frames (video) and MUST NOT send (audio).
+    // NB: The audio's time goes on meanwhile, as it does through a pause in speech.
+    auto track = pipeline.track;
+    if (!track || track->output_is_disabled() || track->track_ready_state() == Bindings::MediaStreamTrackState::Ended) {
+        pipeline.next_rtp_timestamp += SAMPLES_PER_FRAME;
         return;
     }
 
@@ -1775,6 +1886,20 @@ void RTCPeerConnection::encode_and_route_outgoing_pcm(u64 sender_id, ByteBuffer 
     }
 }
 
+// The time since the frame before, or the given duration for a first frame.
+static u32 duration_since_last_sent_frame_micros(Optional<u32>& last_sent_rtp_timestamp, u32 rtp_timestamp, u32 clock_rate, u32 first_frame_duration_micros)
+{
+    static constexpr u32 maximum_frame_duration_micros = 5'000'000;
+    auto duration_micros = first_frame_duration_micros;
+    if (last_sent_rtp_timestamp.has_value()) {
+        // RTP timestamps wrap around, and so does their difference.
+        u32 ticks = rtp_timestamp - last_sent_rtp_timestamp.value();
+        duration_micros = static_cast<u32>(min<u64>(static_cast<u64>(ticks) * 1'000'000 / clock_rate, maximum_frame_duration_micros));
+    }
+    last_sent_rtp_timestamp = rtp_timestamp;
+    return duration_micros;
+}
+
 // Hands the backend a frame that is ready for the wire: encoded, and transformed if the sender has a transform.
 void RTCPeerConnection::on_outgoing_encrypted_frame(u64 sender_id, EncodedFrame frame)
 {
@@ -1785,26 +1910,23 @@ void RTCPeerConnection::on_outgoing_encrypted_frame(u64 sender_id, EncodedFrame 
         return;
     dbgln_if(WEBRTC_DEBUG, "RTCPeerConnection: shipping encoded frame to rust sender_id={} len={}", sender_id, frame.payload.size());
 
+    // The backend stamps each frame with its own clock and then moves the clock on by the duration given with the
+    // frame. Given the time since the frame before, the clock keeps the pace of the frames, one frame late, and goes on
+    // past the time that nothing was sent, such as while a track's output was disabled.
     if (!frame.video.has_value()) {
-        constexpr u32 FRAME_DURATION_MICROS = 20'000;
-        client->async_audio_track_encoded_frame(sender_id, FRAME_DURATION_MICROS, frame.payload.bytes());
+        static constexpr u32 FRAME_DURATION_MICROS = 20'000;
+        auto duration_micros = FRAME_DURATION_MICROS;
+        if (auto pipeline = m_outgoing_audio_pipelines.get(sender_id); pipeline.has_value())
+            duration_micros = duration_since_last_sent_frame_micros(pipeline.value()->last_sent_rtp_timestamp, frame.rtp_timestamp, AUDIO_CLOCK_RATE, FRAME_DURATION_MICROS);
+        client->async_audio_track_encoded_frame(sender_id, duration_micros, frame.payload.bytes());
         return;
     }
 
     auto video = m_outgoing_video.get(sender_id);
     if (!video.has_value() || frame.video->sender_pipeline != video->pipeline)
         return;
-    // NB: The backend stamps each frame with its own clock and then moves the clock on by the duration given with
-    //     the frame. Given the time since the frame before, the clock keeps the pace of the frames, one frame late.
     static constexpr u32 FIRST_FRAME_DURATION_MICROS = 33'333;
-    static constexpr u32 MAXIMUM_FRAME_DURATION_MICROS = 5'000'000;
-    auto duration_micros = FIRST_FRAME_DURATION_MICROS;
-    if (video->last_sent_rtp_timestamp.has_value()) {
-        // NB: RTP timestamps wrap around, and so does their difference.
-        u32 ticks = frame.rtp_timestamp - *video->last_sent_rtp_timestamp;
-        duration_micros = static_cast<u32>(min<u64>(static_cast<u64>(ticks) * 1'000'000 / VIDEO_CLOCK_RATE, MAXIMUM_FRAME_DURATION_MICROS));
-    }
-    video->last_sent_rtp_timestamp = frame.rtp_timestamp;
+    auto duration_micros = duration_since_last_sent_frame_micros(video->last_sent_rtp_timestamp, frame.rtp_timestamp, VIDEO_CLOCK_RATE, FIRST_FRAME_DURATION_MICROS);
     client->async_video_track_encoded_frame(sender_id, duration_micros, frame.payload.bytes());
 }
 
@@ -1859,6 +1981,32 @@ static Optional<Media::CodecID> video_codec_from_name(StringView name)
     if (name == "H264"sv)
         return Media::CodecID::H264;
     return {};
+}
+
+MonotonicTime RTCPeerConnection::ReceivedMediaTiming::capture_time_of(u32 rtp_timestamp, u32 clock_rate, MonotonicTime arrived_at)
+{
+    // A frame that arrives this much later than its RTP timestamp puts it is taken to follow a stall or a jump in the
+    // sender's clock, rather than a slow network.
+    static constexpr auto maximum_lateness = AK::Duration::from_milliseconds(500);
+
+    if (!m_last_rtp_timestamp.has_value()) {
+        m_last_rtp_timestamp = rtp_timestamp;
+        m_anchor_time = arrived_at;
+        return arrived_at;
+    }
+    // Frames are close together, so the difference to the last one is small unless the timestamp wrapped around.
+    m_elapsed_rtp_ticks += static_cast<i32>(rtp_timestamp - m_last_rtp_timestamp.value());
+    m_last_rtp_timestamp = rtp_timestamp;
+
+    // A frame can't have been captured after it arrived, so one that arrives sooner than the timing so far allows is
+    // what the frames after it are timed from.
+    auto capture_time = m_anchor_time + AK::Duration::from_time_units(m_elapsed_rtp_ticks - m_anchor_rtp_ticks, 1, clock_rate);
+    if (capture_time > arrived_at || arrived_at - capture_time > maximum_lateness) {
+        m_anchor_rtp_ticks = m_elapsed_rtp_ticks;
+        m_anchor_time = arrived_at;
+        return arrived_at;
+    }
+    return capture_time;
 }
 
 void RTCPeerConnection::on_encoded_video_frame_received(u64 receiver_id, u32 ssrc, Vector<u32> csrcs, u32 rtp_timestamp, u8 payload_type, String codec, bool is_key_frame, ByteBuffer payload)
@@ -1945,10 +2093,7 @@ void RTCPeerConnection::deliver_received_video_frame(u64 receiver_id, EncodedFra
     received.last_delivered_frame_id = video.frame_id;
     received.last_key_frame_request_time = {};
 
-    // Frames are in order, so the difference to the last one is small unless the timestamp wrapped around.
-    if (received.last_rtp_timestamp.has_value())
-        received.elapsed_rtp_ticks += static_cast<i32>(frame.rtp_timestamp - *received.last_rtp_timestamp);
-    received.last_rtp_timestamp = frame.rtp_timestamp;
+    auto captured_at = received.timing.capture_time_of(frame.rtp_timestamp, VIDEO_RTP_CLOCK_RATE, MonotonicTime::now());
 
     HTML::TemporaryExecutionContext context(relevant_realm());
     // NB: The receiver's track and its clones share the source, so they all get the frame.
@@ -1959,7 +2104,7 @@ void RTCPeerConnection::deliver_received_video_frame(u64 receiver_id, EncodedFra
     source->deliver({
         .codec_id = video.codec,
         .is_key_frame = video.is_key_frame,
-        .timestamp = AK::Duration::from_time_units(received.elapsed_rtp_ticks, 1, VIDEO_RTP_CLOCK_RATE),
+        .captured_at = captured_at,
         .data = frame.payload.bytes(),
     });
 }
@@ -2023,9 +2168,11 @@ void RTCPeerConnection::feed_decoded_audio(u64 receiver_id, u32 ssrc, u8 payload
             dbgln("RTCPeerConnection: {} decoder init failed for receiver={}: {}", codec, receiver_id, decoder_or_error.error().description());
             return;
         }
-        m_receiver_audio_decoders.set(receiver_id, { .codec = codec, .decoder = decoder_or_error.release_value() });
+        m_receiver_audio_decoders.set(receiver_id, { .codec = codec, .decoder = decoder_or_error.release_value(), .timing = {} });
     }
-    auto& decoder = *m_receiver_audio_decoders.get(receiver_id)->decoder;
+    auto& receiver_decoder = m_receiver_audio_decoders.get(receiver_id).value();
+    auto& decoder = *receiver_decoder.decoder;
+    auto captured_at = receiver_decoder.timing.capture_time_of(rtp_timestamp, sample_specification.sample_rate(), MonotonicTime::now());
 
     auto timestamp = AK::Duration::from_time_units(rtp_timestamp, 1, sample_specification.sample_rate());
     Media::CodedFrame coded_frame { codec, timestamp, timestamp, {}, Media::FrameFlags::Keyframe, MUST(FixedArray<u8>::create(payload.bytes())) };
@@ -2041,7 +2188,7 @@ void RTCPeerConnection::feed_decoded_audio(u64 receiver_id, u32 ssrc, u8 payload
     block.copy_to_interleaved(m_decoded_audio_scratch.span());
     dbgln_if(WEBRTC_DEBUG, "RTCPeerConnection: decoded audio receiver={} frames={} spec={}", receiver_id, block.frame_count(), block.sample_specification());
     (*receiver)->delivered_frame(ssrc, rtp_timestamp, HighResolutionTime::get_time_origin_timestamp(relevant_global_object()) + HighResolutionTime::current_high_resolution_time(relevant_global_object()));
-    (*receiver)->track()->deliver_audio_frames(m_decoded_audio_scratch.data(), block.frame_count(), block.channel_count(), block.sample_specification().sample_rate());
+    (*receiver)->track()->deliver_audio_frames(m_decoded_audio_scratch.data(), block.frame_count(), block.channel_count(), block.sample_specification().sample_rate(), captured_at);
 }
 
 static Bindings::RTCSdpType parse_sdp_type(StringView s)
@@ -2157,7 +2304,7 @@ void RTCPeerConnection::settle_local_description(u64 request_id, bool ok, String
         return;
     }
     if (payload.has_value() && payload->is_local) {
-        auto description = RTCSessionDescription::create(RTCSessionDescriptionInit { .sdp = payload->sdp, .type = payload->type });
+        auto description = RTCSessionDescription::create(payload->type, payload->sdp);
         switch (payload->type) {
         case Bindings::RTCSdpType::Offer:
         case Bindings::RTCSdpType::Pranswer:
@@ -2195,7 +2342,7 @@ void RTCPeerConnection::on_set_remote_description_result_received(u64 request_id
         return;
     }
     if (payload.has_value() && !payload->is_local) {
-        auto description = RTCSessionDescription::create(RTCSessionDescriptionInit { .sdp = payload->sdp, .type = payload->type });
+        auto description = RTCSessionDescription::create(payload->type, payload->sdp);
         switch (payload->type) {
         case Bindings::RTCSdpType::Offer:
         case Bindings::RTCSdpType::Pranswer:
@@ -2235,38 +2382,83 @@ void RTCPeerConnection::on_remote_data_channel_received(u64 channel_id, String l
 {
     if (m_is_closed)
         return;
-    HTML::TemporaryExecutionContext context(relevant_realm());
-    auto channel = RTCDataChannel::create(m_global_object);
-    channel->set_channel_id(channel_id);
-    channel->set_label(Utf16String::from_utf8(label));
-    channel->set_ordered(ordered);
-    channel->set_max_packet_life_time(max_packet_life_time);
-    channel->set_max_retransmits(max_retransmits);
-    channel->set_protocol(Utf16String::from_utf8(protocol));
-    channel->set_negotiated(negotiated);
-    channel->set_id(id);
-    channel->set_ready_state(Bindings::RTCDataChannelState::Open);
+    auto& realm = relevant_realm();
+    HTML::TemporaryExecutionContext context(realm);
+    auto channel = RTCDataChannel::create(realm, channel_id, Utf16String::from_utf8(label), ordered, max_packet_life_time, max_retransmits, Utf16String::from_utf8(protocol), negotiated, id, Bindings::RTCDataChannelState::Open);
     m_data_channels.append(channel);
     m_data_channels_by_id.set(channel_id, channel);
     WebRTCAgent::the().register_data_channel(channel_id, channel);
-    RTCDataChannelEventInit init { {}, channel };
-    dispatch_event(RTCDataChannelEvent::create(HTML::EventNames::datachannel, init, HighResolutionTime::current_high_resolution_time(relevant_global_object())));
+    dispatch_event(*web_rust_rtc_data_channel_event_create(JS::HostABI::vm_to_abi(realm.vm()), &realm, channel.ptr()));
 }
 
-#define EVENT_HANDLER(name, event_name)                                                                                             \
-    void RTCPeerConnection::set_##name(WebIDL::CallbackType* cb) { set_event_handler_attribute(HTML::EventNames::event_name, cb); } \
-    WebIDL::CallbackType* RTCPeerConnection::name() { return event_handler_attribute(HTML::EventNames::event_name); }
+// The steps of the members of RTCPeerConnection that the Rust bindings run in C++, see
+// Bindings/Rust/src/web_rtc/rtc_peer_connection.rs.
+enum class RTCPeerConnectionSteps : u8 {
+    LocalDescription,
+    CurrentLocalDescription,
+    PendingLocalDescription,
+    RemoteDescription,
+    CurrentRemoteDescription,
+    PendingRemoteDescription,
+    SignalingState,
+    IceGatheringState,
+    IceConnectionState,
+    ConnectionState,
+    Sctp,
+    RestartIce,
+    Close,
+};
 
-EVENT_HANDLER(onnegotiationneeded, negotiationneeded)
-EVENT_HANDLER(onicecandidate, icecandidate)
-EVENT_HANDLER(onicecandidateerror, icecandidateerror)
-EVENT_HANDLER(onsignalingstatechange, signalingstatechange)
-EVENT_HANDLER(oniceconnectionstatechange, iceconnectionstatechange)
-EVENT_HANDLER(onicegatheringstatechange, icegatheringstatechange)
-EVENT_HANDLER(onconnectionstatechange, connectionstatechange)
-EVENT_HANDLER(ontrack, track)
-EVENT_HANDLER(ondatachannel, datachannel)
+// NB: The Rust bindings get a state back by its index in its enumeration, see rtc_peer_connection.rs.
+static_assert(to_underlying(Bindings::RTCSignalingState::Stable) == 0);
+static_assert(to_underlying(Bindings::RTCSignalingState::Closed) == 5);
+static_assert(to_underlying(Bindings::RTCIceGatheringState::New) == 0);
+static_assert(to_underlying(Bindings::RTCIceGatheringState::Complete) == 2);
+static_assert(to_underlying(Bindings::RTCIceConnectionState::Closed) == 0);
+static_assert(to_underlying(Bindings::RTCIceConnectionState::Connected) == 6);
+static_assert(to_underlying(Bindings::RTCPeerConnectionState::Closed) == 0);
+static_assert(to_underlying(Bindings::RTCPeerConnectionState::Connected) == 5);
 
-#undef EVENT_HANDLER
+extern "C" {
+
+WEB_API FlatPtr web_rtc_peer_connection_steps(RTCPeerConnection&, RTCPeerConnectionSteps);
+
+// Returns the cell of a description or of the SCTP transport, or null, or a state by its index in its enumeration.
+FlatPtr web_rtc_peer_connection_steps(RTCPeerConnection& connection, RTCPeerConnectionSteps steps)
+{
+    auto cell = [](auto pointer) { return bit_cast<FlatPtr>(static_cast<Bindings::RustInterfaceCell*>(pointer.ptr())); };
+    switch (steps) {
+    case RTCPeerConnectionSteps::LocalDescription:
+        return cell(connection.local_description());
+    case RTCPeerConnectionSteps::CurrentLocalDescription:
+        return cell(connection.current_local_description());
+    case RTCPeerConnectionSteps::PendingLocalDescription:
+        return cell(connection.pending_local_description());
+    case RTCPeerConnectionSteps::RemoteDescription:
+        return cell(connection.remote_description());
+    case RTCPeerConnectionSteps::CurrentRemoteDescription:
+        return cell(connection.current_remote_description());
+    case RTCPeerConnectionSteps::PendingRemoteDescription:
+        return cell(connection.pending_remote_description());
+    case RTCPeerConnectionSteps::SignalingState:
+        return to_underlying(connection.signaling_state());
+    case RTCPeerConnectionSteps::IceGatheringState:
+        return to_underlying(connection.ice_gathering_state());
+    case RTCPeerConnectionSteps::IceConnectionState:
+        return to_underlying(connection.ice_connection_state());
+    case RTCPeerConnectionSteps::ConnectionState:
+        return to_underlying(connection.connection_state());
+    case RTCPeerConnectionSteps::Sctp:
+        return cell(connection.sctp());
+    case RTCPeerConnectionSteps::RestartIce:
+        connection.restart_ice();
+        return 0;
+    case RTCPeerConnectionSteps::Close:
+        connection.close();
+        return 0;
+    }
+    VERIFY_NOT_REACHED();
+}
+}
 
 }

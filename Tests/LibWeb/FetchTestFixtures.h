@@ -126,8 +126,7 @@ inline ByteString describe_transport_control(Web::Fetch::Engine::Command::Transp
     using Web::Fetch::Engine::Command::TransportControl;
     auto description = operation.visit(
         [](TransportControl::StopTransport) { return ByteString { "stop transport"sv }; },
-        [](TransportControl::ReleaseNavigationHold) { return ByteString { "release navigation hold"sv }; },
-        [](TransportControl::ReleaseNavigationHoldUpTo const& release) { return ByteString::formatted("release navigation hold up to {}", release.byte_count); });
+        [](TransportControl::ReleaseNavigationHold) { return ByteString { "release navigation hold"sv }; });
     return ByteString::formatted("{} for transport {}", description, transport_id.value());
 }
 
@@ -600,7 +599,7 @@ public:
 
     void send_headers(u64 request_id, u32 status_code, Vector<HTTP::Header> headers = {})
     {
-        send(MUST(Messages::RequestClient::HeadersBecameAvailable::static_encode(request_id, URL::about_blank(), move(headers), status_code, Optional<String> {}, Requests::CacheState::NotCached, ByteString {})));
+        send(MUST(Messages::RequestClient::HeadersBecameAvailable::static_encode(request_id, URL::about_blank(), move(headers), status_code, Optional<String> {}, Requests::CacheState::NotCached, ByteString {}, ByteString {}, ByteString {})));
     }
 
     void send_finished(u64 request_id, Requests::RequestTimingInfo timing_info = {}, Optional<Requests::NetworkError> network_error = {})

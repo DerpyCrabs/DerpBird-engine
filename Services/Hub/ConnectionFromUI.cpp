@@ -16,10 +16,10 @@
 #include <LibRequests/RequestClient.h>
 #include <LibWebCommon/Loader/UserAgent.h>
 #include <LibWebView/BrowsingSession.h>
+#include <LibWebView/CaptureAuthorizer.h>
 #include <LibWebView/CrashReportStore.h>
 #include <LibWebView/DefaultBrowser.h>
 #include <LibWebView/GamepadManager.h>
-#include <LibWebView/MicrophoneAuthorizer.h>
 #include <LibWebView/PageTranslation.h>
 #include <LibWebView/ProcessSnapshot.h>
 #include <LibWebView/ReportSubmission.h>
@@ -300,10 +300,12 @@ void ConnectionFromUI::geolocation_authorization_changed(Core::GeolocationAuthor
         provider->did_change_authorization(authorization);
 }
 
-void ConnectionFromUI::microphone_authorization_changed(WebView::MicrophoneAuthorization authorization)
+void ConnectionFromUI::capture_authorization_changed(WebView::CaptureDevice device, WebView::CaptureAuthorization authorization)
 {
-    if (auto* authorizer = MicrophoneAuthorizerInUI::the())
-        authorizer->did_change_authorization(authorization);
+    // The authorizer starts from what the UI reported when it connected, so it has to exist to take a change.
+    Application::the().capture_authorizer();
+    if (auto* authorizer = CaptureAuthorizerInUI::the())
+        authorizer->did_change_authorization(device, authorization);
 }
 
 void ConnectionFromUI::default_browser_status_changed(WebView::DefaultBrowserStatus status)
@@ -650,12 +652,12 @@ Messages::HubServer::InitializeResponse ConnectionFromUI::initialize()
 
 Messages::HubServer::CreateViewResponse ConnectionFromUI::create_view(Hub::NewViewRequest request)
 {
-    auto& view = Application::the().create_view({
+    auto* view = Application::the().create_view_for_new_tab({
         .is_private = request.is_private,
         .device_pixel_ratio = request.device_pixel_ratio,
         .maximum_frames_per_second = request.maximum_frames_per_second,
         .display_id = request.display_id,
-        .screen_shows_high_dynamic_range = request.screen_shows_high_dynamic_range,
+        .high_dynamic_range_headroom = request.high_dynamic_range_headroom,
         .system_theme = move(request.system_theme),
         .screen_rects = move(request.screen_rects),
         .owner_view_id = request.owner_view_id,
@@ -663,7 +665,16 @@ Messages::HubServer::CreateViewResponse ConnectionFromUI::create_view(Hub::NewVi
         .is_tab = request.is_tab,
         .app_scope = request.app_scope,
     });
-    return { view.view_id(), view.current_state() };
+    if (!view) {
+        Hub::ViewState state {};
+        // IPC can't carry an empty URL.
+        state.url = URL::about_blank();
+        state.displayed_url = URL::about_blank();
+        state.permission_origin = URL::Origin::create_opaque();
+        state.crash_overlay_active = true;
+        return { 0, move(state) };
+    }
+    return { view->view_id(), view->current_state() };
 }
 
 Messages::HubServer::ViewDescriptionResponse ConnectionFromUI::view_description(u64 view_id)
@@ -1339,10 +1350,10 @@ void ConnectionFromUI::view_reset_zoom(u64 view_id)
     }
 }
 
-void ConnectionFromUI::view_set_display_metadata(u64 view_id, Optional<u64> display_id, double maximum_frames_per_second, bool screen_shows_high_dynamic_range)
+void ConnectionFromUI::view_set_display_metadata(u64 view_id, Optional<u64> display_id, double maximum_frames_per_second, Optional<float> high_dynamic_range_headroom)
 {
     if (auto* view = find_view(view_id)) {
-        view->set_display_metadata(display_id, maximum_frames_per_second, screen_shows_high_dynamic_range);
+        view->set_display_metadata(display_id, maximum_frames_per_second, high_dynamic_range_headroom);
         view->push_state_to_ui();
     }
 }
@@ -1411,10 +1422,10 @@ void ConnectionFromUI::view_request_accessibility_tree(u64 view_id)
     }
 }
 
-void ConnectionFromUI::view_perform_accessibility_action(u64 view_id, i64 node_id, String action)
+void ConnectionFromUI::view_perform_accessibility_action(u64 view_id, i64 node_id, String action, Optional<double> value)
 {
     if (auto* view = find_view(view_id)) {
-        view->perform_accessibility_action(node_id, action);
+        view->perform_accessibility_action(node_id, action, value);
         view->push_state_to_ui();
     }
 }

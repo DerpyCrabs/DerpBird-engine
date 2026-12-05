@@ -12,7 +12,6 @@
 #include <LibAudio/RecordStream.h>
 #include <LibCamera/CaptureStream.h>
 #include <LibCore/Timer.h>
-#include <LibFetch/Fetch/Engine/NetworkActivity.h>
 #include <LibFetch/Loader/ContentBlocker.h>
 #include <LibGC/Heap.h>
 #include <LibGC/HeapVector.h>
@@ -67,6 +66,7 @@
 #include <LibWeb/Translation/DocumentTranslator.h>
 #include <LibWeb/WebIDL/Promise.h>
 #include <LibWebCommon/Clipboard/SystemClipboard.h>
+#include <LibWebCommon/Fetch/Engine/NetworkActivity.h>
 #include <LibWebCommon/HTML/NavigationPopulationRequest.h>
 #include <LibWebCommon/HTML/SelectedFile.h>
 #include <LibWebCommon/Loader/ContentBlocking.h>
@@ -623,7 +623,6 @@ EventResult Page::handle_mousecancel()
     return handle_mousecancel(local_traversable());
 }
 
-#if defined(AK_OS_MACOS)
 bool Page::select_word_for_dictionary_lookup(DevicePixelPoint position)
 {
     auto navigable = hosted_focused_navigable();
@@ -631,7 +630,6 @@ bool Page::select_word_for_dictionary_lookup(DevicePixelPoint position)
         return false;
     return navigable->local_root()->event_handler().select_word_for_dictionary_lookup(device_to_css_point(position));
 }
-#endif
 
 UniqueNodeID Page::node_id_at_position(DevicePixelPoint position)
 {
@@ -1487,6 +1485,7 @@ void Page::did_request_color_picker(GC::Weak<HTML::HTMLInputElement> target, Col
 {
     if (m_pending_non_blocking_dialog == PendingNonBlockingDialog::None) {
         m_pending_non_blocking_dialog = PendingNonBlockingDialog::ColorPicker;
+        m_value_before_color_picker = target ? Optional<Utf16String> { target->value() } : OptionalNone {};
         m_pending_non_blocking_dialog_target = move(target);
 
         m_client->page_did_request_color_picker(current_color);
@@ -1504,7 +1503,10 @@ void Page::color_picker_update(Optional<Color> picked_color, HTML::ColorPickerUp
 
         if (m_pending_non_blocking_dialog_target) {
             auto& input_element = as<HTML::HTMLInputElement>(*m_pending_non_blocking_dialog_target);
-            input_element.did_pick_color(move(picked_color), state);
+            if (picked_color.has_value())
+                input_element.did_pick_color(move(picked_color), state);
+            else if (state == HTML::ColorPickerUpdateState::Closed)
+                input_element.did_dismiss_color_picker(exchange(m_value_before_color_picker, {}));
             if (state == HTML::ColorPickerUpdateState::Closed)
                 m_pending_non_blocking_dialog_target = nullptr;
         }
@@ -2278,6 +2280,15 @@ void Page::toggle_media_loop_state()
         media_element->remove_attribute(HTML::AttributeNames::loop);
     else
         media_element->set_attribute_value(HTML::AttributeNames::loop, Utf16String {});
+}
+
+void Page::toggle_media_statistics_state()
+{
+    auto media_element = media_context_menu_element();
+    if (!media_element || !is<HTML::HTMLVideoElement>(*media_element))
+        return;
+
+    media_element->set_showing_statistics(!media_element->is_showing_statistics());
 }
 
 void Page::toggle_media_fullscreen_state()
@@ -3141,7 +3152,7 @@ NonnullRefPtr<Media::AudioOutputFactory> PageClient::create_audio_output_factory
     VERIFY_NOT_REACHED();
 }
 
-NonnullOwnPtr<MediaClient::RemotePlaybackManager> PageClient::create_media_playback_manager()
+NonnullOwnPtr<MediaClient::RemotePlaybackManager> PageClient::create_media_playback_manager(Media::PlaybackMode)
 {
     VERIFY_NOT_REACHED();
 }

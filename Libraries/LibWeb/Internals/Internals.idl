@@ -1,4 +1,4 @@
-[Exposed=Nobody]
+[Exposed=Nobody, RustBindings]
 interface Internals {
 
     // These members deliberately remain unimplemented to test [FIXME] binding generation.
@@ -59,6 +59,8 @@ interface Internals {
     XMLHttpRequest createXMLHttpRequestForDocument(Document document);
     [ImplementedAs=hit_test_result] object hitTest(double x, double y);
     object? takeContextMenuRequest();
+    // Selects the word at the point for a dictionary lookup, as a long press or a Look Up tap does on macOS.
+    boolean selectWordForDictionaryLookup(double x, double y);
     // Enters or exits Picture-in-Picture for the media context menu's video, as the menu's item does.
     undefined toggleMediaContextMenuPictureInPicture();
 
@@ -105,7 +107,7 @@ interface Internals {
     [CreatesPromise] Promise<undefined> mouseEventThroughUIProcess(MouseEventThroughUIProcessType type, double x, double y, optional MouseEventThroughUIProcessOptions options = {});
     // Performs a WebDriver action sequence, given as the JSON parameters of Perform Actions, through the UI process.
     [CreatesPromise] Promise<undefined> performActions(DOMString actions);
-    [CreatesPromise] Promise<undefined> wheelThroughUIProcess(double x, double y, double deltaX, double deltaY, optional boolean precise = false, optional ScrollGesturePhase scrollGesturePhase = "none", optional WheelTicks ticks = {});
+    [CreatesPromise] Promise<undefined> wheelThroughUIProcess(double x, double y, double deltaX, double deltaY, optional boolean precise = false, optional ScrollGesturePhase scrollGesturePhase = "none", optional WheelTicks ticks = {}, optional unsigned short modifiers = 0);
     undefined sendKey(HTMLElement target, DOMString keyName, optional unsigned short modifiers = 0, optional unsigned long repeatCount = 1);
     // Presses the key at the position of the named key on a US keyboard, with a layout that types the given character.
     undefined sendKeyAtPosition(HTMLElement target, DOMString positionKeyName, DOMString character, optional unsigned short modifiers = 0);
@@ -155,6 +157,7 @@ interface Internals {
     boolean isDimmedForFindInPage();
 
     undefined setClipboardFile(DOMString name, DOMString mimeType, DOMString data);
+    undefined setClipboardText(DOMString text);
 
     // Test-only entry point for the browser's "Copy Link to Highlight" generator.
     DOMString? generateTextFragmentURL(Range range, USVString currentURL);
@@ -343,9 +346,13 @@ interface Internals {
     Promise<DOMString> requestPermission(DOMString name);
     Promise<undefined> setPermission(DOMString name, DOMString state);
     undefined setNextPermissionPromptOutcome(DOMString name, DOMString outcome, optional boolean held = false);
+    undefined setPastePopupAnswer(DOMString answer, optional unsigned long reads = 1);
     undefined setSystemMicrophoneAuthorization(DOMString authorization, optional DOMString answer = "authorized", optional boolean held = false);
     undefined releaseSystemMicrophoneAnswer();
     DOMString microphoneState();
+    undefined setSystemCameraAuthorization(DOMString authorization, optional DOMString answer = "authorized", optional boolean held = false);
+    undefined releaseSystemCameraAnswer();
+    DOMString cameraState();
     // Whether this process has a capture waiting on the AudioServer for its device.
     boolean audioCaptureIsPending();
     // A live video track that keeps delivering the encoded frames of the media's first video track, the way a track
@@ -621,8 +628,23 @@ dictionary WheelTicks {
     double y;
 };
 
+// The members of a PointerEventInit that describe the pointer of an event.
+dictionary InternalPointerInit {
+    long pointerId = 0;
+    double width = 1;
+    double height = 1;
+    float pressure = 0;
+    float tangentialPressure = 0;
+    long tiltX;
+    long tiltY;
+    long twist = 0;
+    double altitudeAngle;
+    double azimuthAngle;
+    DOMString pointerType = "";
+};
+
 dictionary MouseEventThroughUIProcessOptions {
-    PointerEventInit pointer;
+    InternalPointerInit pointer;
     unsigned short button = 0;
     // The buttons held once the event has happened. By default, the button a mousedown presses, and none otherwise.
     unsigned short buttons;

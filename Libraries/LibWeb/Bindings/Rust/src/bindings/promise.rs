@@ -13,22 +13,19 @@ use core::ptr::NonNull;
 use libjs_rust::api::ref_cell_for_trace;
 
 use libjs_rust::api::{
-    Array, EmbedderCell, EmbedderClass, EmbedderValue, Gc, Must, NativeFunction, Object, Promise, PromiseCapability,
-    PromiseState, PropertyKey, Realm, RejectionOperation, Trace, Value, Visitor, Vm, call, new_promise_capability,
-    safe_promise_resolve,
+    Array, DeferGc, EmbedderCell, EmbedderClass, EmbedderValue, Gc, Must, NativeFunction, Object, Promise,
+    PromiseCapability, PromiseState, PropertyKey, Realm, RejectionOperation, Trace, Value, Visitor, Vm, call,
+    new_promise_capability, safe_promise_resolve,
 };
 
 use crate::bindings::interface::{with_temporary_execution_context, with_temporary_execution_context_and_callbacks};
 use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::html::microtask_queue::queue_a_microtask_to_call;
 
 /// A Promise<T> value, https://webidl.spec.whatwg.org/#idl-promise
 pub(crate) type WebIdlPromise = Gc<PromiseCapability>;
 
 unsafe extern "C" {
-    /// Queues a microtask that calls the function, a native function with no arguments, while an execution context of
-    /// the realm is on the stack, as HTML::queue_a_microtask() queues one without a document.
-    fn web_bindings_queue_a_microtask(realm: *mut c_void, function: *mut c_void);
-
     fn web_bindings_deferred_invoke(cell: *mut c_void, steps: unsafe extern "C" fn(*mut c_void, *mut c_void));
 
     /// Calls the steps with the VM and the cell in parallel: later, outside of any task, while an execution context of
@@ -77,13 +74,18 @@ pub(crate) enum TaskSource {
     Networking = 3,
     PostedMessage = 6,
     TimerTask = 8,
+    JavaScriptEngine = 9,
     Geolocation = 10,
+    NavigationAndTraversal = 12,
     FileReading = 13,
+    IntersectionObserver = 14,
     PerformanceTimeline = 15,
     Clipboard = 17,
     Permissions = 18,
     FontLoading = 19,
     RemoteEvent = 20,
+    WebSocket = 23,
+    MediaCapabilities = 24,
     Gamepad = 25,
     WebGL = 26,
     Crypto = 27,
@@ -367,17 +369,61 @@ pub(crate) fn get_promise_for_wait_for_all(vm: &Vm, realm: Gc<Realm>, promises: 
     // 2. Let successSteps be the following steps, given results:
     // 3. Let failureSteps be the following steps, given reason:
     // 4. Wait for all with promises, given successSteps and failureSteps.
-    wait_for_all(vm, realm, promises, promise);
+    wait_for_all_with_steps(vm, realm, promises, |_| WaitForAllSteps::SettlePromise(promise));
 
     // 5. Return promise.
     promise
 }
 
-/// The state of waiting for all of some promises, https://webidl.spec.whatwg.org/#wait-for-all, whose success and
-/// failure steps settle `promise`.
+/// The success and failure steps of waiting for all of some promises: those of getting a promise to wait for all,
+/// which settle a promise, or those that a caller gives with what they capture.
+enum WaitForAllSteps {
+    SettlePromise(WebIdlPromise),
+    Steps(Box<dyn WaitForAllCallbacks>),
+}
+
+// SAFETY: The promise, or what the steps capture, are all the cells this reaches.
+unsafe impl Trace for WaitForAllSteps {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
+        match self {
+            Self::SettlePromise(promise) => promise.trace(visitor),
+            Self::Steps(steps) => steps.trace(visitor),
+        }
+    }
+}
+
+trait WaitForAllCallbacks: Trace {
+    fn success(&self, vm: &Vm);
+    fn failure(&self, vm: &Vm, reason: Value);
+}
+
+struct CapturedWaitForAllSteps<C> {
+    captures: C,
+    success: fn(&Vm, C),
+    failure: fn(&Vm, C, Value),
+}
+
+// SAFETY: The steps are plain functions, which hold no cells.
+unsafe impl<C: Trace> Trace for CapturedWaitForAllSteps<C> {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
+        self.captures.trace(visitor);
+    }
+}
+
+impl<C: Trace + Copy + 'static> WaitForAllCallbacks for CapturedWaitForAllSteps<C> {
+    fn success(&self, vm: &Vm) {
+        (self.success)(vm, self.captures);
+    }
+
+    fn failure(&self, vm: &Vm, reason: Value) {
+        (self.failure)(vm, self.captures, reason);
+    }
+}
+
+/// The state of waiting for all of some promises, https://webidl.spec.whatwg.org/#wait-for-all.
 #[derive(Trace)]
 struct WaitForAll {
-    promise: WebIdlPromise,
+    steps: WaitForAllSteps,
     realm: Gc<Realm>,
     rejected: Cell<bool>,
     result: Gc<Array>,
@@ -396,24 +442,57 @@ impl EmbedderValue for WaitForAll {
 impl WaitForAll {
     // 2. Let successSteps be the following steps, given results:
     fn success_steps(&self, vm: &Vm) {
+        let promise = match &self.steps {
+            WaitForAllSteps::SettlePromise(promise) => *promise,
+            WaitForAllSteps::Steps(steps) => return steps.success(vm),
+        };
         with_temporary_execution_context_and_callbacks(self.realm, || {
             // 1. Resolve promise with results.
-            resolve_promise(vm, self.promise, Value::from_object(self.result.upcast::<Object>()));
+            resolve_promise(vm, promise, Value::from_object(self.result.upcast::<Object>()));
         });
     }
 
     // 3. Let failureSteps be the following steps, given reason:
     fn failure_steps(&self, vm: &Vm, reason: Value) {
+        let promise = match &self.steps {
+            WaitForAllSteps::SettlePromise(promise) => *promise,
+            WaitForAllSteps::Steps(steps) => return steps.failure(vm, reason),
+        };
         with_temporary_execution_context_and_callbacks(self.realm, || {
             // 1. Reject promise with reason.
-            reject_promise(vm, self.promise, reason);
+            reject_promise(vm, promise, reason);
         });
     }
 }
 
-/// Waits for all of the promises, https://webidl.spec.whatwg.org/#wait-for-all, with the success and failure steps of
-/// getting a promise to wait for all, which settle `promise`.
-fn wait_for_all(vm: &Vm, realm: Gc<Realm>, promises: &[WebIdlPromise], promise: WebIdlPromise) {
+/// Waits for all of the promises, https://webidl.spec.whatwg.org/#wait-for-all, then performs the success steps, which
+/// ignore the results, or the failure steps given the reason, with the captures.
+pub(crate) fn wait_for_all<C: Trace + Copy + 'static>(
+    vm: &Vm,
+    realm: Gc<Realm>,
+    promises: &[WebIdlPromise],
+    captures: C,
+    success: fn(&Vm, C),
+    failure: fn(&Vm, C, Value),
+) {
+    wait_for_all_with_steps(vm, realm, promises, |_| {
+        let steps: Box<dyn WaitForAllCallbacks> = Box::new(CapturedWaitForAllSteps {
+            captures,
+            success,
+            failure,
+        });
+        WaitForAllSteps::Steps(steps)
+    });
+}
+
+// NB: The steps are made in the allocation of the state, which traces them, so that no collection can happen while
+//     only the heap memory of a box holds what they capture.
+fn wait_for_all_with_steps(
+    vm: &Vm,
+    realm: Gc<Realm>,
+    promises: &[WebIdlPromise],
+    make_steps: impl FnOnce(&DeferGc<'_>) -> WaitForAllSteps,
+) {
     let name = PropertyKey::from_utf8("");
 
     // 1. Let fullfilledCount be 0.
@@ -422,8 +501,8 @@ fn wait_for_all(vm: &Vm, realm: Gc<Realm>, promises: &[WebIdlPromise], promise: 
     // 8. Let result be a list containing total null values.
     let total = promises.len();
     let result = Array::create_from(vm, realm, &vec![Value::NULL; total]);
-    let state = WAIT_FOR_ALL_CLASS.allocate(vm, |_| WaitForAll {
-        promise,
+    let state = WAIT_FOR_ALL_CLASS.allocate(vm, |defer| WaitForAll {
+        steps: make_steps(defer),
         realm,
         rejected: Cell::new(false),
         result,
@@ -525,8 +604,7 @@ pub(crate) fn queue_a_microtask<C: Trace + Copy + 'static>(vm: &Vm, realm: Gc<Re
         None,
         None,
     );
-    // SAFETY: The realm and the function are live.
-    unsafe { web_bindings_queue_a_microtask(realm.as_ptr().cast(), function.as_ptr().cast()) };
+    queue_a_microtask_to_call(vm, realm, function.upcast::<Object>());
 }
 
 /// Steps with what they capture, which run once, later, from a task or in parallel. They run as C++ code would, with

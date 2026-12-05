@@ -59,6 +59,7 @@ WorkerGlobalScope::WorkerGlobalScope(GC::Ref<Web::Page> page)
     : DOM::EventTarget()
     , m_page(page)
 {
+    set_event_target_core_flag(DOM::RustFFI::EVENT_TARGET_IS_WORKER_GLOBAL_SCOPE);
 }
 
 WorkerGlobalScope::~WorkerGlobalScope() = default;
@@ -196,19 +197,6 @@ GC::Ref<WorkerNavigator> WorkerGlobalScope::navigator() const
     // which represents the identity and state of the user agent (the client).
     return *m_navigator;
 }
-
-#undef __ENUMERATE
-#define __ENUMERATE(attribute_name, event_name)                               \
-    void WorkerGlobalScope::set_##attribute_name(WebIDL::CallbackType* value) \
-    {                                                                         \
-        set_event_handler_attribute(event_name, move(value));                 \
-    }                                                                         \
-    WebIDL::CallbackType* WorkerGlobalScope::attribute_name()                 \
-    {                                                                         \
-        return event_handler_attribute(event_name);                           \
-    }
-ENUMERATE_WORKER_GLOBAL_SCOPE_EVENT_HANDLERS(__ENUMERATE)
-#undef __ENUMERATE
 
 GC::Ref<CSS::FontFaceSet> WorkerGlobalScope::fonts()
 {

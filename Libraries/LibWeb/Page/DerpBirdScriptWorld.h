@@ -8,8 +8,10 @@
 #include <LibWeb/Page/DerpBirdScriptValues.h>
 #include <LibWeb/Page/DerpBirdWebRequestRegistration.h>
 #include <LibGC/Root.h>
+#include <LibJS/HostClassBuilder.h>
 #include <LibJS/Script.h>
 #include <LibJS/Runtime/GlobalEnvironment.h>
+#include <LibWeb/HTML/Scripting/ExceptionReporter.h>
 #include <LibWeb/Bindings/HostDefined.h>
 #include <LibWeb/Bindings/Intrinsics.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
@@ -252,7 +254,7 @@ public:
                                 HTML::TemporaryExecutionContext context(*realm);
                                 auto& vm = realm->vm();
                                 auto result = JS::call(vm, JS::Value(callback.ptr()), JS::js_undefined(), JS::PrimitiveString::create(vm, Utf16String::from_utf8(text)));
-                                if (result.is_error()) HTML::report_exception(result, *realm);
+                                if (result.is_error()) web_html_report_the_exception(realm.ptr(), JS::HostABI::value_to_abi(result.release_error().value()));
                             }));
                     };
                 }

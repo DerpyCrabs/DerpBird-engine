@@ -15,9 +15,11 @@ use libgc_api::member::write_barrier;
 
 use super::event_target::EventTargetMember;
 use super::id_map::IdMapField;
+use super::node_ref::NodeRef;
 use super::strings::FlyStringField;
 use super::strings::StringField;
 use super::weak_cells::WeakCellRegistryField;
+use super::weak_cells::WeakCoreListField;
 use crate::css::style::tree::StyleNodeID;
 use crate::css::style::tree::TreeScopeID;
 use crate::render_state::DocumentHost;
@@ -434,16 +436,18 @@ pub struct DocumentCore {
     style_flags: Cell<u8>,
     /// The document's Window, which is its relevant global object while it has a browsing context.
     window: WindowMember,
+    /// The script element that the document's currentScript returns, which C++ sets as it runs the element's script.
+    /// https://html.spec.whatwg.org/multipage/dom.html#dom-document-currentscript
+    current_script: ElementMember,
     /// The live ranges whose start node's node document is the document, as its DOM::WeakCellRegistry of them mirrors
     /// them, see weak_cells.rs.
     /// https://dom.spec.whatwg.org/#concept-live-range
     #[gc(untraced = "the document holds its live ranges weakly")]
     live_ranges: WeakCellRegistryField,
-    /// The NodeIterator objects whose root's node document is the document, as its DOM::WeakCellRegistry of them
-    /// mirrors them.
+    /// The NodeIterator objects whose root's node document is the document, see traversal.rs.
     /// https://dom.spec.whatwg.org/#nodeiterator
     #[gc(untraced = "the document holds its NodeIterators weakly")]
-    node_iterators: WeakCellRegistryField,
+    node_iterators: WeakCoreListField,
     /// The stamp of the last change to the children of a node whose node document is the document, see
     /// tree_version.rs.
     node_tree_version: Cell<u64>,
@@ -470,6 +474,8 @@ pub const COLLECTION_ATTRIBUTE_TYPE_COUNT: usize = 5;
 const _: () = assert!(core::mem::offset_of!(DocumentCore, window) == 4);
 
 impl DocumentCore {
+    pub(super) const CURRENT_SCRIPT_OFFSET: usize = core::mem::offset_of!(DocumentCore, current_script);
+
     /// The core of a new document, which has no flags, Window, live ranges, NodeIterators or elements with IDs, and
     /// whose tree versions rust_dom_start_tree_versions_of_document() starts, as the constructor of DOM::Document makes
     /// it.
@@ -480,8 +486,9 @@ impl DocumentCore {
             custom_element_registry_is_global: Cell::new(false),
             style_flags: Cell::new(0),
             window: WindowMember(EventTargetMember::null()),
+            current_script: ElementMember::new(None),
             live_ranges: WeakCellRegistryField::empty(),
-            node_iterators: WeakCellRegistryField::empty(),
+            node_iterators: WeakCoreListField::empty(),
             node_tree_version: Cell::new(0),
             element_tree_version: Cell::new(0),
             collection_attribute_versions: Default::default(),
@@ -491,13 +498,15 @@ impl DocumentCore {
         }
     }
 
-    /// Releases the document's map of elements by ID, as LibGC destroys the document.
+    /// Releases the document's map of elements by ID and its NodeIterators, as LibGC destroys the document.
     ///
     /// # Safety
     ///
-    /// The core must be that of a document that is being destroyed, and nothing may read the map after.
+    /// The core must be that of a document that is being destroyed, and nothing may read the map or the NodeIterators
+    /// after.
     pub(super) unsafe fn release(&self, main_thread: &mut MainThread<'_>) {
         self.ids.release(main_thread);
+        self.node_iterators.release();
     }
 
     /// The DOCUMENT_* flags.
@@ -561,6 +570,15 @@ impl DocumentCore {
         &self.window
     }
 
+    /// The script element that the document's currentScript returns.
+    #[inline(always)]
+    pub(super) fn current_script(&self) -> Option<NodeRef> {
+        // SAFETY: The document keeps its current script alive.
+        self.current_script
+            .get()
+            .map(|element| unsafe { NodeRef::from_pointer(element) })
+    }
+
     #[inline(always)]
     pub fn may_have_blocking_wheel_event_listener(&self) -> bool {
         self.flags.get() & DOCUMENT_MAY_HAVE_BLOCKING_WHEEL_EVENT_LISTENER != 0
@@ -572,7 +590,7 @@ impl DocumentCore {
     }
 
     #[inline(always)]
-    pub fn node_iterators(&self) -> &WeakCellRegistryField {
+    pub fn node_iterators(&self) -> &WeakCoreListField {
         &self.node_iterators
     }
 

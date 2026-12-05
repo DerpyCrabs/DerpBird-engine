@@ -24,9 +24,11 @@ use libweb_rust::dom::node_class::NodeClassId;
 use libweb_rust::dom::qualified_name;
 
 use crate::bindings::conversions::{CppInterface, ToJs};
-use crate::bindings::interface::{SecurityCheckType, perform_a_security_check};
+use crate::bindings::interface::{ConstructedCppObject, SecurityCheckType, perform_a_security_check};
 use crate::bindings::realm_data::wrapper_world_of;
-use crate::bindings::services::{web_bindings_throw_hook_exception, web_bindings_wrap_wrappable};
+use crate::bindings::services::{
+    web_bindings_throw_hook_exception, web_bindings_wrap_wrappable, web_css_realm_document,
+};
 use crate::bindings::{CallContext, Exception, WebIdlResult};
 
 /// A node that a binding runs on, receives or returns, as the start of its cell.
@@ -52,6 +54,22 @@ impl DomNode {
     pub(crate) fn cell(&self) -> &NodeCell {
         // SAFETY: A DomNode holds a live node, see above.
         unsafe { self.0.as_ref() }
+    }
+
+    /// The start of the node's cell, the DOM::Node, which the engine functions of LibWeb take.
+    #[inline(always)]
+    pub(crate) fn as_ptr(&self) -> *mut c_void {
+        self.0.as_ptr().cast()
+    }
+
+    /// The node whose cell starts at `node`, if it is not null.
+    ///
+    /// # Safety
+    ///
+    /// `node` must be null or the start of a live node.
+    #[inline(always)]
+    pub(crate) unsafe fn from_ptr(node: *mut c_void) -> Option<Self> {
+        NonNull::new(node.cast()).map(Self)
     }
 
     /// The node of the class `class`, or of one that descends from it, that the object wraps, if it is a wrapper of
@@ -138,6 +156,16 @@ pub(crate) fn wrap_node(cx: &CallContext, node: DomNode) -> Gc<Object> {
     unsafe { wrap_wrappable(cx, NonNull::from(node.cell()).cast()) }
 }
 
+/// The wrapper of the node in the wrapper world of `realm`, as Web::Bindings::wrap() finds or creates it there.
+pub(crate) fn wrap_node_in_realm(realm: Gc<Realm>, node: &NodeCell) -> Gc<Object> {
+    // SAFETY: The realm is live, and a node is a live Bindings::GCAllocatedWrappable.
+    let wrapper =
+        unsafe { web_bindings_wrap_wrappable(realm.as_ptr().cast(), core::ptr::from_ref(node).cast_mut().cast()) };
+    let wrapper = NonNull::new(wrapper.cast::<Object>()).expect("LibWeb returns the wrapper of the wrappable");
+    // SAFETY: LibWeb returns a live wrapper.
+    unsafe { Gc::from_non_null(wrapper) }
+}
+
 /// The HTMLCollection rooted at `this` with the filter `filter`, which `this` keeps, and so returns each time, as the
 /// attributes of the HTML elements that return a collection with the [SameObject] extended attribute do.
 #[inline(always)]
@@ -173,6 +201,20 @@ pub(crate) unsafe fn wrap_wrappable(cx: &CallContext, wrappable: NonNull<c_void>
     unsafe { wrap_wrappable_in_cpp(cx, wrappable) }
 }
 
+/// The object that LibWeb returned, a Bindings::GCAllocatedWrappable whose cell starts at `wrappable`, as its wrapper in
+/// the wrapper world of the realm of the call context, if it is not null.
+///
+/// # Safety
+///
+/// `wrappable` must be null or the start of the cell of a live Bindings::GCAllocatedWrappable that implements the
+/// interface that the IDL names where the value is used.
+#[inline(always)]
+pub(crate) unsafe fn wrapped_cpp_object(cx: &CallContext, wrappable: *mut c_void) -> Option<CppInterface> {
+    let wrappable = NonNull::new(wrappable)?;
+    // SAFETY: Guaranteed by the caller.
+    Some(unsafe { CppInterface::from_wrapper(wrap_wrappable(cx, wrappable)) })
+}
+
 #[inline(never)]
 unsafe fn wrap_wrappable_in_cpp(cx: &CallContext, wrappable: NonNull<c_void>) -> Gc<Object> {
     // SAFETY: The realm is live, and the caller passes a live Bindings::GCAllocatedWrappable.
@@ -180,6 +222,23 @@ unsafe fn wrap_wrappable_in_cpp(cx: &CallContext, wrappable: NonNull<c_void>) ->
     let wrapper = NonNull::new(wrapper.cast::<Object>()).expect("LibWeb returns the wrapper of the wrappable");
     // SAFETY: LibWeb returns a live wrapper.
     unsafe { Gc::from_non_null(wrapper) }
+}
+
+/// The current global object's associated Document, in which the constructors of the node interfaces create their
+/// nodes.
+/// https://html.spec.whatwg.org/multipage/nav-history-apis.html#concept-document-window
+pub(crate) fn current_global_object_associated_document(cx: &CallContext) -> DomNode {
+    // SAFETY: The realm is live, and its global object is a Window, as the node interfaces are exposed only to Window.
+    let document = unsafe { web_css_realm_document(cx.realm().as_ptr().cast()) };
+    // SAFETY: LibWeb returns the live associated Document of the Window.
+    unsafe { DomNode::from_ptr(document) }.expect("a Window has an associated Document")
+}
+
+impl ConstructedCppObject for DomNode {
+    #[inline(always)]
+    fn wrappable(&self) -> NonNull<c_void> {
+        self.0.cast()
+    }
 }
 
 /// https://webidl.spec.whatwg.org/#js-interface

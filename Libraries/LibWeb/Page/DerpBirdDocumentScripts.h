@@ -8,6 +8,7 @@
 #include <LibWeb/Page/DerpBirdScriptRegistry.h>
 #include <LibWeb/Page/DerpBirdScriptWorld.h>
 #include <LibWeb/Page/DerpBirdWebRequestRegistration.h>
+#include <LibJS/HostClassBuilder.h>
 #include <LibWeb/HTML/Scripting/ExceptionReporter.h>
 
 namespace Web {
@@ -686,7 +687,7 @@ public:
                     if (completion.is_error())
                         warnln("Userscript {} could not execute: {}", entry.id, completion.error());
                     else if (completion.value().is_error())
-                        HTML::report_exception(completion.value(), entry.raw_with_grants ? m_document->window()->principal_realm() : entry.world->realm());
+                        web_html_report_the_exception(entry.raw_with_grants ? &m_document->window()->principal_realm() : &entry.world->realm(), JS::HostABI::value_to_abi(completion.value().value()));
                 } else {
                     warnln("Userscript {} could not create isolated world: {}", entry.id, world.error());
                 }

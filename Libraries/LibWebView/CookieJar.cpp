@@ -181,20 +181,31 @@ CookieJar::CookieJar(Optional<PersistedStorage> persisted_storage, IsPrivate is_
             auto& storage = *m_persisted_storage;
             if (dirty.is_empty()) {
                 bool has_expired = false;
-                storage.database->execute_statement(storage.statements.has_expired, [&](auto) -> ErrorOr<void> {
-                    has_expired = true;
-                    return {};
-                }, now);
+                if (auto result = storage.database->try_execute_statement(
+                        storage.statements.has_expired,
+                        [&](auto) -> ErrorOr<void> {
+                            has_expired = true;
+                            return {};
+                        },
+                        now);
+                    result.is_error()) {
+                    dbgln("Failed to check expired cookies: {}", result.error());
+                    return;
+                }
                 if (!has_expired)
                     return;
             }
+            // A write that fails, e.g. while another process holds the database's lock, rolls back the
+            // transaction and leaves the dirty cookies restored for the next synchronization to try again.
             if (auto result = storage.database->transaction([&]() -> ErrorOr<void> {
                     for (auto const& it : dirty)
-                        storage.insert_cookie(it.value);
+                        TRY(storage.insert_cookie(it.value));
                     return storage.database->try_execute_statement(storage.statements.expire_cookie, {}, now);
                 });
                 result.is_error()) {
                 warnln("CookieJar: Failed to flush dirty cookies: {}", result.error());
+                for (auto& [key, cookie] : dirty)
+                    m_transient_storage.restore_dirty_cookie(move(key), move(cookie));
             }
         });
     if (m_persisted_storage.has_value() || Core::EventLoop::is_running())
@@ -808,6 +819,12 @@ void CookieJar::TransientStorage::set_cookie(CookieStorageKey key, HTTP::Cookie:
         send_cookie_changed_notifications({ { CookieEntry { {}, move(cookie) } } }, cookie_value_changed);
 }
 
+void CookieJar::TransientStorage::restore_dirty_cookie(CookieStorageKey key, HTTP::Cookie::Cookie cookie)
+{
+    // A cookie that changed again since it was taken is dirty already, and in its newer state.
+    m_dirty_cookies.ensure(move(key), [&] { return move(cookie); });
+}
+
 Optional<HTTP::Cookie::Cookie const&> CookieJar::TransientStorage::get_cookie(CookieStorageKey const& key)
 {
     auto cookie = m_cookies.get(key);
@@ -914,9 +931,9 @@ void CookieJar::TransientStorage::send_cookie_changed_notifications(ReadonlySpan
     });
 }
 
-void CookieJar::PersistedStorage::insert_cookie(HTTP::Cookie::Cookie const& cookie)
+ErrorOr<void> CookieJar::PersistedStorage::insert_cookie(HTTP::Cookie::Cookie const& cookie)
 {
-    database->execute_statement(
+    return database->try_execute_statement(
         statements.insert_cookie,
         {},
         cookie.name,

@@ -72,20 +72,31 @@ HSTSStore::HSTSStore(Optional<PersistedStorage> persisted_storage)
             auto& storage = *m_persisted_storage;
             if (dirty.is_empty()) {
                 bool has_expired = false;
-                storage.database->execute_statement(storage.statements.has_expired, [&](auto) -> ErrorOr<void> {
-                    has_expired = true;
-                    return {};
-                }, now);
+                if (auto result = storage.database->try_execute_statement(
+                        storage.statements.has_expired,
+                        [&](auto) -> ErrorOr<void> {
+                            has_expired = true;
+                            return {};
+                        },
+                        now);
+                    result.is_error()) {
+                    dbgln("Failed to check expired HSTS policies: {}", result.error());
+                    return;
+                }
                 if (!has_expired)
                     return;
             }
+            // A write that fails, e.g. while another process holds the database's lock, rolls back the
+            // transaction and leaves the dirty policies restored for the next synchronization to try again.
             if (auto result = storage.database->transaction([&]() -> ErrorOr<void> {
                     for (auto const& it : dirty)
-                        storage.insert_policy(it.key, it.value);
+                        TRY(storage.insert_policy(it.key, it.value));
                     return storage.database->try_execute_statement(storage.statements.delete_expired, {}, now);
                 });
                 result.is_error()) {
                 warnln("HSTSStore: Failed to flush dirty policies: {}", result.error());
+                for (auto& [domain, policy] : dirty)
+                    m_transient_storage.restore_dirty_policy(domain, policy);
             }
         });
     if (m_persisted_storage.has_value() || Core::EventLoop::is_running())
@@ -176,6 +187,12 @@ void HSTSStore::TransientStorage::set_policies(Policies policies)
     purge_expired_policies();
 }
 
+void HSTSStore::TransientStorage::restore_dirty_policy(String const& domain, StoredPolicy const& policy)
+{
+    // A policy that changed again since it was taken is dirty already, and in its newer state.
+    m_dirty_policies.ensure(domain, [&] { return policy; });
+}
+
 void HSTSStore::TransientStorage::set_policy(String const& domain, StoredPolicy const& policy)
 {
     auto now = UnixDateTime::now();
@@ -235,9 +252,9 @@ UnixDateTime HSTSStore::TransientStorage::purge_expired_policies()
     return now;
 }
 
-void HSTSStore::PersistedStorage::insert_policy(String const& domain, StoredPolicy const& policy)
+ErrorOr<void> HSTSStore::PersistedStorage::insert_policy(String const& domain, StoredPolicy const& policy)
 {
-    database->execute_statement(statements.insert_policy, {}, domain, policy.expiry, policy.include_sub_domains, policy.last_observed_time);
+    return database->try_execute_statement(statements.insert_policy, {}, domain, policy.expiry, policy.include_sub_domains, policy.last_observed_time);
 }
 
 HSTSStore::TransientStorage::Policies HSTSStore::PersistedStorage::select_all_policies()

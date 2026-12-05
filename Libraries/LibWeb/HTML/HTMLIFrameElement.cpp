@@ -13,7 +13,6 @@
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/CSS/StyleValues/DisplayStyleValue.h>
-#include <LibWeb/DOM/DOMTokenList.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/HTML/BrowsingContext.h>
@@ -26,8 +25,6 @@
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Infra/SerializedURL.h>
 #include <LibWeb/ResourceTiming/PerformanceResourceTiming.h>
-#include <LibWeb/TrustedTypes/RequireTrustedTypesForDirective.h>
-#include <LibWeb/TrustedTypes/TrustedTypePolicy.h>
 
 namespace Web::HTML {
 
@@ -44,11 +41,6 @@ void HTMLIFrameElement::attribute_changed(Utf16FlyString const& name, Optional<U
 
     if (namespace_.has_value())
         return;
-
-    if (name == HTML::AttributeNames::sandbox) {
-        if (m_sandbox)
-            m_sandbox->associated_attribute_changed(value);
-    }
 
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element:process-the-iframe-attributes-2
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element:process-the-iframe-attributes-3
@@ -335,20 +327,10 @@ i32 HTMLIFrameElement::default_tab_index_value() const
     return 0;
 }
 
-// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#dom-iframe-sandbox
-GC::Ref<DOM::DOMTokenList> HTMLIFrameElement::sandbox()
-{
-    // The sandbox IDL attribute must reflect the sandbox content attribute.
-    if (!m_sandbox)
-        m_sandbox = DOM::DOMTokenList::create(*this, HTML::AttributeNames::sandbox);
-    return *m_sandbox;
-}
-
 void HTMLIFrameElement::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
     visit_lazy_loading_element(visitor);
-    visitor.visit(m_sandbox);
 }
 
 void HTMLIFrameElement::set_current_navigation_was_lazy_loaded(bool value)
@@ -358,33 +340,6 @@ void HTMLIFrameElement::set_current_navigation_was_lazy_loaded(bool value)
     // An iframe element whose current navigation was lazy loaded boolean is false potentially delays the load event.
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element:potentially-delays-the-load-event
     set_potentially_delays_the_load_event(!value);
-}
-
-// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#dom-iframe-srcdoc
-TrustedTypes::TrustedHTMLOrString HTMLIFrameElement::srcdoc()
-{
-    // 1. Let attribute be the result of running get an attribute by namespace and local name given null, srcdoc's
-    //    local name, and this.
-    // 2. If attribute is null, then return the empty string.
-    // 3. Return attribute's value.
-    return get_attribute_value(AttributeNames::srcdoc);
-}
-
-// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#dom-iframe-srcdoc
-WebIDL::ExceptionOr<void> HTMLIFrameElement::set_srcdoc(TrustedTypes::TrustedHTMLOrString const& value)
-{
-    // 1. Let compliantString be the result of invoking the Get Trusted Type compliant string algorithm with
-    //      TrustedHTML, this's relevant global object, the given value, "HTMLIFrameElement srcdoc", and "script".
-    auto const compliant_string = TRY(TrustedTypes::get_trusted_type_compliant_string(
-        TrustedTypes::TrustedTypeName::TrustedHTML,
-        HTML::relevant_global_object(*this),
-        value,
-        TrustedTypes::InjectionSink::HTMLIFrameElement_srcdoc,
-        TrustedTypes::Script.view()));
-
-    // 2. Set an attribute value given this, srcdoc's local name, and compliantString.
-    set_attribute_value(AttributeNames::srcdoc, compliant_string);
-    return {};
 }
 
 // https://html.spec.whatwg.org/multipage/browsers.html#determining-the-iframe-element-referrer-policy

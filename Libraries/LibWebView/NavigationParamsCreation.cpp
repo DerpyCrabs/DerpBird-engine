@@ -30,9 +30,9 @@
 
 namespace WebView {
 
-RefPtr<NavigationParamsCreation> NavigationParamsCreation::start(BrowsingSession& session, CanonicalNavigable& navigable, Web::HTML::NavigationPopulationRequest const& request, RefPtr<Web::Fetch::Infrastructure::ClientContextSnapshot const> source_client_context, AllowPOST allow_POST, OtherProcessSteps other_process_steps, NonnullRefPtr<NavigationNetworkLoader> network_loader, CompletionSteps completion_steps)
+RefPtr<NavigationParamsCreation> NavigationParamsCreation::start(BrowsingSession& session, CanonicalNavigable& navigable, Web::HTML::NavigationPopulationRequest const& request, OngoingNavigation expected_ongoing_navigation, RefPtr<Web::Fetch::Infrastructure::ClientContextSnapshot const> source_client_context, AllowPOST allow_POST, OtherProcessSteps other_process_steps, NonnullRefPtr<NavigationNetworkLoader> network_loader, CompletionSteps completion_steps)
 {
-    auto creation = adopt_ref(*new NavigationParamsCreation(session, navigable, request, allow_POST, move(other_process_steps), move(network_loader), move(completion_steps)));
+    auto creation = adopt_ref(*new NavigationParamsCreation(session, navigable, request, move(expected_ongoing_navigation), allow_POST, move(other_process_steps), move(network_loader), move(completion_steps)));
     if (creation->create_the_navigation_params(move(source_client_context)).is_error())
         return {};
 
@@ -84,15 +84,9 @@ ErrorOr<void> NavigationParamsCreation::create_the_navigation_params(RefPtr<Web:
     //    navigation timing type: navTimingType
     //    user involvement: userInvolvement
     // NB: Only a traversable's first entry has no initiator origin, and an opaque one stands in for it.
-    m_result.navigation_params = Web::HTML::NonFetchSchemeNavigationParamsDescriptor {
-        .id = m_population_request.navigation_id.is_empty() ? Optional<Utf16String> {} : Optional<Utf16String> { m_population_request.navigation_id },
-        .navigable_id = m_navigable.id(),
+    m_result.navigation_params = Web::HTML::NonFetchSchemeNavigationParams {
         .url = entry.url,
-        .target_snapshot_sandboxing_flags = m_population_request.target_snapshot_params.sandboxing_flags,
-        .source_snapshot_has_transient_activation = m_population_request.source_snapshot_params.has_transient_activation,
         .initiator_origin = entry.document_state.initiator_origin.value_or_lazy_evaluated([] { return URL::Origin::create_opaque(); }),
-        .navigation_timing_type = m_population_request.navigation_timing_type,
-        .user_involvement = m_population_request.user_involvement,
     };
     return {};
 }
@@ -152,26 +146,18 @@ void NavigationParamsCreation::continue_in_parallel()
     });
 }
 
-static Web::HTML::NavigationPopulationResult null_navigation_population_result()
+static NavigationPopulationResult null_navigation_population_result()
 {
     return {
         .navigation_params = Web::HTML::NavigationParamsNullOrError {},
-        .redirected_url = {},
-        .redirect_replaced_fragment = false,
-        .classic_history_api_state = {},
-        .replacement_document_state = {},
-        .resource_cleared = false,
-        .navigation_same_site_status = {},
-        .inline_content_origin = {},
-        .pdf_viewer_origin = {},
-        .document_id = {},
     };
 }
 
-NavigationParamsCreation::NavigationParamsCreation(BrowsingSession& session, CanonicalNavigable& navigable, Web::HTML::NavigationPopulationRequest const& request, AllowPOST allow_POST, OtherProcessSteps other_process_steps, NonnullRefPtr<NavigationNetworkLoader> network_loader, CompletionSteps completion_steps)
+NavigationParamsCreation::NavigationParamsCreation(BrowsingSession& session, CanonicalNavigable& navigable, Web::HTML::NavigationPopulationRequest const& request, OngoingNavigation expected_ongoing_navigation, AllowPOST allow_POST, OtherProcessSteps other_process_steps, NonnullRefPtr<NavigationNetworkLoader> network_loader, CompletionSteps completion_steps)
     : m_session(session)
     , m_navigable(navigable)
     , m_population_request(request)
+    , m_expected_ongoing_navigation(move(expected_ongoing_navigation))
     , m_network_loader(move(network_loader))
     , m_other_process_steps(move(other_process_steps))
     , m_allow_POST(allow_POST)
@@ -209,12 +195,13 @@ void NavigationParamsCreation::cancel()
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#create-navigation-params-by-fetching
 void NavigationParamsCreation::ongoing_navigation_changed()
 {
-    if (m_cancelled || !m_completion_steps || m_response || m_population_request.navigation_id.is_empty())
+    if (m_cancelled || !m_completion_steps || m_response)
         return;
 
     // 21.7. Wait until either response is non-null, or navigable's ongoing navigation changes to no longer equal
     //       navigationId. If the latter condition occurs, then abort fetchController, and return.
-    if (m_navigable.ongoing_navigation_id() == m_population_request.navigation_id)
+    // AD-HOC: Compare with the ongoing navigation the population expects, which is a traversal while one populates.
+    if (m_navigable.ongoing_navigation() == m_expected_ongoing_navigation)
         return;
     m_cancelled = true;
     if (m_fetch)
@@ -242,20 +229,9 @@ void NavigationParamsCreation::create_navigation_params_from_a_srcdoc_resource()
     //         with another encoding.
     auto response_url = URL::about_srcdoc();
     auto document_resource_utf8 = MUST(document_resource.utf16_view().to_utf8());
-    Web::HTML::NavigationResponseDescriptor response {
-        .url_list = { response_url },
-        .status = 200,
-        .status_message = {},
-        .headers = { { "Content-Type"sv, "text/html;charset=utf-8"sv } },
-        .timing_allow_passed = false,
-        .cache_state = {},
-        .navigation_timing_allow_values_list = {},
-        .redirect_taint = Web::Fetch::Infrastructure::RedirectTaint::SameOrigin,
-        .body = MUST(ByteBuffer::copy(document_resource_utf8.bytes())),
-        .encoded_body_size = 0,
-        .decoded_body_size = 0,
-        .webdriver_bidi_network_response = {},
-    };
+    auto response = Web::Fetch::Infrastructure::Response::create();
+    response->set_url_list({ response_url });
+    response->header_list()->append({ "Content-Type"sv, "text/html;charset=utf-8"sv });
 
     // 3. Let responseOrigin be the result of determining the origin given response's URL, targetSnapshotParams's
     //    sandboxing flags, and entry's document state's origin.
@@ -311,27 +287,19 @@ void NavigationParamsCreation::create_navigation_params_from_a_srcdoc_resource()
     //    navigation timing type: navTimingType
     //    about base URL: entry's document state's about base URL
     //    user involvement: userInvolvement
-    m_result.navigation_params = Web::HTML::NavigationParamsDescriptor {
-        .id = m_population_request.navigation_id.is_empty() ? Optional<Utf16String> {} : Optional<Utf16String> { m_population_request.navigation_id },
-        .navigable_id = m_navigable.id(),
+    m_result.navigation_params = NavigationParams {
         .request = {},
         .response = move(response),
+        .response_body = MUST(ByteBuffer::copy(document_resource_utf8.bytes())),
         .fetch_timing_info = {},
         .coop_enforcement_result = move(coop_enforcement_result),
         .reserved_environment = {},
         .origin = move(response_origin),
-        .policy_container = policy_container->serialize(),
+        .policy_container = move(policy_container),
         .final_sandboxing_flag_set = target_snapshot_params.sandboxing_flags,
         .iframe_element_referrer_policy = target_snapshot_params.iframe_element_referrer_policy,
         .opener_policy = move(coop),
-        .navigation_timing_type = m_population_request.navigation_timing_type,
         .about_base_url = entry.document_state.about_base_url,
-        .user_involvement = m_population_request.user_involvement,
-        .agent_cluster_id = {},
-        .agent_cluster_is_origin_keyed = false,
-        .agent_cluster_cross_origin_isolation_mode = Web::HTML::CrossOriginIsolationMode::None,
-        .new_browsing_context_group_id = {},
-        .permissions_policy = {},
     };
 }
 
@@ -402,6 +370,20 @@ void NavigationParamsCreation::fetch_the_next_response()
     // NB: The owner of the navigation cancels this when its ongoing navigation changes.
 }
 
+void NavigationParamsCreation::set_entry_url(URL::URL const& url, bool replaces_fragment)
+{
+    auto& entry = m_population_request.history_entry;
+    auto& updates = m_result.history_entry_updates;
+    entry.url = url;
+    auto directive = Web::HTML::remove_the_fragment_directive(entry.url);
+    if (replaces_fragment || directive.has_value()) {
+        entry.directive_state_value = move(directive);
+        updates.replace_fragment_directive = true;
+        updates.fragment_directive = entry.directive_state_value;
+    }
+    updates.url = entry.url;
+}
+
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#create-navigation-params-by-fetching
 void NavigationParamsCreation::continue_after_response()
 {
@@ -414,7 +396,7 @@ void NavigationParamsCreation::continue_after_response()
     //         which is also response's URL and the document's URL.
     if (m_request->current_url() != m_current_url) {
         m_current_url = m_request->current_url();
-        m_result.redirected_url = m_current_url;
+        set_entry_url(m_current_url, false);
 
         // NB: As steps 1 and 2 do for a redirect, a reserved client of another origin than currentURL's is replaced,
         //     so the response's policies are obtained for the environment its document is created in.
@@ -426,8 +408,11 @@ void NavigationParamsCreation::continue_after_response()
     }
 
     // 8. If request's body is null, then set entry's document state's resource to null.
-    if (m_request->body().has<Empty>())
-        m_result.resource_cleared = true;
+    auto& entry = m_population_request.history_entry;
+    if (m_request->body().has<Empty>()) {
+        entry.document_state.resource = Empty {};
+        m_result.history_entry_updates.clear_resource = true;
+    }
 
     // 9. Set responsePolicyContainer to the result of creating a policy container from a fetch response given response
     //    and request's reserved client.
@@ -482,10 +467,8 @@ void NavigationParamsCreation::continue_after_response()
     //       origin, navigable's container document's relevant settings object, request's destination, response, and
     //       true is blocked,
     //     then set response to a network error and break.
-    // NB: The container document is the parent navigable's active document.
-    if (auto const* parent = m_navigable.parent(); parent && !response->is_network_error() && Web::Fetch::Infrastructure::is_http_or_https_scheme(response->url()->scheme())) {
-        auto const& container_document = parent->active_document();
-        if (Web::Fetch::Fetching::cross_origin_resource_policy_check(container_document.origin(), container_document.embedder_policy(), *response, Web::Fetch::Fetching::ForNavigation::Yes) == Web::Fetch::Infrastructure::RequestOrResponseBlocking::Blocked) {
+    if (auto const* container_document = m_navigable.container_document(); container_document && !response->is_network_error() && Web::Fetch::Infrastructure::is_http_or_https_scheme(response->url()->scheme())) {
+        if (Web::Fetch::Fetching::cross_origin_resource_policy_check(container_document->origin(), container_document->embedder_policy(), *response, Web::Fetch::Fetching::ForNavigation::Yes) == Web::Fetch::Infrastructure::RequestOrResponseBlocking::Blocked) {
             // AD-HOC: Stop the fetch, as nothing will consume the response this replaces.
             m_fetch->cancel();
             m_response = Web::Fetch::Infrastructure::Response::network_error("Blocked by Cross-Origin-Resource-Policy"_string);
@@ -508,14 +491,15 @@ void NavigationParamsCreation::continue_after_response()
 
     // NB: A fragment that the redirect names itself replaces the entry's fragment directive, which a fragment
     //     inherited from currentURL keeps.
-    if (auto own_location_url = response->location_url({}); !own_location_url.is_error() && own_location_url.value().has_value() && own_location_url.value()->fragment().has_value())
-        m_result.redirect_replaced_fragment = true;
+    auto own_location_url = response->location_url({});
+    bool replaces_fragment = !own_location_url.is_error() && own_location_url.value().has_value() && own_location_url.value()->fragment().has_value();
 
     // 17. Set entry's classic history API state to StructuredSerializeForStorage(null).
-    m_result.classic_history_api_state = Web::HTML::storage_serialization_record_for_null();
+    entry.classic_history_api_state = Web::HTML::storage_serialization_record_for_null();
+    m_result.history_entry_updates.clear_classic_history_api_state = true;
 
     // 18. Let oldDocState be entry's document state.
-    auto const& old_document_state = m_population_request.history_entry.document_state;
+    auto old_document_state = move(entry.document_state);
 
     // 19. Set entry's document state to a new document state, with
     //     history policy container: a clone of the oldDocState's history policy container if it is non-null; null
@@ -532,7 +516,7 @@ void NavigationParamsCreation::continue_after_response()
     // FIXME: A document state has no "was created via cross-origin redirects" to carry.
     // NB: The user agent initiated flag is kept across the redirect, so a traversal back to the entry still sends
     //     Sec-Fetch-Site:none for a URL the user agent supplied.
-    m_result.replacement_document_state = Web::HTML::SessionHistoryDocumentStateDescriptor {
+    entry.document_state = {
         .id = Application::the().allocate_ui_process_cross_process_id(),
         .history_policy_container = old_document_state.history_policy_container,
         .request_referrer = old_document_state.request_referrer,
@@ -540,7 +524,7 @@ void NavigationParamsCreation::continue_after_response()
         .initiator_origin = old_document_state.initiator_origin,
         .origin = old_document_state.origin,
         .about_base_url = old_document_state.about_base_url,
-        .resource = m_result.resource_cleared ? Web::HTML::DocumentResource {} : old_document_state.resource,
+        .resource = move(old_document_state.resource),
         .navigation_same_site_status = old_document_state.navigation_same_site_status,
         .reload_pending = false,
         .reload_bypasses_cache = false,
@@ -553,18 +537,21 @@ void NavigationParamsCreation::continue_after_response()
     // 20. If locationURL's scheme is not an HTTP(S) scheme, then:
     if (!Web::Fetch::Infrastructure::is_http_or_https_scheme(location_url.scheme())) {
         // 1. Set entry's document state's resource to null.
-        m_result.replacement_document_state->resource = {};
+        entry.document_state.resource = {};
+        m_result.history_entry_updates.replacement_document_state = entry.document_state;
 
         // 2. Break.
         finish();
         return;
     }
 
+    m_result.history_entry_updates.replacement_document_state = entry.document_state;
+
     // 21. Set currentURL to locationURL.
     m_current_url = location_url;
 
     // 22. Set entry's URL to currentURL.
-    m_result.redirected_url = m_current_url;
+    set_entry_url(m_current_url, replaces_fragment);
 
     fetch_the_next_response();
 }
@@ -578,7 +565,10 @@ void NavigationParamsCreation::report_transport_activity(Web::Fetch::Engine::Eve
         return;
     if (activity.activity.has<Web::Fetch::Engine::Event::TransportActivity::RequestStarted>() && view->has_devtools_client())
         m_devtools_request_ids.set(activity.transport_id, view->allocate_ui_process_network_request_id());
-    if (auto request_id = m_devtools_request_ids.get(activity.transport_id); request_id.has_value())
+    auto request_id = activity.activity.has<Web::Fetch::Engine::Event::TransportActivity::RequestFinished>()
+        ? m_devtools_request_ids.take(activity.transport_id)
+        : m_devtools_request_ids.get(activity.transport_id).copy();
+    if (request_id.has_value())
         view->did_receive_network_activity(*request_id, activity);
 }
 
@@ -664,40 +654,11 @@ void NavigationParamsCreation::process_response(NonnullRefPtr<Web::Fetch::Infras
     continue_after_response();
 }
 
-static Web::HTML::NavigationRequestDescriptor create_navigation_request_descriptor(Web::Fetch::Infrastructure::Request const& request)
+static Web::HTML::NavigationResponseBody navigation_response_body(Web::Fetch::Infrastructure::Response const& response, HashMap<Web::Fetch::Engine::TransportId, u64> const& devtools_request_ids)
 {
-    return {
-        .url_list = request.url_list(),
-        .method = request.method(),
-        .client_is_null = !request.client().has_value(),
-        .referrer = request.referrer(),
-        .referrer_policy = request.referrer_policy(),
-        .policy_container = request.policy_container().get<NonnullRefPtr<Web::HTML::PolicyContainer const>>()->serialize(),
-        .redirect_count = request.redirect_count(),
-        .text_directive_user_activation = request.text_directive_user_activation(),
-        .browsing_context_group_has_multiple_contexts = request.browsing_context_group_has_multiple_contexts(),
-        .cache_mode = request.cache_mode(),
-    };
-}
-
-static void hold_body(Web::HTML::NavigationResponseDescriptor& descriptor, ByteBuffer body, Web::Fetch::Infrastructure::Response const& response)
-{
-    descriptor.body = move(body);
-    descriptor.encoded_body_size = response.body_info().encoded_size;
-    descriptor.decoded_body_size = response.body_info().decoded_size;
-}
-
-static Web::HTML::NavigationResponseDescriptor create_navigation_response_descriptor(Web::Fetch::Infrastructure::Response const& response, JsonValue webdriver_bidi_network_response, HashMap<Web::Fetch::Engine::TransportId, u64> const& devtools_request_ids)
-{
-    Vector<HTTP::Header> headers;
-    headers.ensure_capacity(response.header_list()->headers().size());
-    for (auto const& header : *response.header_list())
-        headers.unchecked_append(header);
-
-    Web::HTML::NavigationResponseBody body;
     if (auto const& network_transport = response.network_transport(); network_transport.has_value()) {
         if (auto const& lease = network_transport->handle->transfer_lease(); lease.has_value()) {
-            body = Web::HTML::NavigationResponseBodyHandle {
+            return Web::HTML::NavigationResponseBodyHandle {
                 .request_server_client_id = lease->source_client_id,
                 .request_server_request_id = lease->source_request_id,
                 .request_server_top_level_site = {},
@@ -706,21 +667,7 @@ static Web::HTML::NavigationResponseDescriptor create_navigation_response_descri
         }
     }
 
-    return {
-        .url_list = response.url_list(),
-        .status = response.status(),
-        .status_message = response.status_message(),
-        .derpbird_click_to_load = response.derpbird_click_to_load(),
-        .headers = move(headers),
-        .timing_allow_passed = response.timing_allow_passed(),
-        .cache_state = response.cache_state(),
-        .navigation_timing_allow_values_list = response.navigation_timing_allow_values_list(),
-        .redirect_taint = response.redirect_taint(),
-        .body = move(body),
-        .encoded_body_size = 0,
-        .decoded_body_size = 0,
-        .webdriver_bidi_network_response = move(webdriver_bidi_network_response),
-    };
+    return {};
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#create-navigation-params-by-fetching
@@ -736,9 +683,10 @@ void NavigationParamsCreation::finish()
     }
 
     auto const& history_entry = m_population_request.history_entry;
-    auto navigation_id = m_population_request.navigation_id.is_empty() ? Optional<Utf16String> {} : Optional<Utf16String> { m_population_request.navigation_id };
 
     auto complete = [this] {
+        if (m_result.navigation_params.has<Web::HTML::NavigationParamsNullOrError>() && m_result.history_entry_updates.url.has_value())
+            m_result.failed_url = m_current_url;
         auto completion_steps = move(m_completion_steps);
         completion_steps(move(m_result));
     };
@@ -754,15 +702,9 @@ void NavigationParamsCreation::finish()
     //     navigation timing type: navTimingType
     //     user involvement: userInvolvement
     if (!m_location_url.is_error() && m_location_url.value().has_value() && !Web::Fetch::Infrastructure::is_fetch_scheme(m_location_url.value()->scheme())) {
-        m_result.navigation_params = Web::HTML::NonFetchSchemeNavigationParamsDescriptor {
-            .id = navigation_id,
-            .navigable_id = m_navigable.id(),
-            .url = m_location_url.value().value(),
-            .target_snapshot_sandboxing_flags = m_population_request.target_snapshot_params.sandboxing_flags,
-            .source_snapshot_has_transient_activation = m_population_request.source_snapshot_params.has_transient_activation,
+        m_result.navigation_params = Web::HTML::NonFetchSchemeNavigationParams {
+            .url = *m_location_url.value(),
             .initiator_origin = *m_response_origin,
-            .navigation_timing_type = m_population_request.navigation_timing_type,
-            .user_involvement = m_population_request.user_involvement,
         };
         complete();
         return;
@@ -789,8 +731,10 @@ void NavigationParamsCreation::finish()
 
     // 24. Assert: locationURL is null and response is not a network error.
 
-    if (Web::Fetch::Infrastructure::is_http_or_https_scheme(m_request->current_url().scheme()))
-        m_result.navigation_same_site_status = m_request->same_site_status();
+    if (Web::Fetch::Infrastructure::is_http_or_https_scheme(m_request->current_url().scheme())) {
+        m_population_request.history_entry.document_state.navigation_same_site_status = m_request->same_site_status();
+        m_result.history_entry_updates.navigation_same_site_status = m_request->same_site_status();
+    }
 
     // 25. Let resultPolicyContainer be the result of determining navigation params policy container given response's
     //     URL, entry's document state's history policy container, sourceSnapshotParams's source policy container,
@@ -806,8 +750,8 @@ void NavigationParamsCreation::finish()
     // NB: The container is in the process of the container document.
     auto const& hosted_state = m_navigable.hosted_state();
     if (m_navigable.parent() && hosted_state.has_value() && hosted_state->container.local_name.has_value() && *hosted_state->container.local_name == "iframe"sv && m_response->timing_allow_passed()) {
-        if (m_other_process_steps.clear_container_pending_resource_timing_start_time)
-            m_other_process_steps.clear_container_pending_resource_timing_start_time(m_population_request.navigation_id);
+        if (m_other_process_steps.clear_container_pending_resource_timing_start_time && m_population_request.navigation_id.has_value())
+            m_other_process_steps.clear_container_pending_resource_timing_start_time(*m_population_request.navigation_id);
     }
 
     // 27. Return a new navigation params, with
@@ -829,44 +773,38 @@ void NavigationParamsCreation::finish()
     // FIXME: Value for iframe element referrer policy is missing in the spec. https://github.com/whatwg/html/issues/12567
     //        So, we default to the empty string.
     auto const& reserved_client = *m_request->reserved_client_snapshot();
-    m_result.navigation_params = Web::HTML::NavigationParamsDescriptor {
-        .id = navigation_id,
-        .navigable_id = m_navigable.id(),
-        .request = create_navigation_request_descriptor(*m_request),
-        .response = create_navigation_response_descriptor(*m_response, m_fetch->webdriver_bidi_network_response(*m_response), m_devtools_request_ids),
-        .fetch_timing_info = Web::Fetch::Infrastructure::create_navigation_fetch_timing_info_descriptor(m_fetch->timing_info()),
+    m_result.navigation_params = NavigationParams {
+        .request = m_request,
+        .response = NonnullRefPtr { *m_response },
+        .response_body = navigation_response_body(*m_response, m_devtools_request_ids),
+        .webdriver_bidi_network_response = m_fetch->webdriver_bidi_network_response(*m_response),
+        .fetch_timing_info = m_fetch->timing_info(),
         .coop_enforcement_result = *m_coop_enforcement_result,
         .reserved_environment = Web::HTML::NavigationEnvironmentDescriptor {
             .id = *m_reserved_client_id,
             .creation_url = reserved_client.environment.creation_url,
             .top_level_creation_url = reserved_client.environment.top_level_creation_url,
             .top_level_origin = reserved_client.environment.top_level_origin,
+            .is_secure_context = reserved_client.is_secure_context == Web::Fetch::Infrastructure::ReservedClientContext::IsSecureContext::Yes,
         },
         .origin = *m_response_origin,
-        .policy_container = result_policy_container->serialize(),
+        .policy_container = move(result_policy_container),
         .final_sandboxing_flag_set = m_final_sandbox_flags,
-        .iframe_element_referrer_policy = Web::ReferrerPolicy::ReferrerPolicy::EmptyString,
+        .iframe_element_referrer_policy = m_population_request.target_snapshot_params.iframe_element_referrer_policy,
         .opener_policy = m_response_coop,
-        .navigation_timing_type = m_population_request.navigation_timing_type,
         .about_base_url = m_population_request.history_entry.document_state.about_base_url,
-        .user_involvement = m_population_request.user_involvement,
-        .agent_cluster_id = {},
-        .agent_cluster_is_origin_keyed = false,
-        .agent_cluster_cross_origin_isolation_mode = Web::HTML::CrossOriginIsolationMode::None,
-        .new_browsing_context_group_id = {},
-        .permissions_policy = {},
     };
 
     // NB: A response with no body in RequestServer holds its body here, which the process creating the document gets
     //     with the navigation params.
-    auto& descriptor = m_result.navigation_params.get<Web::HTML::NavigationParamsDescriptor>();
+    auto& descriptor = m_result.navigation_params.get<NavigationParams>();
     auto const* delivered_body = m_response_body.get_pointer<Web::Fetch::Engine::Delivered<Web::Fetch::Engine::NonNullLocalBodyHandle>>();
-    if (!descriptor.response.body.has<Empty>() || !delivered_body) {
+    if (!descriptor.response_body.has<Empty>() || !delivered_body) {
         complete();
         return;
     }
     if (auto const* bytes = delivered_body->handle().get_pointer<Core::ImmutableBytes>()) {
-        hold_body(descriptor.response, MUST(ByteBuffer::copy(bytes->bytes())), *m_response);
+        descriptor.response_body = MUST(ByteBuffer::copy(bytes->bytes()));
         complete();
         return;
     }
@@ -877,7 +815,7 @@ void NavigationParamsCreation::finish()
         if (!self || self->m_cancelled)
             return;
         if (auto* bytes = result.get_pointer<ByteBuffer>())
-            hold_body(self->m_result.navigation_params.get<Web::HTML::NavigationParamsDescriptor>().response, move(*bytes), *self->m_response);
+            self->m_result.navigation_params.get<NavigationParams>().response_body = move(*bytes);
         else
             self->m_result.navigation_params = Web::HTML::NavigationParamsNullOrError { Utf16String::from_utf8("Unable to read the response body"sv) };
         complete();

@@ -23,6 +23,8 @@ namespace Web::WebRTC {
 
 GC_DEFINE_ALLOCATOR(RTCRtpReceiver);
 
+// Called by Bindings/Rust/src/web_rtc/rtc_track_event.rs.
+
 GC::Ref<RTCRtpReceiver> RTCRtpReceiver::create(Bindings::MediaStreamTrackKind kind)
 {
     auto track = MediaCapture::MediaStreamTrack::create(kind);
@@ -67,10 +69,10 @@ void RTCRtpReceiver::delivered_frame(u32 ssrc, u32 rtp_timestamp, double timesta
 
 void RTCRtpReceiver::expire_sources()
 {
-    auto task = HTML::main_thread_event_loop().currently_running_task();
-    if (task && m_last_query_task == task->id().value())
+    auto task_id = HTML::main_thread_event_loop().currently_running_task_id();
+    if (task_id.has_value() && m_last_query_task == task_id->value())
         return;
-    m_last_query_task = task ? Optional<u64>(task->id().value()) : Optional<u64> {};
+    m_last_query_task = task_id.has_value() ? Optional<u64>(task_id->value()) : Optional<u64> {};
     auto cutoff = HighResolutionTime::unsafe_shared_current_time() - HighResolutionTime::estimated_monotonic_time_of_the_unix_epoch() - 10'000;
     auto expired = [&](auto const& item) { return item.timestamp < cutoff; };
     m_contributing_sources.remove_all_matching(expired);
@@ -147,6 +149,17 @@ WebIDL::ExceptionOr<void> RTCRtpReceiver::set_transform(RTCRtpReceiverTransform 
         [](GC::Ref<RTCRtpScriptTransform> const& t) -> GC::Ptr<Bindings::Wrappable> { return t.ptr(); });
     dbgln_if(WEBRTC_DEBUG, "RTCRtpReceiver::set_transform: transform set={}", m_transform != nullptr);
     return {};
+}
+
+extern "C" {
+
+// Called by the Rust bindings of RTCRtpReceiver, see Bindings/Rust/src/web_rtc/rtc_rtp_receiver.rs.
+WEB_API MediaCapture::MediaStreamTrack* web_rtc_rtp_receiver_track(RTCRtpReceiver const*);
+
+MediaCapture::MediaStreamTrack* web_rtc_rtp_receiver_track(RTCRtpReceiver const* receiver)
+{
+    return receiver->track().ptr();
+}
 }
 
 }

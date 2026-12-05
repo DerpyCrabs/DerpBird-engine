@@ -83,7 +83,17 @@ fn generate_media_features(manifest_dir: &Path, out_dir: &Path) -> Result<(), Bo
          }\n\n\
          pub(crate) const MEDIA_FEATURES: &[MediaFeatureMetadata] = &[\n",
     );
-    for (name, feature) in features {
+    let mut ids = String::from(
+        "\n/// The ID of each media feature, the index of its metadata in MEDIA_FEATURES.\n\
+         #[allow(dead_code, reason = \"a media feature may have no value in Rust yet\")]\n\
+         pub(crate) mod media_feature_id {\n",
+    );
+    for (id, (name, feature)) in features.iter().enumerate() {
+        writeln!(
+            ids,
+            "    pub(crate) const {}: usize = {id};",
+            name.trim_start_matches('-').replace('-', "_").to_ascii_uppercase()
+        )?;
         let allows_range = match feature["type"].as_str() {
             Some("discrete") => false,
             Some("range") => true,
@@ -158,6 +168,8 @@ fn generate_media_features(manifest_dir: &Path, out_dir: &Path) -> Result<(), Bo
         )?;
     }
     output.push_str("];\n");
+    output.push_str(&ids);
+    output.push_str("}\n");
     std::fs::write(out_dir.join("media_features_generated.rs"), output)?;
     Ok(())
 }
@@ -3186,8 +3198,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         "EventHooks".to_string(),
         "InsertionKind".to_string(),
         "RangeCore".to_string(),
-        "NodeIteratorCore".to_string(),
-        "TreeWalkerCore".to_string(),
         "CollectionCore".to_string(),
         "CollectionNames".to_string(),
         "RootedNodeListCore".to_string(),
@@ -3254,10 +3264,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         // NB: Rust hands the registry back to C++, which alone names it.
         ("FallbackRegistry", "Web::HTML::CustomElementRegistry*"),
         ("RangeCell", "Web::DOM::AbstractRange"),
-        ("NodeIteratorCell", "Web::DOM::NodeIterator"),
-        ("TreeWalkerCell", "Web::DOM::TreeWalker"),
-        // NB: A struct C++ gets by value holds no GC::Ptr, and the GC plugin rejects a raw cell pointer field.
-        ("TraversedNode", "void*"),
         // NB: HTMLCollection and LiveNodeList share this base, whose start is theirs.
         ("CollectionCell", "Web::Bindings::GCAllocatedWrappable"),
         // NB: The visitor LibGC hands visit_edges(), which C++ passes as the GCVisitor of LibGC/CAPI.h.
@@ -3279,13 +3285,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     //     the table above.
     dom_config.export.exclude.push("ladybird_input_type_facts".to_string());
     dom_config.after_includes.get_or_insert_with(String::new).push_str(
-        "\nnamespace Web::DOM { class AbstractRange; class DOMEventListener; class Document; class Element; class Event; class EventTarget; class IDLEventListener; class MutationObserver; class Node; class NodeIterator; class ShadowRoot; class TreeWalker; struct MoveScope; }\nnamespace Web::Bindings { class GCAllocatedWrappable; }\nnamespace Web::HTML { class CustomElementRegistry; class Window; }\nnamespace Web::Layout::RustFFI { struct DocumentHost; }",
+        "\nnamespace Web::DOM { class AbstractRange; class DOMEventListener; class Document; class Element; class Event; class EventTarget; class IDLEventListener; class MutationObserver; class Node; class ShadowRoot; struct MoveScope; }\nnamespace Web::Bindings { class GCAllocatedWrappable; }\nnamespace Web::HTML { class CustomElementRegistry; class Window; }\nnamespace Web::Layout::RustFFI { struct DocumentHost; }",
     );
     generate_ffi_header_strict(
         dom_config,
         &[
             manifest_dir.join("src/dom/element_core.rs"),
             manifest_dir.join("src/dom/element_objects.rs"),
+            manifest_dir.join("src/dom/element_interface.rs"),
+            manifest_dir.join("src/dom/html_serialization.rs"),
             manifest_dir.join("src/dom/element_kind_facts.rs"),
             manifest_dir.join("src/dom/element_steps.rs"),
             manifest_dir.join("src/dom/attr.rs"),
@@ -3326,11 +3334,18 @@ fn main() -> Result<(), Box<dyn Error>> {
             manifest_dir.join("src/dom/id_map.rs"),
             manifest_dir.join("src/dom/adopt.rs"),
             manifest_dir.join("src/dom/collection.rs"),
-            manifest_dir.join("src/dom/traversal.rs"),
             manifest_dir.join("src/dom/trace.rs"),
             manifest_dir.join("src/dom/tree_version.rs"),
             manifest_dir.join("src/dom/weak_cells.rs"),
+            manifest_dir.join("src/dom/xpath.rs"),
+            manifest_dir.join("src/html/accessible_name.rs"),
+            manifest_dir.join("src/html/all_collection.rs"),
+            manifest_dir.join("src/html/location.rs"),
+            manifest_dir.join("src/html/named_properties.rs"),
             manifest_dir.join("src/html/aria_role.rs"),
+            manifest_dir.join("src/html/directionality.rs"),
+            manifest_dir.join("src/html/scroll_into_view.rs"),
+            manifest_dir.join("src/html/tokenized_features.rs"),
             manifest_dir.join("src/html/attr_associated.rs"),
             manifest_dir.join("src/html/button.rs"),
             manifest_dir.join("src/html/close_watcher.rs"),
@@ -3353,6 +3368,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             manifest_dir.join("src/html/hyperlink.rs"),
             manifest_dir.join("src/html/label.rs"),
             manifest_dir.join("src/html/media.rs"),
+            manifest_dir.join("src/html/media_data.rs"),
+            manifest_dir.join("src/html/script.rs"),
             manifest_dir.join("src/html/option.rs"),
             manifest_dir.join("src/html/options_collection.rs"),
             manifest_dir.join("src/html/popover.rs"),
@@ -3562,6 +3579,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             manifest_dir.join("src/css/style_rule.rs"),
             manifest_dir.join("src/css/scope_selectors.rs"),
             manifest_dir.join("src/css/media_list.rs"),
+            manifest_dir.join("src/css/media_features.rs"),
             manifest_dir.join("src/css/inline_style_blocks.rs"),
             manifest_dir.join("src/css/counter_representation.rs"),
             manifest_dir.join("src/css/counter_style.rs"),
@@ -3889,10 +3907,19 @@ fn main() -> Result<(), Box<dyn Error>> {
         Path::new("ComputedValuesRustFFI.h"),
     );
 
-    // Encoding-detection header - namespace Web::HTML::Parser, rust_detect_encoding only.
+    // Encoding-detection header - namespace Web::HTML::Parser.
     let mut html_config = base_config.clone();
     html_config.namespaces = Some(vec!["Web".to_string(), "HTML".to_string(), "Parser".to_string()]);
-    html_config.export.include = vec!["rust_detect_encoding".to_string()];
+    html_config.export.include = [
+        "rust_detect_encoding",
+        "rust_html_extract_character_encoding_from_meta_element",
+        "rust_html_get_an_xml_encoding",
+        "rust_html_prescan_for_utf16_xml_declaration",
+        "rust_html_run_prescan_byte_stream_algorithm",
+        "rust_html_run_bom_sniff",
+    ]
+    .map(String::from)
+    .to_vec();
 
     generate_ffi_header(
         html_config,

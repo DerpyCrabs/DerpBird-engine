@@ -1444,8 +1444,7 @@ pub fn right_shift(vm: &Vm, lhs: Value, rhs: Value) -> ThrowCompletionOr<Value> 
         // 6.1.6.2.10 BigInt::signedRightShift ( x, y ), https://tc39.es/ecma262/#sec-numeric-types-bigint-signedRightShift
         // 1. Return BigInt::leftShift(x, -y).
         let rhs_negated = -rhs_numeric.as_bigint().big_integer();
-        // NOTE: This passes the original left operand, which converts it with ToNumeric again.
-        return left_shift(vm, lhs, create_bigint_value(vm, rhs_negated));
+        return left_shift(vm, lhs_numeric, create_bigint_value(vm, rhs_negated));
     }
 
     // 5. If Type(lnum) is different from Type(rnum), throw a TypeError exception.
@@ -1826,8 +1825,7 @@ pub fn instance_of(vm: &Vm, value: Value, target: Value) -> ThrowCompletionOr<Va
     }
 
     // 5. Return ? OrdinaryHasInstance(target, V).
-    // NOTE: This passes target as the instance and V as the constructor.
-    ordinary_has_instance(vm, target, value)
+    ordinary_has_instance(vm, value, target)
 }
 
 // 7.3.22 OrdinaryHasInstance ( C, O ), https://tc39.es/ecma262/#sec-ordinaryhasinstance

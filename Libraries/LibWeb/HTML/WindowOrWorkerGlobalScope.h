@@ -10,7 +10,6 @@
 #include <AK/Forward.h>
 #include <AK/HashMap.h>
 #include <AK/HashTable.h>
-#include <AK/IDAllocator.h>
 #include <AK/Utf16FlyString.h>
 #include <AK/Utf16String.h>
 #include <AK/Utf16View.h>
@@ -24,7 +23,6 @@
 #include <LibWeb/HTML/Scripting/ImportMap.h>
 #include <LibWeb/HTML/Timer.h>
 #include <LibWeb/PerformanceTimeline/PerformanceEntry.h>
-#include <LibWeb/WebSockets/WebSocket.h>
 
 namespace Web::HTML {
 
@@ -55,12 +53,8 @@ public:
     size_t active_timer_count(Badge<Internals::Internals>) const { return m_timers.size(); }
     Vector<i32> active_timer_ids(Badge<Internals::Internals>) const { return m_timers.keys(); }
 
-    void queue_microtask(WebIDL::CallbackType&);
-
     void create_image_bitmap(JS::Realm&, ImageBitmapSource image, ImageBitmapOptions options, GC::Ref<WebIDL::Promise>) const;
     void create_image_bitmap(JS::Realm&, ImageBitmapSource image, WebIDL::Long sx, WebIDL::Long sy, WebIDL::Long sw, WebIDL::Long sh, ImageBitmapOptions options, GC::Ref<WebIDL::Promise>) const;
-
-    WebIDL::ExceptionOr<JS::Value> structured_clone(JS::Realm&, JS::Value, Bindings::StructuredSerializeOptions const&);
 
     enum class CheckIfPerformanceBufferIsFull {
         No,
@@ -77,9 +71,6 @@ public:
     void remove_strong_reference_to_broadcast_channel(GC::Ref<DOM::EventTarget>);
 
     void close_all_idb_connections();
-
-    void register_web_socket(Badge<WebSockets::WebSocket>, GC::Ref<WebSockets::WebSocket>);
-    void unregister_web_socket(Badge<WebSockets::WebSocket>, GC::Ref<WebSockets::WebSocket>);
 
     enum class AffectedAnyWebSockets {
         No,
@@ -109,18 +100,8 @@ public:
         m_intensive_timer_throttling_grace_period_while_loading = grace_period_while_loading;
     }
 
-    void report_error(JS::Value e);
-
     bool is_in_error_reporting_mode() const { return m_in_error_reporting_mode; }
     void set_in_error_reporting_mode(bool value) { m_in_error_reporting_mode = value; }
-
-    void push_onto_outstanding_rejected_promises_weak_set(GC::Ptr<JS::Promise>);
-    bool remove_from_outstanding_rejected_promises_weak_set(GC::Ptr<JS::Promise>);
-
-    void push_onto_about_to_be_notified_rejected_promises_list(GC::Ref<JS::Promise>);
-    bool remove_from_about_to_be_notified_rejected_promises_list(GC::Ref<JS::Promise>);
-
-    void notify_about_rejected_promises(Badge<EventLoop>);
 
     ImportMap& import_map() { return m_import_map; }
     ImportMap const& import_map() const { return m_import_map; }
@@ -151,6 +132,7 @@ private:
     bool has_expired_timer_yet_to_fire(double now);
     void run_steps_after_a_timeout_impl(i32 timeout, TimerThrottlingClass, GC::Ref<GC::Function<void()>> completion_step, Optional<i32> timer_key, Repeat repeat = Repeat::No);
     void run_internal_timer(i32 timer_key, u64 timeout, GC::Ref<GC::Function<void()>> completion_step);
+    i32 allocate_timer_id();
     bool document_is_hidden() const;
     bool timers_are_throttled() const;
     Optional<i32> throttled_timer_delay(TimerThrottlingClass, double deadline) const;
@@ -158,7 +140,7 @@ private:
 
     void create_image_bitmap_impl(JS::Realm&, GC::Ref<WebIDL::Promise>, ImageBitmapSource& image, Optional<WebIDL::Long> sx, Optional<WebIDL::Long> sy, Optional<WebIDL::Long> sw, Optional<WebIDL::Long> sh, ImageBitmapOptions options) const;
 
-    IDAllocator m_timer_id_allocator;
+    i32 m_next_timer_id { 1 };
     HashMap<int, GC::Ref<Timer>> m_timers;
     HashTable<int> m_internal_timer_ids;
     double m_earliest_timer_deadline { NumericLimits<double>::max() };
@@ -192,18 +174,9 @@ private:
 
     bool m_in_error_reporting_mode { false };
 
-    WebSockets::WebSocket::List m_registered_web_sockets;
-
     // Objects with pending activity, such as a WebSocket with a listener for events still to come, which this global
     // keeps alive. They're held here rather than rooted, so they can't keep their global alive.
     HashTable<GC::Ref<DOM::EventTarget>> m_objects_with_pending_activity;
-
-    // https://html.spec.whatwg.org/multipage/webappapis.html#about-to-be-notified-rejected-promises-list
-    GC::Ptr<GC::HeapVector<GC::Ref<JS::Promise>>> m_about_to_be_notified_rejected_promises_list;
-
-    // https://html.spec.whatwg.org/multipage/webappapis.html#outstanding-rejected-promises-weak-set
-    // The outstanding rejected promises weak set must not create strong references to any of its members, and implementations are free to limit its size, e.g. by removing old entries from it when new ones are added.
-    Vector<GC::Weak<JS::Promise>> m_outstanding_rejected_promises_weak_set;
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#concept-global-import-map
     // A global object has an import map, initially an empty import map.

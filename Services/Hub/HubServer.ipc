@@ -24,9 +24,9 @@
 #include <LibWebCommon/Page/TextReplacement.h>
 #include <LibWebCommon/Page/WritingSuggestion.h>
 #include <LibWebCommon/Clipboard/SystemClipboard.h>
+#include <LibWebView/CaptureAuthorizer.h>
 #include <LibWebView/DefaultBrowser.h>
 #include <LibWebView/HistoryVisitTransition.h>
-#include <LibWebView/MicrophoneAuthorizer.h>
 #include <LibWebView/ProcessSnapshot.h>
 #include <LibWebView/SessionHistory.h>
 #include <LibWebView/Translator.h>
@@ -117,7 +117,7 @@ struct Hub::NewViewRequest {
     double device_pixel_ratio;
     double maximum_frames_per_second;
     Optional<u64> display_id;
-    bool screen_shows_high_dynamic_range;
+    Optional<float> high_dynamic_range_headroom;
     Core::AnonymousBuffer system_theme;
     Optional<WebView::ViewImplementation::ScreenRects> screen_rects;
     Optional<u64> owner_view_id;
@@ -220,7 +220,7 @@ endpoint HubServer
     geolocation_position(u64 id, Core::GeolocationCoordinates coordinates) =|
     geolocation_error(u64 id, Core::GeolocationError error) =|
     geolocation_authorization_changed(Core::GeolocationAuthorization authorization) =|
-    microphone_authorization_changed(WebView::MicrophoneAuthorization authorization) =|
+    capture_authorization_changed(WebView::CaptureDevice device, WebView::CaptureAuthorization authorization) =|
     default_browser_status_changed(WebView::DefaultBrowserStatus status) =|
     default_browser_make_default_finished(bool failed, Optional<String> system_message) =|
     gamepad_connected(Web::Gamepad::GamepadDescription description, Web::Gamepad::GamepadState state) =|
@@ -296,7 +296,7 @@ endpoint HubServer
     view_zoom_in(u64 view_id) =|
     view_zoom_out(u64 view_id) =|
     view_reset_zoom(u64 view_id) =|
-    view_set_display_metadata(u64 view_id, Optional<u64> display_id, double maximum_frames_per_second, bool screen_shows_high_dynamic_range) =|
+    view_set_display_metadata(u64 view_id, Optional<u64> display_id, double maximum_frames_per_second, Optional<float> high_dynamic_range_headroom) =|
     view_set_scales_frames_to_fit(u64 view_id, bool scales_frames_to_fit) =|
     view_enable_picture_in_picture_controls(u64 view_id) =|
     view_update_interface_color_scheme(u64 view_id) =|
@@ -305,7 +305,7 @@ endpoint HubServer
     view_find_in_page_end(u64 view_id) =|
     view_report_website_issue(u64 view_id) =|
     view_request_accessibility_tree(u64 view_id) =|
-    view_perform_accessibility_action(u64 view_id, i64 node_id, String action) =|
+    view_perform_accessibility_action(u64 view_id, i64 node_id, String action, Optional<double> value) =|
     view_clear_node_picker(u64 view_id) =|
     view_node_picker_hover(u64 view_id, Web::DevicePixelPoint position) =|
     view_node_picker_pick(u64 view_id, Web::DevicePixelPoint position) =|

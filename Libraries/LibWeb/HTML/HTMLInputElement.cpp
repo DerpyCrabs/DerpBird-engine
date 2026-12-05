@@ -23,6 +23,7 @@
 #include <LibJS/Runtime/NativeFunction.h>
 #include <LibJS/Runtime/RegExpObject.h>
 #include <LibURL/Parser.h>
+#include <LibWeb/Bindings/RustInterface.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/CSS/CSSStyleProperties.h>
 #include <LibWeb/CSS/ElementBoxKind.h>
@@ -45,6 +46,7 @@
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/DOMURL/DOMURL.h>
 #include <LibWeb/Editing/EditingHistory.h>
+#include <LibWeb/FileAPI/FileList.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/DecodedImageData.h>
 #include <LibWeb/HTML/EventNames.h>
@@ -164,8 +166,6 @@ void HTMLInputElement::visit_edges(Cell::Visitor& visitor)
     visitor.visit(m_slider_thumb_container);
     visitor.visit(m_slider_thumb);
     visitor.visit(m_slider_ticks_element);
-    visitor.visit(m_slider_drag_mousemove_listener);
-    visitor.visit(m_slider_drag_mouseup_listener);
     visitor.visit(m_resource_request);
 }
 
@@ -547,9 +547,9 @@ WebIDL::ExceptionOr<void> HTMLInputElement::run_input_activation_behavior(DOM::E
 
         // 3. If the user activated the control while explicitly selecting a coordinate, then set the element's selected
         //    coordinate to that coordinate.
-        if (auto* mouse_event = as_if<UIEvents::MouseEvent>(event); mouse_event && event.is_trusted()) {
-            CSSPixels x { mouse_event->offset_x() };
-            CSSPixels y { mouse_event->offset_y() };
+        if (auto mouse_event = UIEvents::mouse_event_attributes(event); mouse_event.has_value() && event.is_trusted()) {
+            CSSPixels x { mouse_event->offset_x };
+            CSSPixels y { mouse_event->offset_y };
 
             m_selected_coordinate = { x.to_int(), y.to_int() };
         }
@@ -625,6 +625,23 @@ void HTMLInputElement::did_pick_color(Optional<Color> picked_color, ColorPickerU
     }
 }
 
+void HTMLInputElement::did_dismiss_color_picker(Optional<Utf16String> value_before_picker)
+{
+    set_is_open(false);
+
+    if (type_state() != TypeAttributeState::Color || !value_before_picker.has_value())
+        return;
+
+    // The alpha or colorspace attribute can have changed since the picker opened.
+    auto restored_value = value_sanitization_algorithm(*value_before_picker);
+    if (restored_value == value())
+        return;
+
+    m_text_control_core.value = move(restored_value);
+    update_color_well_element();
+    user_interaction_did_change_input_value();
+}
+
 void HTMLInputElement::did_select_files(Span<SelectedFile> selected_files, MultipleHandling multiple_handling)
 {
     set_is_open(false);
@@ -655,8 +672,7 @@ void HTMLInputElement::did_select_files(Span<SelectedFile> selected_files, Multi
         if (mime_type == "application/octet-stream"sv || mime_type.starts_with("extra/"sv))
             mime_type = {};
 
-        // FIXME: Fill in other fields (e.g. last_modified).
-        auto file = FileAPI::File::create(contents, file_name, Utf16String::from_ascii_without_validation(mime_type.bytes()));
+        auto file = FileAPI::File::create(contents, file_name, Utf16String::from_ascii_without_validation(mime_type.bytes()), selected_file.last_modified());
         files->add_file(file);
     }
 
@@ -689,9 +705,19 @@ Utf16String HTMLInputElement::value() const
     return Utf16String::adopt_raw(DOM::RustFFI::rust_html_input_value(this));
 }
 
+static RefPtr<CSS::StyleValue const> parse_a_css_color_value(Utf16View input);
+
 bool HTMLInputElement::run_input_step(DOM::RustFFI::InputStep step, bool flag)
 {
     switch (step) {
+    case DOM::RustFFI::InputStep::ValueParsesAsAURL:
+        return DOMURL::parse(m_text_control_core.value.utf16_view()).has_value();
+    case DOM::RustFFI::InputStep::HasDateTimeFields:
+        return !m_date_time_fields.is_empty();
+    case DOM::RustFFI::InputStep::DateTimeFieldsDescribeBadInput:
+        return date_time_fields_describe_bad_input();
+    case DOM::RustFFI::InputStep::RelevantValueParsesAsACSSColor:
+        return parse_a_css_color_value(relevant_value());
     case DOM::RustFFI::InputStep::CheckednessChanged:
         // The accessibility tree reports this state, with nothing else about the element changing.
         if (document().page().accessibility_interested())
@@ -1513,7 +1539,7 @@ void HTMLInputElement::step_for_range_key(bool is_down, i32 n)
 
 bool HTMLInputElement::handle_range_key(UIEvents::KeyCode key, u32 modifiers)
 {
-    if (type_state() != TypeAttributeState::Range || !is_mutable() || !DOM::RustFFI::rust_html_input_has_allowed_value_step(this))
+    if (type_state() != TypeAttributeState::Range || !is_mutable() || !allowed_value_step().has_value())
         return false;
     if (modifiers & (UIEvents::Mod_Alt | UIEvents::Mod_Ctrl | UIEvents::Mod_Super))
         return false;
@@ -1539,50 +1565,8 @@ bool HTMLInputElement::handle_range_key(UIEvents::KeyCode key, u32 modifiers)
     }
 
     if (value() != value_before_key)
-        user_interaction_did_change_input_value();
+        slider_value_did_change(CommitChange::Yes);
     return true;
-}
-
-void HTMLInputElement::start_slider_drag(CSSPixelPoint viewport_position)
-{
-    if (type_state() != TypeAttributeState::Range || !is_mutable())
-        return;
-
-    end_slider_drag();
-    set_slider_value_from_position(viewport_position);
-
-    auto& realm = HTML::relevant_realm(*this);
-    auto mousemove_callback_function = JS::NativeFunction::create(
-        realm, GC::create_function<JS::ThrowCompletionOr<JS::Value>(JS::VM&)>(GC::Heap::the(), GC::captures(*this), [](HTMLInputElement& self, JS::VM& vm) {
-            auto* event = vm.argument(0).is_object() ? Bindings::impl_from<UIEvents::MouseEvent>(&vm.argument(0).as_object()) : nullptr;
-            if (!event || !event->is_trusted())
-                return JS::js_undefined();
-            if (!self.is_mutable()) {
-                self.end_slider_drag();
-                return JS::js_undefined();
-            }
-            auto x = event->client_x();
-            auto y = event->client_y();
-            if (isfinite(x) && isfinite(y))
-                self.set_slider_value_from_position({ CSSPixels::nearest_value_for(x), CSSPixels::nearest_value_for(y) });
-            return JS::js_undefined();
-        }),
-        0, Utf16FlyString {}, &realm);
-    m_slider_drag_mousemove_listener = DOM::IDLEventListener::create(GC::Heap::the().allocate<WebIDL::CallbackType>(*mousemove_callback_function, realm));
-
-    auto mouseup_callback_function = JS::NativeFunction::create(
-        realm, GC::create_function<JS::ThrowCompletionOr<JS::Value>(JS::VM&)>(GC::Heap::the(), GC::captures(*this), [](HTMLInputElement& self, JS::VM& vm) {
-            auto* event = vm.argument(0).is_object() ? Bindings::impl_from<DOM::Event>(&vm.argument(0).as_object()) : nullptr;
-            if (event && event->is_trusted())
-                self.end_slider_drag();
-            return JS::js_undefined();
-        }),
-        0, Utf16FlyString {}, &realm);
-    m_slider_drag_mouseup_listener = DOM::IDLEventListener::create(GC::Heap::the().allocate<WebIDL::CallbackType>(*mouseup_callback_function, realm));
-
-    auto& window = relevant_window(*this);
-    window.add_event_listener(UIEvents::EventNames::mousemove, m_slider_drag_mousemove_listener, {});
-    window.add_event_listener(UIEvents::EventNames::mouseup, m_slider_drag_mouseup_listener, {});
 }
 
 void HTMLInputElement::set_slider_value_from_position(CSSPixelPoint viewport_position)
@@ -1596,29 +1580,44 @@ void HTMLInputElement::set_slider_value_from_position(CSSPixelPoint viewport_pos
     double maximum = *max();
     if (minimum > maximum)
         return;
-    auto value_before_move = value();
     // NB: Weight the bounds rather than scale maximum - minimum, which overflows for bounds near the double limits.
-    //     That gives a finite number, which setting valueAsNumber of an element in the Range state sets the value of
-    //     the element to the best representation of.
-    MUST(set_value(convert_number_to_string(minimum * (1 - *fraction) + maximum * *fraction)));
-    if (value() != value_before_move)
-        user_interaction_did_change_input_value();
+    set_slider_value_from_user(minimum * (1 - *fraction) + maximum * *fraction, CommitChange::No);
 }
 
-void HTMLInputElement::end_slider_drag()
+void HTMLInputElement::set_slider_value_from_user(double number, CommitChange commit)
 {
-    auto& window = relevant_window(*this);
-    if (m_slider_drag_mousemove_listener)
-        window.remove_event_listener(UIEvents::EventNames::mousemove, m_slider_drag_mousemove_listener, {});
-    if (m_slider_drag_mouseup_listener)
-        window.remove_event_listener(UIEvents::EventNames::mouseup, m_slider_drag_mouseup_listener, {});
-    m_slider_drag_mousemove_listener = nullptr;
-    m_slider_drag_mouseup_listener = nullptr;
+    if (type_state() != TypeAttributeState::Range || !is_mutable() || !isfinite(number))
+        return;
+    auto previous_value = value();
+    MUST(set_value(convert_number_to_string(number)));
+    if (value() != previous_value)
+        slider_value_did_change(commit);
+}
+
+void HTMLInputElement::slider_value_did_change(CommitChange commit)
+{
+    user_interaction_did_change_input_value();
+    if (commit == CommitChange::Yes)
+        commit_slider_change();
+}
+
+void HTMLInputElement::finish_slider_drag(Utf16String const& value_before_edit)
+{
+    if (value() == value_before_edit)
+        m_has_uncommitted_changes = false;
+    commit_slider_change();
+}
+
+void HTMLInputElement::commit_slider_change()
+{
+    if (type_state() != TypeAttributeState::Range || !m_has_uncommitted_changes)
+        return;
+    set_user_validity(true);
+    commit_pending_changes();
 }
 
 void HTMLInputElement::user_interaction_did_change_input_value(Utf16FlyString const& input_type, Optional<Utf16String> const& data)
 {
-    // NB: Range interactions bypass text editing; keep their pending change for focus loss.
     if (type_state() == TypeAttributeState::Range)
         m_has_uncommitted_changes = true;
 
@@ -1627,14 +1626,12 @@ void HTMLInputElement::user_interaction_did_change_input_value(Utf16FlyString co
     // Although HTML specifies queuing this event, Blink, WebKit, and Gecko dispatch it
     // synchronously. Controlled form controls rely on observing each edit before rendering
     // can restore an older value.
-    UIEvents::InputEventInit input_event_init;
-    input_event_init.bubbles = true;
-    input_event_init.composed = true;
+    UIEvents::InputEventOptions input_event_init;
     input_event_init.input_type = input_type;
     input_event_init.data = data;
     // https://w3c.github.io/uievents/#dom-inputevent-iscomposing
     input_event_init.is_composing = document().is_input_method_composing();
-    auto input_event = UIEvents::InputEvent::create_from_platform_event(HTML::EventNames::input, input_event_init, {}, HighResolutionTime::current_high_resolution_time(relevant_global_object(*this)));
+    auto input_event = UIEvents::create_input_event_from_platform_event(HTML::EventNames::input, input_event_init, {}, HighResolutionTime::current_high_resolution_time(relevant_global_object(*this)));
     dispatch_event(*input_event);
     // and any time the user commits the change, the user agent must queue an element task on the user interaction task source given the input
     // element to set its user validity to true and fire an event named change at the input element, with the bubbles attribute initialized to true.
@@ -2306,9 +2303,9 @@ Optional<double> HTMLInputElement::max() const
     return optional_number(DOM::RustFFI::rust_html_input_maximum(this));
 }
 
-bool HTMLInputElement::is_valid_value_string(Utf16String const& value) const
+Optional<double> HTMLInputElement::allowed_value_step() const
 {
-    return DOM::RustFFI::rust_html_input_is_valid_value_string(to_underlying(type_state()), Utf16String(value).into_raw());
+    return optional_number(DOM::RustFFI::rust_html_input_allowed_value_step(this));
 }
 
 // https://html.spec.whatwg.org/multipage/input.html#value-sanitization-algorithm
@@ -2435,57 +2432,9 @@ WebIDL::UnsignedLong HTMLInputElement::size() const
 
 Optional<u32> HTMLInputElement::number_input_size_in_characters() const
 {
-    if (type_state() != TypeAttributeState::Number)
-        return {};
-    if (auto explicit_size = get_attribute(AttributeNames::size); explicit_size.has_value()) {
-        auto parsed_size = parse_non_negative_integer(*explicit_size);
-        if (parsed_size.has_value() && *parsed_size > 0 && *parsed_size <= 2147483647)
-            return *parsed_size;
-    }
-
-    auto minimum = get_attribute(AttributeNames::min);
-    auto maximum = get_attribute(AttributeNames::max);
-    auto step = get_attribute(AttributeNames::step);
-    if (!minimum.has_value() || !maximum.has_value() || (step.has_value() && step->equals_ignoring_ascii_case(u"any"sv)))
-        return {};
-
-    // An invalid step, e.g. "garbage", falls back to the default step rather than reading as an exponent form.
-    auto uses_exponent = [](Utf16View text) {
-        return is_valid_floating_point_number(text) && (text.contains(u'e') || text.contains(u'E'));
-    };
-    if (uses_exponent(*minimum) || uses_exponent(*maximum) || (step.has_value() && uses_exponent(*step)))
-        return {};
-
-    u32 integer_columns = 1;
-    u32 fractional_columns = 0;
-    auto include_number = [&](Utf16View text) {
-        if (!is_valid_floating_point_number(text))
-            return false;
-        auto value = parse_floating_point_number(text);
-        if (!value.has_value() || !isfinite(*value))
-            return false;
-        // Zero takes one column, however it's written, e.g. -0 or 0.000.
-        if (*value == 0)
-            return true;
-
-        auto negative = text.starts_with(u'-');
-        if (negative)
-            text = text.substring_view(1);
-        auto point = text.find_code_unit_offset(u'.').value_or(text.length_in_code_units());
-        auto integer = text.substring_view(0, point).trim("0"sv, TrimMode::Left);
-        auto fraction = point < text.length_in_code_units() ? text.substring_view(point + 1) : Utf16View {};
-
-        auto integer_digits = AK::max<size_t>(1, integer.length_in_code_units());
-        integer_columns = AK::max(integer_columns, static_cast<u32>(integer_digits) + (negative ? 1u : 0u));
-        fractional_columns = AK::max(fractional_columns, static_cast<u32>(fraction.length_in_code_units()));
-        return true;
-    };
-
-    if (!include_number(*minimum) || !include_number(*maximum))
-        return {};
-    if (!step.has_value() || !include_number(*step))
-        include_number(u"1"sv);
-    return integer_columns + fractional_columns + (fractional_columns > 0 ? 1u : 0u);
+    if (auto size = DOM::RustFFI::rust_html_input_number_size_in_characters(this); size != 0)
+        return size;
+    return {};
 }
 
 // https://html.spec.whatwg.org/multipage/input.html#dom-input-height
@@ -2573,10 +2522,10 @@ bool HTMLInputElement::before_stepping_by_user_interaction(Utf16String const& va
     //          longer fully active.
     //          We also leave it alone if the event changes the element's type or makes it immutable.
     auto type_state_before_event = type_state();
-    UIEvents::InputEventInit before_input_event_init;
+    UIEvents::InputEventOptions before_input_event_init;
     before_input_event_init.input_type = UIEvents::InputTypes::insertText;
     before_input_event_init.data = value_as_string;
-    auto before_input_event = UIEvents::InputEvent::create_from_platform_event(UIEvents::EventNames::beforeinput, before_input_event_init, {}, HighResolutionTime::current_high_resolution_time(relevant_global_object(*this)));
+    auto before_input_event = UIEvents::create_input_event_from_platform_event(UIEvents::EventNames::beforeinput, before_input_event_init, {}, HighResolutionTime::current_high_resolution_time(relevant_global_object(*this)));
     if (!dispatch_event(before_input_event) || !document().is_fully_active())
         return false;
     return type_state() == type_state_before_event && is_mutable();
@@ -2586,7 +2535,7 @@ bool HTMLInputElement::before_stepping_by_user_interaction(Utf16String const& va
 //         events that such a change of the value fires.
 void HTMLInputElement::step_for_user_interaction(StepDirection direction, CommitChange commit_change)
 {
-    if (type_state() != TypeAttributeState::Number || !is_mutable() || !DOM::RustFFI::rust_html_input_has_allowed_value_step(this))
+    if (type_state() != TypeAttributeState::Number || !is_mutable() || !allowed_value_step().has_value())
         return;
 
     auto outcome = DOM::RustFFI::rust_html_input_step_up_or_down(this, direction == StepDirection::Down, 1, true);
@@ -2665,61 +2614,6 @@ bool HTMLInputElement::suffering_from_being_missing() const
     }
 }
 
-// https://html.spec.whatwg.org/multipage/input.html#valid-e-mail-address
-static regex::ECMAScriptRegex& valid_email_address_regex()
-{
-    static NeverDestroyed<regex::ECMAScriptRegex> regex { MUST(regex::ECMAScriptRegex::compile(
-        "^[a-zA-Z0-9.!#$%&'*+\\/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$"_utf16,
-        regex::ECMAScriptCompileFlags {})) };
-    return *regex;
-}
-
-// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-a-type-mismatch
-bool HTMLInputElement::suffering_from_a_type_mismatch() const
-{
-    auto input = value();
-    switch (type_state()) {
-    // https://html.spec.whatwg.org/multipage/input.html#url-state-(type%3Durl)%3Asuffering-from-a-type-mismatch
-    case TypeAttributeState::URL:
-        // While the value of the element is neither the empty string nor a valid absolute URL, the element is suffering from a type mismatch.
-        // AD-HOC: https://github.com/whatwg/html/issues/11083 and https://github.com/web-platform-tests/wpt/pull/51011
-        //         We intentionally don't check if the value is a "valid absolute URL", because that's not what other
-        //         engines actually do. So we instead just implement what matches the behavior in existing engines.
-        return !input.is_empty() && !DOMURL::parse(input.utf16_view()).has_value();
-
-    // https://html.spec.whatwg.org/multipage/input.html#email-state-(type%3Demail)%3Asuffering-from-a-type-mismatch
-    case TypeAttributeState::Email: {
-        // When the multiple attribute is not specified on the element: While the value of the element is neither the
-        // empty string nor a single valid email address, the element is suffering from a type mismatch.
-        if (!has_attribute(HTML::AttributeNames::multiple))
-            return !input.is_empty() && valid_email_address_regex().exec(input.utf16_view(), 0) != regex::MatchResult::Match;
-
-        // When the multiple attribute is specified on the element: While the value of the element is not a valid email
-        // address list, the element is suffering from a type mismatch.
-        // https://html.spec.whatwg.org/multipage/input.html#valid-e-mail-address-list
-        // A valid email address list is a set of comma-separated tokens, where each token is itself a valid email
-        // address. To obtain the list of tokens from a valid email address list, an implementation must split the
-        // string on commas.
-        bool valid = true;
-
-        input.for_each_split_view(',', SplitBehavior::Nothing, [&](auto const& address) {
-            if (valid_email_address_regex().exec(address, 0) == regex::MatchResult::Match)
-                return IterationDecision::Continue;
-
-            valid = false;
-            return IterationDecision::Break;
-        });
-
-        return !valid;
-    }
-
-    default:
-        break;
-    }
-
-    return false;
-}
-
 // https://html.spec.whatwg.org/multipage/input.html#the-pattern-attribute%3Asuffering-from-a-pattern-mismatch
 bool HTMLInputElement::suffering_from_a_pattern_mismatch() const
 {
@@ -2759,70 +2653,6 @@ bool HTMLInputElement::suffering_from_a_pattern_mismatch() const
     }
 
     return regexp_object->exec(value.utf16_view(), 0) != regex::MatchResult::Match;
-}
-
-// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#suffering-from-bad-input
-bool HTMLInputElement::suffering_from_bad_input() const
-{
-    auto relevant_value = this->relevant_value();
-
-    switch (type_state()) {
-    case TypeAttributeState::Email:
-        // https://html.spec.whatwg.org/multipage/input.html#email-state-(type%3Demail)%3Asuffering-from-bad-input
-        // While the user interface is representing input that the user agent cannot convert to punycode, the control is suffering from bad input.
-        // FIXME: Implement this once email addresses are converted to punycode.
-
-        // https://html.spec.whatwg.org/multipage/input.html#email-state-(type%3Demail)%3Asuffering-from-bad-input-2
-        // While the user interface describes a situation where an individual value contains a U+002C COMMA (,) or is representing input that the user agent
-        // cannot convert to punycode, the control is suffering from bad input.
-        // FIXME: Implement this once email addresses are converted to punycode.
-        break;
-    case TypeAttributeState::Date:
-        // https://html.spec.whatwg.org/multipage/input.html#date-state-(type%3Ddate)%3Asuffering-from-bad-input
-        // While the user interface describes input that the user agent cannot convert to a valid date string, the control is suffering from bad input.
-        if (!m_date_time_fields.is_empty())
-            return date_time_fields_describe_bad_input();
-        return !relevant_value.is_empty() && !is_valid_value_string(relevant_value);
-    case TypeAttributeState::Month:
-        // https://html.spec.whatwg.org/multipage/input.html#month-state-(type%3Dmonth)%3Asuffering-from-bad-input
-        // While the user interface describes input that the user agent cannot convert to a valid month string, the control is suffering from bad input.
-        if (!m_date_time_fields.is_empty())
-            return date_time_fields_describe_bad_input();
-        return !relevant_value.is_empty() && !is_valid_value_string(relevant_value);
-    case TypeAttributeState::Week:
-        // https://html.spec.whatwg.org/multipage/input.html#week-state-(type%3Dweek)%3Asuffering-from-bad-input
-        // While the user interface describes input that the user agent cannot convert to a valid week string, the control is suffering from bad input.
-        if (!m_date_time_fields.is_empty())
-            return date_time_fields_describe_bad_input();
-        return !relevant_value.is_empty() && !is_valid_value_string(relevant_value);
-    case TypeAttributeState::Time:
-        // https://html.spec.whatwg.org/multipage/#time-state-(type=time):suffering-from-bad-input
-        // While the user interface describes input that the user agent cannot convert to a valid time string, the control is suffering from bad input.
-        if (!m_date_time_fields.is_empty())
-            return date_time_fields_describe_bad_input();
-        return !relevant_value.is_empty() && !is_valid_value_string(relevant_value);
-    case TypeAttributeState::LocalDateAndTime:
-        // https://html.spec.whatwg.org/multipage/input.html#local-date-and-time-state-(type%3Ddatetime-local)%3Asuffering-from-bad-input
-        // While the user interface describes input that the user agent cannot convert to a valid normalized local date and time string, the control is suffering from bad input.
-        if (!m_date_time_fields.is_empty())
-            return date_time_fields_describe_bad_input();
-        return !relevant_value.is_empty() && !is_valid_value_string(relevant_value);
-    case TypeAttributeState::Number:
-        // https://html.spec.whatwg.org/multipage/input.html#number-state-(type%3Dnumber)%3Asuffering-from-bad-input
-        // While the user interface describes input that the user agent cannot convert to a valid floating-point number, the control is suffering from bad input.
-        return !relevant_value.is_empty() && !is_valid_floating_point_number(relevant_value);
-    case TypeAttributeState::Range:
-        // https://html.spec.whatwg.org/multipage/input.html#range-state-(type%3Drange)%3Asuffering-from-bad-input
-        // While the user interface describes input that the user agent cannot convert to a valid floating-point number, the control is suffering from bad input.
-        return !relevant_value.is_empty() && !is_valid_floating_point_number(relevant_value);
-    case TypeAttributeState::Color:
-        // https://html.spec.whatwg.org/multipage/input.html#color-state-(type%3Dcolor)%3Asuffering-from-bad-input
-        // While the element's value is not the empty string and parsing it returns failure, the control is suffering from bad input.
-        return !relevant_value.is_empty() && !parse_a_css_color_value(relevant_value);
-    default:
-        break;
-    }
-    return false;
 }
 
 void HTMLInputElement::did_pick_date(Optional<Utf16String> picked_value)
@@ -2877,6 +2707,109 @@ bool HTMLInputElement::is_mutable() const
         // https://html.spec.whatwg.org/multipage/input.html#the-readonly-attribute:concept-fe-mutable
         // The readonly attribute is a boolean attribute that controls whether or not the user can edit the form control. When specified, the element is not mutable.
         && !(has_attribute(AttributeNames::readonly) && is_allowed_to_be_readonly());
+}
+
+}
+
+// NB: The exports for the Rust bindings of HTMLInputElement, declared on the Rust side in
+//     Libraries/LibWeb/Bindings/Rust/src/html/html_input_element.rs.
+namespace Web::HTML {
+
+enum class InputElementBoolean : u8 {
+    Checked,
+    Indeterminate,
+};
+
+enum class InputElementDimension : u8 {
+    Height,
+    Width,
+};
+
+extern "C" {
+bool web_html_input_element_boolean(HTMLInputElement*, InputElementBoolean);
+void web_html_input_element_set_boolean(HTMLInputElement*, InputElementBoolean, bool value);
+u32 web_html_input_element_dimension(HTMLInputElement*, InputElementDimension);
+void web_html_input_element_set_dimension(HTMLInputElement*, InputElementDimension, u32 value);
+FlatPtr web_html_input_element_type(HTMLInputElement*);
+void web_html_input_element_set_type(HTMLInputElement*, FlatPtr value);
+Bindings::RustInterfaceCell* web_html_input_element_files(HTMLInputElement*);
+void web_html_input_element_set_files(HTMLInputElement*, Bindings::RustInterfaceCell* files);
+bool web_html_input_element_show_picker(DOM::RustFFI::HookException*, HTMLInputElement*);
+}
+
+bool web_html_input_element_boolean(HTMLInputElement* element, InputElementBoolean which)
+{
+    switch (which) {
+    case InputElementBoolean::Checked:
+        return element->checked();
+    case InputElementBoolean::Indeterminate:
+        return element->indeterminate();
+    }
+    VERIFY_NOT_REACHED();
+}
+
+void web_html_input_element_set_boolean(HTMLInputElement* element, InputElementBoolean which, bool value)
+{
+    switch (which) {
+    case InputElementBoolean::Checked:
+        element->set_checked(value);
+        return;
+    case InputElementBoolean::Indeterminate:
+        element->set_indeterminate(value);
+        return;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+u32 web_html_input_element_dimension(HTMLInputElement* element, InputElementDimension which)
+{
+    switch (which) {
+    case InputElementDimension::Height:
+        return element->height();
+    case InputElementDimension::Width:
+        return element->width();
+    }
+    VERIFY_NOT_REACHED();
+}
+
+void web_html_input_element_set_dimension(HTMLInputElement* element, InputElementDimension which, u32 value)
+{
+    switch (which) {
+    case InputElementDimension::Height:
+        element->set_height(value);
+        return;
+    case InputElementDimension::Width:
+        element->set_width(value);
+        return;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+FlatPtr web_html_input_element_type(HTMLInputElement* element)
+{
+    return element->type().into_raw();
+}
+
+void web_html_input_element_set_type(HTMLInputElement* element, FlatPtr value)
+{
+    auto string = Utf16String::from_raw(value);
+    element->set_type(string);
+}
+
+Bindings::RustInterfaceCell* web_html_input_element_files(HTMLInputElement* element)
+{
+    return element->files().ptr();
+}
+
+void web_html_input_element_set_files(HTMLInputElement* element, Bindings::RustInterfaceCell* files)
+{
+    element->set_files(static_cast<FileAPI::FileList*>(files));
+}
+
+bool web_html_input_element_show_picker(DOM::RustFFI::HookException* exception, HTMLInputElement* element)
+{
+    auto result = element->show_picker();
+    return DOM::completed_normally(*exception, result);
 }
 
 }
