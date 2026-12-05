@@ -2639,7 +2639,7 @@ ErrorOr<void> DerpBirdChrome::command(JsonValue const& value)
 void DerpBirdChrome::update_display_metadata(double device_pixel_ratio, Optional<u64> display_id, double refresh_rate)
 {
     m_shell->set_device_pixel_ratio(device_pixel_ratio);
-    m_shell->set_display_metadata(display_id, refresh_rate, false);
+    m_shell->set_display_metadata(display_id, refresh_rate, {});
 }
 
 void DerpBirdChrome::resizeEvent(QResizeEvent* event)
