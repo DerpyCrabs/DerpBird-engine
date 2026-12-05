@@ -1,0 +1,7 @@
+hidden: autoplay paused=true, time=0
+hidden: scripted paused=true, resolved=false, time=0
+hidden: cancelled pause rejected with AbortError
+visible: autoplay paused=false
+visible: scripted paused=false, resolved=true
+visible: cancelled paused=true
+re-hidden: scripted paused=false

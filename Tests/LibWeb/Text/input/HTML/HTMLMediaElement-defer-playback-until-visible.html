@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<script>
+    promiseTest(async () => {
+        internals.setTestTimeout(15_000);
+        internals.setAutoplayPolicy("block-audio");
+
+        // Create a child document while the page is hidden so the child has never been visible.
+        await setSystemVisibilityState("hidden");
+
+        const iframe = document.createElement("iframe");
+        const videoUrl = new URL("../../../Assets/test-webm.webm", location.href).href;
+        iframe.srcdoc = `<!DOCTYPE html>
+            <video id="autoplay" autoplay muted preload="auto" src="${videoUrl}"></video>
+            <video id="scripted" muted preload="auto" src="${videoUrl}"></video>
+            <video id="cancelled" muted preload="auto" src="${videoUrl}"></video>
+        `;
+        await new Promise(resolve => {
+            iframe.addEventListener("load", resolve, { once: true });
+            document.body.appendChild(iframe);
+        });
+
+        const doc = iframe.contentDocument;
+        const autoplayVideo = doc.getElementById("autoplay");
+        const scriptedVideo = doc.getElementById("scripted");
+        const cancelledVideo = doc.getElementById("cancelled");
+
+        const waitCanPlayThrough = video => video.readyState >= HTMLMediaElement.HAVE_ENOUGH_DATA
+            ? Promise.resolve()
+            : new Promise(resolve => video.addEventListener("canplaythrough", resolve, { once: true }));
+
+        await Promise.all([
+            waitCanPlayThrough(autoplayVideo),
+            waitCanPlayThrough(scriptedVideo),
+            waitCanPlayThrough(cancelledVideo),
+        ]);
+
+        let scriptedResolved = false;
+        const scriptedPlay = scriptedVideo.play().then(() => { scriptedResolved = true; });
+
+        let cancelledError = "none";
+        const cancelledPlay = cancelledVideo.play().catch(error => { cancelledError = error.name; });
+
+        // Give media element tasks a chance to run while still hidden.
+        await new Promise(resolve => setTimeout(resolve, 100));
+
+        println(`hidden: autoplay paused=${autoplayVideo.paused}, time=${autoplayVideo.currentTime}`);
+        println(`hidden: scripted paused=${scriptedVideo.paused}, resolved=${scriptedResolved}, time=${scriptedVideo.currentTime}`);
+
+        cancelledVideo.pause();
+        await cancelledPlay;
+        println(`hidden: cancelled pause rejected with ${cancelledError}`);
+
+        // Becoming visible for the first time should start both deferred autoplay and deferred play().
+        const autoplayPlaying = new Promise(resolve => autoplayVideo.addEventListener("playing", resolve, { once: true }));
+        await setSystemVisibilityState("visible");
+        await Promise.all([autoplayPlaying, scriptedPlay]);
+
+        println(`visible: autoplay paused=${autoplayVideo.paused}`);
+        println(`visible: scripted paused=${scriptedVideo.paused}, resolved=${scriptedResolved}`);
+        println(`visible: cancelled paused=${cancelledVideo.paused}`);
+
+        // Once the document has been visible, playback should still work if hidden again.
+        autoplayVideo.pause();
+        scriptedVideo.pause();
+        await setSystemVisibilityState("hidden");
+        await scriptedVideo.play();
+        println(`re-hidden: scripted paused=${scriptedVideo.paused}`);
+        scriptedVideo.pause();
+        await setSystemVisibilityState("visible");
+    });
+</script>

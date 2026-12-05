@@ -338,6 +338,8 @@ void HTMLMediaElement::initialize_element()
         if (sink_predicate_may_query_layout_node)
             self.sync_video_sink_ticking();
         self.update_screen_wake_lock();
+        if (visibility_state == VisibilityState::Visible)
+            self.resume_deferred_playback_if_needed();
     }));
 
     static constexpr int capture_keepalive_timeout_ms = 5000;
@@ -556,6 +558,8 @@ void HTMLMediaElement::adopted_from(DOM::Document& old_document)
     update_screen_wake_lock();
 
     update_pending_activity();
+    if (document().has_ever_been_visible())
+        resume_deferred_playback_if_needed();
 }
 
 void HTMLMediaElement::cancel_the_fetching_process()
@@ -599,6 +603,11 @@ bool HTMLMediaElement::rust_media_step(DOM::Node* node, DOM::RustFFI::MediaStep 
         return self.m_playback_manager->state() == Media::PlaybackState::Ended;
     case Step::IsAllowedToPlay:
         return self.is_allowed_to_play();
+    case Step::ShouldDeferPlaybackUntilVisible:
+        return self.should_defer_playback_until_visible();
+    case Step::CancelDeferredPlaybackUntilVisible:
+        self.cancel_deferred_playback_until_visible("Media playback was paused"_utf16);
+        return false;
     case Step::NodeDocumentAllowsAutoplay:
         return !has_flag(self.document().active_sandboxing_flag_set(), SandboxingFlagSet::SandboxedAutomaticFeatures)
             && self.document().is_allowed_to_use_feature(DOM::PolicyControlledFeature::Autoplay);
@@ -735,6 +744,8 @@ bool HTMLMediaElement::rust_media_step(DOM::Node* node, DOM::RustFFI::MediaStep 
         self.forget_media_resource_specific_tracks();
         return false;
     case Step::RejectPendingPlayPromisesForAbortedLoad: {
+        self.m_deferred_play_until_visible = false;
+        self.update_pending_activity();
         auto promises = self.take_pending_play_promises();
         self.reject_pending_play_promises<WebIDL::AbortError>(promises, "Media playback was aborted"_utf16);
         return false;
@@ -1180,12 +1191,19 @@ void HTMLMediaElement::play(GC::Ref<WebIDL::Promise> promise)
     // 3. Let promise be a new promise and append promise to the list of pending play promises.
     m_pending_play_promises.append(promise);
 
+    if (should_defer_playback_until_visible()) {
+        m_deferred_play_until_visible = true;
+        update_pending_activity();
+        return;
+    }
+
     // 4. Run the internal play steps for the media element.
     play_element();
 }
 
 void HTMLMediaElement::play_from_user_interaction()
 {
+    m_deferred_play_until_visible = false;
     play_element();
 }
 
@@ -2358,8 +2376,14 @@ void HTMLMediaElement::on_media_stream_active_change(bool active)
         // Once playback has ended, it won't resume if new MediaStreamTracks are added to the MediaStream unless
         // autoplay is true or the element is restarted, e.g., by the web application calling play().
         // NB: Resuming by itself is autoplaying, which the user agent has to allow as it would at first.
-        if (is_allowed_to_play())
-            play_element();
+        if (is_allowed_to_play()) {
+            if (should_defer_playback_until_visible()) {
+                m_deferred_play_until_visible = true;
+                update_pending_activity();
+            } else {
+                play_element();
+            }
+        }
     }
     upon_has_ended_playback_possibly_changed();
 }
@@ -2657,6 +2681,7 @@ void HTMLMediaElement::process_media_data(DOM::RustFFI::MediaFetchingStatus fetc
 // https://html.spec.whatwg.org/multipage/media.html#dedicated-media-source-failure-steps
 void HTMLMediaElement::handle_media_source_failure(Utf16String const& error_message)
 {
+    m_deferred_play_until_visible = false;
     auto promises = take_pending_play_promises();
     if (!DOM::RustFFI::rust_html_media_dedicated_media_source_failure_steps(this, error_message.raw_identity()))
         return;
@@ -2891,7 +2916,9 @@ void HTMLMediaElement::set_delaying_the_load_event(bool delaying)
 
 void HTMLMediaElement::update_pending_activity()
 {
-    relevant_window_or_worker_global_scope(*this).set_has_pending_activity(*this, DOM::RustFFI::rust_html_media_should_be_kept_alive(this));
+    auto should_keep_alive = (m_deferred_play_until_visible && document().is_fully_active())
+        || DOM::RustFFI::rust_html_media_should_be_kept_alive(this);
+    relevant_window_or_worker_global_scope(*this).set_has_pending_activity(*this, should_keep_alive);
 }
 
 // https://html.spec.whatwg.org/multipage/media.html#allowed-to-play
@@ -2901,6 +2928,52 @@ bool HTMLMediaElement::is_allowed_to_play() const
     // current context.
     auto is_audible = effective_media_volume() == 0.0 ? IsAudible::No : IsAudible::Yes;
     return system_allows_media_playback(document(), is_audible);
+}
+
+bool HTMLMediaElement::should_defer_playback_until_visible() const
+{
+    return !document().has_ever_been_visible();
+}
+
+void HTMLMediaElement::cancel_deferred_playback_until_visible(Utf16String reason)
+{
+    if (!m_deferred_play_until_visible)
+        return;
+
+    m_deferred_play_until_visible = false;
+    update_pending_activity();
+
+    auto promises = take_pending_play_promises();
+    if (!promises.is_empty())
+        reject_pending_play_promises<WebIDL::AbortError>(promises, move(reason));
+}
+
+void HTMLMediaElement::resume_deferred_playback_if_needed()
+{
+    if (should_defer_playback_until_visible() || !document().is_fully_active())
+        return;
+
+    if (m_deferred_play_until_visible) {
+        m_deferred_play_until_visible = false;
+        update_pending_activity();
+
+        if (!is_allowed_to_play()) {
+            auto promises = take_pending_play_promises();
+            reject_pending_play_promises<WebIDL::NotAllowedError>(promises, "Media playback is not allowed without user interaction"_utf16);
+            return;
+        }
+
+        if (m_error && m_error->code() == MediaError::Code::SrcNotSupported) {
+            auto promises = take_pending_play_promises();
+            reject_pending_play_promises<WebIDL::NotSupportedError>(promises, m_error->message());
+            return;
+        }
+
+        play_element();
+        return;
+    }
+
+    DOM::RustFFI::rust_html_media_resume_autoplay_after_becoming_visible(this);
 }
 
 void HTMLMediaElement::upon_has_ended_playback_possibly_changed()

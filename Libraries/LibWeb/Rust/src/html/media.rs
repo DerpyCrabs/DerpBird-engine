@@ -659,35 +659,7 @@ fn ready_state_change_steps(
         // canplaythrough at the element.
         queue_task(main_thread, element, MediaTask::FireCanplaythrough);
 
-        // If the element is not eligible for autoplay, then the user agent must abort these substeps.
-        if !is_eligible_for_autoplay(main_thread, element) {
-            return;
-        }
-
-        // The user agent may run the following substeps:
-        if step(main_thread, element, MediaStep::IsAllowedToPlay) {
-            // Set the paused attribute to false.
-            set_paused(main_thread, element, false);
-
-            // If the element's show poster flag is true, set it to false and run the time marches on steps.
-            if media_core(&element).has(MEDIA_SHOW_POSTER) {
-                set_show_poster(main_thread, element, false);
-                step(main_thread, element, MediaStep::TimeMarchesOn);
-
-                // AD-HOC: Playing indicates user interaction that should allow loading data ahead.
-                step(
-                    main_thread,
-                    element,
-                    MediaStep::StopSuspendingTheDownloadAfterFirstFrame,
-                );
-            }
-
-            // Queue a media element task given the element to fire an event named play at the element.
-            queue_task(main_thread, element, MediaTask::FirePlay);
-
-            // Notify about playing for the element.
-            notify_about_playing(main_thread, element);
-        }
+        try_autoplay(main_thread, element);
 
         // FIXME: Alternatively, if the element is a video element, the user agent may start observing whether the
         //        element intersects the viewport. When the element starts intersecting the viewport, if the element is
@@ -696,6 +668,43 @@ fn ready_state_change_steps(
         //        run the following substeps:
         //            Run the internal pause steps and set the can autoplay flag to true.
         //            Queue a media element task given the element to fire an event named pause at the element.
+    }
+}
+
+fn try_autoplay(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    // If the element is not eligible for autoplay, then the user agent must abort these substeps.
+    if !is_eligible_for_autoplay(main_thread, element) {
+        return;
+    }
+
+    // AD-HOC: Defer autoplay in background tabs that have never been visible until the user switches to them.
+    if step(main_thread, element, MediaStep::ShouldDeferPlaybackUntilVisible) {
+        return;
+    }
+
+    // The user agent may run the following substeps:
+    if step(main_thread, element, MediaStep::IsAllowedToPlay) {
+        // Set the paused attribute to false.
+        set_paused(main_thread, element, false);
+
+        // If the element's show poster flag is true, set it to false and run the time marches on steps.
+        if media_core(&element).has(MEDIA_SHOW_POSTER) {
+            set_show_poster(main_thread, element, false);
+            step(main_thread, element, MediaStep::TimeMarchesOn);
+
+            // AD-HOC: Playing indicates user interaction that should allow loading data ahead.
+            step(
+                main_thread,
+                element,
+                MediaStep::StopSuspendingTheDownloadAfterFirstFrame,
+            );
+        }
+
+        // Queue a media element task given the element to fire an event named play at the element.
+        queue_task(main_thread, element, MediaTask::FirePlay);
+
+        // Notify about playing for the element.
+        notify_about_playing(main_thread, element);
     }
 }
 
@@ -790,6 +799,8 @@ fn play_element(main_thread: &mut MainThread<'_>, element: NodeRef) {
 fn pause_element(main_thread: &mut MainThread<'_>, element: NodeRef) {
     // 1. Set the media element's can autoplay flag to false.
     set_can_autoplay(main_thread, element, false);
+
+    step(main_thread, element, MediaStep::CancelDeferredPlaybackUntilVisible);
 
     // 2. If the media element's paused attribute is false, run the following steps:
     if !media_core(&element).paused() {
@@ -1777,6 +1788,37 @@ pub unsafe extern "C" fn rust_html_media_play_element(element: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
     let (mut main_thread, element) = unsafe { media_element(element) };
     play_element(&mut main_thread, element);
+}
+
+/// Resumes autoplay/fetch that was deferred while the document had never been visible.
+///
+/// # Safety
+///
+/// As for [`media_element`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_media_resume_autoplay_after_becoming_visible(element: &NodeCell) {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, element) = unsafe { media_element(element) };
+
+    if !is_eligible_for_autoplay(&mut main_thread, element)
+        || step(&mut main_thread, element, MediaStep::ShouldDeferPlaybackUntilVisible)
+        || !step(&mut main_thread, element, MediaStep::IsAllowedToPlay)
+    {
+        return;
+    }
+
+    if media_core(&element).has(MEDIA_WAITING_FOR_AN_IMPLEMENTATION_DEFINED_EVENT) {
+        crate::html::media_data::continue_fetching_the_resource_after_an_implementation_defined_event(
+            &mut main_thread,
+            element,
+        );
+    }
+
+    step(&mut main_thread, element, MediaStep::UpdateDownloadSuspension);
+
+    if media_core(&element).ready_state.get() == HAVE_ENOUGH_DATA {
+        try_autoplay(&mut main_thread, element);
+    }
 }
 
 /// # Safety

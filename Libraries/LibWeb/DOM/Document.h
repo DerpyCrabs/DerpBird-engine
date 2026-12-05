@@ -1023,6 +1023,7 @@ public:
 
     bool hidden() const;
     HTML::VisibilityState visibility_state() const { return m_visibility_state; }
+    bool has_ever_been_visible() const { return m_has_ever_been_visible; }
 
     // Whether a media element of this document is producing audible output (see HTMLMediaElement::update_audio_play_state()).
     bool is_playing_audio() const;
@@ -2319,6 +2320,7 @@ private:
 
     // https://html.spec.whatwg.org/multipage/interaction.html#visibility-state
     HTML::VisibilityState m_visibility_state { HTML::VisibilityState::Hidden };
+    bool m_has_ever_been_visible { false };
 
     // https://html.spec.whatwg.org/multipage/dom.html#load-timing-info
     DocumentLoadTimingInfo m_load_timing_info;

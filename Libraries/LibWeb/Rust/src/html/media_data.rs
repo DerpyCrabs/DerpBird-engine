@@ -152,7 +152,10 @@ fn should_suspend_the_download(main_thread: &mut MainThread<'_>, element: NodeRe
     if !core.paused() || core.has(MEDIA_SEEKING) {
         return false;
     }
-    if is_eligible_for_autoplay(main_thread, element) && step(main_thread, element, MediaStep::IsAllowedToPlay) {
+    if is_eligible_for_autoplay(main_thread, element)
+        && !step(main_thread, element, MediaStep::ShouldDeferPlaybackUntilVisible)
+        && step(main_thread, element, MediaStep::IsAllowedToPlay)
+    {
         return false;
     }
 
@@ -180,7 +183,10 @@ fn should_wait_for_an_implementation_defined_event_before_fetching_the_resource(
         return false;
     }
 
-    if is_eligible_for_autoplay(main_thread, element) && step(main_thread, element, MediaStep::IsAllowedToPlay) {
+    if is_eligible_for_autoplay(main_thread, element)
+        && !step(main_thread, element, MediaStep::ShouldDeferPlaybackUntilVisible)
+        && step(main_thread, element, MediaStep::IsAllowedToPlay)
+    {
         return false;
     }
 

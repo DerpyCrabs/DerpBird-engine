@@ -1942,7 +1942,7 @@ ErrorOr<JsonValue> DerpBirdChrome::request(JsonValue const& data)
         return snapshot();
     if (type == "sources.page"sv || type == "sources.toggle"sv) {
         auto* tab = m_window.current_tab();
-        if (!tab) return Error::from_string_literal("No active page");
+        if (!tab || !tab->is_loaded()) return Error::from_string_literal("No active page");
         auto& styles = *TRY(Application::the().derpbird_style_store());
         auto& scripts = *TRY(Application::the().derpbird_script_store());
         if (type == "sources.toggle"sv) {

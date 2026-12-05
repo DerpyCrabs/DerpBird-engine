@@ -5560,6 +5560,8 @@ void Document::update_the_visibility_state(HTML::VisibilityState visibility_stat
 
     // 2. Set document's visibility state to visibilityState.
     m_visibility_state = visibility_state;
+    if (m_visibility_state == HTML::VisibilityState::Visible)
+        m_has_ever_been_visible = true;
     rendering_pending_document_changed(*this);
 
     // 3. Queue a new VisibilityStateEntry whose visibility state is visibilityState and whose timestamp is the current
@@ -7540,6 +7542,8 @@ void Document::set_initial_visibility_state(HTML::VisibilityState visibility_sta
 {
     // 1. Set document's visibility state to visibility state.
     m_visibility_state = visibility_state;
+    if (m_visibility_state == HTML::VisibilityState::Visible)
+        m_has_ever_been_visible = true;
     rendering_pending_document_changed(*this);
     // The Window's timers follow the document's visibility from here on (see
     // WindowOrWorkerGlobalScopeMixin::document_visibility_state_changed()).

@@ -826,7 +826,7 @@ void BrowserWindow::restore_tabs(Vector<RestoredSessionTab> const& tabs, i64 act
     create_restored_tab(tabs[active_index], 0, false);
     for (size_t i = 0; i < tabs.size(); ++i) {
         if (i != active_index)
-            create_restored_tab(tabs[i], static_cast<int>(i), false);
+            create_restored_tab(tabs[i], static_cast<int>(i), !tabs[i].pinned);
     }
 }
 

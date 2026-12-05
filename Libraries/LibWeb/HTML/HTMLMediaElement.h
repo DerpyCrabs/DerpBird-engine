@@ -376,6 +376,9 @@ private:
 
     bool is_eligible_for_autoplay() const;
     bool is_allowed_to_play() const;
+    bool should_defer_playback_until_visible() const;
+    void cancel_deferred_playback_until_visible(Utf16String reason);
+    void resume_deferred_playback_if_needed();
 
     void set_network_state(NetworkState);
     void set_delaying_the_load_event(bool);
@@ -460,6 +463,7 @@ private:
     mutable bool m_video_frame_was_recently_captured { false };
 
     bool m_is_showing_statistics { false };
+    bool m_deferred_play_until_visible { false };
 
     OwnPtr<MediaClient::RemotePlaybackManager> m_playback_manager;
     OwnPtr<MediaStreamPlayback> m_media_stream_playback;
