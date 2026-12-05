@@ -921,7 +921,7 @@ void HubConnection::app_open_new_tab(Vector<URL::URL> urls, ByteString activatio
     if (application.on_new_tab) {
         application.on_new_tab(urls);
 #if defined(LADYBIRD_HAS_WAYLAND_ACTIVATION)
-        if (auto* window = application.non_private_window_if_any(); window && window->windowHandle() && !activation_token.is_empty())
+        if (auto* window = application.external_link_window_if_any(); window && window->windowHandle() && !activation_token.is_empty())
             activate_external_url_window(*window->windowHandle(), activation_token);
 #else
         (void)activation_token;
@@ -933,6 +933,13 @@ void HubConnection::app_open_new_window(Vector<URL::URL> urls, WebView::IsPrivat
 {
     if (auto& application = Application::the(); application.on_new_window)
         application.on_new_window(urls, is_private, app_window);
+}
+
+void HubConnection::app_open_named_window(String name, Vector<URL::URL> urls, ByteString activation_token)
+{
+    auto& application = Application::the();
+    if (application.on_named_window)
+        application.on_named_window(name, urls, activation_token);
 }
 
 void HubConnection::web_ui_opened(u64 web_ui_id, String host, WebView::IsPrivate is_private)

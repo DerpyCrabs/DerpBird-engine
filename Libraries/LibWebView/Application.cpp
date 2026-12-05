@@ -384,6 +384,7 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
     bool force_video_decoder_server = false;
     Vector<ByteString> content_blocker_list_paths;
     Optional<StringView> resource_substitution_map_path;
+    Optional<StringView> window_name;
     bool enable_autoplay = false;
     bool expose_experimental_interfaces = false;
     bool expose_internals_object = false;
@@ -456,6 +457,7 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
         .hide_mode = Core::ArgsParser::OptionHideMode::CommandLineAndMarkdown,
     });
     args_parser.add_option(app_url, "Open an HTTP or HTTPS URL in a standalone application window", "app", 0, "url");
+    args_parser.add_option(window_name, "Open or focus a named browser window", "window", 'w', "name");
     args_parser.add_option(new_window, "Force opening in a new window", "new-window", 'n');
     args_parser.add_option(private_window, "Make the window opened by --new-window private", "private");
 #if !defined(AK_OS_WINDOWS)
@@ -579,10 +581,22 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
     if (app_url.has_value()) {
         if (private_window)
             return Error::from_string_literal("--app and --private cannot be combined");
+        if (window_name.has_value())
+            return Error::from_string_literal("--app and --window cannot be combined");
         auto url = URL::Parser::basic_parse(*app_url);
         if (!url.has_value() || (url->scheme() != "http"sv && url->scheme() != "https"sv) || !raw_urls.is_empty())
             return Error::from_string_literal("--app requires one HTTP or HTTPS URL");
         raw_urls.append(app_url->to_byte_string());
+    }
+
+    Optional<String> parsed_window_name;
+    if (window_name.has_value()) {
+        if (private_window)
+            return Error::from_string_literal("--window and --private cannot be combined");
+        auto trimmed = window_name->trim_whitespace();
+        if (trimmed.is_empty() || trimmed.length() > 64)
+            return Error::from_string_literal("--window requires a non-empty window name");
+        parsed_window_name = TRY(String::from_utf8(trimmed));
     }
 
     m_stats_log = TRY(Core::StatsLog::create(stats_log_directory, "ladybird"sv));
@@ -629,6 +643,7 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
         .raw_urls = move(raw_urls),
         .headless_mode = headless_mode,
         .new_window = app_url.has_value() ? NewWindow::App : private_window ? NewWindow::Private : (new_window ? NewWindow::Yes : NewWindow::No),
+        .window_name = move(parsed_window_name),
         .allow_popups = allow_popups ? AllowPopups::Yes : AllowPopups::No,
         .disable_scripting = disable_scripting ? DisableScripting::Yes : DisableScripting::No,
         .disable_sql_database = disable_sql_database ? DisableSQLDatabase::Yes : DisableSQLDatabase::No,
@@ -718,7 +733,7 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
     m_browser_process = make<BrowserProcess>();
     if (coordinate_browser_process) {
         auto replace_from_before = replace_browser_from_before.map([](auto milliseconds) { return UnixDateTime::from_milliseconds_since_epoch(milliseconds); });
-        auto disposition = TRY(m_browser_process->connect(m_browser_options.raw_urls, m_browser_options.new_window, profile().paths().runtime, profile_identity, ui_process_id(), replace_from_before));
+        auto disposition = TRY(m_browser_process->connect(m_browser_options.raw_urls, m_browser_options.new_window, m_browser_options.window_name, profile().paths().runtime, profile_identity, ui_process_id(), replace_from_before));
         if (disposition != BrowserProcess::ProcessDisposition::ContinueMainProcess) {
             m_should_exit_after_profile_coordination = true;
             m_browser_is_unresponsive = disposition == BrowserProcess::ProcessDisposition::BrowserIsUnresponsive;

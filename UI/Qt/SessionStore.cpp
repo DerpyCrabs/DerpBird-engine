@@ -352,9 +352,16 @@ ErrorOr<SessionStore::PersistedStorage> SessionStore::PersistedStorage::create(D
 
     auto tree_schema = TRY(database.prepare_statement("CREATE TABLE IF NOT EXISTS DerpBirdTabTree (tab_id INTEGER PRIMARY KEY REFERENCES SessionTabs(id) ON DELETE CASCADE, parent_id INTEGER REFERENCES SessionTabs(id) ON DELETE SET NULL, CHECK(tab_id != parent_id));"sv));
     TRY(database.try_execute_statement(tree_schema, {}));
+    auto windows_schema = TRY(database.prepare_statement("CREATE TABLE IF NOT EXISTS DerpBirdWindows (session_id INTEGER PRIMARY KEY REFERENCES Sessions(id) ON DELETE CASCADE, name TEXT UNIQUE, layout_overrides TEXT, is_primary INTEGER NOT NULL DEFAULT 0);"sv));
+    TRY(database.try_execute_statement(windows_schema, {}));
     Statements statements {};
     statements.tree_parent = TRY(database.prepare_statement("SELECT (SELECT parent_id FROM DerpBirdTabTree WHERE tab_id = :id) AS parent_id;"sv));
     statements.set_tree_parent = TRY(database.prepare_statement("INSERT INTO DerpBirdTabTree(tab_id, parent_id) VALUES (:id, :parent) ON CONFLICT(tab_id) DO UPDATE SET parent_id = excluded.parent_id;"sv));
+    statements.select_window_identities = TRY(database.prepare_statement("SELECT session_id, name, layout_overrides, is_primary FROM DerpBirdWindows;"sv));
+    statements.upsert_window_identity = TRY(database.prepare_statement("INSERT INTO DerpBirdWindows (session_id, name, layout_overrides, is_primary) VALUES (:id, :name, :layout_overrides, :is_primary) ON CONFLICT(session_id) DO UPDATE SET name = excluded.name, layout_overrides = excluded.layout_overrides, is_primary = excluded.is_primary;"sv));
+    statements.delete_window_identity = TRY(database.prepare_statement("DELETE FROM DerpBirdWindows WHERE session_id = :id;"sv));
+    statements.clear_primary_windows = TRY(database.prepare_statement("UPDATE DerpBirdWindows SET is_primary = 0 WHERE is_primary != 0;"sv));
+    statements.select_closed_named_sessions = TRY(database.prepare_statement("SELECT s.id, s.closed_time, s.close_sequence, s.source_window_id, s.source_tab_index, s.origin, s.active_tab_index, s.x, s.y, s.width, s.height, s.maximized FROM Sessions s JOIN DerpBirdWindows w ON w.session_id = s.id WHERE s.kind = :kind AND w.name IS NOT NULL ORDER BY s.close_sequence DESC, s.closed_time DESC, s.id DESC;"sv));
     statements.insert_session = TRY(database.prepare_statement("INSERT INTO Sessions (id, kind, closed_time, close_sequence, source_window_id, source_tab_index, origin, active_tab_index) VALUES (:id, :kind, :closed_time, :close_sequence, :source_window_id, :source_tab_index, :origin, :active_tab_index);"sv));
     statements.insert_tab = TRY(database.prepare_statement("INSERT INTO SessionTabs (id, session_id, tab_ordinal, active_url, current_used_step_index) VALUES (:id, :session_id, :tab_ordinal, :active_url, :current_used_step_index);"sv));
     statements.insert_tab_if_missing = TRY(database.prepare_statement("INSERT OR IGNORE INTO SessionTabs (id, session_id, tab_ordinal, active_url, current_used_step_index) VALUES (:id, :session_id, :tab_ordinal, :active_url, :current_used_step_index);"sv));
@@ -366,26 +373,30 @@ ErrorOr<SessionStore::PersistedStorage> SessionStore::PersistedStorage::create(D
     statements.delete_session = TRY(database.prepare_statement("DELETE FROM Sessions WHERE id = :id;"sv));
     statements.delete_tab = TRY(database.prepare_statement("DELETE FROM SessionTabs WHERE id = :id;"sv));
     statements.prune_closed = TRY(database.prepare_statement(R"#(
-        DELETE FROM Sessions WHERE kind = :kind AND id NOT IN (
-            SELECT id FROM Sessions WHERE kind = :kind ORDER BY close_sequence DESC, closed_time DESC, id DESC LIMIT :max_units);
+        DELETE FROM Sessions WHERE kind = :kind
+            AND NOT EXISTS (SELECT 1 FROM DerpBirdWindows WHERE session_id = Sessions.id AND name IS NOT NULL)
+            AND id NOT IN (
+                SELECT id FROM Sessions WHERE kind = :kind
+                    AND NOT EXISTS (SELECT 1 FROM DerpBirdWindows WHERE session_id = Sessions.id AND name IS NOT NULL)
+                ORDER BY close_sequence DESC, closed_time DESC, id DESC LIMIT :max_units);
     )#"sv));
     statements.select_max_session_id = TRY(database.prepare_statement("SELECT MAX(id) AS maximum_id FROM Sessions;"sv));
     statements.select_max_tab_id = TRY(database.prepare_statement("SELECT MAX(id) AS maximum_id FROM SessionTabs;"sv));
     statements.select_max_close_sequence = TRY(database.prepare_statement("SELECT MAX(close_sequence) AS maximum_id FROM Sessions;"sv));
-    statements.select_closed_sessions = TRY(database.prepare_statement("SELECT id, closed_time, close_sequence, source_window_id, source_tab_index, origin, active_tab_index, x, y, width, height, maximized FROM Sessions WHERE kind = :kind ORDER BY close_sequence DESC, closed_time DESC, id DESC LIMIT :max_units;"sv));
+    statements.select_closed_sessions = TRY(database.prepare_statement("SELECT id, closed_time, close_sequence, source_window_id, source_tab_index, origin, active_tab_index, x, y, width, height, maximized FROM Sessions WHERE kind = :kind AND NOT EXISTS (SELECT 1 FROM DerpBirdWindows WHERE session_id = Sessions.id AND name IS NOT NULL) ORDER BY close_sequence DESC, closed_time DESC, id DESC LIMIT :max_units;"sv));
     statements.select_session_tabs = TRY(database.prepare_statement("SELECT id, tab_ordinal, active_url, current_used_step_index, pinned FROM SessionTabs WHERE session_id = :session_id ORDER BY tab_ordinal;"sv));
     statements.select_max_activation_sequence = TRY(database.prepare_statement("SELECT MAX(activation_sequence) AS maximum_id FROM Sessions;"sv));
     statements.update_session_geometry = TRY(database.prepare_statement("UPDATE Sessions SET x = :x, y = :y, width = :width, height = :height, maximized = :maximized WHERE id = :id;"sv));
-    statements.select_open_sessions = TRY(database.prepare_statement("SELECT id, active_tab_index, activation_sequence, x, y, width, height, maximized FROM Sessions WHERE kind = :open_window_kind ORDER BY activation_sequence, id;"sv));
-    statements.select_restore_at_launch_session = TRY(database.prepare_statement("SELECT id, active_tab_index, activation_sequence, x, y, width, height, maximized FROM Sessions WHERE kind = :closed_window_kind AND restore_at_launch != 0 ORDER BY close_sequence DESC, id DESC LIMIT 1;"sv));
+    statements.select_open_sessions = TRY(database.prepare_statement("SELECT id, active_tab_index, activation_sequence, x, y, width, height, maximized, EXISTS(SELECT 1 FROM DerpBirdWindows WHERE session_id = Sessions.id AND name IS NOT NULL) AS is_named FROM Sessions WHERE kind = :open_window_kind ORDER BY activation_sequence, id;"sv));
+    statements.select_restore_at_launch_session = TRY(database.prepare_statement("SELECT id, active_tab_index, activation_sequence, x, y, width, height, maximized, EXISTS(SELECT 1 FROM DerpBirdWindows WHERE session_id = Sessions.id AND name IS NOT NULL) AS is_named FROM Sessions WHERE kind = :closed_window_kind AND restore_at_launch != 0 ORDER BY close_sequence DESC, id DESC LIMIT 1;"sv));
     statements.clear_restore_at_launch = TRY(database.prepare_statement("UPDATE Sessions SET restore_at_launch = 0 WHERE restore_at_launch != 0;"sv));
     statements.clear_startup_recovery_origin = TRY(database.prepare_statement("UPDATE Sessions SET origin = :close_action_origin WHERE origin = :startup_recovery_origin;"sv));
     statements.reopen_closed_session = TRY(database.prepare_statement("UPDATE Sessions SET kind = :open_window_kind, restore_at_launch = 0, closed_time = 0, close_sequence = 0, source_window_id = NULL, source_tab_index = NULL, origin = :origin WHERE id = :id;"sv));
     statements.recover_open_session = TRY(database.prepare_statement("UPDATE Sessions SET kind = :closed_window_kind, closed_time = :closed_time, close_sequence = :close_sequence, source_window_id = NULL, source_tab_index = NULL, origin = :origin WHERE id = :id;"sv));
-    statements.delete_empty_open_sessions = TRY(database.prepare_statement("DELETE FROM Sessions WHERE kind = :open_window_kind AND NOT EXISTS (SELECT 1 FROM SessionTabs WHERE session_id = Sessions.id);"sv));
-    statements.delete_closed_units_left_closed = TRY(database.prepare_statement("DELETE FROM Sessions WHERE kind != :open_window_kind AND restore_at_launch = 0;"sv));
+    statements.delete_empty_open_sessions = TRY(database.prepare_statement("DELETE FROM Sessions WHERE kind = :open_window_kind AND NOT EXISTS (SELECT 1 FROM SessionTabs WHERE session_id = Sessions.id) AND NOT EXISTS (SELECT 1 FROM DerpBirdWindows WHERE session_id = Sessions.id AND name IS NOT NULL);"sv));
+    statements.delete_closed_units_left_closed = TRY(database.prepare_statement("DELETE FROM Sessions WHERE kind != :open_window_kind AND restore_at_launch = 0 AND NOT EXISTS (SELECT 1 FROM DerpBirdWindows WHERE session_id = Sessions.id AND name IS NOT NULL);"sv));
     statements.delete_unpinned_tabs = TRY(database.prepare_statement("DELETE FROM SessionTabs WHERE pinned = 0;"sv));
-    statements.delete_empty_sessions = TRY(database.prepare_statement("DELETE FROM Sessions WHERE NOT EXISTS (SELECT 1 FROM SessionTabs WHERE session_id = Sessions.id);"sv));
+    statements.delete_empty_sessions = TRY(database.prepare_statement("DELETE FROM Sessions WHERE NOT EXISTS (SELECT 1 FROM SessionTabs WHERE session_id = Sessions.id) AND NOT EXISTS (SELECT 1 FROM DerpBirdWindows WHERE session_id = Sessions.id AND name IS NOT NULL);"sv));
     statements.select_lifecycle = TRY(database.prepare_statement("SELECT clean_exit, consecutive_unclean_exits, restart FROM SessionLifecycle WHERE id = 1;"sv));
     statements.write_lifecycle = TRY(database.prepare_statement("INSERT INTO SessionLifecycle (id, clean_exit, consecutive_unclean_exits, restart) VALUES (1, :clean_exit, :consecutive_unclean_exits, :restart) ON CONFLICT (id) DO UPDATE SET clean_exit = excluded.clean_exit, consecutive_unclean_exits = excluded.consecutive_unclean_exits, restart = excluded.restart;"sv));
     statements.snapshot_statements = TRY(prepare_session_history_snapshot_statements(database));
@@ -655,15 +666,18 @@ Optional<SessionStore::ClosedUnit> SessionStore::TransientStorage::take_closed_u
     return {};
 }
 
-void SessionStore::TransientStorage::prune_closed_units(UnitKind kind, u32 max_units)
+void SessionStore::TransientStorage::prune_closed_units(UnitKind kind, u32 max_units, Function<bool(SessionWindowId)> const& is_protected)
 {
+    auto protected_unit = [&](ClosedUnit const& unit) {
+        return is_protected && is_protected(unit.session_id);
+    };
     size_t count = 0;
     for (auto const& unit : m_closed_units) {
-        if (unit.kind == kind)
+        if (unit.kind == kind && !protected_unit(unit))
             ++count;
     }
     for (size_t i = 0; count > max_units && i < m_closed_units.size();) {
-        if (m_closed_units[i].kind == kind) {
+        if (m_closed_units[i].kind == kind && !protected_unit(m_closed_units[i])) {
             m_closed_units.remove(i);
             --count;
         } else {
@@ -1035,6 +1049,7 @@ ErrorOr<SessionStore::RecoveryResult> SessionStore::PersistedStorage::recover_op
             i64 active_tab_index { 0 };
             i64 activation_sequence { 0 };
             bool was_open { true };
+            bool is_named { false };
             Optional<SessionWindowGeometry> geometry;
         };
         Vector<Candidate> candidates;
@@ -1045,6 +1060,7 @@ ErrorOr<SessionStore::RecoveryResult> SessionStore::PersistedStorage::recover_op
                 .active_tab_index = TRY(row.read_integer<i64>("active_tab_index"sv)),
                 .activation_sequence = TRY(row.read_integer<i64>("activation_sequence"sv)),
                 .was_open = was_open,
+                .is_named = TRY(row.read_integer<i64>("is_named"sv)) != 0,
                 .geometry = geometry.is_error() ? Optional<SessionWindowGeometry> {} : geometry.release_value(),
             });
             return {};
@@ -1096,7 +1112,14 @@ ErrorOr<SessionStore::RecoveryResult> SessionStore::PersistedStorage::recover_op
 
             if (policy == SessionLaunchPolicy::Everything) {
                 if (pinned_tabs.is_empty() && unpinned_tabs.is_empty()) {
-                    TRY(delete_session_rows(candidate.id));
+                    if (!candidate.is_named) {
+                        TRY(delete_session_rows(candidate.id));
+                        continue;
+                    }
+                    if (!candidate.was_open)
+                        TRY(reopen_session(candidate.id));
+                    TRY(write_session_metadata(candidate.id, 0, candidate.activation_sequence));
+                    result.windows.append({ .id = candidate.id, .tabs = {}, .active_tab_index = 0, .activation_sequence = candidate.activation_sequence, .geometry = candidate.geometry });
                     continue;
                 }
                 if (!candidate.was_open)
@@ -1259,6 +1282,52 @@ ErrorOr<WebView::SessionHistorySnapshot> SessionStore::PersistedStorage::load_ta
     return load_session_history_snapshot(database, statements.snapshot_statements, tab_id, current_used_step_index);
 }
 
+ErrorOr<HashMap<SessionWindowId, WindowIdentity>> SessionStore::PersistedStorage::load_window_identities()
+{
+    HashMap<SessionWindowId, WindowIdentity> identities;
+    TRY(database->try_execute_bound_statement(
+        statements.select_window_identities,
+        [](auto&) -> ErrorOr<void> { return {}; },
+        [&](Database::ResultRow& row) -> ErrorOr<void> {
+            auto id = TRY(row.read_integer<SessionWindowId>("session_id"sv));
+            auto name = TRY(row.read_optional_text("name"sv, 64));
+            auto layout_overrides = TRY(row.read_optional_text("layout_overrides"sv, 16384));
+            auto is_primary = TRY(row.read_integer<i64>("is_primary"sv)) != 0;
+            identities.set(id, WindowIdentity {
+                .name = move(name),
+                .layout_overrides = move(layout_overrides),
+                .is_primary = is_primary,
+            });
+            return {};
+        }));
+    return identities;
+}
+
+ErrorOr<void> SessionStore::PersistedStorage::write_window_identity(SessionWindowId id, WindowIdentity const& identity)
+{
+    if (!identity.name.has_value() && !identity.layout_overrides.has_value() && !identity.is_primary)
+        return delete_window_identity(id);
+    return database->try_execute_bound_statement(statements.upsert_window_identity, [&](auto& bind) -> ErrorOr<void> {
+        TRY(bind("id"sv, id));
+        TRY(bind("name"sv, identity.name));
+        TRY(bind("layout_overrides"sv, identity.layout_overrides));
+        TRY(bind("is_primary"sv, i64 { identity.is_primary ? 1 : 0 }));
+        return {};
+    });
+}
+
+ErrorOr<void> SessionStore::PersistedStorage::delete_window_identity(SessionWindowId id)
+{
+    return database->try_execute_bound_statement(statements.delete_window_identity, [&](auto& bind) -> ErrorOr<void> {
+        return bind("id"sv, id);
+    });
+}
+
+ErrorOr<void> SessionStore::PersistedStorage::clear_primary_windows()
+{
+    return database->try_execute_bound_statement(statements.clear_primary_windows, [](auto&) -> ErrorOr<void> { return {}; });
+}
+
 ErrorOr<Vector<SessionStore::ClosedUnit>> SessionStore::PersistedStorage::load_closed_units()
 {
     // Buffered so the invalid-unit deletes below never run while this select is still stepping.
@@ -1272,11 +1341,43 @@ ErrorOr<Vector<SessionStore::ClosedUnit>> SessionStore::PersistedStorage::load_c
         // Empty when the stored index is not a usable one, which retires only this unit.
         Optional<i64> active_tab_index;
         Optional<SessionWindowGeometry> geometry;
+        bool is_named { false };
     };
 
     Vector<ClosedUnit> units;
     for (auto kind : { UnitKind::ClosedTab, UnitKind::ClosedWindow }) {
         Vector<SessionRow> session_rows;
+        auto read_session_row = [&](Database::ResultRow& row, bool is_named) -> ErrorOr<void> {
+            auto active_tab_index = row.read_integer<i64>("active_tab_index"sv);
+            auto close_sequence = row.read_integer<SessionCloseSequence>("close_sequence"sv);
+            auto source_window_id = row.read_optional_integer<SessionWindowId>("source_window_id"sv);
+            auto source_tab_index = row.read_optional_integer<i64>("source_tab_index"sv);
+            auto origin = row.read_integer<i64>("origin"sv);
+            auto session_id = row.read_integer<i64>("id"sv);
+            auto closed_time = row.read_integer<i64>("closed_time"sv);
+            auto geometry = read_window_geometry(row);
+
+            Optional<ClosedSessionUnit::Origin> validated_origin;
+            if (!origin.is_error()) {
+                if (origin.value() == to_underlying(ClosedSessionUnit::Origin::CloseAction))
+                    validated_origin = ClosedSessionUnit::Origin::CloseAction;
+                else if (origin.value() == to_underlying(ClosedSessionUnit::Origin::StartupRecovery))
+                    validated_origin = ClosedSessionUnit::Origin::StartupRecovery;
+            }
+
+            session_rows.append({
+                .session_id = !session_id.is_error() ? Optional<i64> { session_id.value() } : Optional<i64> {},
+                .closed_time = !closed_time.is_error() ? Optional<UnixDateTime> { UnixDateTime::from_milliseconds_since_epoch(closed_time.value()) } : Optional<UnixDateTime> {},
+                .close_sequence = !close_sequence.is_error() && close_sequence.value() >= 0 ? Optional<SessionCloseSequence> { close_sequence.value() } : Optional<SessionCloseSequence> {},
+                .source_window_id = !source_window_id.is_error() && source_window_id.value().value_or(0) > 0 ? source_window_id.value() : Optional<SessionWindowId> {},
+                .source_tab_index = !source_tab_index.is_error() && source_tab_index.value().value_or(-1) >= 0 ? source_tab_index.value() : Optional<i64> {},
+                .origin = validated_origin,
+                .active_tab_index = !active_tab_index.is_error() && active_tab_index.value() >= 0 ? Optional<i64> { active_tab_index.value() } : Optional<i64> {},
+                .geometry = geometry.is_error() ? Optional<SessionWindowGeometry> {} : geometry.release_value(),
+                .is_named = is_named,
+            });
+            return {};
+        };
         TRY(database->try_execute_bound_statement(
             statements.select_closed_sessions,
             [&](auto& bind) -> ErrorOr<void> {
@@ -1284,36 +1385,16 @@ ErrorOr<Vector<SessionStore::ClosedUnit>> SessionStore::PersistedStorage::load_c
                 TRY(bind("max_units"sv, kind == UnitKind::ClosedTab ? MAX_CLOSED_TABS : MAX_CLOSED_WINDOWS));
                 return {};
             },
-            [&](Database::ResultRow& row) -> ErrorOr<void> {
-                auto active_tab_index = row.read_integer<i64>("active_tab_index"sv);
-                auto close_sequence = row.read_integer<SessionCloseSequence>("close_sequence"sv);
-                auto source_window_id = row.read_optional_integer<SessionWindowId>("source_window_id"sv);
-                auto source_tab_index = row.read_optional_integer<i64>("source_tab_index"sv);
-                auto origin = row.read_integer<i64>("origin"sv);
-                auto session_id = row.read_integer<i64>("id"sv);
-                auto closed_time = row.read_integer<i64>("closed_time"sv);
-                auto geometry = read_window_geometry(row);
+            [&](Database::ResultRow& row) -> ErrorOr<void> { return read_session_row(row, false); }));
 
-                Optional<ClosedSessionUnit::Origin> validated_origin;
-                if (!origin.is_error()) {
-                    if (origin.value() == to_underlying(ClosedSessionUnit::Origin::CloseAction))
-                        validated_origin = ClosedSessionUnit::Origin::CloseAction;
-                    else if (origin.value() == to_underlying(ClosedSessionUnit::Origin::StartupRecovery))
-                        validated_origin = ClosedSessionUnit::Origin::StartupRecovery;
-                }
-
-                session_rows.append({
-                    .session_id = !session_id.is_error() ? Optional<i64> { session_id.value() } : Optional<i64> {},
-                    .closed_time = !closed_time.is_error() ? Optional<UnixDateTime> { UnixDateTime::from_milliseconds_since_epoch(closed_time.value()) } : Optional<UnixDateTime> {},
-                    .close_sequence = !close_sequence.is_error() && close_sequence.value() >= 0 ? Optional<SessionCloseSequence> { close_sequence.value() } : Optional<SessionCloseSequence> {},
-                    .source_window_id = !source_window_id.is_error() && source_window_id.value().value_or(0) > 0 ? source_window_id.value() : Optional<SessionWindowId> {},
-                    .source_tab_index = !source_tab_index.is_error() && source_tab_index.value().value_or(-1) >= 0 ? source_tab_index.value() : Optional<i64> {},
-                    .origin = validated_origin,
-                    .active_tab_index = !active_tab_index.is_error() && active_tab_index.value() >= 0 ? Optional<i64> { active_tab_index.value() } : Optional<i64> {},
-                    .geometry = geometry.is_error() ? Optional<SessionWindowGeometry> {} : geometry.release_value(),
-                });
-                return {};
-            }));
+        if (kind == UnitKind::ClosedWindow) {
+            TRY(database->try_execute_bound_statement(
+                statements.select_closed_named_sessions,
+                [&](auto& bind) -> ErrorOr<void> {
+                    return bind("kind"sv, to_underlying(kind));
+                },
+                [&](Database::ResultRow& row) -> ErrorOr<void> { return read_session_row(row, true); }));
+        }
 
         for (auto const& session_row : session_rows) {
             if (!session_row.session_id.has_value())
@@ -1353,7 +1434,7 @@ ErrorOr<Vector<SessionStore::ClosedUnit>> SessionStore::PersistedStorage::load_c
             if (tabs_result.is_error() && !unit_invalid)
                 return tabs_result.release_error();
 
-            if (unit_invalid || tabs.is_empty() || !session_row.closed_time.has_value() || !session_row.close_sequence.has_value() || !session_row.origin.has_value() || !session_row.active_tab_index.has_value()) {
+            if (unit_invalid || (!session_row.is_named && tabs.is_empty()) || !session_row.closed_time.has_value() || !session_row.close_sequence.has_value() || !session_row.origin.has_value() || !session_row.active_tab_index.has_value()) {
                 // Cleanup is best-effort after the invalid unit leaves the mirror.
                 (void)database->try_execute_bound_statement(statements.delete_session, [&](auto& bind) -> ErrorOr<void> {
                     return bind("id"sv, *session_row.session_id);
@@ -1367,7 +1448,7 @@ ErrorOr<Vector<SessionStore::ClosedUnit>> SessionStore::PersistedStorage::load_c
                 .closed_time = *session_row.closed_time,
                 .close_sequence = *session_row.close_sequence,
                 // A crash can leave the persisted index pointing past tabs that closed before a flush.
-                .active_tab_index = min(*session_row.active_tab_index, index_as_i64(tabs.size() - 1)),
+                .active_tab_index = tabs.is_empty() ? 0 : min(*session_row.active_tab_index, index_as_i64(tabs.size() - 1)),
                 .source_window_id = session_row.source_window_id,
                 .source_tab_index = session_row.source_tab_index,
                 .origin = *session_row.origin,
@@ -1633,6 +1714,7 @@ ErrorOr<void> SessionStore::run_startup_recovery(UnixDateTime recovered_at, Sess
     }
 
     m_transient_storage.set_closed_units(TRY(m_persisted_storage->load_closed_units()));
+    m_window_identities = TRY(m_persisted_storage->load_window_identities());
     return {};
 }
 
@@ -2061,9 +2143,11 @@ ErrorOr<void> SessionStore::finish_window_close(PendingWindowClose const& pendin
             any_tab_worth_keeping |= TRY(tab_tree_parent(member.tab_id)).has_value();
     }
 
-    if (pending.members.is_empty() || (!any_tab_worth_keeping && !pending.restore_at_launch)) {
+    bool is_named = window_name(pending.window_id).has_value();
+    if (!is_named && (pending.members.is_empty() || (!any_tab_worth_keeping && !pending.restore_at_launch))) {
         if (m_persisted_storage.has_value())
             TRY(m_persisted_storage->delete_session_rows(pending.window_id));
+        m_window_identities.remove(pending.window_id);
         return {};
     }
 
@@ -2077,7 +2161,7 @@ ErrorOr<void> SessionStore::finish_window_close(PendingWindowClose const& pendin
                 .source_window_id = pending.window_id,
                 .source_tab_index = {},
                 .origin = ClosedSessionUnit::Origin::CloseAction,
-                .active_tab_index = min(pending.active_tab_index, index_as_i64(pending.members.size() - 1)),
+                .active_tab_index = pending.members.is_empty() ? 0 : min(pending.active_tab_index, index_as_i64(pending.members.size() - 1)),
                 .restore_at_launch = pending.restore_at_launch,
             },
             .members = {},
@@ -2090,7 +2174,9 @@ ErrorOr<void> SessionStore::finish_window_close(PendingWindowClose const& pendin
     append_closed_window_unit(pending);
     if (pending.restore_at_launch)
         m_last_window_to_resume = pending.window_id;
-    m_transient_storage.prune_closed_units(UnitKind::ClosedWindow, max_closed_units(UnitKind::ClosedWindow));
+    m_transient_storage.prune_closed_units(UnitKind::ClosedWindow, max_closed_units(UnitKind::ClosedWindow), [this](SessionWindowId id) {
+        return window_name(id).has_value();
+    });
     return {};
 }
 
@@ -2414,6 +2500,278 @@ ErrorOr<Optional<RestoredSessionWindow>> SessionStore::resume_last_window()
 Vector<RestoredSessionWindow> SessionStore::take_launch_plan()
 {
     return move(m_launch_plan);
+}
+
+Optional<String> SessionStore::normalize_window_name(StringView raw)
+{
+    StringBuilder builder;
+    bool pending_dash = false;
+    for (auto byte : raw.bytes()) {
+        if (byte >= 'A' && byte <= 'Z')
+            byte = static_cast<u8>(byte - 'A' + 'a');
+        if ((byte >= 'a' && byte <= 'z') || (byte >= '0' && byte <= '9') || byte == '_') {
+            if (pending_dash && !builder.is_empty())
+                builder.append('-');
+            pending_dash = false;
+            builder.append(static_cast<char>(byte));
+        } else if (byte == '-' || byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r' || byte == '.' || byte == '/') {
+            if (!builder.is_empty())
+                pending_dash = true;
+        }
+    }
+    auto normalized = builder.string_view();
+    if (normalized.is_empty() || normalized.length() > 32)
+        return {};
+    return MUST(String::from_utf8(normalized));
+}
+
+String SessionStore::wayland_app_id_for_window_name(StringView normalized_name)
+{
+    return MUST(String::formatted("org.derpbird.window.{}", normalized_name));
+}
+
+Optional<String> SessionStore::window_name(SessionWindowId id) const
+{
+    if (auto identity = m_window_identities.get(id); identity.has_value())
+        return identity->name;
+    return {};
+}
+
+Optional<String> SessionStore::window_layout_overrides(SessionWindowId id) const
+{
+    if (auto identity = m_window_identities.get(id); identity.has_value())
+        return identity->layout_overrides;
+    return {};
+}
+
+bool SessionStore::is_primary_window(SessionWindowId id) const
+{
+    if (auto identity = m_window_identities.get(id); identity.has_value())
+        return identity->is_primary;
+    return false;
+}
+
+Optional<SessionWindowId> SessionStore::primary_window_id() const
+{
+    for (auto const& [id, identity] : m_window_identities) {
+        if (identity.is_primary)
+            return id;
+    }
+    return {};
+}
+
+Optional<SessionWindowId> SessionStore::find_window_by_name(StringView name) const
+{
+    auto normalized = normalize_window_name(name);
+    if (!normalized.has_value())
+        return {};
+    for (auto const& [id, identity] : m_window_identities) {
+        if (identity.name == *normalized)
+            return id;
+    }
+    return {};
+}
+
+ErrorOr<void> SessionStore::set_window_name(SessionWindowId id, Optional<String> name)
+{
+    Optional<String> normalized;
+    if (name.has_value() && !name->bytes_as_string_view().trim_whitespace().is_empty()) {
+        normalized = normalize_window_name(*name);
+        if (!normalized.has_value())
+            return Error::from_string_literal("Window name must contain letters or digits and be at most 32 characters");
+        if (auto existing = find_window_by_name(*normalized); existing.has_value() && *existing != id)
+            return Error::from_string_literal("A window with that name already exists");
+    }
+
+    auto identity = m_window_identities.get(id).value_or(WindowIdentity {});
+    identity.name = move(normalized);
+    if (m_persisted_storage.has_value())
+        TRY(m_persisted_storage->write_window_identity(id, identity));
+    if (!identity.name.has_value() && !identity.layout_overrides.has_value() && !identity.is_primary)
+        m_window_identities.remove(id);
+    else
+        m_window_identities.set(id, move(identity));
+    return {};
+}
+
+ErrorOr<void> SessionStore::set_window_layout_overrides(SessionWindowId id, Optional<String> json)
+{
+    auto identity = m_window_identities.get(id).value_or(WindowIdentity {});
+    identity.layout_overrides = move(json);
+    if (m_persisted_storage.has_value())
+        TRY(m_persisted_storage->write_window_identity(id, identity));
+    if (!identity.name.has_value() && !identity.layout_overrides.has_value() && !identity.is_primary)
+        m_window_identities.remove(id);
+    else
+        m_window_identities.set(id, move(identity));
+    return {};
+}
+
+ErrorOr<void> SessionStore::set_primary_window(Optional<SessionWindowId> id)
+{
+    if (m_persisted_storage.has_value())
+        TRY(m_persisted_storage->clear_primary_windows());
+    Vector<SessionWindowId> cleared;
+    for (auto& [window_id, identity] : m_window_identities) {
+        if (identity.is_primary && (!id.has_value() || window_id != *id)) {
+            identity.is_primary = false;
+            if (!identity.name.has_value() && !identity.layout_overrides.has_value())
+                cleared.append(window_id);
+        }
+    }
+    for (auto window_id : cleared)
+        m_window_identities.remove(window_id);
+    if (id.has_value()) {
+        auto identity = m_window_identities.get(*id).value_or(WindowIdentity {});
+        identity.is_primary = true;
+        if (m_persisted_storage.has_value())
+            TRY(m_persisted_storage->write_window_identity(*id, identity));
+        m_window_identities.set(*id, move(identity));
+    }
+    return {};
+}
+
+Optional<RestoredSessionWindow> SessionStore::take_named_window_from_launch_plan(StringView name)
+{
+    auto normalized = normalize_window_name(name);
+    if (!normalized.has_value())
+        return {};
+    for (size_t i = 0; i < m_launch_plan.size(); ++i) {
+        if (window_name(m_launch_plan[i].window_id) == *normalized)
+            return m_launch_plan.take(i);
+    }
+    return {};
+}
+
+ErrorOr<Optional<RestoredSessionWindow>> SessionStore::reopen_closed_window(SessionWindowId id)
+{
+    for (size_t i = 0; i < m_launch_plan.size(); ++i) {
+        if (m_launch_plan[i].window_id == id)
+            return Optional<RestoredSessionWindow> { m_launch_plan.take(i) };
+    }
+
+    auto const& closed = m_transient_storage.closed_units();
+    auto index = closed.find_first_index_if([&](auto const& unit) {
+        return unit.session_id == id && unit.kind == UnitKind::ClosedWindow;
+    });
+    if (!index.has_value())
+        return Optional<RestoredSessionWindow> {};
+
+    if (m_persisted_storage.has_value())
+        TRY(m_persisted_storage->reopen_session(id));
+    auto unit = m_transient_storage.take_closed_unit(id).release_value();
+    if (m_last_window_to_resume == id)
+        m_last_window_to_resume.clear();
+
+    RestoredSessionWindow restored {
+        .window_id = id,
+        .tabs = {},
+        .active_tab_index = unit.active_tab_index,
+        .geometry = unit.geometry,
+    };
+    m_transient_storage.open_window(id);
+    for (auto& tab : unit.tabs) {
+        restored.tabs.append({ .tab_id = tab.tab_id, .url = tab.active_url, .pinned = tab.pinned });
+        (void)m_transient_storage.open_tab(id, tab.tab_id, OpenTab { .window_id = id, .url = move(tab.active_url), .current_used_step_index = tab.current_used_step_index, .history = move(tab.history), .dirty = false, .pinned = tab.pinned });
+    }
+    if (auto active_index = index_as_size(unit.active_tab_index); active_index.has_value() && *active_index < restored.tabs.size())
+        m_transient_storage.set_active_tab(restored.tabs[*active_index].tab_id);
+    if (unit.geometry.has_value())
+        m_transient_storage.set_geometry(id, *unit.geometry);
+    if (on_closed_units_changed)
+        on_closed_units_changed();
+    return Optional<RestoredSessionWindow> { move(restored) };
+}
+
+ErrorOr<void> SessionStore::forget_closed_window(SessionWindowId id)
+{
+    for (size_t i = 0; i < m_launch_plan.size(); ++i) {
+        if (m_launch_plan[i].window_id == id) {
+            m_launch_plan.remove(i);
+            m_transient_storage.remove_window(id);
+            if (m_persisted_storage.has_value())
+                TRY(m_persisted_storage->delete_session_rows(id));
+            m_window_identities.remove(id);
+            if (on_closed_units_changed)
+                on_closed_units_changed();
+            return {};
+        }
+    }
+
+    auto const& closed = m_transient_storage.closed_units();
+    auto index = closed.find_first_index_if([&](auto const& unit) {
+        return unit.session_id == id && unit.kind == UnitKind::ClosedWindow;
+    });
+    if (!index.has_value())
+        return {};
+    if (m_persisted_storage.has_value())
+        TRY(m_persisted_storage->delete_session_rows(id));
+    (void)m_transient_storage.take_closed_unit(id);
+    if (m_last_window_to_resume == id)
+        m_last_window_to_resume.clear();
+    m_window_identities.remove(id);
+    if (on_closed_units_changed)
+        on_closed_units_changed();
+    return {};
+}
+
+Vector<SavedWindowSummary> SessionStore::closed_windows() const
+{
+    Vector<SavedWindowSummary> result;
+    for (auto const& pending : m_launch_plan) {
+        Optional<URL::URL> active_url;
+        if (!pending.tabs.is_empty()) {
+            auto idx = clamp(pending.active_tab_index, 0, index_as_i64(pending.tabs.size() - 1));
+            active_url = pending.tabs[idx].url;
+        }
+        auto identity = m_window_identities.get(pending.window_id);
+        result.append({
+            .window_id = pending.window_id,
+            .name = identity.has_value() ? identity->name : Optional<String> {},
+            .is_primary = identity.has_value() && identity->is_primary,
+            .has_layout_overrides = identity.has_value() && identity->layout_overrides.has_value(),
+            .tab_count = pending.tabs.size(),
+            .active_url = move(active_url),
+            .closed_at = {},
+            .from_launch_plan = true,
+        });
+    }
+    auto const& closed = m_transient_storage.closed_units();
+    for (size_t i = closed.size(); i > 0; --i) {
+        auto const& unit = closed[i - 1];
+        if (unit.kind != UnitKind::ClosedWindow)
+            continue;
+        auto identity = m_window_identities.get(unit.session_id);
+        if (unit.tabs.is_empty() && (!identity.has_value() || !identity->name.has_value()))
+            continue;
+        Optional<URL::URL> active_url;
+        if (!unit.tabs.is_empty()) {
+            auto idx = clamp(unit.active_tab_index, 0, index_as_i64(unit.tabs.size() - 1));
+            active_url = unit.tabs[idx].active_url;
+        }
+        result.append({
+            .window_id = unit.session_id,
+            .name = identity.has_value() ? identity->name : Optional<String> {},
+            .is_primary = identity.has_value() && identity->is_primary,
+            .has_layout_overrides = identity.has_value() && identity->layout_overrides.has_value(),
+            .tab_count = unit.tabs.size(),
+            .active_url = move(active_url),
+            .closed_at = unit.closed_time,
+            .from_launch_plan = false,
+        });
+    }
+    return result;
+}
+
+Optional<SessionWindowId> SessionStore::most_recently_closed_window_id() const
+{
+    auto const& closed = m_transient_storage.closed_units();
+    if (closed.is_empty())
+        return {};
+    auto const& last = closed.last();
+    if (last.kind == UnitKind::ClosedWindow)
+        return last.session_id;
+    return {};
 }
 
 Optional<WebView::SessionHistorySnapshot> SessionStore::load_tab_history(SessionTabId tab_id)

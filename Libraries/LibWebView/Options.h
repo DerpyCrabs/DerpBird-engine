@@ -101,6 +101,7 @@ struct BrowserOptions {
     int window_height { 600 };
     double device_pixel_ratio { 1.0 };
     NewWindow new_window { NewWindow::No };
+    Optional<String> window_name {};
     AllowPopups allow_popups { AllowPopups::No };
     DisableScripting disable_scripting { DisableScripting::No };
     DisableSQLDatabase disable_sql_database { DisableSQLDatabase::No };

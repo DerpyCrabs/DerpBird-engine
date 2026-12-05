@@ -159,11 +159,12 @@ private:
     void clear_autofill();
     JsonValue m_filter_proposal;
     QPointer<Tab> m_filter_tab;
-    JsonObject settings_snapshot() const;
+    JsonObject settings_snapshot(bool use_window_overrides = false) const;
     JsonValue snapshot(bool delta = false);
     ErrorOr<JsonValue> request(JsonValue const&);
     ErrorOr<void> command(JsonValue const&);
     void place_content();
+    void apply_pending_surface_state();
     void schedule_prewarm();
     void prewarm_next_tabs();
     void prewarm_tab(Tab* tab, bool force = false);
@@ -183,6 +184,26 @@ private:
     void restore_splits();
     bool m_placing_content { false };
     void release_observation(Tab*);
+    struct EffectiveLayout {
+        String preset;
+        String side;
+        String address;
+        bool auto_hide { false };
+        int sidebar_width { 196 };
+        bool has_overrides { false };
+    };
+    EffectiveLayout effective_layout() const;
+    Optional<JsonObject> raw_window_layout_overrides() const;
+    ErrorOr<void> save_window_layout_overrides(Optional<JsonObject>);
+    JsonObject window_info_snapshot() const;
+    ErrorOr<void> transfer_tab_to_window(Tab& tab, BrowserWindow* target);
+    void start_external_tab_drag(Tab& tab);
+    void notify_external_tab_drag(bool active);
+    void dragEnterEvent(QDragEnterEvent*) override;
+    void dragMoveEvent(QDragMoveEvent*) override;
+    void dragLeaveEvent(QDragLeaveEvent*) override;
+    void dropEvent(QDropEvent*) override;
+    Optional<JsonObject> m_private_layout_overrides;
     QSet<bool> m_source_scans;
     QHash<bool, QStringList> m_source_watch_paths;
     QFileSystemWatcher* m_source_watcher { nullptr };
@@ -194,6 +215,7 @@ private:
     QWidget* m_content { nullptr };
     ContentSurfaceState m_surface_state;
     Optional<ContentSurfaceState> m_pending_surface_state;
+    QTimer m_surface_state_timer;
     DerpBirdSecretClipboard m_secret_clipboard;
     DerpBirdCredentialProposal m_credential_proposal;
     String m_submitted_credential_token;

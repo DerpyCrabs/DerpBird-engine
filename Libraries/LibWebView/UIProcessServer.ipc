@@ -4,4 +4,5 @@ endpoint UIProcessServer {
     create_new_tab(Vector<ByteString> urls, ByteString activation_token) => ()
     create_new_window(Vector<ByteString> urls, WebView::IsPrivate is_private) => ()
     create_app_window(Vector<ByteString> urls) => ()
+    create_named_window(String name, Vector<ByteString> urls, ByteString activation_token) => ()
 }

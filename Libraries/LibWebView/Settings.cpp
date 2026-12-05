@@ -926,6 +926,7 @@ JsonValue Settings::serialize_json() const
         tab_settings.set(VERTICAL_TABS_EXPANDED_WIDTH_KEY, *m_tab_settings.vertical_tabs_expanded_width);
     tab_settings.set(EVERYTHING_IN_SIDEBAR_KEY, m_tab_settings.everything_in_sidebar);
     tab_settings.set("addressBarOnBottom"sv, m_tab_settings.address_bar_on_bottom);
+    tab_settings.set("autoHideChrome"sv, m_tab_settings.auto_hide_chrome);
     tab_settings.set(DISCARD_HIDDEN_TABS_AFTER_MINUTES_KEY, m_tab_settings.discard_hidden_tabs_after_minutes);
     tab_settings.set(TAB_PROCESSES_KEY, tab_processes_to_string(m_tab_settings.tab_processes));
     settings.set(TAB_SETTINGS_KEY, move(tab_settings));
@@ -1366,6 +1367,7 @@ TabSettings Settings::parse_tab_settings(JsonValue const& settings)
     }
 
     tab_settings.address_bar_on_bottom = settings.as_object().get_bool("addressBarOnBottom"sv).value_or(false);
+    tab_settings.auto_hide_chrome = settings.as_object().get_bool("autoHideChrome"sv).value_or(false);
     return tab_settings;
 }
 

@@ -443,6 +443,7 @@ TEST_CASE(derpbird_layout_settings_survive_restart)
                         tabs.vertical_tabs_enabled = vertical;
                         tabs.everything_in_sidebar = compact;
                         tabs.address_bar_on_bottom = bottom;
+                        tabs.auto_hide_chrome = vertical != bottom;
                         tabs.vertical_tabs_position = side;
                         tabs.vertical_tabs_expanded_width = 275;
                         settings.set_tab_settings(tabs);
@@ -452,6 +453,7 @@ TEST_CASE(derpbird_layout_settings_survive_restart)
                     EXPECT_EQ(tabs.vertical_tabs_enabled, vertical);
                     EXPECT_EQ(tabs.everything_in_sidebar, compact);
                     EXPECT_EQ(tabs.address_bar_on_bottom, bottom);
+                    EXPECT_EQ(tabs.auto_hide_chrome, vertical != bottom);
                     EXPECT_EQ(tabs.vertical_tabs_position, side);
                     EXPECT_EQ(tabs.vertical_tabs_expanded_width.value(), 275);
                 }
@@ -463,7 +465,9 @@ TEST_CASE(derpbird_layout_settings_survive_restart)
     EXPECT(legacy.everything_in_sidebar);
     EXPECT_EQ(legacy.vertical_tabs_position, WebView::VerticalTabsPosition::Right);
     EXPECT(!legacy.address_bar_on_bottom);
-    auto invalid = WebView::Settings::parse_tab_settings(MUST(JsonValue::from_string(R"({"addressBarOnBottom":"true"})"sv)));
+    EXPECT(!legacy.auto_hide_chrome);
+    auto invalid = WebView::Settings::parse_tab_settings(MUST(JsonValue::from_string(R"({"addressBarOnBottom":"true","autoHideChrome":"true"})"sv)));
     EXPECT(!invalid.address_bar_on_bottom);
+    EXPECT(!invalid.auto_hide_chrome);
     MUST(FileSystem::remove(path, FileSystem::RecursionMode::Disallowed));
 }

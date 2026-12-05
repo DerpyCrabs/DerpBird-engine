@@ -93,6 +93,23 @@ struct RestoredSessionWindow {
     Optional<SessionWindowGeometry> geometry;
 };
 
+struct WindowIdentity {
+    Optional<String> name;
+    Optional<String> layout_overrides;
+    bool is_primary { false };
+};
+
+struct SavedWindowSummary {
+    SessionWindowId window_id { 0 };
+    Optional<String> name;
+    bool is_primary { false };
+    bool has_layout_overrides { false };
+    size_t tab_count { 0 };
+    Optional<URL::URL> active_url;
+    UnixDateTime closed_at {};
+    bool from_launch_plan { false };
+};
+
 // Persists live windows and tabs plus a bounded recently-closed stack. State updates coalesce; lifecycle mutations
 // write through. At startup, recovery hands the windows the last run left open to the frontend, or to the closed stack,
 // as its launch policy says.
@@ -204,6 +221,25 @@ public:
     Vector<RestoredSessionWindow> take_launch_plan();
     ErrorOr<Optional<RestoredSessionWindow>> resume_last_window();
 
+    static Optional<String> normalize_window_name(StringView);
+    static String wayland_app_id_for_window_name(StringView normalized_name);
+
+    Optional<String> window_name(SessionWindowId) const;
+    Optional<String> window_layout_overrides(SessionWindowId) const;
+    bool is_primary_window(SessionWindowId) const;
+    Optional<SessionWindowId> primary_window_id() const;
+    Optional<SessionWindowId> find_window_by_name(StringView name) const;
+    ErrorOr<void> set_window_name(SessionWindowId, Optional<String> name);
+    ErrorOr<void> set_window_layout_overrides(SessionWindowId, Optional<String> json);
+    ErrorOr<void> set_primary_window(Optional<SessionWindowId>);
+
+    bool has_pending_launch_plan() const { return !m_launch_plan.is_empty(); }
+    Optional<RestoredSessionWindow> take_named_window_from_launch_plan(StringView name);
+    ErrorOr<Optional<RestoredSessionWindow>> reopen_closed_window(SessionWindowId);
+    ErrorOr<void> forget_closed_window(SessionWindowId);
+    Vector<SavedWindowSummary> closed_windows() const;
+    Optional<SessionWindowId> most_recently_closed_window_id() const;
+
     // A tab's history: the store's own copy if it holds a newer one than the tab's rows, and otherwise the rows'.
     Optional<WebView::SessionHistorySnapshot> load_tab_history(SessionTabId);
 
@@ -241,6 +277,11 @@ private:
     struct Statements {
         Database::StatementID tree_parent;
         Database::StatementID set_tree_parent;
+        Database::StatementID select_window_identities;
+        Database::StatementID upsert_window_identity;
+        Database::StatementID delete_window_identity;
+        Database::StatementID clear_primary_windows;
+        Database::StatementID select_closed_named_sessions;
 
         Database::StatementID insert_session;
         Database::StatementID insert_tab;
@@ -434,6 +475,10 @@ private:
         static ErrorOr<PersistedStorage> create(Database::Database&);
 
         ErrorOr<void> reopen_session(SessionWindowId);
+        ErrorOr<HashMap<SessionWindowId, WindowIdentity>> load_window_identities();
+        ErrorOr<void> write_window_identity(SessionWindowId, WindowIdentity const&);
+        ErrorOr<void> delete_window_identity(SessionWindowId);
+        ErrorOr<void> clear_primary_windows();
         ErrorOr<void> insert_open_window(SessionWindowId);
         ErrorOr<void> open_tab(OpenTabWrite const&);
         ErrorOr<void> flush_tab(TabWrite const&);
@@ -541,7 +586,7 @@ private:
         void append_closed_unit(ClosedUnit);
         Vector<ClosedUnit> const& closed_units() const { return m_closed_units; }
         Optional<ClosedUnit> take_closed_unit(SessionWindowId);
-        void prune_closed_units(UnitKind, u32 max_units);
+        void prune_closed_units(UnitKind, u32 max_units, Function<bool(SessionWindowId)> const& is_protected = {});
         Vector<SessionWindowId> remove_closed_units_since(UnixDateTime);
 
         Optional<SessionWindowId> default_window;
@@ -574,6 +619,7 @@ private:
     static u32 max_closed_units(UnitKind);
 
     HashMap<SessionTabId, SessionTabId> m_private_tab_tree;
+    HashMap<SessionWindowId, WindowIdentity> m_window_identities;
     Optional<PersistedStorage> m_persisted_storage;
     TransientStorage m_transient_storage;
     RefPtr<Core::Timer> m_flush_timer;

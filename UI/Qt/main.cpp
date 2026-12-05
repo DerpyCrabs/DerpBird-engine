@@ -132,7 +132,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         Ladybird::SystemAppearance::the().apply_color_theme(Ladybird::Application::settings().appearance().color_theme);
 
         app->on_open_file = [&](auto const& file_url) {
-            if (auto* window = app->non_private_window_if_any()) {
+            if (auto* window = app->external_link_window_if_any()) {
                 auto& tab = window->new_tab_from_url(file_url, Web::HTML::ActivateTab::Yes, Ladybird::BrowserWindow::TabLocation::end());
                 tab.set_url_is_hidden(false);
                 auto& view = tab.view();
@@ -150,7 +150,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
 
         // NB: A request for a regular tab can arrive while a private window is active.
         app->on_new_tab = [&](auto const& urls) {
-            auto* non_private_window = app->non_private_window_if_any();
+            auto* non_private_window = app->external_link_window_if_any();
             if (!non_private_window) {
                 if (auto* restored = app->restore_previous_session(app->configuration_for_new_window())) {
                     if (!urls.is_empty() && !(urls.size() == 1 && urls.first() == Ladybird::Application::settings().new_tab_page_url()))
@@ -168,6 +168,10 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
             window.show();
             window.activateWindow();
             window.raise();
+        };
+
+        app->on_named_window = [&](String const& name, auto const& urls, ByteString const& activation_token) {
+            app->open_named_window(name, urls, activation_token);
         };
 
         app->on_new_window = [&](auto const& urls, WebView::IsPrivate is_private, bool app_window) {
@@ -189,6 +193,14 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         auto agent_id = qEnvironmentVariable("DERPBIRD_AGENT_WINDOW");
         if (browser_options.new_window == WebView::NewWindow::App) {
             app->on_new_window(browser_options.urls, WebView::IsPrivate::No, true);
+        } else if (browser_options.window_name.has_value()) {
+            // Cold launch with --window <name> opens only that named window without disturbing
+            // any other windows queued for normal session restore.
+            auto startup_urls = browser_options.raw_urls.is_empty() ? Vector<URL::URL> {} : browser_options.urls;
+            if (!app->open_named_window(*browser_options.window_name, startup_urls)) {
+                auto& window = app->new_window(browser_options.urls, configuration);
+                window.setWindowTitle("DerpBird");
+            }
         } else if (!agent_id.isEmpty()) {
             app->new_window(browser_options.urls, configuration, Ladybird::BrowserWindow::IsPopupWindow::No, WebView::IsPrivate::No, {}, Ladybird::ShowWindow::Yes, {}, agent_id);
         } else if (browser_options.new_window == WebView::NewWindow::Private) {

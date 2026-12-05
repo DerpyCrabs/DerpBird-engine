@@ -5,6 +5,7 @@
  */
 
 #include <UI/Qt/DerpBirdChrome.h>
+#include <UI/Qt/ExternalURLActivationToken.h>
 #include <UI/Qt/DerpBirdBookmarkDialog.h>
 #include <QEventLoop>
 #include <UI/Qt/DerpBirdCredentialManager.h>
@@ -776,6 +777,7 @@ ErrorOr<void> Application::connect_to_hub(Main::Arguments const& arguments)
     m_browser_options.urls = move(state.urls);
     m_browser_options.raw_urls = move(state.raw_urls);
     m_browser_options.new_window = state.new_window;
+    m_browser_options.window_name = move(state.window_name);
     m_browser_options.devtools_port = state.devtools_port;
     if (state.devtools_enabled)
         m_devtools_port = state.devtools_port;
@@ -1502,6 +1504,7 @@ void Application::present_window(BrowserWindow& window, WindowConfiguration cons
         if (m_openssl_mismatch_awaiting_window.has_value())
             show_openssl_mismatch_card(window);
     }
+    broadcast_windows_changed();
 }
 
 SessionLaunchPolicy Application::launch_restore_policy() const
@@ -1717,11 +1720,185 @@ BrowserWindow* Application::restore_previous_session(WindowConfiguration const& 
             : (i == plan.size() - 1 ? frontmost_window_configuration : configuration_for_new_window());
 
         auto* window = new BrowserWindow({}, BrowserWindow::IsPopupWindow::No, WebView::IsPrivate::No, {}, restored.window_id);
-        window->restore_tabs(restored.tabs, restored.active_tab_index);
+        window->apply_window_identity();
+        if (restored.tabs.is_empty())
+            window->new_tab_from_url(settings().new_tab_page_url(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::end());
+        else
+            window->restore_tabs(restored.tabs, restored.active_tab_index);
         present_window(*window, configuration, ShowWindow::Yes);
         frontmost_window = window;
     }
     return frontmost_window;
+}
+
+BrowserWindow* Application::find_open_window_by_id(SessionWindowId id) const
+{
+    for (auto* widget : QApplication::topLevelWidgets()) {
+        auto* window = as_if<BrowserWindow>(widget);
+        if (!window || window->is_private() == WebView::IsPrivate::Yes || window->is_app_window() || !window->property("derpbirdAgentId").toString().isEmpty())
+            continue;
+        if (window->session_window_id() == id)
+            return window;
+    }
+    return nullptr;
+}
+
+BrowserWindow* Application::find_open_window_by_name(StringView name) const
+{
+    auto normalized = SessionStore::normalize_window_name(name);
+    if (!normalized.has_value())
+        return nullptr;
+    for (auto* widget : QApplication::topLevelWidgets()) {
+        auto* window = as_if<BrowserWindow>(widget);
+        if (!window || window->is_private() == WebView::IsPrivate::Yes || window->is_app_window() || !window->property("derpbirdAgentId").toString().isEmpty())
+            continue;
+        if (window->window_name() == *normalized)
+            return window;
+    }
+    return nullptr;
+}
+
+BrowserWindow* Application::external_link_window_if_any() const
+{
+    auto& store = session_store(WebView::IsPrivate::No);
+    if (auto primary = store.primary_window_id(); primary.has_value()) {
+        if (auto* window = find_open_window_by_id(*primary))
+            return window;
+    }
+    return non_private_window_if_any();
+}
+
+void Application::broadcast_windows_changed()
+{
+    for (auto* widget : QApplication::topLevelWidgets()) {
+        if (auto* window = as_if<BrowserWindow>(widget); window && window->derpbird_chrome())
+            window->derpbird_chrome()->queue_snapshot();
+    }
+}
+
+BrowserWindow* Application::reopen_closed_window_by_id(SessionWindowId id)
+{
+    if (auto* open = find_open_window_by_id(id)) {
+        open->show();
+        open->raise();
+        open->activateWindow();
+        return open;
+    }
+    if (m_deferred_session_directory.has_value())
+        create_session_store(m_deferred_session_directory.release_value(), true);
+    auto& store = session_store(WebView::IsPrivate::No);
+    auto reopened = store.reopen_closed_window(id);
+    if (reopened.is_error()) {
+        dbgln("Unable to reopen closed window {}: {}", id, reopened.error());
+        return nullptr;
+    }
+    if (!reopened.value().has_value())
+        return nullptr;
+
+    auto restored = reopened.value().release_value();
+    auto configuration = restored.geometry.has_value()
+        ? window_configuration_for(*restored.geometry)
+        : configuration_for_new_window();
+    auto* window = new BrowserWindow({}, BrowserWindow::IsPopupWindow::No, WebView::IsPrivate::No, {}, restored.window_id);
+    window->apply_window_identity();
+    if (restored.tabs.is_empty())
+        window->new_tab_from_url(settings().new_tab_page_url(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::end());
+    else
+        window->restore_tabs(restored.tabs, restored.active_tab_index);
+    present_window(*window, configuration, ShowWindow::Yes);
+    update_reopen_recently_closed_actions();
+    broadcast_windows_changed();
+    return window;
+}
+
+BrowserWindow* Application::open_named_window(StringView name, Vector<URL::URL> const& urls, ByteString const& activation_token)
+{
+    auto normalized = SessionStore::normalize_window_name(name);
+    if (!normalized.has_value())
+        return nullptr;
+    if (m_deferred_session_directory.has_value())
+        create_session_store(m_deferred_session_directory.release_value(), true);
+
+    auto open_urls = [&](BrowserWindow& window, bool had_existing_tabs) {
+        if (urls.is_empty())
+            return;
+        if (had_existing_tabs && urls.size() == 1 && urls.first() == settings().new_tab_page_url())
+            return;
+        open_startup_tabs(window, urls);
+    };
+
+    auto focus_window = [&](BrowserWindow& window) {
+        window.show();
+        window.raise();
+        window.activateWindow();
+#if defined(LADYBIRD_HAS_WAYLAND_ACTIVATION)
+        if (window.windowHandle() && !activation_token.is_empty())
+            activate_external_url_window(*window.windowHandle(), activation_token);
+#else
+        (void)activation_token;
+#endif
+    };
+
+    if (auto* existing = find_open_window_by_name(*normalized)) {
+        open_urls(*existing, existing->tab_count() > 0);
+        focus_window(*existing);
+        return existing;
+    }
+
+    auto& store = session_store(WebView::IsPrivate::No);
+    if (auto from_plan = store.take_named_window_from_launch_plan(*normalized); from_plan.has_value()) {
+        auto restored = from_plan.release_value();
+        auto configuration = restored.geometry.has_value()
+            ? window_configuration_for(*restored.geometry)
+            : configuration_for_new_window();
+        auto* window = new BrowserWindow({}, BrowserWindow::IsPopupWindow::No, WebView::IsPrivate::No, {}, restored.window_id);
+        window->apply_window_identity();
+        bool has_tabs = !restored.tabs.is_empty();
+        if (has_tabs)
+            window->restore_tabs(restored.tabs, restored.active_tab_index);
+        else if (urls.is_empty())
+            window->new_tab_from_url(settings().new_tab_page_url(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::end());
+        open_urls(*window, has_tabs);
+        present_window(*window, configuration, ShowWindow::Yes);
+        focus_window(*window);
+        update_reopen_recently_closed_actions();
+        broadcast_windows_changed();
+        return window;
+    }
+
+    if (auto closed_id = store.find_window_by_name(*normalized); closed_id.has_value()) {
+        if (auto* reopened = reopen_closed_window_by_id(*closed_id)) {
+            open_urls(*reopened, reopened->tab_count() > 0);
+            focus_window(*reopened);
+            return reopened;
+        }
+    }
+
+    auto initial_urls = urls.is_empty() ? Vector<URL::URL> { settings().new_tab_page_url() } : urls;
+    auto configuration = configuration_for_new_window();
+    auto* window = new BrowserWindow(initial_urls, BrowserWindow::IsPopupWindow::No, WebView::IsPrivate::No);
+    if (auto result = window->set_window_name(*normalized); result.is_error())
+        dbgln("Unable to name new window '{}': {}", *normalized, result.error());
+    auto should_focus_location_editor = initial_urls.size() == 1 && initial_urls.first() == settings().new_tab_page_url();
+    if (should_focus_location_editor) {
+        if (auto* tab = window->current_tab())
+            tab->set_url_is_hidden(true);
+    }
+    present_window(*window, configuration, ShowWindow::Yes);
+    size_t initial_url_index = 0;
+    window->for_each_tab([&](Tab& tab) {
+        if (initial_url_index < initial_urls.size())
+            tab.navigate(initial_urls[initial_url_index++]);
+    });
+    if (should_focus_location_editor) {
+        QTimer::singleShot(0, window, [window] {
+            if (auto* tab = window->current_tab())
+                tab->focus_location_editor();
+        });
+    }
+    focus_window(*window);
+    broadcast_windows_changed();
+    return window;
 }
 
 // After Ladybird quit unexpectedly, a card over the top of the page offers to restore the tabs that were open.
@@ -1958,6 +2135,21 @@ void Application::reopen_recently_closed_tab(BrowserWindow* target_window, Optio
         return;
     auto is_private = target_window ? target_window->is_private() : WebView::IsPrivate::No;
     auto& session = target_window ? target_window->session() : session_store(WebView::IsPrivate::No);
+    if (is_private == WebView::IsPrivate::No && reopen_closed_window == ReopenClosedWindow::InNewWindow) {
+        Optional<SessionWindowId> closed_window_id;
+        if (unit_id.has_value()) {
+            for (auto const& candidate : session.closed_windows()) {
+                if (candidate.window_id == *unit_id) {
+                    closed_window_id = *unit_id;
+                    break;
+                }
+            }
+        } else {
+            closed_window_id = session.most_recently_closed_window_id();
+        }
+        if (closed_window_id.has_value() && reopen_closed_window_by_id(*closed_window_id))
+            return;
+    }
     auto closed_unit = unit_id.has_value() ? session.take_closed_unit(*unit_id) : session.take_most_recently_closed();
     if (closed_unit.is_error()) {
         dbgln("Unable to reopen the most recently closed session unit: {}", closed_unit.error());

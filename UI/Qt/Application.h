@@ -108,6 +108,7 @@ public:
 
     Function<void(Vector<URL::URL> const&)> on_new_tab;
     Function<void(Vector<URL::URL> const&, WebView::IsPrivate, bool app_window)> on_new_window;
+    Function<void(String const&, Vector<URL::URL> const&, ByteString const&)> on_named_window;
     static WebView::Settings& settings() { return *s_the->m_settings; }
     static Bookmarks& bookmarks() { return *s_the->m_bookmarks; }
     static BookmarkStore& bookmark_store() { return *s_the->m_bookmark_store; }
@@ -147,6 +148,12 @@ public:
 
     // Opens the windows startup recovery kept open, and returns the frontmost one, if any.
     BrowserWindow* restore_previous_session(WindowConfiguration const& frontmost_window_configuration);
+    BrowserWindow* open_named_window(StringView name, Vector<URL::URL> const& urls = {}, ByteString const& activation_token = {});
+    BrowserWindow* reopen_closed_window_by_id(SessionWindowId);
+    BrowserWindow* find_open_window_by_id(SessionWindowId) const;
+    BrowserWindow* find_open_window_by_name(StringView name) const;
+    BrowserWindow* external_link_window_if_any() const;
+    void broadcast_windows_changed();
     // After the last run ended unexpectedly, offers to restore the tabs it left open that didn't come back by themselves.
     void offer_to_restore_unexpectedly_closed_tabs();
     void open_startup_tabs(BrowserWindow&, Vector<URL::URL> const&);

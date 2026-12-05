@@ -39,6 +39,9 @@
 #if defined(AK_OS_MACOS)
 #    include <UI/Qt/MacWindow.h>
 #endif
+#ifdef LADYBIRD_HAS_WAYLAND_CLIENT
+#    include <UI/Qt/WaylandWindow.h>
+#endif
 #include <UI/Qt/TabBar.h>
 #include <UI/Qt/Theme.h>
 #include <UI/Qt/WebContentView.h>
@@ -1534,6 +1537,48 @@ void BrowserWindow::register_window_with_session_store()
         m_session_window_id = session_window_id.value();
 }
 
+Optional<String> BrowserWindow::window_name() const
+{
+    if (!m_session_window_id.has_value() || m_is_private == WebView::IsPrivate::Yes || is_app_window() || !property("derpbirdAgentId").toString().isEmpty())
+        return {};
+    return session().window_name(*m_session_window_id);
+}
+
+ErrorOr<void> BrowserWindow::set_window_name(Optional<String> name)
+{
+    if (m_is_private == WebView::IsPrivate::Yes || is_app_window() || !property("derpbirdAgentId").toString().isEmpty())
+        return Error::from_string_literal("This window cannot be named");
+    if (!m_session_window_id.has_value())
+        register_window_with_session_store();
+    if (!m_session_window_id.has_value())
+        return Error::from_string_literal("Window has no session identity");
+    TRY(session().set_window_name(*m_session_window_id, AK::move(name)));
+    apply_window_identity();
+    Application::the().broadcast_windows_changed();
+    return {};
+}
+
+void BrowserWindow::apply_window_identity()
+{
+    if (is_app_window() || !property("derpbirdAgentId").toString().isEmpty())
+        return;
+    auto name = window_name();
+    if (name.has_value()) {
+        auto app_id = SessionStore::wayland_app_id_for_window_name(*name);
+        setWindowRole(QString::fromUtf8("derpbird-window:") + qstring_from_ak_string(*name));
+#ifdef LADYBIRD_HAS_WAYLAND_CLIENT
+        set_wayland_window_identity(*this, QByteArray(app_id.bytes_as_string_view().characters_without_null_termination(), app_id.bytes_as_string_view().length()));
+#endif
+    } else {
+        setWindowRole({});
+#ifdef LADYBIRD_HAS_WAYLAND_CLIENT
+        auto desktop = QGuiApplication::desktopFileName().toUtf8();
+        if (!desktop.isEmpty())
+            set_wayland_window_identity(*this, desktop);
+#endif
+    }
+}
+
 void BrowserWindow::sync_session_tab_order()
 {
     if (!m_session_window_id.has_value())
@@ -2623,6 +2668,9 @@ void BrowserWindow::closeEvent(QCloseEvent* event)
             dbgln("Unable to record the closing window in the session store: {}", result.error());
         Application::the().update_reopen_recently_closed_actions();
     }
+
+    if (m_window_close_accepted)
+        Application::the().broadcast_windows_changed();
 
     if (m_window_close_accepted && property("derpbirdAgentId").toString().isEmpty()) {
         QVector<BrowserWindow*> agent_windows;

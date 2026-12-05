@@ -2722,3 +2722,69 @@ TEST_CASE(derpbird_private_tab_groups_do_not_leak_between_sessions)
     TRY_OR_FAIL(first->set_tab_tree_parent(child, {}));
     EXPECT(!TRY_OR_FAIL(first->tab_tree_parent(child)).has_value());
 }
+
+TEST_CASE(derpbird_named_windows_survive_pruning_and_preserve_identity_and_overrides)
+{
+    EXPECT_EQ(SessionStore::normalize_window_name("  Left Monitor  "sv), Optional<String> { "left-monitor"_string });
+    EXPECT_EQ(SessionStore::wayland_app_id_for_window_name("left-monitor"sv), "org.derpbird.window.left-monitor"_string);
+    EXPECT(!SessionStore::normalize_window_name("   "sv).has_value());
+
+    auto database = create_session_database();
+    SessionWindowId main_id = 0;
+    SessionWindowId right_id = 0;
+    {
+        auto store = TRY_OR_FAIL(SessionStore::create(*database, SessionLaunchPolicy::Everything));
+        main_id = TRY_OR_FAIL(store->window_opened());
+        (void)open_tab(*store, main_id, "https://main.example/"sv);
+        TRY_OR_FAIL(store->set_window_name(main_id, "Main"_string));
+        TRY_OR_FAIL(store->set_primary_window(main_id));
+
+        right_id = TRY_OR_FAIL(store->window_opened());
+        (void)open_tab(*store, right_id, "https://right.example/"sv);
+        TRY_OR_FAIL(store->set_window_name(right_id, "right"_string));
+        TRY_OR_FAIL(store->set_window_layout_overrides(right_id, R"({"preset":"compact","side":"right","autoHide":true})"_string));
+
+        // Duplicate name is rejected.
+        EXPECT(store->set_window_name(main_id, "RIGHT"_string).is_error());
+
+        // Close right manually, then close 8 unnamed windows to exceed MAX_CLOSED_WINDOWS.
+        TRY_OR_FAIL(store->window_closing({ .window_id = right_id, .active_tab_index = 0, .closed_at = UnixDateTime::now() }));
+        for (int i = 0; i < 8; ++i) {
+            auto ephemeral = TRY_OR_FAIL(store->window_opened());
+            (void)open_tab(*store, ephemeral, MUST(String::formatted("https://tmp-{}.example/", i)));
+            TRY_OR_FAIL(store->window_closing({ .window_id = ephemeral, .active_tab_index = 0, .closed_at = UnixDateTime::now() }));
+        }
+
+        // Quit with main and one unnamed window still open.
+        auto unnamed_open = TRY_OR_FAIL(store->window_opened());
+        (void)open_tab(*store, unnamed_open, "https://unnamed-open.example/"sv);
+        quit_cleanly(*store, { main_id, unnamed_open });
+    }
+
+    // Restart: launch plan has main + unnamed_open, while closed named window "right" survived pruning.
+    auto restored = TRY_OR_FAIL(SessionStore::create(*database, SessionLaunchPolicy::Everything));
+    EXPECT_EQ(restored->window_name(main_id), Optional<String> { "main"_string });
+    EXPECT_EQ(restored->primary_window_id(), Optional<SessionWindowId> { main_id });
+    EXPECT_EQ(restored->find_window_by_name("right"sv), Optional<SessionWindowId> { right_id });
+    EXPECT_EQ(restored->window_layout_overrides(right_id), Optional<String> { R"({"preset":"compact","side":"right","autoHide":true})"_string });
+
+    // Cold --window main pops only main from launch plan, leaving unnamed_open intact.
+    auto main_from_plan = restored->take_named_window_from_launch_plan("main"sv);
+    EXPECT(main_from_plan.has_value());
+    EXPECT_EQ(main_from_plan->window_id, main_id);
+    EXPECT(restored->has_pending_launch_plan());
+
+    // Reopen closed named window "right" in-place: same SessionWindowId, tabs, name, and overrides.
+    auto right_reopened = TRY_OR_FAIL(restored->reopen_closed_window(right_id));
+    EXPECT(right_reopened.has_value());
+    EXPECT_EQ(right_reopened->window_id, right_id);
+    EXPECT_EQ(right_reopened->tabs.size(), 1u);
+    EXPECT_EQ(right_reopened->tabs[0].url, parse_url("https://right.example/"sv));
+    EXPECT_EQ(restored->window_name(right_id), Optional<String> { "right"_string });
+    EXPECT_EQ(restored->window_layout_overrides(right_id), Optional<String> { R"({"preset":"compact","side":"right","autoHide":true})"_string });
+
+    // Close right again and forget it.
+    TRY_OR_FAIL(restored->window_closing({ .window_id = right_id, .active_tab_index = 0, .closed_at = UnixDateTime::now() }));
+    TRY_OR_FAIL(restored->forget_closed_window(right_id));
+    EXPECT(!restored->find_window_by_name("right"sv).has_value());
+}

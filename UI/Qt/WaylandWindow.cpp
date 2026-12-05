@@ -8,6 +8,7 @@
 
 #include <QGuiApplication>
 #include <QLibraryInfo>
+#include <QPointer>
 #include <QWidget>
 #include <QWindow>
 #ifdef DERPBIRD_HAS_WAYLAND_APP_ID
@@ -47,18 +48,27 @@ void set_wayland_window_identity(QWidget& widget, QByteArray app_id)
 #ifdef DERPBIRD_HAS_WAYLAND_APP_ID
     if (!wayland_application())
         return;
+    widget.setProperty("_derpbirdWaylandAppId", app_id);
     widget.winId(); // Create the platform window before show(), without mapping it.
     auto* window = widget.windowHandle();
     auto* native = window->nativeInterface<QNativeInterface::Private::QWaylandWindow>();
     if (!native)
         return;
-    auto apply = [native, app_id] {
+    auto apply = [widget_ptr = QPointer<QWidget>(&widget), native] {
+        if (!widget_ptr)
+            return;
+        auto current = widget_ptr->property("_derpbirdWaylandAppId").toByteArray();
+        if (current.isEmpty())
+            return;
         if (auto* toplevel = native->surfaceRole<xdg_toplevel>())
-            xdg_toplevel_set_app_id(toplevel, app_id.constData());
+            xdg_toplevel_set_app_id(toplevel, current.constData());
     };
     // Qt emits this after its default app_id, before the initial surface commit.
-    // Keep the connection for hide/show surface recreation as well.
-    QObject::connect(native, &QNativeInterface::Private::QWaylandWindow::surfaceRoleCreated, &widget, apply);
+    // Keep a single connection for hide/show surface recreation and live renames.
+    if (!widget.property("_derpbirdWaylandAppIdConnected").toBool()) {
+        widget.setProperty("_derpbirdWaylandAppIdConnected", true);
+        QObject::connect(native, &QNativeInterface::Private::QWaylandWindow::surfaceRoleCreated, &widget, apply);
+    }
     apply();
 #else
     Q_UNUSED(widget);

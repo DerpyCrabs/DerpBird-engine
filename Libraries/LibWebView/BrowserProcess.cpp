@@ -229,7 +229,7 @@ static Optional<pid_t> read_pid_file(StringView pid_path)
     return StringView { contents.value() }.to_number<pid_t>();
 }
 
-ErrorOr<BrowserProcess::ProcessDisposition> BrowserProcess::connect(Vector<ByteString> const& raw_urls, NewWindow new_window, StringView runtime_directory, [[maybe_unused]] StringView profile_identity, Optional<pid_t> ui_pid, Optional<UnixDateTime> replace_browser_from_before)
+ErrorOr<BrowserProcess::ProcessDisposition> BrowserProcess::connect(Vector<ByteString> const& raw_urls, NewWindow new_window, Optional<String> const& window_name, StringView runtime_directory, [[maybe_unused]] StringView profile_identity, Optional<pid_t> ui_pid, Optional<UnixDateTime> replace_browser_from_before)
 {
     static constexpr auto process_name = "Ladybird"sv;
 
@@ -286,9 +286,9 @@ ErrorOr<BrowserProcess::ProcessDisposition> BrowserProcess::connect(Vector<ByteS
             ? replaced_browser_handover_timeout
             : max(handover_timeout, remaining_startup_time_of_browser(start_time));
 #if defined(AK_OS_MACOS)
-        auto result = TRY(connect_as_client(*pid, raw_urls, new_window, profile_identity, timeout));
+        auto result = TRY(connect_as_client(*pid, raw_urls, new_window, window_name, profile_identity, timeout));
 #else
-        auto result_or_error = connect_as_client(socket_path, raw_urls, new_window, timeout);
+        auto result_or_error = connect_as_client(socket_path, raw_urls, new_window, window_name, timeout);
         if (result_or_error.is_error()) {
             if (!has_startup_lock) {
                 TRY(wait_for_startup_lock());
@@ -395,21 +395,25 @@ ErrorOr<BrowserProcess::ProcessDisposition> BrowserProcess::connect(Vector<ByteS
     return ProcessDisposition::ContinueMainProcess;
 }
 
-static BrowserProcess::Handover hand_over(UIProcessClient& client, Vector<ByteString> const& raw_urls, NewWindow new_window, AK::Duration timeout)
+static BrowserProcess::Handover hand_over(UIProcessClient& client, Vector<ByteString> const& raw_urls, NewWindow new_window, Optional<String> const& window_name, AK::Duration timeout)
 {
     auto deadline = MonotonicTime::now() + timeout;
     bool done = false;
-    switch (new_window) {
-    case NewWindow::App:
-        done = client.send_sync_until<Messages::UIProcessServer::CreateAppWindow>(deadline, raw_urls);
-        break;
-    case NewWindow::Yes:
-    case NewWindow::Private:
-        done = client.send_sync_until<Messages::UIProcessServer::CreateNewWindow>(deadline, raw_urls, new_window == NewWindow::Private ? IsPrivate::Yes : IsPrivate::No);
-        break;
-    case NewWindow::No:
-        done = client.send_sync_until<Messages::UIProcessServer::CreateNewTab>(deadline, raw_urls, ByteString { getenv("XDG_ACTIVATION_TOKEN") ?: "" });
-        break;
+    if (window_name.has_value()) {
+        done = client.send_sync_until<Messages::UIProcessServer::CreateNamedWindow>(deadline, *window_name, raw_urls, ByteString { getenv("XDG_ACTIVATION_TOKEN") ?: "" });
+    } else {
+        switch (new_window) {
+        case NewWindow::App:
+            done = client.send_sync_until<Messages::UIProcessServer::CreateAppWindow>(deadline, raw_urls);
+            break;
+        case NewWindow::Yes:
+        case NewWindow::Private:
+            done = client.send_sync_until<Messages::UIProcessServer::CreateNewWindow>(deadline, raw_urls, new_window == NewWindow::Private ? IsPrivate::Yes : IsPrivate::No);
+            break;
+        case NewWindow::No:
+            done = client.send_sync_until<Messages::UIProcessServer::CreateNewTab>(deadline, raw_urls, ByteString { getenv("XDG_ACTIVATION_TOKEN") ?: "" });
+            break;
+        }
     }
     if (done)
         return BrowserProcess::Handover::Done;
@@ -421,7 +425,7 @@ static BrowserProcess::Handover hand_over(UIProcessClient& client, Vector<ByteSt
 }
 
 #if defined(AK_OS_MACOS)
-ErrorOr<BrowserProcess::HandoverResult> BrowserProcess::connect_as_client(pid_t pid, Vector<ByteString> const& raw_urls, NewWindow new_window, StringView profile_identity, AK::Duration handover_timeout)
+ErrorOr<BrowserProcess::HandoverResult> BrowserProcess::connect_as_client(pid_t pid, Vector<ByteString> const& raw_urls, NewWindow new_window, Optional<String> const& window_name, StringView profile_identity, AK::Duration handover_timeout)
 {
     // NB: Only the browser of this profile with this PID has a server of this name. A PID file that an earlier browser
     //     left behind does not lead to one, whichever process has that PID now.
@@ -435,10 +439,10 @@ ErrorOr<BrowserProcess::HandoverResult> BrowserProcess::connect_as_client(pid_t 
         return HandoverResult { process_is_gone(pid) ? Handover::BrowserIsGone : Handover::BrowserIsUnresponsive, pid };
 
     auto client = UIProcessClient::construct(TRY(IPC::Transport::create(move(transport_ports.value().receive_right), move(transport_ports.value().send_right))));
-    return HandoverResult { hand_over(*client, raw_urls, new_window, handover_timeout), pid };
+    return HandoverResult { hand_over(*client, raw_urls, new_window, window_name, handover_timeout), pid };
 }
 #else
-ErrorOr<BrowserProcess::HandoverResult> BrowserProcess::connect_as_client(ByteString const& socket_path, Vector<ByteString> const& raw_urls, NewWindow new_window, AK::Duration handover_timeout)
+ErrorOr<BrowserProcess::HandoverResult> BrowserProcess::connect_as_client(ByteString const& socket_path, Vector<ByteString> const& raw_urls, NewWindow new_window, Optional<String> const& window_name, AK::Duration handover_timeout)
 {
     auto socket = Core::LocalSocket::connect(socket_path);
     if (socket.is_error()) {
@@ -458,7 +462,7 @@ ErrorOr<BrowserProcess::HandoverResult> BrowserProcess::connect_as_client(ByteSt
 
     auto transport = TRY(IPC::Transport::from_socket(socket.release_value()));
     auto client = UIProcessClient::construct(move(transport));
-    auto handover = hand_over(*client, raw_urls, new_window, handover_timeout);
+    auto handover = hand_over(*client, raw_urls, new_window, window_name, handover_timeout);
 #    if defined(AK_OS_WINDOWS)
     // FIXME: Find out whether a browser that turned us away is gone, as on the other platforms. Until then, nothing
     //        starts on its profile.
@@ -510,6 +514,11 @@ void BrowserProcess::accept_transport(NonnullOwnPtr<IPC::Transport> transport)
     client->on_new_window = [this](auto raw_urls, IsPrivate is_private, bool app_window) {
         if (this->on_new_window)
             this->on_new_window(raw_urls, is_private, app_window);
+    };
+
+    client->on_named_window = [this](String const& name, auto raw_urls, auto const& activation_token) {
+        if (this->on_named_window)
+            this->on_named_window(name, raw_urls, activation_token);
     };
 }
 
@@ -596,6 +605,12 @@ void UIProcessConnectionFromClient::create_app_window(Vector<ByteString> urls)
 {
     if (on_new_window)
         on_new_window(sanitize_urls(urls), IsPrivate::No, true);
+}
+
+void UIProcessConnectionFromClient::create_named_window(String name, Vector<ByteString> urls, ByteString activation_token)
+{
+    if (on_named_window)
+        on_named_window(name, sanitize_urls(urls), activation_token);
 }
 
 }

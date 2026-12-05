@@ -167,6 +167,9 @@ public:
     SessionStore& session() const;
     Optional<WebView::HistoryEntry> history_entry_for_url(URL::URL const&) const;
     Optional<SessionWindowId> session_window_id() const { return m_session_window_id; }
+    Optional<String> window_name() const;
+    ErrorOr<void> set_window_name(Optional<String> name);
+    void apply_window_identity();
 
     int tab_count() { return m_tabs_container->count(); }
     int tab_index(Tab*);
