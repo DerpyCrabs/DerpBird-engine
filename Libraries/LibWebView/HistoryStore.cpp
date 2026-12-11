@@ -293,7 +293,8 @@ ErrorOr<NonnullOwnPtr<HistoryStore>> HistoryStore::create(Database::Database& da
             h.last_direct_visit_time,
             h.decayed_visit_score,
             h.decayed_direct_score,
-            h.score_updated_at
+            h.score_updated_at,
+            COALESCE(h.favicon_root_site, '')
         FROM History AS h
         WHERE h.url = ?;
     )#"sv));
