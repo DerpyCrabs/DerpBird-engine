@@ -116,7 +116,7 @@ void BookmarksPage::save_bookmark(JsonObject const& values)
     } else {
         auto url = URL::Parser::basic_parse(values.get_string("url"sv).value_or(String {}));
         if (!url.has_value()) return;
-        if (id.has_value()) store.edit_bookmark(*id, *url, *title);
+        if (id.has_value()) store.edit_bookmark(*id, *url, *title, {});
         else store.add_bookmark(*url, *title, {}, parent);
     }
     if (id.has_value() && values.get_bool("move"sv).value_or(false))

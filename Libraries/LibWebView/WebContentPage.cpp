@@ -4377,7 +4377,7 @@ void WebContentPage::handle_navigation_response_as_a_download(NavigationLoader& 
     }
 
     //          1. Handle as a download navigationParams's response with navigable and navigationId.
-    auto close_blank_popup_tab_if_needed = [&] {
+    Function<void()> close_blank_popup_tab_if_needed = [&] {
         // An attachment response has no document to display in a newly opened tab.
         // The downloader now owns the transfer independently of this view.
         auto& tab = traversable();

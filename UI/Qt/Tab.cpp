@@ -242,11 +242,10 @@ void Tab::initialize(Optional<u64> hub_view_id)
             m_javascript_dialog->on_complete(type, accepted, text);
         };
         dialog->on_page_dim_change = [this](qreal dim) { m_view->set_page_dim(dim); };
-    }
 #ifdef LADYBIRD_QT_USE_VULKAN_WINDOW
-    // The dialog dims the page by painting over it, which only shows over a page that Qt paints.
-    m_view->add_floating_surface(*m_javascript_dialog, WebContentView::FloatingSurfaceStay::UntilDismissed);
+        m_view->add_floating_surface(*dialog, WebContentView::FloatingSurfaceStay::UntilDismissed);
 #endif
+    }
 
     // The window's toolbar holds the address field while it shows this tab.
     m_location_edit = new LocationEdit(this, Application::settings(), make<SuggestionProvider>(m_window->is_private()));
@@ -1851,7 +1850,7 @@ void Tab::show_bookmark_popover()
                 auto url = WebView::sanitize_url(ak_string_from_qstring(fields.value("url").toString()));
                 if (!url.has_value()) return;
                 auto name = ak_string_from_qstring(fields.value("name").toString());
-                store.edit_bookmark(id, url.release_value(), name.is_empty() ? Optional<String> {} : Optional<String> { name });
+                store.edit_bookmark(id, url.release_value(), name.is_empty() ? Optional<String> {} : Optional<String> { name }, {});
                 if (fields.value("moved").toBool()) {
                     Optional<String> target;
                     if (auto folder = fields.value("folder").toString(); !folder.isEmpty()) target = ak_string_from_qstring(folder);

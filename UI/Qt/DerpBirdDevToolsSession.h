@@ -67,7 +67,7 @@ public:
             output.output.visit([this](WebView::ConsoleLog const& log) {
                 QStringList parts;
                 for (auto const& argument : log.arguments) parts.append(argument.is_string() ? to_qstring(argument.as_string()) : to_qstring(argument.serialized()));
-                message(log.level == JS::ConsoleLogLevel::Error ? "error" : log.level == JS::ConsoleLogLevel::Warn ? "warning" : "info", parts.join(' '));
+                message(log.level == WebView::ConsoleLogLevel::Error ? "error" : log.level == WebView::ConsoleLogLevel::Warn ? "warning" : "info", parts.join(' '));
             }, [this](WebView::ConsoleError const& error) { message("error", to_qstring(error.name) + ": " + to_qstring(error.message)); },
                 [this](WebView::ConsoleTrace const& trace) { message("info", to_qstring(trace.label)); }, [](WebView::ConsoleGroupEnd const&) {});
         };

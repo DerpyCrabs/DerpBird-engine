@@ -3352,7 +3352,7 @@ static NonnullRefPtr<Application::BookmarkPromise> display_add_or_edit_bookmark_
     Optional<String const&> selected_folder_id = {})
 {
     if (auto* window = Application::shell_dialog_window())
-        return web_bookmark_dialog(*window->derpbird_chrome(), dialog_type, current_title, current_url, move(current_favicon_hash), selected_folder_id);
+        return web_bookmark_dialog(*window->derpbird_chrome(), dialog_type, current_title, current_url, {}, selected_folder_id);
     auto const& folders = Application::bookmark_store().root_items();
 
     auto* dialog = new BookmarkDialog(parent, dialog_type, current_url, current_title, selected_folder_id, folders);

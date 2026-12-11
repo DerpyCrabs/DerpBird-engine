@@ -32,7 +32,6 @@ Application::Application(ApplicationHost* host)
 {
 }
 
-Application::~Application() = default;
 
 void Application::create_platform_arguments(Core::ArgsParser& args_parser)
 {
