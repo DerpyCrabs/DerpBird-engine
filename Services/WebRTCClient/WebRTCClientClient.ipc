@@ -1,6 +1,7 @@
 // Where one of the renderer's transceivers stands once a session description has been applied.
 struct WebRTCClient::TransceiverState {
     u64 transceiver_id;
+    String kind;
     Optional<String> mid;
     Optional<String> current_direction;
 }

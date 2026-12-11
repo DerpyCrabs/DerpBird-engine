@@ -1264,7 +1264,7 @@ void RTCPeerConnection::on_remote_track_added(u64 receiver_id, u64 transceiver_i
         transceiver = t;
     }
     if (!transceiver) {
-        auto synth_sender_id = WebRTCAgent::the().next_sender_id();
+        auto synth_sender_id = transceiver_id != 0 ? transceiver_id : WebRTCAgent::the().next_sender_id();
         auto synth_sender_ssrc = WebRTCAgent::the().next_ssrc();
         auto sender = RTCRtpSender::create(*this, synth_sender_id, synth_sender_ssrc);
         auto receiver = RTCRtpReceiver::create(kind);
@@ -2250,7 +2250,19 @@ void RTCPeerConnection::update_transceivers(Vector<WebRTCClient::TransceiverStat
     for (auto const& state : states) {
         auto transceiver = m_transceivers.find_if([&](auto& candidate) { return candidate->transceiver_id() == state.transceiver_id; });
         if (transceiver.is_end()) {
-            m_states_of_unknown_transceivers.set(state.transceiver_id, state);
+            if (state.kind == "audio"sv || state.kind == "video"sv) {
+                auto kind = state.kind == "video"sv ? Bindings::MediaStreamTrackKind::Video : Bindings::MediaStreamTrackKind::Audio;
+                auto sender_id = state.transceiver_id != 0 ? state.transceiver_id : WebRTCAgent::the().next_sender_id();
+                auto sender_ssrc = WebRTCAgent::the().next_ssrc();
+                auto sender = RTCRtpSender::create(*this, sender_id, sender_ssrc);
+                auto receiver = RTCRtpReceiver::create(kind);
+                auto new_transceiver = RTCRtpTransceiver::create(*this, sender, receiver, Bindings::RTCRtpTransceiverDirection::Recvonly, kind);
+                new_transceiver->set_transceiver_id(state.transceiver_id);
+                apply_transceiver_state(*new_transceiver, state);
+                m_transceivers.append(new_transceiver);
+            } else {
+                m_states_of_unknown_transceivers.set(state.transceiver_id, state);
+            }
             continue;
         }
         if ((*transceiver)->is_stopped())

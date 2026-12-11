@@ -1652,33 +1652,35 @@ async fn transceiver_states(state: &Arc<State>, pc_id: u64) -> Vec<TransceiverSt
     // A transceiver that a remote description made is given an id the first time a description is answered with, so
     // that the renderer hears where it stands before it hears of its track. NB: The renderer's own are known by now, as
     // its requests are handled in the order it made them.
+    let mut ordered = Vec::new();
     if let Some(pc) = find_pc(state, pc_id).await {
         let transceivers = pc.get_transceivers().await;
         let mut registry = state.registry.lock().await;
         for transceiver in transceivers {
-            let is_known = registry
+            let existing_id = registry
                 .transceivers
-                .values()
-                .any(|(owner, registered)| *owner == pc_id && Arc::ptr_eq(registered, &transceiver));
-            if !is_known && registry.transceivers.len() < MAX_TRANSCEIVERS {
+                .iter()
+                .find(|(_, (owner, registered))| *owner == pc_id && Arc::ptr_eq(registered, &transceiver))
+                .map(|(id, _)| *id);
+            let id = if let Some(id) = existing_id {
+                Some(id)
+            } else if registry.transceivers.len() < MAX_TRANSCEIVERS {
                 let id = state.next_remote_transceiver_id.fetch_add(1, Ordering::Relaxed);
-                registry.transceivers.insert(id, (pc_id, transceiver));
+                registry.transceivers.insert(id, (pc_id, transceiver.clone()));
+                Some(id)
+            } else {
+                None
+            };
+            if let Some(transceiver_id) = id {
+                ordered.push((transceiver_id, transceiver));
             }
         }
     }
-    let transceivers: Vec<_> = state
-        .registry
-        .lock()
-        .await
-        .transceivers
-        .iter()
-        .filter(|(_, (owner, _))| *owner == pc_id)
-        .map(|(id, (_, transceiver))| (*id, transceiver.clone()))
-        .collect();
-    transceivers
+    ordered
         .into_iter()
         .map(|(transceiver_id, transceiver)| TransceiverState {
             transceiver_id,
+            kind: transceiver.kind().to_string().as_str().into(),
             mid: transceiver.mid().map(|mid| mid.as_str().into()),
             current_direction: match transceiver.current_direction() {
                 RTCRtpTransceiverDirection::Unspecified => None,

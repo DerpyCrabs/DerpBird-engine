@@ -50,7 +50,7 @@ void RTCRtpTransceiver::set_direction(Bindings::RTCRtpTransceiverDirection direc
         return;
     m_direction = direction;
     if (auto* client = WebRTCAgent::the().existing_client())
-        client->async_set_transceiver_direction(m_connection->pc_id(), m_sender->sender_id(), idl_enum_to_string(direction).to_utf8());
+        client->async_set_transceiver_direction(m_connection->pc_id(), m_transceiver_id, idl_enum_to_string(direction).to_utf8());
     m_connection->update_negotiation_needed_flag();
 }
 
@@ -146,7 +146,7 @@ void RTCRtpTransceiver::stop_sending_and_receiving(bool disappear)
     // 2. Let receiver be transceiver.[[Receiver]].
     m_connection->stop_sender(*m_sender);
     if (auto* client = WebRTCAgent::the().existing_client())
-        client->async_stop_transceiver(m_connection->pc_id(), m_sender->sender_id());
+        client->async_stop_transceiver(m_connection->pc_id(), m_transceiver_id);
     // FIXME: 4. In parallel, stop receiving media with receiver.
     // 5. If disappear is false, execute the steps for receiver.[[ReceiverTrack]] to be ended. This fires an event.
     if (!disappear) {
