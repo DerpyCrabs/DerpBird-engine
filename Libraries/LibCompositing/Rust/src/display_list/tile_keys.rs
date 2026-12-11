@@ -1194,6 +1194,27 @@ impl<'a> TileKeyingOfRasterSpace<'a> {
         self.chunks_placed.get()
     }
 
+    /// Damage from a canvas at this frame's scroll and transform offsets. Its planned layer reach
+    /// also covers positions it could occupy in other frames.
+    pub fn canvas_reach_in_frame(&self, span: ListSpan, planned_reach: IntRect) -> IntRect {
+        let list = self.list;
+        let chunk = list.display_list.chunk(span.begin.chunk_index);
+        let Some(run) = chunk.run_starting_at(span.begin.offset) else {
+            return planned_reach;
+        };
+        if span.begin.chunk_index != span.end.chunk_index
+            || run.offset + run.size != span.end.offset
+            || !list
+                .filters_of_effects()
+                .nearest_spreading_effect_at_or_above(run.context.effect)
+                .is_none()
+        {
+            return planned_reach;
+        }
+        self.reach_of_content_within(run.ink_bounds.to_float(), run.context)
+            .part_of(planned_reach)
+    }
+
     fn reach_of_content_within(&self, rect: FloatRect, context: ContextRef) -> Reach<IntRect> {
         let list = self.list;
         let filters_and_clips = FiltersAndClipsOfList {
@@ -2713,6 +2734,23 @@ mod tests {
             .collect();
         assert!(tiles_keyed[0] > 0);
         assert_eq!(tiles_keyed[1..], [0, 0]);
+    }
+
+    #[test]
+    fn canvas_damage_uses_the_current_ink_inside_its_planned_reach() {
+        let (tree, _, document) = tree_with_document_scroll();
+        let list = ListOfOneChunk::default().with(canvas(IntRect::new(100, 50, 16, 16), 1), document);
+        let display_list = DisplayListStorage::of_builder(&list.builder);
+        let stack = stack_of(&display_list, &tree);
+        let keying = TileKeyingOfList::new(&display_list, &tree, &stack, NO_FRAME_STATE);
+        let geometry = geometry_of_space(&tree, &stack, RasterSpaceIndex::VIEWPORT);
+        let raster_space = TileKeyingOfRasterSpace::new(&keying, &geometry);
+        let span = display_list.span_of_run(0);
+        let margin = ANTIALIASING_MARGIN_IN_DEVICE_PIXELS;
+        let ink = IntRect::new(100, 50, 16, 16).inflated_edges(margin, margin, margin, margin);
+        assert_eq!(raster_space.canvas_reach_in_frame(span, VIEWPORT), ink);
+        let clipped = IntRect::new(110, 50, 6, 16);
+        assert_eq!(raster_space.canvas_reach_in_frame(span, clipped), clipped);
     }
 
     #[test]

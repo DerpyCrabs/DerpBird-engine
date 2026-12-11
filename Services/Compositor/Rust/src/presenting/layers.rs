@@ -49,6 +49,7 @@ use libcompositing_rust::display_list::replay::{
     CompositeClipsOfRaster, CompositedInto, EffectGeometrySharedAmongReplays, ReplaySelection,
 };
 use libcompositing_rust::display_list::storage::ListSpan;
+use libcompositing_rust::display_list::summary::LiveContent as LayerLiveContent;
 use libcompositing_rust::display_list::tile_keys::{
     BandTileKeys, ContentHash, FrameStateReadByReplay, LayerRasterSettings, LiveContentVersions, TileCoverage,
     TileKeyingOfList, TileKeyingOfRasterSpace,
@@ -1453,10 +1454,17 @@ impl ContextPresenting {
             let layer = &stack.layers[layer_index.0];
             if let LayerContent::Media { record_span } | LayerContent::OwnSurface { record_span } = &layer.content {
                 let raster_space_index = stack.space_of_layer(layer_index);
+                let keying = &tile_keying_by_raster_space[raster_space_index.0];
+                let reach = match &layer.identity {
+                    LayerIdentity::Media {
+                        content: LayerLiveContent::Canvas(_),
+                        ..
+                    } => keying.canvas_reach_in_frame(*record_span, layer.reach),
+                    _ => layer.reach,
+                };
                 let media_replayed = MediaRecordsReplayedInFrame {
-                    content_hash: tile_keying_by_raster_space[raster_space_index.0]
-                        .content_hash_of_records_within(*record_span),
-                    reach_in_frame: compositing.rect_in_frame(layer.reach, rect_of_raster_shown),
+                    content_hash: keying.content_hash_of_records_within(*record_span),
+                    reach_in_frame: compositing.rect_in_frame(reach, rect_of_raster_shown),
                 };
                 let media_replayed_in_latest_frame =
                     painted.and_then(|painted| painted.media_replayed_by_identity.get(&layer.identity).copied());
