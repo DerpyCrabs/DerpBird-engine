@@ -1484,6 +1484,9 @@ void WebContentView::update_page_surface(PageSurfaceContent content)
     }
 
     auto to_logical = [&](qreal device_pixels) { return max(1, qRound(device_pixels / device_pixel_ratio())); };
+    bool below_is_sibling = m_compositing_below && m_compositing_below->m_page_surface
+        && m_compositing_below->m_page_surface->is_showing()
+        && m_compositing_below->m_page_surface->is_attached_to_window(*parent);
     WaylandPageSurface::Frame frame {
         .shared_image_buffer = *paintable->shared_image_buffer,
         .dmabuf = *dmabuf,
@@ -1496,8 +1499,8 @@ void WebContentView::update_page_surface(PageSurfaceContent content)
         .has_new_content = content == PageSurfaceContent::MayHaveChanged || m_pending_wayland_damage.has_value(),
         .damage_rect = m_pending_wayland_damage,
         .is_opaque = !has_transparent_background(),
-        .above = m_compositing_below && m_compositing_below->m_page_surface && m_compositing_below->m_page_surface->is_showing()
-            ? m_compositing_below->m_page_surface->surface() : nullptr,
+        .above = below_is_sibling ? m_compositing_below->m_page_surface->surface() : nullptr,
+        .above_generation = below_is_sibling ? m_compositing_below->m_page_surface->subsurface_generation() : 0,
     };
 
     // NB: The layout of the browser window changes on screen when it commits next, and so does the position of the page

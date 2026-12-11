@@ -254,7 +254,7 @@ RefPtr<Web::Fetch::Engine::NetworkTransportHandle> NavigationNetworkLoader::load
     auto protocol_data_received = [on_data_received = move(on_data_received), network_transport](auto data) {
         on_data_received(network_transport.ptr(), move(data));
     };
-    auto protocol_complete = [on_complete = move(on_complete), network_transport, client](u64 total_size, Requests::RequestTimingInfo const& timing_info, Optional<Requests::NetworkError> const& network_error) {
+    auto protocol_complete = [on_complete = move(on_complete), network_transport, client, loader = NonnullRefPtr { *this }, request_url = *request.url()](u64 total_size, Requests::RequestTimingInfo const& timing_info, Optional<Requests::NetworkError> const& network_error) {
         NetworkRequestEnd network_request_end {
             .request_id = network_transport->request_id(),
             .transport_id = network_transport->id(),
@@ -265,6 +265,8 @@ RefPtr<Web::Fetch::Engine::NetworkTransportHandle> NavigationNetworkLoader::load
             on_complete(true, timing_info, {}, network_request_end);
             return;
         }
+        if (loader->on_network_error && request_url.scheme().is_one_of("http"sv, "https"sv))
+            loader->on_network_error(request_url, *network_error);
         auto error_description = ByteString::formatted("Request finished with error: {}", Requests::network_error_to_string(*network_error));
         on_complete(false, timing_info, error_description, network_request_end);
     };

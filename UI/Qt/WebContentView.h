@@ -548,6 +548,7 @@ private:
     int m_bookmarks_bar_overlay_height { 0 };
 #endif
     QPointer<WebContentView> m_compositing_below;
+    u64 m_compositing_below_generation { 0 };
 };
 
 bool wheel_event_scrolls_continuously(QWheelEvent const&);

@@ -2751,6 +2751,16 @@ void Application::set_proxy_configuration(HTTP::ProxyConfiguration configuration
         instance.control_client().async_set_proxy_configuration(m_request_server_options.proxy_configuration);
         return IterationDecision::Continue;
     });
+    // Restart WebRTC helpers lazily on next connection so their --disable-network policy reflects the new profile.
+    if (m_process_manager) {
+        Vector<u64> webrtc_helpers;
+        m_process_manager->for_each_process([&](Process& process) {
+            if (process.type() == ProcessType::WebRTCClient)
+                webrtc_helpers.append(process.child_id());
+        });
+        for (auto child_id : webrtc_helpers)
+            (void)m_process_manager->terminate_child(child_id, Core::Process::TerminationMode::Forceful);
+    }
 }
 
 ErrorOr<void> Application::launch_request_server()

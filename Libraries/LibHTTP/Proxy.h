@@ -66,6 +66,7 @@ public:
     String profile_for(URL::URL const&) const;
 
     bool is_empty() const { return m_omega_options.size() == 0 && !m_http_proxy.has_value() && !m_https_proxy.has_value(); }
+    bool is_direct_only() const;
 
     ErrorOr<void> set_omega(JsonObject, String active_profile);
     JsonObject const& omega_options() const { return m_omega_options; }

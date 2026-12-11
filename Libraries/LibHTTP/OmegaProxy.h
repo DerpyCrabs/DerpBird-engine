@@ -669,4 +669,17 @@ String ProxyConfiguration::profile_for(URL::URL const& url) const
     return proxy_for(url).has_value() ? "system"_string : "direct"_string;
 }
 
+bool ProxyConfiguration::is_direct_only() const
+{
+    if (m_compiled_omega) {
+        if (!m_compiled_omega->domain_rules.is_empty())
+            return false;
+        if (m_active_profile == "direct"sv)
+            return true;
+        if (m_active_profile != "system"sv)
+            return false;
+    }
+    return !m_http_proxy.has_value() && !m_https_proxy.has_value();
+}
+
 }

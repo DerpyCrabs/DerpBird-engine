@@ -635,7 +635,7 @@ void Tab::initialize(Optional<u64> hub_view_id)
         m_permission_prompts.show_web = [this](auto const& request, auto done) {
             using Outcome = Web::Permissions::PromptOutcome;
             using Name = Web::Permissions::PermissionName;
-            auto feature = request.name == Name::Geolocation ? "use your location" : request.name == Name::Microphone ? "use your microphone" : "send notifications";
+            auto feature = request.name == Name::Geolocation ? "use your location" : request.name == Name::Microphone ? "use your microphone" : request.name == Name::Camera ? "use your camera" : "send notifications";
             auto origin = request.is_file ? QStringLiteral("This file") : request.top_level_origin.is_opaque() ? QStringLiteral("This page") : qstring_from_ak_string(request.top_level_origin.serialize());
             bool notice = request.kind == WebView::PermissionPromptKind::SystemDeniedNotice;
             bool once = request.name != Name::Notifications;
@@ -962,7 +962,7 @@ void Tab::initialize(Optional<u64> hub_view_id)
         auto filters = accepted_file_filters.join(";;");
 
         auto allow_multiple = allow_multiple_files == Web::HTML::AllowMultipleFiles::Yes;
-        auto* dialog = new QFileDialog(this, allow_multiple ? "Select files" : "Select file", QDir::homePath(), filters);
+        auto* dialog = new QFileDialog(this, allow_multiple ? "Select files" : "Select file", Application::the().file_picker_directory(view().is_private()), filters);
         m_file_picker_dialog = dialog;
         dialog->setAttribute(Qt::WA_DeleteOnClose);
         dialog->setFileMode(allow_multiple ? QFileDialog::ExistingFiles : QFileDialog::ExistingFile);
@@ -971,7 +971,10 @@ void Tab::initialize(Optional<u64> hub_view_id)
             Vector<Web::HTML::SelectedFile> selected_files;
 
             if (dialog && result == QDialog::Accepted) {
-                for (auto const& path : dialog->selectedFiles()) {
+                auto paths = dialog->selectedFiles();
+                if (!paths.isEmpty())
+                    Application::the().set_file_picker_directory(view().is_private(), QFileInfo(paths.first()).absolutePath());
+                for (auto const& path : paths) {
                     auto file_path = ak_byte_string_from_qstring(path);
 
                     if (auto file = WebView::create_selected_file(file_path); file.is_error())
@@ -1209,6 +1212,10 @@ void Tab::ensure_loaded()
     auto discarded_tab_state_id = m_deferred_tab->discarded_tab_state_id;
     initialize({});
     m_deferred_tab.clear();
+    if (deferred_url != URL::about_blank()) {
+        view().set_initial_displayed_url(deferred_url);
+        m_location_edit->set_url(deferred_url);
+    }
     m_favicon_shrunk_until_loaded = true;
     // NB: The view tells that its load started only later. Should no load start by then, the favicon grows back.
     QTimer::singleShot(LOAD_START_WAIT_FOR_SHRUNK_FAVICON_MS, this, [this] {
@@ -1247,6 +1254,10 @@ void Tab::restore_navigation(URL::URL const& url, Optional<WebView::SessionHisto
             navigate(WebView::Settings::default_new_tab_page_url());
             return;
         }
+    }
+    if (url != URL::about_blank() && view().displayed_url() == URL::about_blank()) {
+        view().set_initial_displayed_url(url);
+        m_location_edit->set_url(url);
     }
     if (!history.has_value() || view().restore_session_history_from_snapshot(history.release_value()).is_error())
         navigate(url);
@@ -1984,6 +1995,10 @@ FindInPageWidget& Tab::ensure_find_in_page()
 
 void Tab::show_find_in_page()
 {
+    if (auto* chrome = m_window->derpbird_chrome()) {
+        chrome->show_find_in_page(*this);
+        return;
+    }
     auto& find_in_page = ensure_find_in_page();
     find_in_page.setVisible(true);
     find_in_page.focus_search_field();
@@ -1991,11 +2006,19 @@ void Tab::show_find_in_page()
 
 void Tab::find_previous()
 {
+    if (auto* chrome = m_window->derpbird_chrome()) {
+        chrome->find_previous(*this);
+        return;
+    }
     ensure_find_in_page().find_previous();
 }
 
 void Tab::find_next()
 {
+    if (auto* chrome = m_window->derpbird_chrome()) {
+        chrome->find_next(*this);
+        return;
+    }
     ensure_find_in_page().find_next();
 }
 

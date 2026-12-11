@@ -55,7 +55,7 @@ use crate::server::{Server, Transfer};
 use crate::tls;
 use crate::wire_log::{self, LifecycleEvent, WireStats};
 
-const CONNECT_TIMEOUT_IN_SECONDS: c_long = 90;
+const CONNECT_TIMEOUT_IN_SECONDS: c_long = 15;
 const ALTERNATIVE_SERVICE_CONNECT_TIMEOUT_IN_SECONDS: c_long = 2;
 const MAX_AIA_FETCHES_PER_REQUEST: usize = 5;
 
@@ -1401,6 +1401,21 @@ impl Request {
         .any(|ext| path.ends_with(ext))
     }
 
+    fn is_document_request(&self) -> bool {
+        if let Some(dest) = self.request_headers.get(b"Sec-Fetch-Dest") {
+            let dest = dest.to_ascii_lowercase();
+            if matches!(dest.as_slice(), b"document" | b"iframe") {
+                return true;
+            }
+        }
+        if let Some(accept) = self.request_headers.get(b"Accept")
+            && accept.to_ascii_lowercase().starts_with(b"text/html")
+        {
+            return true;
+        }
+        false
+    }
+
     fn parse_expected_content_length(&self, status_code: u32) -> Option<u64> {
         if self.method == b"HEAD"
             || matches!(status_code, 204 | 304)
@@ -1611,7 +1626,7 @@ impl Request {
                     .count_other_stalled_pre_header_on_connection(id, self.request_id, pre_header_timeout, now)
                     >= 1
             });
-            if self.is_static_asset_request() || multi_stream_stall {
+            if self.is_static_asset_request() || self.is_document_request() || multi_stream_stall {
                 return StallWatchdogAction::PreHeaderStall(conn_id);
             }
             // Re-check periodically in case a second stream later stalls on the same dead connection or headers arrive.

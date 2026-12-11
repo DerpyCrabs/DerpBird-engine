@@ -137,6 +137,7 @@ DerpBirdChrome::DerpBirdChrome(BrowserWindow& window)
         }
         normalize_tree_order();
         queue_snapshot();
+        schedule_prewarm();
     });
     // Upgrade the legacy shell-only theme to the browser-wide appearance setting once.
     if (m_shell_preferences->contains("theme")) {
@@ -246,10 +247,23 @@ DerpBirdChrome::DerpBirdChrome(BrowserWindow& window)
                 if (m_window.is_private() == WebView::IsPrivate::Yes || Application::the().derpbird_profile_is_temporary()) {
                     completion(Error::from_string_literal("Edit proxy settings in a regular persistent window")); return;
                 }
+                auto matches_active_proxy_page = [](Tab const* tab, Optional<String const&> requested) {
+                    if (!tab || !tab->is_loaded() || !requested.has_value())
+                        return false;
+                    auto const& active = tab->view().displayed_url();
+                    if (active.serialize() == *requested)
+                        return true;
+                    if (!active.scheme().is_one_of("http"sv, "https"sv))
+                        return false;
+                    auto parsed = URL::Parser::basic_parse(*requested);
+                    return parsed.has_value()
+                        && parsed->scheme().is_one_of("http"sv, "https"sv)
+                        && parsed->serialized_host() == active.serialized_host();
+                };
                 if (type == "proxy.site"sv) {
                     auto* tab = m_window.current_tab();
                     auto requested = data.as_object().get_string("url"sv);
-                    if (!tab || !tab->is_loaded() || !requested.has_value() || tab->view().url().serialize() != *requested) {
+                    if (!matches_active_proxy_page(tab, requested)) {
                         completion(Error::from_string_literal("The active page changed; reopen the proxy switcher")); return;
                     }
                     tab->view().derpbird_command("proxy.site"_string, data, AK::move(completion)); return;
@@ -263,7 +277,7 @@ DerpBirdChrome::DerpBirdChrome(BrowserWindow& window)
                 if (type == "proxy.replace"sv) {
                     if (auto current_url = data.as_object().get_string("currentURL"sv); current_url.has_value()) {
                         auto* tab = m_window.current_tab();
-                        if (!tab || !tab->is_loaded() || tab->view().url().serialize() != *current_url) {
+                        if (!matches_active_proxy_page(tab, current_url)) {
                             completion(Error::from_string_literal("The active page changed; reopen the proxy switcher")); return;
                         }
                     }
@@ -659,6 +673,10 @@ DerpBirdChrome::DerpBirdChrome(BrowserWindow& window)
     m_prewarm_timer->setSingleShot(true);
     m_prewarm_timer->setInterval(50);
     connect(m_prewarm_timer, &QTimer::timeout, this, [this] { prewarm_next_tabs(); });
+    m_preload_timer = new QTimer(this);
+    m_preload_timer->setSingleShot(true);
+    m_preload_timer->setInterval(150);
+    connect(m_preload_timer, &QTimer::timeout, this, [this] { preload_next_tab(); });
     connect(&window.tab_widget(), &TabWidget::current_tab_changed, this,
         [this] { workspace_tab_changed(); clear_autofill(); if (m_credential_fill) m_credential_fill->cancel(); m_credential_proposal.clear(); place_content(); queue_snapshot(); });
     connect(window.tab_widget().tab_bar(), &QTabBar::tabMoved, this,
@@ -786,6 +804,7 @@ DerpBirdChrome::~DerpBirdChrome()
     }
     if (m_transition_hold_timer) m_transition_hold_timer->stop();
     if (m_prewarm_timer) m_prewarm_timer->stop();
+    if (m_preload_timer) m_preload_timer->stop();
     if (m_transition_hold_tab && m_transition_hold_is_closing) {
         auto* held = m_transition_hold_tab.data();
         m_transition_hold_tab = nullptr;
@@ -974,8 +993,26 @@ void DerpBirdChrome::observe_tab(Tab& tab)
         });
         connect(&tab.view().navigate_back_action(), &QAction::changed, scope, [this] { queue_snapshot(); });
         connect(&tab.view().navigate_forward_action(), &QAction::changed, scope, [this] { queue_snapshot(); });
+        tab.view().on_find_in_page = [self = QPointer(this), target = QPointer(&tab)](size_t current_match_index, Optional<size_t> const& total_match_count) {
+            if (!self || !target) return;
+            auto it = self->m_find_states.find(target.data());
+            if (it == self->m_find_states.end()) return;
+            it->current_match_index = current_match_index;
+            it->total_match_count = total_match_count;
+            self->queue_snapshot();
+        };
         WebView::ViewImplementation::NavigationListener listener;
-        listener.on_load_start = [self = QPointer(this), view = QPointer(&tab.view())](auto const&) { if (self && self->m_autofill_view == view) self->clear_autofill(); };
+        listener.on_load_start = [self = QPointer(this), target = QPointer(&tab), view = QPointer(&tab.view())](auto const&) {
+            if (!self) return;
+            if (self->m_autofill_view == view) self->clear_autofill();
+            if (target) {
+                if (auto it = self->m_find_states.find(target.data()); it != self->m_find_states.end()) {
+                    it->current_match_index = 0;
+                    it->total_match_count.clear();
+                    self->queue_snapshot();
+                }
+            }
+        };
         listener.on_load_finish = [self = QPointer(this), target = QPointer(&tab)](auto const&) {
             if (self) {
                 if (self->m_content->isHidden()) self->place_content();
@@ -1008,6 +1045,7 @@ void DerpBirdChrome::release_observation(Tab* tab)
 {
     if (auto tools = m_devtools.take(tab)) delete tools;
     m_favicon_cache.remove(tab);
+    m_find_states.remove(tab);
     auto found = m_observed_tabs.find(tab);
     if (found == m_observed_tabs.end())
         return;
@@ -1019,6 +1057,7 @@ void DerpBirdChrome::release_observation(Tab* tab)
         view->on_blocking_log_change = nullptr;
         view->on_derpbird_inspect = nullptr;
         view->on_derpbird_credential_focus = nullptr;
+        view->on_find_in_page = nullptr;
         view->removeEventFilter(this);
         view->on_derpbird_credential_submission = nullptr;
         if (observation.navigation_listener.has_value())
@@ -1082,11 +1121,21 @@ void DerpBirdChrome::did_replace_tab(Tab& old_tab, Tab& new_tab)
     }
     if (old_tab.session_tab_id().has_value())
         m_tree_tabs.insert(*old_tab.session_tab_id(), &new_tab);
+    if (!new_tab.is_loaded()) {
+        m_skip_preload_tab = &new_tab;
+        m_skip_preload_active = m_window.current_tab();
+    }
 }
 
 void DerpBirdChrome::unobserve_tab(Tab& tab)
 {
     if (&tab == m_last_visible_tab) m_last_visible_tab = nullptr;
+    if (&tab == m_placed_active || &tab == m_placed_first || &tab == m_placed_second) {
+        if (&tab == m_placed_active) m_placed_active = nullptr;
+        if (&tab == m_placed_first) m_placed_first = nullptr;
+        if (&tab == m_placed_second) m_placed_second = nullptr;
+        if (m_shell) m_shell->set_compositing_above(nullptr);
+    }
     if (&tab == m_transition_hold_tab && !m_transition_hold_is_closing) finish_tab_transition(false);
     auto overlay = m_activity_overlays.take(qstring_from_ak_string(tab_id(tab)));
     if (overlay) delete overlay;
@@ -1097,6 +1146,7 @@ void DerpBirdChrome::unobserve_tab(Tab& tab)
     m_favicon_cache.remove(&tab);
     release_observation(&tab);
     queue_snapshot();
+    schedule_prewarm();
 }
 
 Tab* DerpBirdChrome::tree_parent(Tab& tab) const
@@ -1580,6 +1630,108 @@ void DerpBirdChrome::show_downloads()
     m_shell->run_javascript("window.dispatchEvent(new Event('derpbird-open-downloads'))"_string);
 }
 
+void DerpBirdChrome::show_find_in_page(Tab& tab)
+{
+    tab.ensure_loaded();
+    auto& state = m_find_states[&tab];
+    state.open = true;
+    auto previous_query = state.query;
+    auto request_id = ++state.selected_text_request_id;
+    tab.view().selected_text()->when_resolved([self = QPointer(this), target = QPointer(&tab), request_id, previous_query](auto& selected_text) {
+        if (!self || !target) return;
+        auto it = self->m_find_states.find(target.data());
+        if (it == self->m_find_states.end() || !it->open || it->selected_text_request_id != request_id || it->query != previous_query)
+            return;
+        if (!selected_text.is_empty()) {
+            it->query = qstring_from_ak_string(selected_text).left(4096);
+            it->current_match_index = 0;
+            it->total_match_count.clear();
+            auto sensitivity = it->case_sensitive ? CaseSensitivity::CaseSensitive : CaseSensitivity::CaseInsensitive;
+            target->view().find_in_page(utf16_string_from_qstring(it->query), sensitivity);
+            self->m_focus_find_pending = true;
+            self->queue_snapshot();
+        }
+    });
+    if (!state.query.isEmpty()) {
+        auto sensitivity = state.case_sensitive ? CaseSensitivity::CaseSensitive : CaseSensitivity::CaseInsensitive;
+        tab.view().find_in_page(utf16_string_from_qstring(state.query), sensitivity);
+    }
+    m_focus_find_pending = true;
+    m_shell->setFocus(Qt::ShortcutFocusReason);
+    queue_snapshot();
+}
+
+void DerpBirdChrome::find_in_page_query(Tab& tab, QString const& query, bool case_sensitive)
+{
+    tab.ensure_loaded();
+    auto& state = m_find_states[&tab];
+    state.open = true;
+    ++state.selected_text_request_id;
+    state.query = query.left(4096);
+    state.case_sensitive = case_sensitive;
+    auto sensitivity = case_sensitive ? CaseSensitivity::CaseSensitive : CaseSensitivity::CaseInsensitive;
+    if (state.query.isEmpty()) {
+        state.current_match_index = 0;
+        state.total_match_count.clear();
+        tab.view().find_in_page(Utf16String {}, sensitivity);
+        tab.view().find_in_page_end();
+    } else {
+        tab.view().find_in_page(utf16_string_from_qstring(state.query), sensitivity);
+    }
+    queue_snapshot();
+}
+
+void DerpBirdChrome::find_next(Tab& tab)
+{
+    tab.ensure_loaded();
+    auto& state = m_find_states[&tab];
+    if (!state.open) {
+        state.open = true;
+        m_focus_find_pending = true;
+        m_shell->setFocus(Qt::ShortcutFocusReason);
+        if (!state.query.isEmpty()) {
+            auto sensitivity = state.case_sensitive ? CaseSensitivity::CaseSensitive : CaseSensitivity::CaseInsensitive;
+            tab.view().find_in_page(utf16_string_from_qstring(state.query), sensitivity);
+        }
+        queue_snapshot();
+    }
+    if (!state.query.isEmpty())
+        tab.view().find_in_page_next_match();
+}
+
+void DerpBirdChrome::find_previous(Tab& tab)
+{
+    tab.ensure_loaded();
+    auto& state = m_find_states[&tab];
+    if (!state.open) {
+        state.open = true;
+        m_focus_find_pending = true;
+        m_shell->setFocus(Qt::ShortcutFocusReason);
+        if (!state.query.isEmpty()) {
+            auto sensitivity = state.case_sensitive ? CaseSensitivity::CaseSensitive : CaseSensitivity::CaseInsensitive;
+            tab.view().find_in_page(utf16_string_from_qstring(state.query), sensitivity);
+        }
+        queue_snapshot();
+    }
+    if (!state.query.isEmpty())
+        tab.view().find_in_page_previous_match();
+}
+
+void DerpBirdChrome::close_find_in_page(Tab& tab)
+{
+    if (auto it = m_find_states.find(&tab); it != m_find_states.end()) {
+        it->open = false;
+        ++it->selected_text_request_id;
+        it->current_match_index = 0;
+        it->total_match_count.clear();
+    }
+    if (tab.is_loaded())
+        tab.view().find_in_page_end();
+    if (&tab == m_window.current_tab() && tab.is_loaded() && m_shell->hasFocus())
+        tab.view().setFocus();
+    queue_snapshot();
+}
+
 void DerpBirdChrome::tab_settings_changed()
 {
     m_always_close = m_shell_preferences->value("alwaysClose", true).toBool();
@@ -1805,44 +1957,74 @@ ErrorOr<void> DerpBirdChrome::transfer_tab_to_window(Tab& tab, BrowserWindow* ta
         }
     }
 
-    if (!target) {
+    QPointer<DerpBirdChrome> self(this);
+    QPointer<BrowserWindow> source_window(&m_window);
+    QPointer<BrowserWindow> target_window(target);
+    QPointer<Tab> primary_tab(&tab);
+
+    if (!target_window) {
         if (m_window.tab_count() <= bundle.size())
             return Error::from_string_literal("Cannot detach all tabs from a window");
         auto pos = QCursor::pos();
-        auto& created = m_window.detach_tab_to_new_window(source_index, pos, BrowserWindow::DetachedWindowFollowsPointer::No);
+        QPointer<BrowserWindow> created(&m_window.detach_tab_to_new_window(source_index, pos, BrowserWindow::DetachedWindowFollowsPointer::No));
         for (int i = 1; i < bundle.size(); ++i) {
             auto* child = bundle[i].data();
-            if (!child) continue;
-            auto idx = m_window.tab_index(child);
+            if (!child || !source_window || !created) continue;
+            auto idx = source_window->tab_index(child);
             if (idx >= 0) {
-                m_window.move_tab_to_window(idx, created, created.tab_count());
-                if (auto* target_chrome = created.derpbird_chrome())
-                    target_chrome->assign_workspace(*child, target_chrome->m_workspace);
+                source_window->move_tab_to_window(idx, *created, created->tab_count());
+                if (created && created->derpbird_chrome())
+                    created->derpbird_chrome()->assign_workspace(*child, created->derpbird_chrome()->m_workspace);
             }
         }
-        if (auto* target_chrome = created.derpbird_chrome())
-            target_chrome->assign_workspace(tab, target_chrome->m_workspace);
-        created.activate_tab(created.tab_index(&tab));
+        if (created) {
+            if (auto* target_chrome = created->derpbird_chrome()) {
+                if (primary_tab)
+                    target_chrome->assign_workspace(*primary_tab, target_chrome->m_workspace);
+                target_chrome->place_content();
+                target_chrome->queue_snapshot();
+            }
+            if (primary_tab) {
+                if (auto idx = created->tab_index(primary_tab); idx >= 0)
+                    created->activate_tab(idx);
+            }
+        }
+        if (self && source_window) {
+            self->place_content();
+            self->queue_snapshot();
+        }
         Application::the().broadcast_windows_changed();
         return {};
     }
 
-    auto* target_chrome = target->derpbird_chrome();
+    auto* target_chrome = target_window->derpbird_chrome();
     auto target_workspace = target_chrome ? target_chrome->m_workspace : QStringLiteral("default");
-    int target_index = target_chrome ? target_chrome->end_of_workspace_index(target_workspace) : target->tab_count();
+    int target_index = target_chrome ? target_chrome->end_of_workspace_index(target_workspace) : target_window->tab_count();
     for (auto member : bundle) {
-        if (!member) continue;
-        auto idx = m_window.tab_index(member);
+        if (!member || !source_window || !target_window) continue;
+        auto idx = source_window->tab_index(member);
         if (idx < 0) continue;
-        m_window.move_tab_to_window(idx, *target, target_index++);
-        if (target_chrome)
-            target_chrome->assign_workspace(*member, target_workspace);
+        source_window->move_tab_to_window(idx, *target_window, target_index++);
+        if (target_window && target_window->derpbird_chrome())
+            target_window->derpbird_chrome()->assign_workspace(*member, target_workspace);
     }
-    if (auto idx = target->tab_index(&tab); idx >= 0)
-        target->activate_tab(idx);
-    target->show();
-    target->raise();
-    target->activateWindow();
+    if (target_window) {
+        if (primary_tab) {
+            if (auto idx = target_window->tab_index(primary_tab); idx >= 0)
+                target_window->activate_tab(idx);
+        }
+        if (auto* chrome = target_window->derpbird_chrome()) {
+            chrome->place_content();
+            chrome->queue_snapshot();
+        }
+        target_window->show();
+        target_window->raise();
+        target_window->activateWindow();
+    }
+    if (self && source_window) {
+        self->place_content();
+        self->queue_snapshot();
+    }
     Application::the().broadcast_windows_changed();
     return {};
 }
@@ -1895,7 +2077,7 @@ void DerpBirdChrome::start_external_tab_drag(Tab& tab)
     bool dropped_in_browser = s_active_tab_drag.dropped_in_browser;
     s_active_tab_drag = {};
     drag->deleteLater();
-    if (result == Qt::IgnoreAction && !dropped_in_browser && self && dragged_tab) {
+    if (result == Qt::IgnoreAction && !dropped_in_browser && self && dragged_tab && self->m_window.tab_index(dragged_tab) >= 0) {
         if (!self->m_window.geometry().contains(QCursor::pos()) && self->m_window.tab_count() > 1)
             (void)self->transfer_tab_to_window(*dragged_tab, nullptr);
     }
@@ -2138,6 +2320,19 @@ JsonValue DerpBirdChrome::snapshot(bool delta)
         log.set("entries"sv, AK::move(entries));
         state.set("blockingLog"sv, AK::move(log));
     }
+    if (active) {
+        if (auto it = m_find_states.constFind(active); it != m_find_states.cend() && it->open) {
+            JsonObject find;
+            find.set("tabId"sv, tab_id(*active));
+            find.set("open"sv, true);
+            find.set("query"sv, ak_string_from_qstring(it->query));
+            find.set("caseSensitive"sv, it->case_sensitive);
+            find.set("currentMatchIndex"sv, it->current_match_index);
+            if (it->total_match_count.has_value())
+                find.set("totalMatchCount"sv, *it->total_match_count);
+            state.set("findInPage"sv, AK::move(find));
+        }
+    }
     auto proxy_profile = "direct"_string;
     if (auto* tab = m_window.current_tab(); tab && tab->is_loaded()) {
         auto const& url = tab->view().displayed_url();
@@ -2205,6 +2400,10 @@ void DerpBirdChrome::queue_snapshot()
             m_focus_address_pending = false;
             state.as_object().set("focusAddress"sv, true);
         }
+        if (m_focus_find_pending) {
+            m_focus_find_pending = false;
+            state.as_object().set("focusFind"sv, true);
+        }
         if (shell_ready) {
             JsonObject payload;
             payload.set("document"sv, m_shell->derpbird_document());
@@ -2263,7 +2462,7 @@ void DerpBirdChrome::activate_workspace_tab_shortcut(int slot)
 
 bool DerpBirdChrome::eventFilter(QObject* watched, QEvent* event)
 {
-    if (watched == m_shell) {
+    if (watched == m_shell || s_active_tab_drag.tab != nullptr) {
         if (event->type() == QEvent::DragEnter) {
             dragEnterEvent(static_cast<QDragEnterEvent*>(event));
             if (event->isAccepted()) return true;
@@ -3149,7 +3348,19 @@ ErrorOr<void> DerpBirdChrome::command(JsonValue const& value)
     else if (type == "tab.stop"sv)
         tab->view().stop_loading();
     else if (type == "tab.find"sv)
-        tab->show_find_in_page();
+        show_find_in_page(*tab);
+    else if (type == "tab.find-query"sv) {
+        auto query = data.get_string("query"sv);
+        if (!query.has_value() || query->bytes().size() > 16384)
+            return Error::from_string_literal("Invalid find query");
+        auto case_sensitive = data.get_bool("caseSensitive"sv).value_or(false);
+        find_in_page_query(*tab, qstring_from_ak_string(*query), case_sensitive);
+    } else if (type == "tab.find-next"sv)
+        find_next(*tab);
+    else if (type == "tab.find-previous"sv)
+        find_previous(*tab);
+    else if (type == "tab.find-end"sv)
+        close_find_in_page(*tab);
     else if (type == "tab.bookmark"sv)
         tab->show_bookmark_popover();
     else if (type == "tab.site-settings"sv)
@@ -3183,6 +3394,53 @@ void DerpBirdChrome::resizeEvent(QResizeEvent* event)
     m_shell->set_device_pixel_ratio(devicePixelRatioF());
     m_shell->setGeometry(rect());
     place_content();
+}
+
+void DerpBirdChrome::keyPressEvent(QKeyEvent* event)
+{
+    auto const mods = event->modifiers() & (Qt::ControlModifier | Qt::ShiftModifier | Qt::AltModifier | Qt::MetaModifier);
+    auto const key = event->key();
+#if !defined(AK_OS_MACOS) && !defined(AK_OS_WINDOWS)
+    auto const scan = event->nativeScanCode();
+    bool const physical_f = scan == 41;
+    bool const physical_g = scan == 42;
+#else
+    bool const physical_f = false;
+    bool const physical_g = false;
+#endif
+    bool const is_find = event->matches(QKeySequence::StandardKey::Find)
+        || (mods == Qt::ControlModifier && (key == Qt::Key_F || physical_f));
+    bool const is_find_previous = event->matches(QKeySequence::StandardKey::FindPrevious)
+        || (mods == Qt::ShiftModifier && key == Qt::Key_F3)
+        || (mods == (Qt::ControlModifier | Qt::ShiftModifier) && (key == Qt::Key_G || physical_g));
+    bool const is_find_next = event->matches(QKeySequence::StandardKey::FindNext)
+        || (mods == Qt::NoModifier && key == Qt::Key_F3)
+        || (mods == Qt::ControlModifier && (key == Qt::Key_G || physical_g));
+    if (auto* active = m_window.current_tab()) {
+        if (is_find && !event->isAutoRepeat()) {
+            show_find_in_page(*active);
+            event->accept();
+            return;
+        }
+        if (is_find_previous) {
+            find_previous(*active);
+            event->accept();
+            return;
+        }
+        if (is_find_next) {
+            find_next(*active);
+            event->accept();
+            return;
+        }
+        if (mods == Qt::NoModifier && key == Qt::Key_Escape) {
+            if (auto it = m_find_states.find(active); it != m_find_states.end() && it->open) {
+                close_find_in_page(*active);
+                event->accept();
+                return;
+            }
+        }
+    }
+    QWidget::keyPressEvent(event);
 }
 
 DerpBirdChrome::Split* DerpBirdChrome::split_for(Tab* tab)
@@ -3242,6 +3500,8 @@ void DerpBirdChrome::schedule_prewarm()
 {
     if (m_prewarm_timer)
         m_prewarm_timer->start();
+    if (m_preload_timer)
+        m_preload_timer->start();
 }
 
 void DerpBirdChrome::prewarm_tab(Tab* tab, bool force)
@@ -3275,10 +3535,33 @@ void DerpBirdChrome::prewarm_tab(Tab* tab, bool force)
 
 void DerpBirdChrome::prewarm_next_tabs()
 {
+    if (m_restore_pending) return;
     auto* active = m_window.current_tab();
     if (!active || split_for(active)) return;
     if (auto* next = peek_successor_for_close(*active))
         prewarm_tab(next);
+}
+
+void DerpBirdChrome::preload_next_tab()
+{
+    if (m_restore_pending || !m_content || !m_window.isVisible() || m_window.isMinimized())
+        return;
+    auto* active = m_window.current_tab();
+    if (!active || split_for(active))
+        return;
+    auto* next = peek_successor_for_close(*active);
+    if (!next || next == active || next->is_loaded())
+        return;
+    if (next == m_skip_preload_tab && active == m_skip_preload_active)
+        return;
+    if (is_shell_new_tab_page(next))
+        return;
+    auto placement = m_surface_state.placement(rect());
+    if (placement.visible() && !placement.viewport.isEmpty()) {
+        next->setGeometry(QRect(QPoint(), placement.viewport.size()));
+        next->did_get_real_size();
+    }
+    next->ensure_loaded();
 }
 
 bool DerpBirdChrome::hold_closing_tab_for_transition(Tab& closing, Tab* successor)
@@ -3374,6 +3657,10 @@ void DerpBirdChrome::place_content()
         m_last_visible_tab = nullptr;
         m_shell->set_compositing_above(nullptr);
         m_content->hide();
+        if (shell_new_tab && active != m_placed_active) {
+            m_placed_active = active;
+            schedule_prewarm();
+        }
         return;
     }
     if (m_content->geometry() != placement.viewport) m_content->setGeometry(placement.viewport);

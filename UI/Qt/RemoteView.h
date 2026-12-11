@@ -124,6 +124,7 @@ public:
     pid_t web_content_pid() const { return m_state.web_content_pid; }
     URL::URL url() const { return m_state.url; }
     URL::URL const& displayed_url() const { return m_state.displayed_url; }
+    void set_initial_displayed_url(URL::URL url) { m_state.displayed_url = move(url); }
     Utf16String const& title() const { return m_state.title; }
     Optional<String> const& favicon_hash() const { return m_favicon_hash; }
     void did_change_favicon(Optional<Gfx::Bitmap const&>);

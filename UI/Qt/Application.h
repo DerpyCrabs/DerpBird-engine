@@ -171,6 +171,8 @@ public:
     // Reopens the given closed tab or window, or else the one closed most recently.
     void reopen_recently_closed_tab(BrowserWindow* target_window, Optional<SessionWindowId> = {}, ReopenClosedWindow = ReopenClosedWindow::InNewWindow);
     void open_file();
+    QString file_picker_directory(WebView::IsPrivate);
+    void set_file_picker_directory(WebView::IsPrivate, QString const&);
 
     void restart_private_browsing_session();
     void reset_private_browsing_session();
@@ -431,6 +433,7 @@ private:
     Optional<ByteString> m_deferred_session_directory;
     OwnPtr<SessionStore> m_session_store;
     OwnPtr<SessionStore> m_private_session_store;
+    QString m_private_file_picker_directory;
     OwnPtr<WebView::FaviconStore> m_favicon_store;
     OwnPtr<WebView::FaviconStore> m_private_favicon_store;
     OwnPtr<BookmarkStore> m_bookmark_store;

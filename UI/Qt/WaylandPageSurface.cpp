@@ -178,7 +178,22 @@ bool WaylandPageSurface::ensure_subsurface(QWindow& parent)
     m_overlay_subsurface = wl_subcompositor_get_subsurface(m_globals.subcompositor, m_overlay_surface, parent_surface);
     m_parent_surface = parent_surface;
     m_parent_surface_id = wl_proxy_get_id(reinterpret_cast<wl_proxy*>(parent_surface));
+    ++m_subsurface_generation;
     return true;
+}
+
+bool WaylandPageSurface::is_attached_to_window(QWindow& parent) const
+{
+    return m_subsurface && m_parent == &parent && is_attached_to(wayland_surface_for_window(parent));
+}
+
+void WaylandPageSurface::release_subsurface_for_move()
+{
+    destroy_subsurface();
+    if (m_parent) {
+        m_parent->removeEventFilter(this);
+        m_parent = nullptr;
+    }
 }
 
 bool WaylandPageSurface::is_attached_to(wl_surface* parent_surface) const
@@ -202,6 +217,7 @@ void WaylandPageSurface::destroy_subsurface()
     m_parent_surface_id = 0;
     m_position.clear();
     m_above = nullptr;
+    m_above_generation = 0;
     hide();
     hide_overlay();
 }
@@ -399,7 +415,7 @@ void WaylandPageSurface::buffer_released(void* data, wl_buffer*)
 
 bool WaylandPageSurface::would_change_placement(Frame const& frame) const
 {
-    return m_position != frame.position || m_presented_source != frame.source || m_presented_destination != frame.destination || m_above != frame.above || m_presented_opaque != frame.is_opaque;
+    return m_position != frame.position || m_presented_source != frame.source || m_presented_destination != frame.destination || m_above != frame.above || m_above_generation != frame.above_generation || m_presented_opaque != frame.is_opaque;
 }
 
 void WaylandPageSurface::prepare_buffer(Frame const& frame)
@@ -457,10 +473,12 @@ WaylandPageSurface::PresentResult WaylandPageSurface::present(QWindow& parent, F
     bool damage_entire_buffer = !m_is_attached || buffer_size != m_presented_buffer_size || m_position != frame.position
         || source != m_presented_source || frame.destination != m_presented_destination
         || (!frame.damage_rect.has_value() && (frame.has_new_content || buffer != m_presented_buffer));
-    m_position_needs_parent_commit = m_position != frame.position || m_above != frame.above;
-    if (m_above != frame.above) {
+    bool above_changed = m_above != frame.above || m_above_generation != frame.above_generation;
+    m_position_needs_parent_commit = m_position != frame.position || above_changed;
+    if (above_changed) {
         wl_subsurface_place_above(m_subsurface, frame.above ? frame.above : m_parent_surface);
         m_above = frame.above;
+        m_above_generation = frame.above_generation;
     }
     if (m_position_needs_parent_commit) {
         wl_subsurface_set_position(m_subsurface, frame.position.x(), frame.position.y());

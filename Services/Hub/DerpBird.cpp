@@ -525,8 +525,15 @@ void DerpBird::dispatch(u64 request_id, u64 view_id, String const& command, Json
     if (command == "proxy.site"sv) {
         auto result = [&]() -> ErrorOr<JsonValue> {
             auto requested = object.get_string("url"sv);
-            auto const& url = view->url();
-            if (!requested.has_value() || url.serialize() != *requested)
+            auto const& url = view->displayed_url();
+            bool matches = requested.has_value() && url.serialize() == *requested;
+            if (!matches && requested.has_value() && url.scheme().is_one_of("http"sv, "https"sv)) {
+                if (auto parsed = URL::Parser::basic_parse(*requested); parsed.has_value()
+                    && parsed->scheme().is_one_of("http"sv, "https"sv)
+                    && parsed->serialized_host() == url.serialized_host())
+                    matches = true;
+            }
+            if (!matches)
                 return Error::from_string_literal("The active page changed; reopen the proxy switcher");
             if (!url.scheme().is_one_of("http"sv, "https"sv)) return Error::from_string_literal("Proxy rules require an HTTP or HTTPS page");
             auto state = TRY(Ladybird::DerpBirdProxy::state());

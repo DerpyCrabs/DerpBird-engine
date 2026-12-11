@@ -47,6 +47,10 @@ public:
     DerpBirdDialog& window_dialog() { return m_window_dialog; }
     void focus_address();
     void show_downloads();
+    void show_find_in_page(Tab&);
+    void find_next(Tab&);
+    void find_previous(Tab&);
+    void close_find_in_page(Tab&);
 
     void cycle_workspace_tab(int direction);
     void activate_workspace_tab_shortcut(int slot);
@@ -122,6 +126,7 @@ private:
     QHash<qlonglong, QPointer<Tab>> m_tree_tabs;
     void tab_settings_changed() override;
     void resizeEvent(QResizeEvent*) override;
+    void keyPressEvent(QKeyEvent*) override;
     bool eventFilter(QObject*, QEvent*) override;
     std::unique_ptr<QSettings> m_shell_preferences;
     std::unique_ptr<WebView::Autocomplete> m_autocomplete;
@@ -167,15 +172,19 @@ private:
     void apply_pending_surface_state();
     void schedule_prewarm();
     void prewarm_next_tabs();
+    void preload_next_tab();
     void prewarm_tab(Tab* tab, bool force = false);
     void maybe_finish_tab_transition();
     void finish_tab_transition(bool defer_delete = false);
     QPointer<Tab> m_last_visible_tab;
     QPointer<Tab> m_transition_hold_tab;
     QPointer<Tab> m_transition_target_tab;
+    QPointer<Tab> m_skip_preload_tab;
+    QPointer<Tab> m_skip_preload_active;
     bool m_transition_hold_is_closing { false };
     QTimer* m_transition_hold_timer { nullptr };
     QTimer* m_prewarm_timer { nullptr };
+    QTimer* m_preload_timer { nullptr };
     struct Split { QPointer<Tab> first; QPointer<Tab> second; bool vertical { false }; double ratio { .5 }; };
     QVector<Split> m_splits;
     Split* split_for(Tab*);
@@ -231,6 +240,17 @@ private:
     QHash<Tab*, Observation> m_observed_tabs;
     u64 m_revision { 0 };
     bool m_focus_address_pending { false };
+    bool m_focus_find_pending { false };
+    struct FindState {
+        bool open { false };
+        QString query;
+        bool case_sensitive { false };
+        size_t current_match_index { 0 };
+        Optional<size_t> total_match_count {};
+        u64 selected_text_request_id { 0 };
+    };
+    QHash<Tab*, FindState> m_find_states;
+    void find_in_page_query(Tab&, QString const&, bool case_sensitive);
     QHash<u64, String> m_download_thumbnails;
     bool m_snapshot_queued { false };
 };

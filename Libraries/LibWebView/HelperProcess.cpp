@@ -27,6 +27,7 @@
 #include <LibWebView/AudioServerControlClient.h>
 #include <LibWebView/CameraDaemonSocket.h>
 #include <LibWebView/CameraServerControlClient.h>
+#include <LibWebView/CanonicalNavigable.h>
 #include <LibWebView/CompositorClient.h>
 #include <LibWebView/FontService.h>
 #include <LibWebView/FontServiceHost.h>
@@ -36,6 +37,8 @@
 #include <LibWebView/RequestServerManager.h>
 #include <LibWebView/Utilities.h>
 #include <LibWebView/VideoDecoderServerControlClient.h>
+#include <LibWebView/ViewImplementation.h>
+#include <LibWebView/WebContentPage.h>
 #include <MediaServer/SandboxPolicy.h>
 #include <RequestServer/SandboxPolicy.h>
 #include <Services/RendererSandboxPolicy.h>
@@ -448,6 +451,41 @@ ErrorOr<NonnullRefPtr<ImageDecoderControlClient>> launch_image_decoder_process(u
     return launch_server_process_for<ImageDecoderControlClient>(owner_child_id, is_private, "ladybird-image"sv, {}, ImageDecoder::sandbox_policy(), site);
 }
 
+static bool webrtc_requires_proxy(WebContentClient& client, HTTP::ProxyConfiguration const& proxy_configuration)
+{
+    if (proxy_configuration.is_empty())
+        return false;
+
+    bool saw_network_url = false;
+    bool requires_proxy = false;
+    auto check_url = [&](URL::URL const& url) {
+        if (!url.scheme().is_one_of("http"sv, "https"sv, "ws"sv, "wss"sv))
+            return;
+        saw_network_url = true;
+        if (proxy_configuration.proxy_for(url).has_value())
+            requires_proxy = true;
+    };
+
+    client.for_each_page([&](WebContentPage& page) {
+        if (!page.is_open())
+            return IterationDecision::Continue;
+        check_url(page.view().url());
+        if (requires_proxy)
+            return IterationDecision::Break;
+        page.for_each_navigable_with_a_hosted_active_document([&](CanonicalNavigable const& navigable) {
+            check_url(navigable.active_document_url());
+            return requires_proxy ? IterationDecision::Break : IterationDecision::Continue;
+        });
+        return requires_proxy ? IterationDecision::Break : IterationDecision::Continue;
+    });
+
+    if (requires_proxy)
+        return true;
+    if (saw_network_url)
+        return false;
+    return !proxy_configuration.is_direct_only();
+}
+
 ErrorOr<IPC::TransportHandle> launch_webrtc_client_process(WebContentClient& client)
 {
     // A renderer only asks again once it has lost its helper, so one that is still around is on its way out. Never let
@@ -461,10 +499,11 @@ ErrorOr<IPC::TransportHandle> launch_webrtc_client_process(WebContentClient& cli
         (void)Application::process_manager().terminate_child(child_id, Core::Process::TerminationMode::Forceful);
 
     Vector<ByteString> arguments;
-    // None of WebRTC's traffic could go through a proxy, so with one configured the helper gets no network access at
-    // all rather than reveal the user's address.
+    // None of WebRTC's traffic could go through a proxy, so when any hosted page uses a proxy the helper gets no
+    // network access at all rather than reveal the user's address. Direct/NO_PROXY pages keep WebRTC enabled.
     auto network_access = WebRTCClient::NetworkAccess::Allowed;
-    if (!Application::request_server_options().proxy_configuration.is_empty() || Application::web_content_options().proxy_autoconfig_url.has_value()) {
+    if (Application::web_content_options().proxy_autoconfig_url.has_value()
+        || webrtc_requires_proxy(client, Application::request_server_options().proxy_configuration)) {
         arguments.append("--disable-network"sv);
         network_access = WebRTCClient::NetworkAccess::Denied;
     }

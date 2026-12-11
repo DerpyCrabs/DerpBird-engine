@@ -498,6 +498,15 @@ WebContentView::~WebContentView()
 
 void WebContentView::prepare_for_window_move()
 {
+    m_compositing_below = nullptr;
+    m_compositing_below_generation = 0;
+#ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
+    if (m_page_surface) {
+        m_page_surface->release_subsurface_for_move();
+        m_page_surface_rect = {};
+        m_last_floating_overlay_image = {};
+    }
+#endif
 #ifdef LADYBIRD_QT_USE_VULKAN_WINDOW
     release_vulkan_window_surface_for_move();
 #endif
@@ -509,6 +518,10 @@ void WebContentView::finish_window_move()
     if (m_select_dropdown->parentWidget() != window())
         m_select_dropdown->setParent(window(), m_select_dropdown->windowFlags());
 
+#ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
+    if (m_page_surface && isVisible())
+        update_page_surface(PageSurfaceContent::MayHaveChanged);
+#endif
 #ifdef LADYBIRD_QT_USE_WIN32_PAGE_WINDOW
     update_whether_view_hosts_remote_layer();
 #elif defined(LADYBIRD_QT_USE_VULKAN_WINDOW)
@@ -2171,9 +2184,15 @@ void WebContentView::set_transparent_background(bool transparent)
 
 void WebContentView::set_compositing_above(WebContentView* view)
 {
-    if (m_compositing_below == view)
+    u64 generation = 0;
+#ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
+    if (view && view->m_page_surface && view->m_page_surface->is_showing())
+        generation = view->m_page_surface->subsurface_generation();
+#endif
+    if (m_compositing_below == view && m_compositing_below_generation == generation)
         return;
     m_compositing_below = view;
+    m_compositing_below_generation = generation;
 #ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
     if (m_page_surface && m_page_surface->is_showing()) {
         update_page_surface(PageSurfaceContent::Unchanged);

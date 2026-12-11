@@ -200,7 +200,11 @@ inline ErrorOr<JsonValue> derpbird_source_folders(QWidget* parent, QString const
     bool scan_failed = scanned.is_error();
     result.set("files"sv, scan_failed ? JsonArray {} : scanned.release_value());
     if (!scripts) result.set("imports"sv, scan_failed ? JsonObject {} : AK::move(style_imports));
-    if (scan_failed) result.set("error"sv, "Не удалось прочитать каталог или исходные файлы. Проверьте доступность, UTF-8, предел 2 МиБ для исходников и 8 МиБ для каталога; установленные версии сохранены."sv);
+    if (scan_failed) {
+        result.set("error"sv, scripts
+            ? "Не удалось обновить пользовательские скрипты из локальных папок. Установленные версии сохранены."sv
+            : "Не удалось обновить пользовательские стили из локальных папок. Установленные версии сохранены."sv);
+    }
     return result;
 }
 }

@@ -2062,6 +2062,27 @@ void Application::ask_next_window_to_close_for_private_session_restart()
     });
 }
 
+static QSettings file_picker_settings(Application& app)
+{
+    return QSettings(QString::fromUtf8(app.derpbird_profile_paths().config.characters()) + "/DerpBirdChrome.ini", QSettings::IniFormat);
+}
+
+QString Application::file_picker_directory(WebView::IsPrivate is_private)
+{
+    auto directory = is_private == WebView::IsPrivate::Yes ? m_private_file_picker_directory : QString {};
+    if (directory.isEmpty())
+        directory = file_picker_settings(*this).value("filePicker/lastDirectory").toString();
+    return QFileInfo(directory).isDir() ? directory : QDir::homePath();
+}
+
+void Application::set_file_picker_directory(WebView::IsPrivate is_private, QString const& directory)
+{
+    if (is_private == WebView::IsPrivate::Yes)
+        m_private_file_picker_directory = directory;
+    else
+        file_picker_settings(*this).setValue("filePicker/lastDirectory", directory);
+}
+
 void Application::reset_private_browsing_session()
 {
     HubConnection::the().async_reset_private_browsing_session();
@@ -2071,6 +2092,7 @@ void Application::reset_private_browsing_session()
         if (view.is_private() == WebView::IsPrivate::Yes)
             view.clear_session_tab_id();
     });
+    m_private_file_picker_directory.clear();
     m_private_session_store = nullptr;
     m_private_favicon_store = nullptr;
 }

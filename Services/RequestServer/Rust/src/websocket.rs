@@ -31,7 +31,7 @@ use crate::server::{Server, Transfer};
 use crate::socket::{self, Socket, WatchedSocket};
 use crate::tls;
 
-const CONNECT_TIMEOUT_IN_SECONDS: c_long = 90;
+const CONNECT_TIMEOUT_IN_SECONDS: c_long = 15;
 
 /// A message of at least this many bytes goes to the client through shared memory, since a single IPC message can't
 /// carry more than `libipc_rust::MAX_MESSAGE_PAYLOAD_SIZE`.

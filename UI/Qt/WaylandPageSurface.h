@@ -66,6 +66,7 @@ public:
         Optional<QRect> damage_rect {};
         bool is_opaque { true };
         wl_surface* above { nullptr };
+        u64 above_generation { 0 };
     };
 
     enum class PresentResult {
@@ -80,6 +81,9 @@ public:
     void prepare_buffer(Frame const&);
     bool is_buffer_ready(Gfx::SharedImageBuffer const&, Gfx::LinuxDmaBufHandle const&, bool is_opaque) const;
     wl_surface* surface() const { return m_surface; }
+    u64 subsurface_generation() const { return m_subsurface_generation; }
+    bool is_attached_to_window(QWindow& parent) const;
+    void release_subsurface_for_move();
     // Whether the frame would show a different part of its buffer, or show it somewhere else, than the surface does.
     bool would_change_placement(Frame const&) const;
     // Whether the last present takes effect only once the parent commits, because it moved the surface or because the
@@ -187,6 +191,8 @@ private:
     Buffer const* m_presented_buffer { nullptr };
     QRectF m_presented_source;
     wl_surface* m_above { nullptr };
+    u64 m_above_generation { 0 };
+    u64 m_subsurface_generation { 0 };
     bool m_presented_opaque { true };
     QSize m_presented_destination;
     bool m_is_synchronized { false };

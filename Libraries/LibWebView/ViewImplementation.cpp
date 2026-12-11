@@ -551,6 +551,8 @@ void ViewImplementation::update_displayed_url()
             displayed_url = ongoing->url;
         else if (m_last_stopped_navigation.has_value() && m_last_stopped_navigation->url != URL::about_blank())
             displayed_url = m_last_stopped_navigation->url;
+        else if (auto const& current_entry_url = traversable().session_history().current_entry().url; current_entry_url != URL::about_blank())
+            displayed_url = current_entry_url;
     }
     if (m_certificate_warning.has_value() && displayed_url.equals(URL::URL::about("certificate"sv), URL::ExcludeFragment::Yes))
         displayed_url = m_certificate_warning->url;
@@ -1304,6 +1306,11 @@ void ViewImplementation::reload(BypassCache bypass_cache)
     // A load stopped before its document was activated is loaded again, rather than the document it was to replace.
     if (m_last_stopped_navigation.has_value()) {
         retry_navigation(m_last_stopped_navigation.release_value(), Web::Bindings::NavigationHistoryBehavior::Replace);
+        return;
+    }
+
+    if (auto ongoing = navigation_to_retry_for_ongoing_navigation(); ongoing.has_value() && ongoing->url != URL::about_blank()) {
+        retry_navigation(ongoing.release_value(), Web::Bindings::NavigationHistoryBehavior::Replace);
         return;
     }
 
@@ -5256,6 +5263,7 @@ ErrorOr<void> ViewImplementation::restore_session_history_from_snapshot(SessionH
     TRY(traversable().restore_session_history_from_ui_snapshot(move(snapshot)));
 
     reconstruct_current_session_history_entry_with_history_operation("restored-session-history-from-ui-snapshot"sv);
+    update_displayed_url();
     update_navigation_action_state();
     return {};
 }

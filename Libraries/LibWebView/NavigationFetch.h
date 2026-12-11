@@ -22,6 +22,7 @@
 #include <LibFetch/Fetch/Infrastructure/FetchParams.h>
 #include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibFetch/Fetch/Infrastructure/HTTP/Responses.h>
+#include <LibRequests/NetworkError.h>
 #include <LibWebCommon/Fetch/Engine/Ids.h>
 #include <LibWebCommon/Fetch/Engine/NetworkActivity.h>
 #include <LibWebCommon/Loader/LoaderConfigSnapshot.h>
@@ -59,6 +60,7 @@ public:
 
     Function<bool(Optional<URL::URL> const&)> current_blocking_policy;
     Function<void(URL::URL const&, StringView, String const&)> log_filter_action;
+    Function<void(URL::URL const&, Requests::NetworkError)> on_network_error;
 
     void set_disk_cache_enabled_for_testing() { m_disk_cache_enabled_for_testing = true; }
 

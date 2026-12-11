@@ -3461,6 +3461,10 @@ RefPtr<NavigationParamsCreation> WebContentPage::start_creating_navigation_param
             if (view)
                 view->did_block_resource({}, url, kind, rule);
         };
+        network_loader->on_network_error = [view = performance_view->make_weak_ptr()](auto const& url, Requests::NetworkError error) {
+            if (view)
+                view->did_fail_proxy_request(url, error);
+        };
     }
     NavigationParamsCreation::OtherProcessSteps other_process_steps;
     if (source.has_value()) {
