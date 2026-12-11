@@ -10,13 +10,13 @@ ErrorOr<DerpBirdCredentialFields::SubmittedValues> DerpBirdCredentialFields::cap
     if (!form.is_connected() || !document.is_fully_active() || document.origin().is_opaque()
         || !document.url().scheme().is_one_of("http"sv, "https"sv))
         return Error::from_string_literal("Submitted form is unavailable");
-    auto root = form.get_root_node();
+    auto* root = &form.root();
     HTML::HTMLInputElement* current = nullptr;
     HTML::HTMLInputElement* replacement = nullptr;
     size_t visited = 0, password_count = 0;
     // Include controls associated with form= outside the form subtree. Bound
     // traversal before inspecting values; do not scan the document per field.
-    for (auto* node = root.ptr(); node; node = node->next_in_pre_order(root.ptr())) {
+    for (auto* node = root; node; node = node->next_in_pre_order(root)) {
         if (++visited > 65536)
             return Error::from_string_literal("Credential field scan exceeds limit");
         if (!is<HTML::HTMLInputElement>(*node)) continue;
@@ -62,7 +62,7 @@ void DerpBirdCredentialFields::notify_input(HTML::HTMLInputElement& input)
 {
     UIEvents::InputEventOptions init;
     auto event = UIEvents::create_input_event_from_platform_event(HTML::EventNames::input, init, {},
-        HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(input)));
+        HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(input)));
     event->set_is_trusted(true);
     input.dispatch_event(*event);
 }

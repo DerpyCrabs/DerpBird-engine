@@ -27,6 +27,7 @@ pub(crate) mod custom_element_prototype;
 pub(crate) mod dom_event;
 pub(crate) mod dom_event_target;
 pub(crate) mod dom_node;
+mod derpbird;
 pub(crate) mod dom_range;
 pub(crate) mod environment_settings_object;
 #[cfg(web_idl_bindings)]

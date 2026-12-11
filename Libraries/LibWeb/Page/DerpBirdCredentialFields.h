@@ -43,10 +43,10 @@ public:
         if (!focused.document().is_fully_active() || focused.document().origin().is_opaque()
             || !focused.document().url().scheme().is_one_of("http"sv, "https"sv) || !eligible(focused) || !username_type(focused) || TRY(token(focused, "one-time-code"sv)))
             return Error::from_string_literal("Not a login field");
-        auto root = focused.get_root_node();
+        auto* root = &focused.root();
         size_t visited = 0, candidates = 0;
         Optional<DerpBirdCredentialFields> selected;
-        for (auto* node = root.ptr(); node; node = node->next_in_pre_order(root.ptr())) {
+        for (auto* node = root; node; node = node->next_in_pre_order(root)) {
             if (++visited > 65536) return Error::from_string_literal("Credential field scan exceeds limit");
             auto* password = as_if<HTML::HTMLInputElement>(node);
             if (!password || password->form() != focused.form() || password->type_state() != HTML::HTMLInputElement::TypeAttributeState::Password) continue;
@@ -72,12 +72,12 @@ private:
         auto kind = TRY(token(password, "new-password"sv)) ? Kind::NewPassword : Kind::Login;
         if (TRY(token(password, "one-time-code"sv)))
             return Error::from_string_literal("One-time codes are not saved passwords");
-        auto root = password.get_root_node();
+        auto* root = &password.root();
         HTML::HTMLInputElement* explicit_username = nullptr;
         HTML::HTMLInputElement* preceding = nullptr;
         bool passed_password = false;
         size_t passwords = 0, visited = 0, explicit_count = 0;
-        for (auto* node = root.ptr(); node; node = node->next_in_pre_order(root.ptr())) {
+        for (auto* node = root; node; node = node->next_in_pre_order(root)) {
             if (++visited > 65536) return Error::from_string_literal("Credential field scan exceeds limit");
             if (node == &password) passed_password = true;
             if (!is<HTML::HTMLInputElement>(*node)) continue;
@@ -164,7 +164,7 @@ private:
             if (!m_document || !m_username || !m_document->is_fully_active() || m_document->id() != m_document_id
                 || m_document->origin().serialize() != m_origin || &m_username->document() != m_document.ptr().ptr()
                 || !eligible(*m_username) || !username_type(*m_username) || m_username->form() != m_form.ptr().ptr()
-                || m_username->get_root_node().ptr() != m_root.ptr().ptr() || !TRY(token(*m_username, "username"sv))
+                || &m_username->root() != m_root.ptr().ptr() || !TRY(token(*m_username, "username"sv))
                 || TRY(token(*m_username, "one-time-code"sv)) || (m_require_visible && !visible(*m_username)))
                 return Error::from_string_literal("Username field changed or document expired");
             return {};
@@ -172,11 +172,11 @@ private:
         if (!m_document || !m_password || !m_document->is_fully_active() || m_document->id() != m_document_id
             || m_document->origin().serialize() != m_origin || &m_password->document() != m_document.ptr().ptr()
             || !eligible(*m_password) || m_password->type_state() != HTML::HTMLInputElement::TypeAttributeState::Password
-            || m_password->form() != m_form.ptr().ptr() || m_password->get_root_node().ptr() != m_root.ptr().ptr()
+            || m_password->form() != m_form.ptr().ptr() || &m_password->root() != m_root.ptr().ptr()
             || (m_had_form && (!m_form || !m_form->is_connected()))
             || (m_had_username && (!m_username || !eligible(*m_username) || !username_type(*m_username)
                 || &m_username->document() != m_document.ptr().ptr() || m_username->form() != m_form.ptr().ptr()
-                || m_username->get_root_node().ptr() != m_root.ptr().ptr())))
+                || &m_username->root() != m_root.ptr().ptr())))
             return Error::from_string_literal("Credential fields changed or document expired");
         if (m_require_visible && (!visible(*m_password) || (m_username && !visible(*m_username))))
             return Error::from_string_literal("Credential fields are not visible");
@@ -187,7 +187,7 @@ private:
     }
     DerpBirdCredentialFields(DOM::Document& document, HTML::HTMLInputElement* password, HTML::HTMLInputElement* username, Kind kind, bool require_visible)
         : m_document(&document), m_password(password), m_username(username), m_form((password ? password : username)->form())
-        , m_root((password ? password : username)->get_root_node().ptr()), m_document_id(document.id()), m_origin(document.origin().serialize())
+        , m_root(&(password ? password : username)->root()), m_document_id(document.id()), m_origin(document.origin().serialize())
         , m_kind(kind), m_had_username(username), m_had_form((password ? password : username)->form()), m_require_visible(require_visible), m_username_only(!password) { }
     GC::Weak<DOM::Document> m_document;
     GC::Weak<HTML::HTMLInputElement> m_password;

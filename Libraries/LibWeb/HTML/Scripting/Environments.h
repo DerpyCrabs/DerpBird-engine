@@ -216,12 +216,12 @@ private:
     Vector<GC::Ref<WorkerAgentParent>> m_owned_worker_agents;
 };
 
-WEB_API // NB: Script of a wrapper world other than the main one bypasses disabled scripting, see can_run_script().
+// NB: Script of a wrapper world other than the main one bypasses disabled scripting, see can_run_script().
 enum class BypassDisabledScripting {
     No,
     Yes,
 };
-RunScriptDecision can_run_script(EnvironmentSettingsObject const&, BypassDisabledScripting = BypassDisabledScripting::No);
+WEB_API RunScriptDecision can_run_script(EnvironmentSettingsObject const&, BypassDisabledScripting = BypassDisabledScripting::No);
 bool is_scripting_enabled(EnvironmentSettingsObject const&);
 bool is_scripting_disabled(EnvironmentSettingsObject const&);
 void prepare_to_run_script(EnvironmentSettingsObject&);

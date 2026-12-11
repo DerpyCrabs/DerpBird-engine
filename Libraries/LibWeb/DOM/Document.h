@@ -1861,6 +1861,7 @@ public:
 
     Element* pointer_lock_element() const { return m_pointer_lock_element.ptr(); }
     void set_pointer_lock_element(Element*);
+    void exit_pointer_lock();
     void queue_pointer_lock_event(Utf16FlyString const&);
     RefPtr<SelectorQuery const> selector_query_for(Utf16String const&) const;
     QuerySelectorResultCache& query_selector_result_cache();

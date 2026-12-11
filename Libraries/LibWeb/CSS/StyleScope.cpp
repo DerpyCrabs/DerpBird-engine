@@ -270,7 +270,7 @@ void StyleScope::build_rule_cache()
     //               has nothing to publish where it never published anything. That spares a rule cache for every shadow
     //               root without sheets, such as the user-agent shadow tree of each form control. rule_cache() answers
     //               with an empty one, shared by all of them, until a sheet change invalidates this scope's.
-    if (!m_rule_cache.has_value() && !m_node->is_document() && !m_has_published_named_layer_order && !m_has_published_animation_keyframes
+    if (!m_rule_cache.has_value() && !m_node->is_document() && !any_of(Span { m_has_published_named_layer_order }, [](bool published) { return published; }) && !m_has_published_animation_keyframes
         && !m_published_position_try_rules && !has_active_author_sheets()) {
         m_has_published_rule_cache = true;
         return;

@@ -1345,7 +1345,7 @@ void HTMLInputElement::create_file_input_shadow_tree()
     state.file_button->add_event_listener(UIEvents::EventNames::click, DOM::IDLEventListener::create(on_button_click_callback), {});
     // The internal filename label is itself an activation target, so clicking it
     // does not run the host input's activation behavior. It opens the same picker.
-    m_file_label->add_event_listener(UIEvents::EventNames::click, DOM::IDLEventListener::create(on_button_click_callback), {});
+    state.file_label->add_event_listener(UIEvents::EventNames::click, DOM::IDLEventListener::create(on_button_click_callback), {});
 
     update_file_input_shadow_tree();
 

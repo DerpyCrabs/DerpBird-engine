@@ -99,8 +99,8 @@ private:
         if (m_failed) return Error::from_string_literal("Response exceeds replacement limit");
         String encoding = m_mime->parameters().get("charset"sv).value_or("UTF-8"_string);
         if (m_mime->is_html() && !m_mime->parameters().contains("charset"sv)) {
-            HTML::EncodingDeclarationPrescan prescan(true);
-            if (prescan.scan(m_body.bytes(), true) == HTML::EncodingDeclarationPrescan::Result::Found) encoding = TRY(String::from_utf8(prescan.encoding()));
+            auto prescan = HTML::run_prescan_byte_stream_algorithm(m_body.bytes());
+            if (prescan.has_value()) encoding = TRY(String::from_utf8(*prescan));
             else if (String::from_utf8(StringView { m_body.bytes() }).is_error()) encoding = "windows-1252"_string;
         }
         auto decoder = TextCodec::decoder_for(encoding);

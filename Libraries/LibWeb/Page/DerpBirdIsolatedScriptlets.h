@@ -2,7 +2,6 @@
 
 #include <AK/RefCounted.h>
 #include <AK/Weakable.h>
-#include <LibWeb/Bindings/PrincipalHostDefined.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/Page/DerpBirdScriptWorld.h>
 #include <LibWeb/Page/DerpBirdProceduralStyles.h>
@@ -20,7 +19,7 @@ public:
 
     static ErrorOr<NonnullRefPtr<DerpBirdIsolatedScriptlets>> create(DOM::Document& document)
     {
-        auto& settings = Bindings::principal_host_defined_environment_settings_object(document.window()->principal_realm());
+        auto& settings = document.relevant_settings_object();
         if (HTML::can_run_script(settings) != HTML::RunScriptDecision::Run)
             return Error::from_string_literal("Page scripting is disabled");
         auto world = TRY(DerpBirdScriptWorld::create(document));

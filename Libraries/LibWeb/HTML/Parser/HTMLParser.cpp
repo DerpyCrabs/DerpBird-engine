@@ -518,7 +518,7 @@ void web_html_the_end_run(DOM::Document& document, TheEndOperation operation)
         document.page().client().derpbird_document_phase(document, DerpBirdScriptRunAt::DocumentEnd);
         return;
     case TheEndOperation::QueueDerpBirdDocumentIdle:
-        queue_global_task(HTML::Task::Source::DOMManipulation, relevant_global_object(document), GC::create_function(GC::Heap::the(), GC::captures(GC::Ref(document)), [](auto& document) {
+        queue_global_task(HTML::Task::Source::DOMManipulation, relevant_settings_object(document), GC::create_function(GC::Heap::the(), GC::captures(GC::Ref(document)), [](auto& document) {
             if (document->is_fully_active())
                 document->page().client().derpbird_document_phase(*document, DerpBirdScriptRunAt::DocumentIdle);
         }));

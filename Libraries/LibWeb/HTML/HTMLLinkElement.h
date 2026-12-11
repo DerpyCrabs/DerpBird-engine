@@ -90,7 +90,6 @@ public:
     void finished_loading_critical_style_subresources(AnyFailed);
 
 private:
-    RefPtr<DerpBirdInsertionAuthority> m_derpbird_stylesheet_authority;
     // https://html.spec.whatwg.org/multipage/semantics.html#link-processing-options
     struct LinkProcessingOptions final : public GC::Cell {
         GC_CELL(LinkProcessingOptions, GC::Cell);
@@ -219,6 +218,8 @@ private:
     bool has_link_type(u8 link_type) const { return m_link_core.relationship & link_type; }
 
     DOM::RustFFI::LinkCore m_link_core {};
+    RefPtr<DerpBirdInsertionAuthority> m_derpbird_stylesheet_authority;
+
 
     GC::Ptr<Fetch::Infrastructure::FetchController> m_fetch_controller;
     Optional<DOM::DocumentLoadEventDelayer> m_document_load_event_delayer;

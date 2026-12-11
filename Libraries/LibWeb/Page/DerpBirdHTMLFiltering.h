@@ -28,8 +28,8 @@ public:
         auto rules = ContentBlocker::the().html_filter_rules(document->url());
         if (rules.is_empty()) return false;
         auto state = adopt_ref(*new DerpBirdHTMLFiltering(document, container, response.header_list(), move(rules)));
-        auto& realm = document->relevant_settings_object().realm();
-        response.body()->incrementally_read(realm,
+        auto& settings = document->relevant_settings_object();
+        response.body()->incrementally_read(settings,
             GC::create_function(GC::Heap::the(), GC::captures(state), [](auto& state, ByteBuffer bytes) {
                 if (state->m_failed) return;
                 if (bytes.size() > maximum_body_size - state->m_bytes.size()) {
@@ -40,8 +40,8 @@ public:
                 if (state->m_bytes.try_append(bytes).is_error()) state->m_failed = true;
             }),
             GC::create_function(GC::Heap::the(), GC::captures(state), [](auto& state) { state->finish(); }),
-            GC::create_function(GC::Heap::the(), GC::captures(state), [](auto& state, JS::Value) { state->m_failed = true; state->finish(); }),
-            GC::Ref { realm.global_object() });
+            GC::create_function(GC::Heap::the(), GC::captures(state), [](auto& state, Streams::StreamError) { state->m_failed = true; state->finish(); }),
+            GC::Ref { settings });
         return true;
     }
 
@@ -57,8 +57,7 @@ private:
         realm.global_object().define_direct_property("__derpbirdHTMLInput"_utf16_fly_string,
             // This is the browser-owned response filter, not a page injection sink.
             // Keep the page's Trusted Types policy intact for page and userscript code.
-            Bindings::wrap(Bindings::host_defined_wrapper_world(realm), realm,
-                TrustedTypes::TrustedHTML::create(move(input))), JS::default_attributes);
+            derpbird_wrap_rust_interface(realm, to_underlying(TrustedTypes::TrustedHTML::s_interface_name), *TrustedTypes::TrustedHTML::create(move(input))), JS::default_attributes);
         Utf16StringBuilder script;
         script.append(ContentBlocker::html_filter_runtime());
         script.append_ascii("\n__derpbirdFilterHTML(__derpbirdHTMLInput,"sv);

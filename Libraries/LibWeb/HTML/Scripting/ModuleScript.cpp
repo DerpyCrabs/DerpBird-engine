@@ -10,6 +10,7 @@
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/ModuleScript.h>
+#include <LibWeb/HTML/Scripting/ScriptFetchOptions.h>
 #include <LibWeb/HTML/Scripting/ScriptCompilation.h>
 
 namespace Web::HTML {

@@ -340,6 +340,8 @@ static TokenizedFeature::NoOpener get_noopener_for_window_open(DOM::Document& so
 }
 
 // https://html.spec.whatwg.org/multipage/window-object.html#window-open-steps
+extern "C" Bindings::WrapperWorld* derpbird_current_wrapper_world();
+
 WebIDL::ExceptionOr<Window::OpenedWindow> Window::window_open_steps_internal(Utf16View url, Utf16View target, Utf16View features)
 {
     // 1. If the event loop's termination nesting level is nonzero, return null.
@@ -407,7 +409,8 @@ WebIDL::ExceptionOr<Window::OpenedWindow> Window::window_open_steps_internal(Utf
     // 13. Let targetNavigable and windowType be the result of applying the rules for choosing a navigable given target, sourceDocument's node navigable, and noopener.
     VERIFY(source_document.navigable());
     auto activate = ActivateTab::Yes;
-    if (auto* event = source_window->current_event(); event && event->is_trusted()) {
+    auto* world = derpbird_current_wrapper_world();
+    if (auto* event = world ? source_window->current_event(*world) : nullptr; event && event->is_trusted()) {
         if (auto mouse = UIEvents::mouse_event_attributes(*event); mouse.has_value() && mouse->button == 1 && !mouse->shift_key())
             activate = ActivateTab::No;
     }

@@ -1,4 +1,5 @@
 #include <LibWeb/Page/DerpBirdCredentialFields.h>
+#include <LibWeb/WebDriver/ElementReference.h>
 /*
  * Copyright (c) 2020-2023, Andreas Kling <andreas@ladybird.org>
  * Copyright (c) 2021-2022, Linus Groh <linusg@serenityos.org>
@@ -3338,7 +3339,7 @@ void PageClient::derpbird_credential_focus_changed(Web::DOM::Document& document)
         auto fields = Web::DerpBirdCredentialFields::select_from_focus(*input, true);
         available = !fields.is_error() && fields.value().kind() == Web::DerpBirdCredentialFields::Kind::Login;
         if (available) {
-            auto rect = document.navigable()->to_page_rect(input->get_bounding_client_rect());
+            auto rect = document.navigable()->to_page_rect(Web::WebDriver::bounding_client_rect(*input));
             bounds = page().css_to_device_rect(rect).to_type<int>();
         }
     }

@@ -461,7 +461,7 @@ void MediaControls::set_up_event_listeners()
     }
 
     if (m_dom->download_inline) {
-        add_event_listener<DOM::Event>(realm, *m_dom->download_inline, UIEvents::EventNames::click, ListenOnce::No, [](MediaControls& self, DOM::Event& event) {
+        add_event_listener<DOM::Event>(settings_object, *m_dom->download_inline, UIEvents::EventNames::click, ListenOnce::No, [](MediaControls& self, DOM::Event& event) {
             if (event.is_mouse_event() && event.is_trusted()) {
                 self.update_download_button();
                 if (self.m_dom->download_inline->has_attribute(AttributeNames::href))

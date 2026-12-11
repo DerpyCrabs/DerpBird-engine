@@ -24,6 +24,7 @@ use crate::bindings::callback::CallbackFunction;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, settings_object_of_realm};
 use crate::bindings::interface::report_an_exception;
+use crate::bindings::realm_data::wrapper_world_if_set_up;
 use crate::bindings::realm_data::{host_realm_may_see_frames_of_realm, realm_data};
 use crate::html::async_wait_hooks::install_async_wait_hooks;
 use crate::html::diagnostic_hooks::install_diagnostic_hooks;
@@ -272,13 +273,10 @@ fn run_microtask(vm: &Vm, microtask: Microtask) {
 /// The steps that HostEnqueuePromiseJob queues a microtask to perform.
 // https://html.spec.whatwg.org/multipage/webappapis.html#hostenqueuepromisejob
 fn run_promise_job(vm: &Vm, job: &PromiseJob) {
-    unsafe extern "C" {
-        fn web_bindings_realm_wrapper_world_is_detached(realm: *mut c_void) -> bool;
-    }
-    // SAFETY: `job.realm` is a live JS::Realm when present.
     if job
         .realm
-        .is_some_and(|realm| unsafe { web_bindings_realm_wrapper_world_is_detached(realm.as_ptr().cast()) })
+        .and_then(|realm| wrapper_world_if_set_up(vm, realm))
+        .is_some_and(|world| world.is_detached())
     {
         return;
     }
@@ -434,11 +432,10 @@ pub(crate) fn perform_a_microtask_checkpoint(vm: &Vm) {
 
 /// HostEnqueuePromiseJob(job, realm), https://html.spec.whatwg.org/multipage/webappapis.html#hostenqueuepromisejob
 fn host_enqueue_promise_job(vm: &Vm, job: Gc<HeapFunction>, realm: Option<Gc<Realm>>) {
-    unsafe extern "C" {
-        fn web_bindings_realm_wrapper_world_is_detached(realm: *mut c_void) -> bool;
-    }
-    // SAFETY: `realm` is a live JS::Realm when present.
-    if realm.is_some_and(|realm| unsafe { web_bindings_realm_wrapper_world_is_detached(realm.as_ptr().cast()) }) {
+    if realm
+        .and_then(|realm| wrapper_world_if_set_up(vm, realm))
+        .is_some_and(|world| world.is_detached())
+    {
         return;
     }
     // IMPLEMENTATION DEFINED: The JS spec says we must take implementation defined steps to make the currently active

@@ -410,7 +410,7 @@ WebIDL::ExceptionOr<i32> WindowOrWorkerGlobalScopeMixin::run_timer_initializatio
 
         // Retire detached-world intervals as well as suppressing their callbacks;
         // otherwise an inactive script would keep rescheduling timer tasks.
-        if (auto* callback = handler.template get_pointer<GC::Root<WebIDL::CallbackType>>(); callback
+        if (auto* callback = handler.template get_pointer<GC::Ref<WebIDL::CallbackType>>(); callback
             && web_html_callback_world_is_detached(**callback)) {
             self.clear_interval(id);
             return;

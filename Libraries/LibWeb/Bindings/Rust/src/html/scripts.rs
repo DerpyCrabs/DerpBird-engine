@@ -67,8 +67,6 @@ unsafe extern "C" {
         source_length: usize,
     );
 
-    /// Steps 5 and 6 of creating a CSS module script: a new constructed CSSStyleSheet for the responsible document of
-    /// the settings object, whose rules are replaced with the source, which the caller lends.
 }
 
 /// What an HTML::Script holds of JavaScript.

@@ -11,9 +11,9 @@
 #include <LibJS/HostClassBuilder.h>
 #include <LibJS/Script.h>
 #include <LibJS/Runtime/GlobalEnvironment.h>
-#include <LibWeb/HTML/Scripting/ExceptionReporter.h>
+#include <LibWeb/Page/DerpBirdScriptBindings.h>
 #include <LibWeb/Bindings/HostDefined.h>
-#include <LibWeb/Bindings/Intrinsics.h>
+#include <LibJS/Runtime/Realm.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Bindings/Module.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
@@ -47,23 +47,10 @@ public:
         if (!context || !document.is_fully_active())
             return Error::from_string_literal("Userscript document is not active");
         auto window = document.window();
-        auto& vm = window->principal_realm().vm();
-        GC::Root<Bindings::WrapperWorld> world = vm.heap().allocate<Bindings::WrapperWorld>(Bindings::WrapperWorld::Type::Extension);
-        auto execution = Bindings::create_a_new_javascript_realm(
-            vm, HTML::CrossOriginIsolationMode::None,
-            [&](JS::Realm& realm) -> GC::Ref<JS::Object> {
-                return Bindings::create_global_object_wrapper(realm, *window);
-            },
-            [&](JS::Realm& realm) -> GC::Ref<JS::Object> {
-                return context->window_proxy_for(*world, realm)->object();
-            });
-        auto& realm = *execution->realm();
-        auto intrinsics = realm.create<Bindings::Intrinsics>(realm);
-        realm.set_host_defined(vm.heap().allocate<Bindings::HostDefined>(intrinsics, *world, window->principal_realm()));
-        Bindings::cache_global_object_wrapper(realm);
-        auto owner = adopt_own(*new DerpBirdScriptWorld(document, realm, move(execution)));
-        if (Bindings::initialize_window_web_interfaces(*window, realm).is_error())
-            return Error::from_string_literal("Unable to initialize userscript interfaces");
+        GC::Root<Bindings::WrapperWorld> world = GC::Heap::the().allocate<Bindings::WrapperWorld>(Bindings::WrapperWorld::Type::Extension);
+        auto execution = Bindings::realm_execution_context_of_wrapper_world_for_window(*window, *world);
+        auto& realm = *derpbird_realm_for_window(*window, world.ptr());
+        auto owner = adopt_own(*new DerpBirdScriptWorld(document, realm, *world, execution));
         auto is_active = JS::NativeFunction::create(realm,
             GC::create_function(GC::Heap::the(), GC::captures(world, GC::Root { &document }), [](auto& world, auto& document, JS::VM&) -> JS::ThrowCompletionOr<JS::Value> {
                 return JS::Value { !world->is_detached() && document->is_fully_active() };
@@ -84,7 +71,7 @@ public:
             m_observer->set_observes_derpbird_url_changes(false);
             m_observer->set_document_became_inactive(nullptr);
             m_observer = {};
-            Bindings::host_defined_wrapper_world(*m_realm).detach();
+            m_world->detach();
         }
     }
 
@@ -93,7 +80,7 @@ public:
     void expose_unsafe_window()
     {
         VERIFY(!m_closed && m_document->is_fully_active());
-        auto& principal = m_document->window()->principal_realm();
+        auto& principal = *derpbird_realm_for_window(*m_document->window(), nullptr);
         m_realm->global_object().define_direct_property("unsafeWindow"_utf16_fly_string,
             &principal.global_environment().global_this_value(), JS::Attribute::Enumerable);
     }
@@ -124,8 +111,8 @@ public:
     void install_values(String script_id, Vector<String> const& grants, DerpBirdScriptValues::Send send, bool raw = false)
     {
         VERIFY(!m_values && !m_closed);
-        auto world = GC::Ref { Bindings::host_defined_wrapper_world(*m_realm) };
-        auto& api_realm = raw ? m_document->window()->principal_realm() : *m_realm;
+        auto world = GC::Ref { *m_world };
+        auto& api_realm = raw ? *derpbird_realm_for_window(*m_document->window(), nullptr) : *m_realm;
         m_values = DerpBirdScriptValues::create(api_realm, move(script_id), move(send),
             [world = GC::Root { world }, document = m_document] {
                 return !world->is_detached() && document->is_fully_active();
@@ -145,11 +132,11 @@ public:
         bool elements = grants.contains_slow("GM_addElement"sv) || grants.contains_slow("GM.addElement"sv);
         bool styles = grants.contains_slow("GM_addStyle"sv) || grants.contains_slow("GM.addStyle"sv);
         if (!elements && !styles) return;
-        auto world = GC::Root { &Bindings::host_defined_wrapper_world(*m_realm) };
-        auto& realm = raw ? m_document->window()->principal_realm() : *m_realm;
+        auto world = m_world;
+        auto& realm = raw ? *derpbird_realm_for_window(*m_document->window(), nullptr) : *m_realm;
         auto authority = DerpBirdInsertionAuthority::create([owner = make_weak_ptr()] {
             return owner && !owner->m_closed && owner->m_document->is_fully_active()
-                && !Bindings::host_defined_wrapper_world(*owner->m_realm).is_detached();
+                && !owner->m_world->is_detached();
         });
         // GM insertion supplies trusted extension input without invoking the
         // page's Trusted Types default policy. Accept only primitive strings:
@@ -160,7 +147,7 @@ public:
                     return vm.throw_completion<JS::TypeError>("Userscript was revoked"_utf16);
                 if (!vm.argument(0).is_object() || !vm.argument(1).is_string() || !vm.argument(2).is_string())
                     return vm.throw_completion<JS::TypeError>("Invalid userscript element configuration"_utf16);
-                auto* element = Bindings::impl_from<DOM::Element>(&vm.argument(0).as_object());
+                auto* element = static_cast<DOM::Element*>(derpbird_node_of_wrapper(vm.argument(0).as_object(), true));
                 if (!element || &element->document() != document.ptr() || element->parent() || element->is_connected()
                     || (!elements && !(styles && element->namespace_uri() == Namespace::HTML && element->local_name() == u"style"sv)))
                     return vm.throw_completion<JS::TypeError>("Userscript configuration is outside its grant or document"_utf16);
@@ -187,8 +174,8 @@ public:
                     return vm.throw_completion<JS::TypeError>("Userscript was revoked"_utf16);
                 if (!vm.argument(0).is_object() || !vm.argument(1).is_object())
                     return vm.throw_completion<JS::TypeError>("Invalid userscript insertion"_utf16);
-                auto* element = Bindings::impl_from<DOM::Element>(&vm.argument(0).as_object());
-                auto* parent = Bindings::impl_from<DOM::Node>(&vm.argument(1).as_object());
+                auto* element = static_cast<DOM::Element*>(derpbird_node_of_wrapper(vm.argument(0).as_object(), true));
+                auto* parent = derpbird_node_of_wrapper(vm.argument(1).as_object(), false);
                 if (!element || !parent || &element->document() != document.ptr() || &parent->document() != document.ptr()
                     || element->parent() || element->is_connected()
                     || (!elements && !(styles && element->namespace_uri() == Namespace::HTML && element->local_name() == u"style"sv)))
@@ -228,7 +215,7 @@ public:
 
     void install_web_requests(DerpBirdWebRequestRegistration& registration, bool raw)
     {
-        auto& realm = raw ? m_document->window()->principal_realm() : *m_realm;
+        auto& realm = raw ? *derpbird_realm_for_window(*m_document->window(), nullptr) : *m_realm;
         auto function = JS::NativeFunction::create(realm,
             GC::create_function(GC::Heap::the(), GC::captures(registration.make_weak_ptr(), GC::Root { &realm }), [](auto& owner, auto& realm, JS::VM& vm) -> JS::ThrowCompletionOr<JS::Value> {
                 if (!owner || !owner->active()) return vm.throw_completion<JS::TypeError>("webRequest registration revoked"_utf16);
@@ -246,15 +233,15 @@ public:
                         if (!owner || !owner->active() || owner->pending_events >= 32) return;
                         ++owner->pending_events;
                         auto text = event.serialized();
-                        HTML::queue_global_task(HTML::Task::Source::Unspecified, realm->global_object(),
+                        HTML::queue_global_task(HTML::Task::Source::Unspecified, derpbird_settings_for_realm(*realm),
                             GC::create_function(GC::Heap::the(), GC::captures(owner, realm, revision, callback, move(text)), [](auto& owner, auto& realm, auto& revision, auto& callback, auto& text) {
                                 if (!owner) return;
                                 --owner->pending_events;
                                 if (!owner->active() || owner->revision != revision) return;
-                                HTML::TemporaryExecutionContext context(*realm);
+                                HTML::TemporaryExecutionContext context(derpbird_settings_for_realm(*realm));
                                 auto& vm = realm->vm();
                                 auto result = JS::call(vm, JS::Value(callback.ptr()), JS::js_undefined(), JS::PrimitiveString::create(vm, Utf16String::from_utf8(text)));
-                                if (result.is_error()) web_html_report_the_exception(realm.ptr(), JS::HostABI::value_to_abi(result.release_error().value()));
+                                if (result.is_error()) derpbird_report_exception(realm.ptr(), JS::HostABI::value_to_abi(result.release_error().value()));
                             }));
                     };
                 }
@@ -265,13 +252,13 @@ public:
 
     ErrorOr<JS::Completion> run_raw(Utf16View source)
     {
-        if (m_closed || Bindings::host_defined_wrapper_world(*m_realm).is_detached() || !m_document->is_fully_active())
+        if (m_closed || m_world->is_detached() || !m_document->is_fully_active())
             return Error::from_string_literal("Userscript world was revoked");
-        auto& principal = m_document->window()->principal_realm();
-        auto& settings = Bindings::principal_host_defined_environment_settings_object(principal);
+        auto& principal = *derpbird_realm_for_window(*m_document->window(), nullptr);
+        auto& settings = m_document->relevant_settings_object();
         if (HTML::can_run_script(settings) != HTML::RunScriptDecision::Run)
             return Error::from_string_literal("Page scripting is disabled");
-        HTML::TemporaryExecutionContext context(principal);
+        HTML::TemporaryExecutionContext context(settings);
         auto& vm = principal.vm();
         Utf16StringBuilder factory;
         factory.append_ascii("(function(__derpbirdGM"sv);
@@ -309,7 +296,7 @@ public:
 
     ErrorOr<JS::Completion> run(Utf16View source)
     {
-        if (m_closed || Bindings::host_defined_wrapper_world(*m_realm).is_detached() || !m_document->is_fully_active())
+        if (m_closed || m_world->is_detached() || !m_document->is_fully_active())
             return Error::from_string_literal("Userscript world is closed or inactive");
         auto script = JS::Script::parse(source, *m_realm);
         if (script.is_error()) {
@@ -318,27 +305,29 @@ public:
             return Error::from_string_literal("Unable to parse userscript");
         }
         auto& vm = m_realm->vm();
-        vm.push_execution_context(*m_execution);
+        Bindings::push_realm_execution_context(*m_execution);
         ScopeGuard pop_context = [&] { vm.pop_execution_context(); };
         return vm.run(script.value());
     }
 
 private:
-    DerpBirdScriptWorld(DOM::Document& document, JS::Realm& realm, NonnullOwnPtr<JS::ExecutionContext> execution)
+    DerpBirdScriptWorld(DOM::Document& document, JS::Realm& realm, Bindings::WrapperWorld& world, GC::Ref<GC::Cell> execution)
         : m_document(document)
         , m_realm(realm)
-        , m_execution(move(execution))
+        , m_world(world)
+        , m_execution(execution)
         , m_observer(DOM::DocumentObserver::create(document))
     {
         // The callback can outlive this native owner; never capture its address.
-        m_observer->set_document_became_inactive(GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { Bindings::host_defined_wrapper_world(realm) }), [](auto& world) {
+        m_observer->set_document_became_inactive(GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { world }), [](auto& world) {
             world->detach();
         }));
     }
 
     GC::Root<DOM::Document> m_document;
     GC::Root<JS::Realm> m_realm;
-    NonnullOwnPtr<JS::ExecutionContext> m_execution;
+    GC::Root<Bindings::WrapperWorld> m_world;
+    GC::Root<GC::Cell> m_execution;
     GC::Root<DOM::DocumentObserver> m_observer;
     RefPtr<DerpBirdScriptValues> m_values;
     bool m_closed { false };

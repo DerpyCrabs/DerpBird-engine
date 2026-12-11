@@ -2349,7 +2349,7 @@ void Document::set_url(URL::URL const& url)
     for (auto& observer : m_document_observers)
         observes_url |= observer.observes_derpbird_url_changes();
     if (observes_url && is_fully_active()) {
-        HTML::queue_global_task(HTML::Task::Source::DOMManipulation, HTML::relevant_global_object(*this),
+        HTML::queue_global_task(HTML::Task::Source::DOMManipulation, HTML::relevant_settings_object(*this),
             GC::create_function(heap(), GC::captures(GC::Ref { *this }), [](auto& document) {
                 if (!document->is_fully_active()) return;
                 bool subscribed = false;
@@ -2357,7 +2357,7 @@ void Document::set_url(URL::URL const& url)
                     subscribed |= observer.observes_derpbird_url_changes();
                 if (!subscribed) return;
                 if (auto window = document->window())
-                    window->dispatch_event(DOM::Event::create(HTML::relevant_global_object(*window), "urlchange"_utf16_fly_string));
+                    window->dispatch_event(DOM::Event::create(HTML::relevant_settings_object(*window), "urlchange"_utf16_fly_string));
             }));
     }
 
@@ -11758,9 +11758,9 @@ void Document::remove_pending_css_import_rule(Badge<CSS::StyleSheetImport>, Nonn
 
 void Document::queue_pointer_lock_event(Utf16FlyString const& name)
 {
-    HTML::queue_global_task(HTML::Task::Source::UserInteraction, relevant_global_object(*this),
+    HTML::queue_global_task(HTML::Task::Source::UserInteraction, HTML::relevant_settings_object(*this),
         GC::create_function(heap(), GC::captures(*this, name), [](Document& document, Utf16FlyString const& name) {
-            document.dispatch_event(Event::create(HTML::relevant_global_object(document), name));
+            document.dispatch_event(Event::create(HTML::relevant_settings_object(document), name));
         }));
 }
 
