@@ -13,7 +13,6 @@
 #include <LibJS/Script.h>
 #include <LibTest/TestCase.h>
 #include <LibWeb/Bindings/HostDefined.h>
-#include <LibWeb/Bindings/Intrinsics.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Bindings/PlatformObject.h>
 #include <LibWeb/Bindings/PrincipalHostDefined.h>
@@ -122,9 +121,8 @@ TEST_CASE(derpbird_script_world_isolates_globals_prototypes_and_dom_expandos)
 {
     Core::EventLoop event_loop;
     install_test_fonts();
-    auto principal = Web::Bindings::create_a_principal_javascript_realm();
-    VERIFY(principal.ptr());
-    auto& vm = Web::Bindings::main_thread_vm();
+    auto& test_window = Web::Bindings::create_a_window_for_testing();
+    auto& vm = Web::derpbird_realm_for_window(test_window, nullptr)->vm();
     auto client = vm.heap().allocate<TestPageClient>();
     auto page = Web::Page::create(client);
     client->m_page = page.ptr();
@@ -132,12 +130,10 @@ TEST_CASE(derpbird_script_world_isolates_globals_prototypes_and_dom_expandos)
     page->set_top_level_traversable(traversable);
     traversable->set_viewport_size({ 800, 600 });
     auto document = GC::Ref { *traversable->active_document() };
-    auto& main_realm = document->window()->principal_realm();
+    auto& main_realm = *Web::derpbird_realm_for_window(*document->window(), nullptr);
     vm.pop_execution_context();
     auto page_run = [&](Utf16View source) {
-        auto& settings = Web::Bindings::principal_host_defined_environment_settings_object(main_realm);
-        vm.push_execution_context(settings.realm_execution_context());
-        ScopeGuard pop_context = [&] { vm.pop_execution_context(); };
+        Web::HTML::TemporaryExecutionContext context(Web::derpbird_settings_for_realm(main_realm));
         auto script = JS::Script::parse(source, main_realm);
         VERIFY(!script.is_error());
         auto result = vm.run(script.value());
@@ -205,11 +201,10 @@ TEST_CASE(derpbird_script_world_isolates_globals_prototypes_and_dom_expandos)
     Web::HTML::perform_a_microtask_checkpoint();
     check(*world, "mutationIsolated === true"_utf16);
     auto deliver_resize_observations = [&](u64 serial) {
-        Web::Layout::ForcedReadScope read { *document };
         document->update_layout(Web::DOM::UpdateLayoutReason::HTMLEventLoopRenderingUpdate);
         document->gather_active_resize_observations_at_depth(0, serial);
         if (document->has_active_resize_observations())
-            (void)document->broadcast_active_resize_observations(read);
+            (void)document->broadcast_active_resize_observations();
     };
     auto resize_result = TRY_OR_FAIL(world->run(R"JS(
         globalThis.resizeIsolated = false;
@@ -303,9 +298,7 @@ TEST_CASE(derpbird_script_world_isolates_globals_prototypes_and_dom_expandos)
     EXPECT(world->run("true"_utf16).is_error());
     page_run("document.getElementById('probe').removeAttribute('data-filter-callback')"_utf16);
     {
-        auto& settings = Web::Bindings::principal_host_defined_environment_settings_object(main_realm);
-        vm.push_execution_context(settings.realm_execution_context());
-        ScopeGuard pop_context = [&] { vm.pop_execution_context(); };
+        Web::HTML::TemporaryExecutionContext context(Web::derpbird_settings_for_realm(main_realm));
         auto tree_walker_ctor = MUST(main_realm.global_object().get("TreeWalker"_utf16_fly_string));
         auto tree_walker_proto = MUST(tree_walker_ctor.as_object().get("prototype"_utf16_fly_string));
         auto next_node_fn = MUST(tree_walker_proto.as_object().get("nextNode"_utf16_fly_string));
@@ -550,7 +543,7 @@ TEST_CASE(derpbird_script_world_isolates_globals_prototypes_and_dom_expandos)
     MUST(with_provider->dispatch(Web::DerpBirdScriptRunAt::DocumentStart));
     EXPECT(with_provider->entries()[0].status == ScriptStatus::Executed);
     EXPECT_EQ(value_callbacks.size(), 1u);
-    auto encoded_value = MUST(Web::encode_derpbird_value(vm, JS::Value(42)));
+    auto encoded_value = MUST(Web::encode_derpbird_value(main_realm, JS::Value(42)));
     value_callbacks.take_first()(MUST(ValueProtocol::encode(ValueProtocol::Response { ValueProtocol::Kind::Value, {}, move(encoded_value), {}, 0 })));
     Web::HTML::perform_a_microtask_checkpoint();
     EXPECT(page_run("document.getElementById('probe').getAttribute('data-value')==='42' && typeof GM==='undefined'"_utf16).as_bool());
@@ -629,8 +622,8 @@ TEST_CASE(derpbird_script_world_revocation_releases_queued_web_lock)
 {
     Core::EventLoop event_loop;
     install_test_fonts();
-    Web::Bindings::create_a_principal_javascript_realm();
-    auto& vm = Web::Bindings::main_thread_vm();
+    auto& test_window = Web::Bindings::create_a_window_for_testing();
+    auto& vm = Web::derpbird_realm_for_window(test_window, nullptr)->vm();
     auto client = vm.heap().allocate<TestPageClient>();
     auto page = Web::Page::create(client);
     client->m_page = page.ptr();
@@ -641,12 +634,10 @@ TEST_CASE(derpbird_script_world_revocation_releases_queued_web_lock)
     auto address = URL::Parser::basic_parse("https://example.com/locks"sv).release_value();
     document->set_url(address);
     document->set_origin(address.origin());
-    auto& realm = document->window()->principal_realm();
+    auto& realm = *Web::derpbird_realm_for_window(*document->window(), nullptr);
     vm.pop_execution_context();
     auto run = [&](Utf16View source) {
-        auto& settings = Web::Bindings::principal_host_defined_environment_settings_object(realm);
-        vm.push_execution_context(settings.realm_execution_context());
-        ScopeGuard pop = [&] { vm.pop_execution_context(); };
+        Web::HTML::TemporaryExecutionContext context(Web::derpbird_settings_for_realm(realm));
         auto script = JS::Script::parse(source, realm);
         VERIFY(!script.is_error());
         auto result = vm.run(script.value());
@@ -683,8 +674,8 @@ TEST_CASE(derpbird_credential_fields_revalidate_forms_documents_and_script_mutat
 {
     Core::EventLoop event_loop;
     install_test_fonts();
-    Web::Bindings::create_a_principal_javascript_realm();
-    auto& vm = Web::Bindings::main_thread_vm();
+    auto& test_window = Web::Bindings::create_a_window_for_testing();
+    auto& vm = Web::derpbird_realm_for_window(test_window, nullptr)->vm();
     auto client = vm.heap().allocate<TestPageClient>();
     auto page = Web::Page::create(client);
     client->m_page = page.ptr();
@@ -695,12 +686,10 @@ TEST_CASE(derpbird_credential_fields_revalidate_forms_documents_and_script_mutat
     auto address = URL::Parser::basic_parse("https://example.com/login"sv).release_value();
     document->set_url(address);
     document->set_origin(address.origin());
-    auto& realm = document->window()->principal_realm();
+    auto& realm = *Web::derpbird_realm_for_window(*document->window(), nullptr);
     vm.pop_execution_context();
     auto run = [&](Utf16View source) {
-        auto& settings = Web::Bindings::principal_host_defined_environment_settings_object(realm);
-        vm.push_execution_context(settings.realm_execution_context());
-        ScopeGuard pop = [&] { vm.pop_execution_context(); };
+        Web::HTML::TemporaryExecutionContext context(Web::derpbird_settings_for_realm(realm));
         auto script = JS::Script::parse(source, realm);
         VERIFY(!script.is_error());
         auto result = vm.run(script.value());
@@ -807,16 +796,17 @@ TEST_CASE(derpbird_credential_fields_revalidate_forms_documents_and_script_mutat
     auto replay = make_ref_counted<ReplayState>();
     replay->session = session->make_weak_ptr();
     replay->selection = reentrant;
-    vm.push_execution_context(Web::Bindings::principal_host_defined_environment_settings_object(realm).realm_execution_context());
-    auto revoke = JS::NativeFunction::create(realm, GC::create_function(vm.heap(), GC::captures(replay), [](auto& replay, JS::VM&) -> JS::ThrowCompletionOr<JS::Value> {
-        replay->attempted = true;
-        VERIFY(replay->session);
-        EXPECT(replay->session->fill(replay->selection, "replayed"_string, "must-not-fill"_string).is_error());
-        replay->session->cancel();
-        return JS::js_undefined();
-    }), 0, "cancelCredential"_utf16_fly_string);
-    realm.global_object().define_direct_property("cancelCredential"_utf16_fly_string, revoke, JS::default_attributes);
-    vm.pop_execution_context();
+    {
+        Web::HTML::TemporaryExecutionContext context(Web::derpbird_settings_for_realm(realm));
+        auto revoke = JS::NativeFunction::create(realm, GC::create_function(vm.heap(), GC::captures(replay), [](auto& replay, JS::VM&) -> JS::ThrowCompletionOr<JS::Value> {
+            replay->attempted = true;
+            VERIFY(replay->session);
+            EXPECT(replay->session->fill(replay->selection, "replayed"_string, "must-not-fill"_string).is_error());
+            replay->session->cancel();
+            return JS::js_undefined();
+        }), 0, "cancelCredential"_utf16_fly_string);
+        realm.global_object().define_direct_property("cancelCredential"_utf16_fly_string, revoke, JS::default_attributes);
+    }
     run("document.getElementById('p').value='unchanged'; document.getElementById('u').addEventListener('input',()=>cancelCredential(),{once:true})"_utf16);
     EXPECT(session->fill(reentrant, "new-user"_string, "must-not-fill-after-cancel"_string).is_error());
     EXPECT(replay->attempted);
@@ -840,8 +830,8 @@ TEST_CASE(derpbird_credential_fields_revalidate_forms_documents_and_script_mutat
 TEST_CASE(derpbird_credential_submitted_form_selects_login_and_new_password)
 {
     install_test_fonts();
-    Web::Bindings::create_a_principal_javascript_realm();
-    auto& vm = Web::Bindings::main_thread_vm();
+    auto& test_window = Web::Bindings::create_a_window_for_testing();
+    auto& vm = Web::derpbird_realm_for_window(test_window, nullptr)->vm();
     auto client = vm.heap().allocate<TestPageClient>();
     auto page = Web::Page::create(client);
     client->m_page = page.ptr();
@@ -852,12 +842,10 @@ TEST_CASE(derpbird_credential_submitted_form_selects_login_and_new_password)
     auto address = URL::Parser::basic_parse("https://example.com/login"sv).release_value();
     document->set_url(address);
     document->set_origin(address.origin());
-    auto& realm = document->window()->principal_realm();
+    auto& realm = *Web::derpbird_realm_for_window(*document->window(), nullptr);
     vm.pop_execution_context();
     auto run = [&](Utf16View source) {
-        auto& settings = Web::Bindings::principal_host_defined_environment_settings_object(realm);
-        vm.push_execution_context(settings.realm_execution_context());
-        ScopeGuard pop = [&] { vm.pop_execution_context(); };
+        Web::HTML::TemporaryExecutionContext context(Web::derpbird_settings_for_realm(realm));
         auto script = JS::Script::parse(source, realm);
         VERIFY(!script.is_error());
         auto result = vm.run(script.value());
@@ -940,8 +928,8 @@ TEST_CASE(derpbird_credential_submitted_form_selects_login_and_new_password)
 TEST_CASE(derpbird_credential_submission_requires_activation_and_valid_form)
 {
     install_test_fonts();
-    Web::Bindings::create_a_principal_javascript_realm();
-    auto& vm = Web::Bindings::main_thread_vm();
+    auto& test_window = Web::Bindings::create_a_window_for_testing();
+    auto& vm = Web::derpbird_realm_for_window(test_window, nullptr)->vm();
     auto client = vm.heap().allocate<TestPageClient>();
     auto page = Web::Page::create(client);
     client->m_page = page.ptr();
@@ -952,12 +940,10 @@ TEST_CASE(derpbird_credential_submission_requires_activation_and_valid_form)
     auto address = URL::Parser::basic_parse("https://example.com/login"sv).release_value();
     document->set_url(address);
     document->set_origin(address.origin());
-    auto& realm = document->window()->principal_realm();
+    auto& realm = *Web::derpbird_realm_for_window(*document->window(), nullptr);
     vm.pop_execution_context();
     auto run = [&](Utf16View source) {
-        auto& settings = Web::Bindings::principal_host_defined_environment_settings_object(realm);
-        vm.push_execution_context(settings.realm_execution_context());
-        ScopeGuard pop = [&] { vm.pop_execution_context(); };
+        Web::HTML::TemporaryExecutionContext context(Web::derpbird_settings_for_realm(realm));
         auto script = JS::Script::parse(source, realm);
         VERIFY(!script.is_error());
         auto result = vm.run(script.value());
@@ -1041,8 +1027,8 @@ TEST_CASE(derpbird_credential_submission_requires_activation_and_valid_form)
 TEST_CASE(derpbird_add_style_before_document_element_and_after_revocation)
 {
     install_test_fonts();
-    Web::Bindings::create_a_principal_javascript_realm();
-    auto& vm = Web::Bindings::main_thread_vm();
+    auto& test_window = Web::Bindings::create_a_window_for_testing();
+    auto& vm = Web::derpbird_realm_for_window(test_window, nullptr)->vm();
     auto client = vm.heap().allocate<TestPageClient>();
     auto page = Web::Page::create(client);
     client->m_page = page.ptr();
@@ -1051,12 +1037,10 @@ TEST_CASE(derpbird_add_style_before_document_element_and_after_revocation)
     traversable->set_viewport_size({ 800, 600 });
     auto document = GC::Ref { *traversable->active_document() };
     document->set_url(*URL::Parser::basic_parse("https://example.com/early-style"sv));
-    auto& main_realm = document->window()->principal_realm();
+    auto& main_realm = *Web::derpbird_realm_for_window(*document->window(), nullptr);
     vm.pop_execution_context();
     auto page_run = [&](Utf16View source) {
-        auto& settings = Web::Bindings::principal_host_defined_environment_settings_object(main_realm);
-        vm.push_execution_context(settings.realm_execution_context());
-        ScopeGuard pop_context = [&] { vm.pop_execution_context(); };
+        Web::HTML::TemporaryExecutionContext context(Web::derpbird_settings_for_realm(main_realm));
         auto script = JS::Script::parse(source, main_realm);
         VERIFY(!script.is_error());
         auto result = vm.run(script.value());
@@ -1091,9 +1075,8 @@ TEST_CASE(derpbird_add_style_before_document_element_and_after_revocation)
 TEST_CASE(derpbird_raw_world_uses_page_objects_without_publishing_capabilities)
 {
     install_test_fonts();
-    auto principal = Web::Bindings::create_a_principal_javascript_realm();
-    VERIFY(principal.ptr());
-    auto& vm = Web::Bindings::main_thread_vm();
+    auto& test_window = Web::Bindings::create_a_window_for_testing();
+    auto& vm = Web::derpbird_realm_for_window(test_window, nullptr)->vm();
     auto client = vm.heap().allocate<TestPageClient>();
     auto page = Web::Page::create(client);
     client->m_page = page.ptr();
@@ -1135,9 +1118,8 @@ TEST_CASE(derpbird_raw_world_uses_page_objects_without_publishing_capabilities)
 TEST_CASE(derpbird_userscript_insertion_is_grant_and_document_bound)
 {
     install_test_fonts();
-    auto principal = Web::Bindings::create_a_principal_javascript_realm();
-    VERIFY(principal.ptr());
-    auto& vm = Web::Bindings::main_thread_vm();
+    auto& test_window = Web::Bindings::create_a_window_for_testing();
+    auto& vm = Web::derpbird_realm_for_window(test_window, nullptr)->vm();
     auto client = vm.heap().allocate<TestPageClient>();
     auto page = Web::Page::create(client);
     client->m_page = page.ptr();
@@ -1182,7 +1164,7 @@ TEST_CASE(derpbird_userscript_insertion_is_grant_and_document_bound)
             return pendingStyle;
         })())JS"_utf16));
         VERIFY(!pending.is_abrupt() && pending.value().is_object());
-        auto* element = Web::Bindings::impl_from<Web::DOM::Element>(&pending.value().as_object());
+        auto* element = static_cast<Web::DOM::Element*>(Web::derpbird_node_of_wrapper(pending.value().as_object(), true));
         VERIFY(element && element->derpbird_insertion_pending());
         auto authority = element->derpbird_insertion_authority();
         VERIFY(authority && authority->active());
@@ -1253,9 +1235,8 @@ TEST_CASE(derpbird_insertion_identity_expiry_cannot_become_page_authority)
 
 TEST_CASE(derpbird_module_waiters_do_not_cross_insertion_authorities)
 {
-    auto principal = Web::Bindings::create_a_principal_javascript_realm();
-    VERIFY(principal.ptr());
-    auto& vm = Web::Bindings::main_thread_vm();
+    auto& test_window = Web::Bindings::create_a_window_for_testing();
+    auto& vm = Web::derpbird_realm_for_window(test_window, nullptr)->vm();
     auto map = GC::Root { vm.heap().allocate<Web::HTML::ModuleMap>() };
     auto url = URL::Parser::basic_parse("https://example.com/shared.mjs"sv).release_value();
     auto first = Web::DerpBirdInsertionAuthority::create([] { return true; });

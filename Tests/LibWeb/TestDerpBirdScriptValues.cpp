@@ -13,9 +13,7 @@ static_assert(WebView::DerpBirdValueStore::max_value_bytes == Web::derpbird_max_
 static JS::Value evaluate_value_script(JS::Realm& realm, Utf16View source)
 {
     auto& vm = realm.vm();
-    auto& settings = Web::Bindings::principal_host_defined_environment_settings_object(realm);
-    vm.push_execution_context(settings.realm_execution_context());
-    ScopeGuard pop = [&] { vm.pop_execution_context(); };
+    Web::HTML::TemporaryExecutionContext context(Web::derpbird_settings_for_realm(realm));
     auto script = JS::Script::parse(source, realm);
     VERIFY(!script.is_error());
     auto result = vm.run(script.value());
@@ -25,7 +23,7 @@ static JS::Value evaluate_value_script(JS::Realm& realm, Utf16View source)
 
 TEST_CASE(derpbird_value_codec_retains_types_graphs_and_utf16)
 {
-    auto& realm = principal_test_realm();
+    auto& realm = *Web::derpbird_realm_for_window(*principal_test_window().window, nullptr);
     auto source = evaluate_value_script(realm, R"JS((()=>{
         const shared={ value: 7 };
         const result={ absent:undefined, nil:null, yes:true, no:false, zero:0, negativeZero:-0,
@@ -35,7 +33,7 @@ TEST_CASE(derpbird_value_codec_retains_types_graphs_and_utf16)
         Object.defineProperty(result,'__proto__',{value:{sentinel:42},enumerable:true});
         return result;
     })())JS"_utf16);
-    auto encoded = MUST(Web::encode_derpbird_value(realm.vm(), source));
+    auto encoded = MUST(Web::encode_derpbird_value(realm, source));
     VERIFY(encoded.size() >= 7);
     EXPECT(StringView(encoded.bytes().slice(0,4)) == "LBSC"sv);
     auto database = MUST(Database::Database::create_memory_backed());
@@ -61,7 +59,7 @@ TEST_CASE(derpbird_value_codec_retains_types_graphs_and_utf16)
     auto again = MUST(Web::decode_derpbird_value(realm.vm(), encoded.bytes(), realm));
     realm.global_object().define_direct_property("derpAgain"_utf16_fly_string, again, JS::default_attributes);
     EXPECT(evaluate_value_script(realm, "derpAgain!==derpDecoded && derpAgain.first.value===7"_utf16).as_bool());
-    auto undefined = MUST(Web::encode_derpbird_value(realm.vm(), JS::js_undefined()));
+    auto undefined = MUST(Web::encode_derpbird_value(realm, JS::js_undefined()));
     EXPECT(MUST(Web::decode_derpbird_value(realm.vm(), undefined.bytes(), realm)).is_undefined());
     Array missing_value { WebView::DerpBirdValueStore::Update { "undefined"_string, move(undefined) } };
     MUST(store->apply("script"_string, missing_value));
@@ -72,21 +70,21 @@ TEST_CASE(derpbird_value_codec_retains_types_graphs_and_utf16)
     // Restoring into another script realm must use that realm's objects, never
     // share source-realm prototypes or arrays through the persistence boundary.
     auto depth = realm.vm().execution_context_stack().size();
-    auto target = Web::Bindings::create_a_simple_javascript_realm();
+    auto target = Web::derpbird_realm_for_window(Web::Bindings::create_a_window_for_testing(), nullptr);
     ScopeGuard restore_context = [&] {
         while (realm.vm().execution_context_stack().size() > depth)
             realm.vm().pop_execution_context();
     };
     auto cross_realm = MUST(Web::decode_derpbird_value(realm.vm(), encoded.bytes(), *target));
     EXPECT(cross_realm.as_object().prototype() == target->intrinsics().object_prototype().ptr());
-    EXPECT(property_of(cross_realm, "array"sv).as_object().prototype() == target->intrinsics().array_prototype().ptr());
+    EXPECT(MUST(cross_realm.as_object().get("array"_utf16_fly_string)).as_object().prototype() == target->intrinsics().array_prototype().ptr());
     EXPECT(&cross_realm.as_object() != &source.as_object());
 }
 
 TEST_CASE(derpbird_value_codec_rejects_invalid_and_oversized_payloads)
 {
-    auto& realm = principal_test_realm();
-    auto valid = MUST(Web::encode_derpbird_value(realm.vm(), JS::js_null()));
+    auto& realm = *Web::derpbird_realm_for_window(*principal_test_window().window, nullptr);
+    auto valid = MUST(Web::encode_derpbird_value(realm, JS::js_null()));
     for (size_t size=0; size<valid.size(); ++size)
         EXPECT(Web::decode_derpbird_value(realm.vm(), valid.bytes().slice(0,size), realm).is_error());
     auto invalid = MUST(ByteBuffer::copy(valid.bytes()));
@@ -98,14 +96,14 @@ TEST_CASE(derpbird_value_codec_rejects_invalid_and_oversized_payloads)
     auto huge = MUST(ByteBuffer::create_zeroed(Web::derpbird_max_value_bytes+1));
     EXPECT(Web::decode_derpbird_value(realm.vm(), huge.bytes(), realm).is_error());
     auto source = evaluate_value_script(realm, "'x'.repeat(1048577)"_utf16);
-    EXPECT(Web::encode_derpbird_value(realm.vm(), source).is_error());
+    EXPECT(Web::encode_derpbird_value(realm, source).is_error());
     for (auto script : { "(()=>{})"_utf16, "Symbol('unsupported')"_utf16, "({get value(){throw new Error('getter failure')}})"_utf16 })
-        EXPECT(Web::encode_derpbird_value(realm.vm(), evaluate_value_script(realm, script)).is_error());
+        EXPECT(Web::encode_derpbird_value(realm, evaluate_value_script(realm, script)).is_error());
 }
 
 TEST_CASE(derpbird_value_keys_preserve_js_strings_across_protocol_and_sqlite)
 {
-    auto& realm = principal_test_realm();
+    auto& realm = *Web::derpbird_realm_for_window(*principal_test_window().window, nullptr);
     auto store = MUST(WebView::DerpBirdValueStore::create(MUST(Database::Database::create_memory_backed())));
     HashTable<String> encoded_keys;
     i32 index = 0;
@@ -117,7 +115,7 @@ TEST_CASE(derpbird_value_keys_preserve_js_strings_across_protocol_and_sqlite)
         auto encoded = MUST(Web::DerpBirdValueKey::encode(key.utf16_view()));
         EXPECT(!encoded_keys.contains(encoded));
         encoded_keys.set(encoded);
-        auto payload = MUST(Web::encode_derpbird_value(realm.vm(), JS::Value(index)));
+        auto payload = MUST(Web::encode_derpbird_value(realm, JS::Value(index)));
         Web::DerpBirdValueProtocol::Request request { Web::DerpBirdValueProtocol::Method::Set, true, "token"_string, {}, {
             { encoded, move(payload) } } };
         auto wire = MUST(Web::DerpBirdValueProtocol::encode(request));
@@ -153,7 +151,7 @@ TEST_CASE(derpbird_value_key_codec_rejects_aliases_corruption_and_quota_overflow
 {
     for (auto invalid : { "key"sv, "u16:QQA="sv, "u16:ANg"sv, "u16: ANg="sv, "u16:AA=="sv, "u16:!!!="sv, "u16:"sv })
         EXPECT(Web::DerpBirdValueKey::decode(MUST(String::from_utf8(invalid))).is_error());
-    auto& realm = principal_test_realm();
+    auto& realm = *Web::derpbird_realm_for_window(*principal_test_window().window, nullptr);
     auto boundary = evaluate_value_script(realm, "'x'.repeat(1021)"_utf16).as_string().utf16_string();
     auto encoded_boundary = MUST(Web::DerpBirdValueKey::encode(boundary.utf16_view()));
     EXPECT_EQ(encoded_boundary.bytes().size(), 1024u);
@@ -168,7 +166,7 @@ TEST_CASE(derpbird_value_key_codec_rejects_aliases_corruption_and_quota_overflow
 
 TEST_CASE(derpbird_value_key_js_conversion_propagates_exceptions_and_side_effects)
 {
-    auto& realm = principal_test_realm();
+    auto& realm = *Web::derpbird_realm_for_window(*principal_test_window().window, nullptr);
     auto key = evaluate_value_script(realm, "globalThis.keyConversions=0; ({toString(){keyConversions++; return 'x\\ud800'}})"_utf16);
     auto encoded = MUST(Web::encode_derpbird_value_key(realm.vm(), key));
     auto restored = MUST(Web::DerpBirdValueKey::decode(encoded));
@@ -191,7 +189,7 @@ TEST_CASE(derpbird_value_promises_queue_in_order_and_preserve_defaults)
 {
     using Protocol = Web::DerpBirdValueProtocol;
     using Values = Web::DerpBirdScriptValues;
-    auto& realm = principal_test_realm();
+    auto& realm = *Web::derpbird_realm_for_window(*principal_test_window().window, nullptr);
     struct Queued { ByteBuffer payload; Values::Completion completion; };
     Vector<Queued> queue;
     bool active = true;
@@ -288,7 +286,7 @@ TEST_CASE(derpbird_value_promises_queue_in_order_and_preserve_defaults)
 TEST_CASE(derpbird_value_promises_recheck_limits_and_revocation_after_getters)
 {
     using Values = Web::DerpBirdScriptValues;
-    auto& realm = principal_test_realm();
+    auto& realm = *Web::derpbird_realm_for_window(*principal_test_window().window, nullptr);
     struct ActiveState : RefCounted<ActiveState> {
         GC_HOLDS_NO_CELL_EDGES;
         bool value { true };
@@ -335,7 +333,7 @@ TEST_CASE(derpbird_value_promises_reject_failures_and_retry_open)
 {
     using Values = Web::DerpBirdScriptValues;
     using Protocol = Web::DerpBirdValueProtocol;
-    auto& realm = principal_test_realm();
+    auto& realm = *Web::derpbird_realm_for_window(*principal_test_window().window, nullptr);
     Vector<Values::Completion> callbacks;
     bool immediate_failure = true;
     auto api = Values::create(realm, "script"_string,
@@ -374,7 +372,7 @@ TEST_CASE(derpbird_value_batch_promises_types_defaults_and_atomic_preparation)
 {
     using Protocol = Web::DerpBirdValueProtocol;
     using Values = Web::DerpBirdScriptValues;
-    auto& realm = principal_test_realm();
+    auto& realm = *Web::derpbird_realm_for_window(*principal_test_window().window, nullptr);
     struct Queued { ByteBuffer payload; Values::Completion completion; };
     Vector<Queued> queue;
     auto api = Values::create(realm, "batch"_string,
@@ -450,7 +448,7 @@ TEST_CASE(derpbird_value_listeners_deliver_remove_and_revoke)
 {
     using Protocol = Web::DerpBirdValueProtocol;
     using Values = Web::DerpBirdScriptValues;
-    auto& realm = principal_test_realm();
+    auto& realm = *Web::derpbird_realm_for_window(*principal_test_window().window, nullptr);
     size_t subscriptions = 0, removals = 0;
     bool active = true;
     auto key = MUST(Web::DerpBirdValueKey::encode(u"x\xd800"sv));
@@ -481,7 +479,7 @@ TEST_CASE(derpbird_value_listeners_deliver_remove_and_revoke)
     value_microtask_checkpoint(realm.vm());
     EXPECT(evaluate_value_script(realm, "listenerId===1 && invalidListener"_utf16).as_bool());
     EXPECT_EQ(subscriptions, 1u);
-    auto new_value = MUST(Web::encode_derpbird_value(realm.vm(), evaluate_value_script(realm, "({x:NaN,z:-0})"_utf16)));
+    auto new_value = MUST(Web::encode_derpbird_value(realm, evaluate_value_script(realm, "({x:NaN,z:-0})"_utf16)));
     Protocol::Event event { "listener-token"_string, 1, 1, key, true, {}, move(new_value) };
     EXPECT(api->receive_event(event));
     EXPECT(api->receive_event(event)); // Duplicate revision is acknowledged without replaying JS.
@@ -509,7 +507,7 @@ TEST_CASE(derpbird_value_listener_roots_pending_quota_and_reentrant_close)
 {
     using Protocol = Web::DerpBirdValueProtocol;
     using Values = Web::DerpBirdScriptValues;
-    auto& realm = principal_test_realm();
+    auto& realm = *Web::derpbird_realm_for_window(*principal_test_window().window, nullptr);
     struct Queued { ByteBuffer payload; Values::Completion completion; };
     Vector<Queued> queue;
     auto api = Values::create(realm, "listener-roots"_string,
@@ -552,7 +550,7 @@ TEST_CASE(derpbird_value_listener_roots_pending_quota_and_reentrant_close)
     EXPECT_EQ(next, 128u);
     EXPECT(evaluate_value_script(realm, "listenerQuota===1"_utf16).as_bool());
     realm.vm().heap().collect_garbage();
-    Protocol::Event event { "root-token"_string, 1, 1, "u8:root"_string, false, {}, MUST(Web::encode_derpbird_value(realm.vm(), JS::Value(1))) };
+    Protocol::Event event { "root-token"_string, 1, 1, "u8:root"_string, false, {}, MUST(Web::encode_derpbird_value(realm, JS::Value(1))) };
     EXPECT(api->receive_event(event));
     EXPECT(evaluate_value_script(realm, "listenerAfterClose===42"_utf16).as_bool());
     event.subscription = 2;
@@ -563,7 +561,7 @@ TEST_CASE(derpbird_sync_values_fail_retry_preserve_defaults_and_revoke)
 {
     using Protocol = Web::DerpBirdValueProtocol;
     using Values = Web::DerpBirdScriptValues;
-    auto& realm = principal_test_realm();
+    auto& realm = *Web::derpbird_realm_for_window(*principal_test_window().window, nullptr);
     bool active = true;
     bool fail = true;
     bool malformed = false;

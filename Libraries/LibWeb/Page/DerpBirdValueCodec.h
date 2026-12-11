@@ -29,10 +29,10 @@ inline JS::ThrowCompletionOr<String> encode_derpbird_value_key(JS::VM& vm, JS::V
 
 inline constexpr size_t derpbird_max_value_bytes = 1024 * 1024;
 
-inline JS::ThrowCompletionOr<ByteBuffer> encode_derpbird_value(JS::VM& vm, JS::Value value)
+inline JS::ThrowCompletionOr<ByteBuffer> encode_derpbird_value(JS::Realm& realm, JS::Value value)
 {
     ErrorOr<ByteBuffer> result = ByteBuffer {};
-    auto completion = derpbird_serialize_value(*vm.current_realm(), JS::HostABI::value_to_abi(value), &result,
+    auto completion = derpbird_serialize_value(realm, JS::HostABI::value_to_abi(value), &result,
         [](void* output, u8 const* data, size_t size) {
             auto& result = *static_cast<ErrorOr<ByteBuffer>*>(output);
             if (size > derpbird_max_value_bytes)
@@ -42,14 +42,14 @@ inline JS::ThrowCompletionOr<ByteBuffer> encode_derpbird_value(JS::VM& vm, JS::V
         });
     TRY(JS::HostABI::completion_from_abi<void>(completion));
     if (result.is_error() && result.error().code() == E2BIG)
-        return derpbird_dom_error(*vm.current_realm(), *WebIDL::QuotaExceededError::create("Userscript value exceeds 1 MiB"_utf16));
-    return TRY_OR_THROW_OOM(vm, move(result));
+        return derpbird_dom_error(realm, *WebIDL::QuotaExceededError::create("Userscript value exceeds 1 MiB"_utf16));
+    return TRY_OR_THROW_OOM(realm.vm(), move(result));
 }
 
-inline JS::ThrowCompletionOr<JS::Value> decode_derpbird_value(JS::VM& vm, ReadonlyBytes bytes, JS::Realm& target_realm)
+inline JS::ThrowCompletionOr<JS::Value> decode_derpbird_value(JS::VM&, ReadonlyBytes bytes, JS::Realm& target_realm)
 {
     if (bytes.size() > derpbird_max_value_bytes)
-        return derpbird_dom_error(*vm.current_realm(), *WebIDL::QuotaExceededError::create("Stored userscript value exceeds 1 MiB"_utf16));
+        return derpbird_dom_error(target_realm, *WebIDL::QuotaExceededError::create("Stored userscript value exceeds 1 MiB"_utf16));
     return JS::HostABI::completion_from_abi<JS::Value>(derpbird_deserialize_value(target_realm, bytes.data(), bytes.size()));
 }
 

@@ -13,7 +13,6 @@
 #include <LibJS/Script.h>
 #include <LibTest/TestCase.h>
 #include <LibWeb/Bindings/HostDefined.h>
-#include <LibWeb/Bindings/Intrinsics.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Bindings/PlatformObject.h>
 #include <LibWeb/Bindings/PrincipalHostDefined.h>
@@ -83,21 +82,18 @@ TEST_CASE(derpbird_function_timers_keep_receiver_in_script_world)
     Core::EventLoop event_loop;
     Web::Platform::FontPlugin font_plugin(false);
     Web::Platform::FontPlugin::install(font_plugin);
-    auto principal = Web::Bindings::create_a_principal_javascript_realm();
-    VERIFY(principal.ptr());
-    auto& vm = Web::Bindings::main_thread_vm();
+    auto& test_window = Web::Bindings::create_a_window_for_testing();
+    auto& vm = Web::derpbird_realm_for_window(test_window, nullptr)->vm();
     auto client = vm.heap().allocate<TestPageClient>();
     auto page = Web::Page::create(client);
     client->m_page = page.ptr();
     auto traversable = Web::HTML::LocalTraversableNavigable::create_a_new_top_level_traversable(page, nullptr, {});
     page->set_top_level_traversable(traversable);
     auto document = GC::Ref { *traversable->active_document() };
-    auto& main_realm = document->window()->principal_realm();
+    auto& main_realm = *Web::derpbird_realm_for_window(*document->window(), nullptr);
     vm.pop_execution_context();
     auto page_run = [&](Utf16View source) {
-        auto& settings = Web::Bindings::principal_host_defined_environment_settings_object(main_realm);
-        vm.push_execution_context(settings.realm_execution_context());
-        ScopeGuard pop_context = [&] { vm.pop_execution_context(); };
+        Web::HTML::TemporaryExecutionContext context(Web::derpbird_settings_for_realm(main_realm));
         auto script = JS::Script::parse(source, main_realm);
         VERIFY(!script.is_error());
         auto result = vm.run(script.value());

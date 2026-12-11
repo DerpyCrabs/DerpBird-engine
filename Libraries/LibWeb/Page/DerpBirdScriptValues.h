@@ -254,7 +254,7 @@ private:
             || method == Protocol::Method::TabsGet || method == Protocol::Method::TabsGetLegacy) return request;
         if (method == Protocol::Method::TabSave || method == Protocol::Method::TabSaveLegacy) {
             if (!vm.argument(0).is_object()) return JS::throw_completion(JS::TypeError::create(*m_realm, "Expected tab data object"_utf16));
-            request.updates.append({ "tab-data"_string, TRY(encode_derpbird_value(vm, vm.argument(0))) });
+            request.updates.append({ "tab-data"_string, TRY(encode_derpbird_value(*m_realm, vm.argument(0))) });
             return request;
         }
         if (method == Protocol::Method::MenuRegister || method == Protocol::Method::MenuRegisterLegacy
@@ -407,7 +407,7 @@ private:
                 } else {
                     Optional<ByteBuffer> value;
                     if (method == Protocol::Method::SetMany) {
-                        value = TRY(encode_derpbird_value(vm, TRY(object.get(key.as_string().utf16_string()))));
+                        value = TRY(encode_derpbird_value(*m_realm, TRY(object.get(key.as_string().utf16_string()))));
                         bytes += value->size();
                     }
                     if (bytes > Protocol::max_values) return derpbird_dom_error(*m_realm, *WebIDL::QuotaExceededError::create("Userscript value batch exceeds limit"_utf16));
@@ -420,7 +420,7 @@ private:
         if (method == Protocol::Method::Get) request.key = move(key);
         else {
             Optional<ByteBuffer> value;
-            if (method == Protocol::Method::Set) value = TRY(encode_derpbird_value(vm, vm.argument(1)));
+            if (method == Protocol::Method::Set) value = TRY(encode_derpbird_value(*m_realm, vm.argument(1)));
             request.updates.append({ move(key), move(value) });
         }
         return request;
