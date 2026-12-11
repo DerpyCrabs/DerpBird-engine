@@ -1298,10 +1298,10 @@ void HubConnection::view_exit_fullscreen_window(u64 view_id)
         view->on_exit_fullscreen_window();
 }
 
-void HubConnection::view_pointer_lock_change(u64 view_id, bool locked, String host)
+void HubConnection::view_pointer_lock_change(u64 view_id, bool locked, String host, bool unadjusted_movement)
 {
     if (auto* view = RemoteView::find(view_id); view && view->on_pointer_lock_change)
-        view->on_pointer_lock_change(locked, host);
+        view->on_pointer_lock_change(locked, host, unadjusted_movement);
 }
 
 void HubConnection::view_request_color_picker(u64 view_id, Color current_color)

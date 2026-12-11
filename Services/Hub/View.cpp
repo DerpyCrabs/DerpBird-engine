@@ -633,9 +633,11 @@ void View::forward_callbacks_to_ui(bool is_tab)
         }
     };
 
-    on_pointer_lock_change = [this](bool locked, String const& host) {
+    on_pointer_lock_change = [this](bool locked, String const& host, bool unadjusted_movement) {
         if (auto* ui = ConnectionFromUI::the())
-            ui->async_view_pointer_lock_change(view_id(), locked, host);
+            ui->async_view_pointer_lock_change(view_id(), locked, host, unadjusted_movement);
+        else if (locked && unadjusted_movement)
+            exit_pointer_lock();
         else if (locked)
             did_capture_pointer();
     };

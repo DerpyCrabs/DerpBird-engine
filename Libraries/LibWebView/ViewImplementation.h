@@ -618,7 +618,7 @@ public:
     void exit_pointer_lock();
     // The UI has the pointer that the view asked it to lock, see on_pointer_lock_change.
     void did_capture_pointer();
-    void request_pointer_lock(Badge<WebContentPage>, WebContentPage&, Web::HTML::CrossProcessId document_id, bool has_transient_activation);
+    void request_pointer_lock(Badge<WebContentPage>, WebContentPage&, Web::HTML::CrossProcessId document_id, bool has_transient_activation, bool unadjusted_movement);
     void release_pointer_lock(Badge<WebContentPage>, WebContentPage&, bool released_by_document);
 
     void set_is_fullscreen(Web::ViewportIsFullscreen is_fullscreen);
@@ -834,7 +834,7 @@ public:
     // The UI locks the pointer and answers with did_capture_pointer(), or with exit_pointer_lock() if it cannot, and lets
     // go of the pointer as the lock ends. The host of the document that locks the pointer, which the UI names to the
     // user, is empty for an opaque origin.
-    Function<void(bool locked, String const& host)> on_pointer_lock_change;
+    Function<void(bool locked, String const& host, bool unadjusted_movement)> on_pointer_lock_change;
     Function<void(Color current_color)> on_request_color_picker;
     Function<void(Utf16String const& input_type, Utf16String const& value, Utf16String const& minimum, Utf16String const& maximum)> on_request_date_picker;
     Function<void(WebContentPage& requesting_page, u64 request_id, Web::HTML::CrossProcessId document_id)> on_request_geolocation_position;

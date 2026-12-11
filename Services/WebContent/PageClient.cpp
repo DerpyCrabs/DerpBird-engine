@@ -1174,9 +1174,9 @@ void PageClient::page_did_request_exit_fullscreen()
     client().async_did_request_exit_fullscreen(m_id);
 }
 
-void PageClient::page_did_request_pointer_lock(Web::HTML::CrossProcessId document_id, bool has_transient_activation)
+void PageClient::page_did_request_pointer_lock(Web::HTML::CrossProcessId document_id, bool has_transient_activation, bool unadjusted_movement)
 {
-    client().async_did_request_pointer_lock(m_id, document_id, has_transient_activation);
+    client().async_did_request_pointer_lock(m_id, document_id, has_transient_activation, unadjusted_movement);
 }
 
 void PageClient::page_did_release_pointer_lock(bool released_by_document)

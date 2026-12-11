@@ -30,7 +30,7 @@ public:
 
     // Null if the compositor cannot lock the pointer, or report its relative motion. The compositor locks the pointer
     // once it is in the window, which may be later.
-    static OwnPtr<WaylandPointerLock> create(QWindow&, Function<void()> on_locked, Function<void(double dx, double dy)> on_motion, Function<void()> on_unlocked);
+    static OwnPtr<WaylandPointerLock> create(QWindow&, bool unadjusted_movement, Function<void()> on_locked, Function<void(double dx, double dy)> on_motion, Function<void()> on_unlocked);
     ~WaylandPointerLock();
 
 private:
@@ -42,6 +42,7 @@ private:
     zwp_relative_pointer_v1* m_relative_pointer { nullptr };
     Function<void()> m_on_locked;
     Function<void(double dx, double dy)> m_on_motion;
+    bool m_unadjusted_movement { false };
     Function<void()> m_on_unlocked;
 };
 

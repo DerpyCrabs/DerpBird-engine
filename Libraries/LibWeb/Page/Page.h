@@ -1030,7 +1030,7 @@ public:
     virtual void page_did_request_exit_fullscreen() { }
     virtual void page_did_exit_picture_in_picture() { }
     virtual void page_did_change_picture_in_picture_video_size(Gfx::IntSize) { }
-    virtual void page_did_request_pointer_lock([[maybe_unused]] HTML::CrossProcessId document_id, [[maybe_unused]] bool has_transient_activation) { }
+    virtual void page_did_request_pointer_lock([[maybe_unused]] HTML::CrossProcessId document_id, [[maybe_unused]] bool has_transient_activation, [[maybe_unused]] bool unadjusted_movement) { }
     virtual void page_did_release_pointer_lock([[maybe_unused]] bool released_by_document) { }
     virtual void page_did_change_picture_in_picture_player_controls_visibility(bool) { }
     virtual void page_did_change_active_document_in_top_level_browsing_context(Web::DOM::Document&) { }

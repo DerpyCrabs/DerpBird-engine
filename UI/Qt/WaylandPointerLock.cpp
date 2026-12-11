@@ -26,7 +26,7 @@ namespace Ladybird {
 
 #ifndef LADYBIRD_HAS_WAYLAND_ACTIVATION
 
-OwnPtr<WaylandPointerLock> WaylandPointerLock::create(QWindow&, Function<void()>, Function<void(double dx, double dy)>, Function<void()>)
+OwnPtr<WaylandPointerLock> WaylandPointerLock::create(QWindow&, bool, Function<void()>, Function<void(double dx, double dy)>, Function<void()>)
 {
     return nullptr;
 }
@@ -35,7 +35,7 @@ WaylandPointerLock::~WaylandPointerLock() = default;
 
 #else
 
-OwnPtr<WaylandPointerLock> WaylandPointerLock::create(QWindow& window, Function<void()> on_locked, Function<void(double dx, double dy)> on_motion, Function<void()> on_unlocked)
+OwnPtr<WaylandPointerLock> WaylandPointerLock::create(QWindow& window, bool unadjusted_movement, Function<void()> on_locked, Function<void(double dx, double dy)> on_motion, Function<void()> on_unlocked)
 {
     auto* application = wayland_application();
     auto* surface = wayland_surface_for_window(window);
@@ -47,6 +47,7 @@ OwnPtr<WaylandPointerLock> WaylandPointerLock::create(QWindow& window, Function<
         return nullptr;
 
     auto lock = adopt_own(*new WaylandPointerLock(move(on_locked), move(on_motion), move(on_unlocked)));
+    lock->m_unadjusted_movement = unadjusted_movement;
     lock->m_pointer_constraints = registry->bind<zwp_pointer_constraints_v1>(zwp_pointer_constraints_v1_interface, 1);
     lock->m_relative_pointer_manager = registry->bind<zwp_relative_pointer_manager_v1>(zwp_relative_pointer_manager_v1_interface, 1);
     if (!lock->m_pointer_constraints || !lock->m_relative_pointer_manager)
@@ -70,9 +71,9 @@ OwnPtr<WaylandPointerLock> WaylandPointerLock::create(QWindow& window, Function<
     zwp_locked_pointer_v1_add_listener(lock->m_locked_pointer, &locked_pointer_listener, lock.ptr());
 
     static zwp_relative_pointer_v1_listener const relative_pointer_listener {
-        .relative_motion = [](void* data, zwp_relative_pointer_v1*, uint32_t, uint32_t, wl_fixed_t dx, wl_fixed_t dy, wl_fixed_t, wl_fixed_t) {
+        .relative_motion = [](void* data, zwp_relative_pointer_v1*, uint32_t, uint32_t, wl_fixed_t dx, wl_fixed_t dy, wl_fixed_t raw_dx, wl_fixed_t raw_dy) {
             auto& lock = *static_cast<WaylandPointerLock*>(data);
-            lock.m_on_motion(wl_fixed_to_double(dx), wl_fixed_to_double(dy));
+            lock.m_on_motion(wl_fixed_to_double(lock.m_unadjusted_movement ? raw_dx : dx), wl_fixed_to_double(lock.m_unadjusted_movement ? raw_dy : dy));
         },
     };
     zwp_relative_pointer_v1_add_listener(lock->m_relative_pointer, &relative_pointer_listener, lock.ptr());

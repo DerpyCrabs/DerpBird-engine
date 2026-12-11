@@ -26,7 +26,7 @@ DOM::Element* web_rust_pointer_lock_locked_pointer(u64 page_id, double* screen_x
 
 u64 web_pointer_lock_page_id(DOM::Document*);
 void web_pointer_lock_mouse_position(DOM::Document*, double* visual_viewport_x, double* visual_viewport_y, double* screen_x, double* screen_y);
-void web_pointer_lock_request(DOM::Document*, bool has_transient_activation);
+void web_pointer_lock_request(DOM::Document*, bool has_transient_activation, bool unadjusted_movement);
 void web_pointer_lock_release(DOM::Document*, bool released_by_document);
 void web_pointer_lock_did_lock(DOM::Document*);
 void web_pointer_lock_did_unlock(DOM::Document*);
@@ -51,9 +51,9 @@ void web_pointer_lock_mouse_position(DOM::Document* document, double* visual_vie
     *screen_y = screen_position.y().to_double();
 }
 
-void web_pointer_lock_request(DOM::Document* document, bool has_transient_activation)
+void web_pointer_lock_request(DOM::Document* document, bool has_transient_activation, bool unadjusted_movement)
 {
-    document->page().client().page_did_request_pointer_lock(document->id(), has_transient_activation);
+    document->page().client().page_did_request_pointer_lock(document->id(), has_transient_activation, unadjusted_movement);
 }
 
 void web_pointer_lock_release(DOM::Document* document, bool released_by_document)

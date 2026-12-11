@@ -1843,11 +1843,11 @@ void WebContentPage::did_request_exit_fullscreen()
         view().on_exit_fullscreen_window();
 }
 
-void WebContentPage::did_request_pointer_lock(Web::HTML::CrossProcessId document_id, bool has_transient_activation)
+void WebContentPage::did_request_pointer_lock(Web::HTML::CrossProcessId document_id, bool has_transient_activation, bool unadjusted_movement)
 {
     // NB: A page that lost its view, as one that is closing, has no pointer to lock.
     if (auto* view = view_if_exists())
-        view->request_pointer_lock({}, *this, document_id, has_transient_activation);
+        view->request_pointer_lock({}, *this, document_id, has_transient_activation, unadjusted_movement);
     else
         async_answer_pointer_lock_request(Web::PointerLockResponse::Denied);
 }

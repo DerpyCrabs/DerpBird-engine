@@ -3733,7 +3733,7 @@ void ViewImplementation::exit_fullscreen()
     page().async_exit_fullscreen();
 }
 
-void ViewImplementation::request_pointer_lock(Badge<WebContentPage>, WebContentPage& page, Web::HTML::CrossProcessId document_id, bool has_transient_activation)
+void ViewImplementation::request_pointer_lock(Badge<WebContentPage>, WebContentPage& page, Web::HTML::CrossProcessId document_id, bool has_transient_activation, bool unadjusted_movement)
 {
     // NB: The lock of another document is not taken from it.
     if (m_pointer_lock_holder.has_value()) {
@@ -3788,7 +3788,9 @@ void ViewImplementation::request_pointer_lock(Badge<WebContentPage>, WebContentP
     auto host = document->origin().is_opaque() ? String {} : document->origin().host().serialize();
     m_pointer_lock_holder = PointerLockHolder { page, document.release_nonnull(), root_navigable_id };
     if (on_pointer_lock_change)
-        on_pointer_lock_change(true, host);
+        on_pointer_lock_change(true, host, unadjusted_movement);
+    else if (unadjusted_movement)
+        exit_pointer_lock();
     else
         did_capture_pointer();
 }
@@ -3832,7 +3834,7 @@ void ViewImplementation::end_pointer_lock(PointerLockEnd end)
     if (holder.granted)
         holder.document->set_has_released_pointer_lock(end == PointerLockEnd::ReleasedByDocument);
     if (on_pointer_lock_change)
-        on_pointer_lock_change(false, {});
+        on_pointer_lock_change(false, {}, false);
 }
 
 // NB: Only the page whose fullscreen request is waiting acts on the refusal. The tab's other pages ignore it.

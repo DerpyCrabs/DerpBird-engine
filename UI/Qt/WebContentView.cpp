@@ -399,9 +399,9 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
         update_cursor(cursor);
     };
 
-    on_pointer_lock_change = [this](bool locked, String const& host) {
+    on_pointer_lock_change = [this](bool locked, String const& host, bool unadjusted_movement) {
         if (locked)
-            lock_pointer(qstring_from_ak_string(host));
+            lock_pointer(qstring_from_ak_string(host), unadjusted_movement);
         else
             unlock_pointer();
     };
@@ -1007,7 +1007,7 @@ static bool cursor_can_be_moved()
     return !is_wayland;
 }
 
-void WebContentView::lock_pointer(QString host)
+void WebContentView::lock_pointer(QString host, bool unadjusted_movement)
 {
     if (pointer_is_locked())
         return;
@@ -1032,7 +1032,7 @@ void WebContentView::lock_pointer(QString host)
 
     if (auto* window = this->window()->windowHandle()) {
         m_wayland_pointer_lock = WaylandPointerLock::create(
-            *window,
+            *window, unadjusted_movement,
             [this] { did_capture_pointer(); },
             [this](double dx, double dy) { send_locked_pointer_move({ dx, dy }); },
             [this] {
@@ -1045,7 +1045,7 @@ void WebContentView::lock_pointer(QString host)
             });
     }
     // NB: A Wayland compositor that cannot lock the pointer leaves nothing to keep it in the view.
-    if (!m_wayland_pointer_lock && !cursor_can_be_moved()) {
+    if (!m_wayland_pointer_lock && (unadjusted_movement || !cursor_can_be_moved())) {
         give_up_pointer_lock();
         return;
     }

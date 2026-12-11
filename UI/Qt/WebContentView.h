@@ -271,7 +271,7 @@ private:
     void finish_handling_key_event(Web::KeyEvent const&);
 
     // https://w3c.github.io/pointerlock/#dfn-pointer-lock-state
-    void lock_pointer(QString host);
+    void lock_pointer(QString host, bool unadjusted_movement);
     void unlock_pointer();
     void give_up_pointer_lock();
     void enqueue_locked_pointer_event(Web::MouseEvent, QPointF movement);

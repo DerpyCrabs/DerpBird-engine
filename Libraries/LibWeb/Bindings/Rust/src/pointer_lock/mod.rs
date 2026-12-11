@@ -50,7 +50,7 @@ unsafe extern "C" {
         screen_x: &mut f64,
         screen_y: &mut f64,
     );
-    fn web_pointer_lock_request(document: *mut c_void, has_transient_activation: bool);
+    fn web_pointer_lock_request(document: *mut c_void, has_transient_activation: bool, unadjusted_movement: bool);
     fn web_pointer_lock_release(document: *mut c_void, released_by_document: bool);
     fn web_pointer_lock_did_lock(document: *mut c_void);
     fn web_pointer_lock_did_unlock(document: *mut c_void);
@@ -59,6 +59,7 @@ unsafe extern "C" {
 /// https://w3c.github.io/pointerlock/#dfn-pointer-lock-state
 #[derive(Clone, Trace)]
 struct PointerLockState {
+    unadjusted_movement: bool,
     /// https://w3c.github.io/pointerlock/#dfn-pointer-lock-target
     target: DomNode,
     /// The relevant realm of the target, whose global object the tasks of the target are queued on.
@@ -77,6 +78,7 @@ struct PointerLockState {
 /// answer. The requests that come in meanwhile join it.
 #[derive(Trace)]
 struct PendingLockRequest {
+    unadjusted_movement: bool,
     target: DomNode,
     /// The node document of the target as it asked, which is a document of the page that the chrome answers.
     document: DomNode,
@@ -295,15 +297,7 @@ pub(crate) fn request_pointer_lock(vm: &Vm, element: DomNode, promise: StoredPro
     let has_transient_activation = window_from_global_object(relevant_realm(element).global_object())
         .is_some_and(|window| window.has_transient_activation());
 
-    // 5. If options["unadjustedMovement"] is true and the platform does not support unadjustedMovement:
-    // NB: The chrome reports the movement of the pointer as the platform adjusts it.
-    if unadjusted_movement {
-        // 1. Queue an element task on the user interaction task source, given this, to perform the following steps:
-        //    1. Fire an event named pointerlockerror at this's node document.
-        //    2. Reject promise with a "NotSupportedError" DOMException.
-        // 2. Return promise.
-        return queue_a_task_to_fail(vm, element, promise, LockRequestError::NotSupported);
-    }
+    // The UI checks whether the active window supports unadjusted motion when it captures the pointer.
 
     // 6. Enqueue the following steps to the lock requests queue:
     // NB: The user agent's pointer lock state lives on the main thread, so the steps run here, in the order the
@@ -330,10 +324,12 @@ pub(crate) fn request_pointer_lock(vm: &Vm, element: DomNode, promise: StoredPro
 
     // 2. If the user agent's pointer-lock target's shadow-including root is equal to this's shadow-including root and
     //    options are equivalent to the current pointer-lock options, then:
-    // NB: The pointer-lock options are always the default ones, see step 5.
     if current_target.is_some() {
         // 1. Set pointer-lock target to this.
         if let Some(state) = pointer_locks(vm).locks.borrow_mut(vm).get_mut(&page_id) {
+            if state.unadjusted_movement != unadjusted_movement {
+                return queue_a_task_to_fail(vm, element, promise, LockRequestError::NotSupported);
+            }
             state.target = element;
         }
 
@@ -348,6 +344,9 @@ pub(crate) fn request_pointer_lock(vm: &Vm, element: DomNode, promise: StoredPro
     // NB: A request that comes in while the chrome has yet to answer another one of the document gets the same answer,
     //     for the element that asked last.
     if let Some(request) = pointer_locks(vm).pending_requests.borrow_mut(vm).get_mut(&page_id) {
+        if request.unadjusted_movement != unadjusted_movement {
+            return queue_a_task_to_fail(vm, element, promise, LockRequestError::NotSupported);
+        }
         request.target = element;
         request.promises.push(promise);
         return;
@@ -355,13 +354,14 @@ pub(crate) fn request_pointer_lock(vm: &Vm, element: DomNode, promise: StoredPro
     pointer_locks(vm).pending_requests.borrow_mut(vm).insert(
         page_id,
         PendingLockRequest {
+            unadjusted_movement,
             target: element,
             document,
             promises: vec![promise],
         },
     );
     // SAFETY: The node is a live document.
-    unsafe { web_pointer_lock_request(document.as_ptr(), has_transient_activation) };
+    unsafe { web_pointer_lock_request(document.as_ptr(), has_transient_activation, unadjusted_movement) };
 
     // 7. Return promise.
 }
@@ -379,11 +379,15 @@ fn handle_lock_request_response(vm: &Vm, page_id: u64, response: u8) {
     let Some((locks, _)) = POINTER_LOCKS.get() else {
         return;
     };
-    let Some((element, request_document, promise_count)) = locks
-        .pending_requests
-        .borrow()
-        .get(&page_id)
-        .map(|request| (request.target, request.document, request.promises.len()))
+    let Some((element, request_document, promise_count, unadjusted_movement)) =
+        locks.pending_requests.borrow().get(&page_id).map(|request| {
+            (
+                request.target,
+                request.document,
+                request.promises.len(),
+                request.unadjusted_movement,
+            )
+        })
     else {
         return;
     };
@@ -443,6 +447,7 @@ fn handle_lock_request_response(vm: &Vm, page_id: u64, response: u8) {
     pointer_locks(vm).locks.borrow_mut(vm).insert(
         page_id,
         PointerLockState {
+            unadjusted_movement,
             target: element,
             realm: relevant_realm(element),
             cursor_position: (screen_x, screen_y),
