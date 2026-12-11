@@ -45,6 +45,7 @@ pub(super) fn native_child_indices<'a>(
                 | ParsedRuleKind::Supports
                 | ParsedRuleKind::Container
                 | ParsedRuleKind::Scope
+                | ParsedRuleKind::StartingStyle
                 | ParsedRuleKind::Layer
                 | ParsedRuleKind::Function
                 | ParsedRuleKind::Page
@@ -188,6 +189,7 @@ impl NativeRuleType {
             | NativeRuleType::Supports
             | NativeRuleType::Container
             | NativeRuleType::Scope
+            | NativeRuleType::StartingStyle
             | NativeRuleType::LayerBlock
             | NativeRuleType::Page
             | NativeRuleType::Keyframes => Some(enclosing),
@@ -210,6 +212,7 @@ impl ParsedRule {
             ParsedRuleKind::Supports => NativeRuleType::Supports,
             ParsedRuleKind::Container => NativeRuleType::Container,
             ParsedRuleKind::Scope => NativeRuleType::Scope,
+            ParsedRuleKind::StartingStyle => NativeRuleType::StartingStyle,
             ParsedRuleKind::Layer if self.has_block => NativeRuleType::LayerBlock,
             ParsedRuleKind::Layer => NativeRuleType::LayerStatement,
             ParsedRuleKind::Function => NativeRuleType::Function,
@@ -221,6 +224,7 @@ impl ParsedRule {
             ParsedRuleKind::Keyframes => NativeRuleType::Keyframes,
             ParsedRuleKind::Namespace => NativeRuleType::Namespace,
             ParsedRuleKind::CounterStyle => NativeRuleType::CounterStyle,
+            ParsedRuleKind::FontPaletteValues => NativeRuleType::FontPaletteValues,
             ParsedRuleKind::Property => NativeRuleType::Property,
         })
     }
@@ -359,6 +363,7 @@ impl<'a> SharedRule<'a> {
             NativeRuleType::Keyframes => rule.keyframes_name().cloned(),
             NativeRuleType::PositionTry => rule.position_try_name().cloned(),
             NativeRuleType::CounterStyle => Some(rule.counter_style().unwrap().name.clone()),
+            NativeRuleType::FontPaletteValues => Some(rule.font_palette_values().unwrap().name.clone()),
             _ => None,
         }
     }

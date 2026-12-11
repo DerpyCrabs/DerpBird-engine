@@ -308,7 +308,7 @@ pub(crate) fn activation_behavior(main_thread: &mut MainThread<'_>, element: Nod
     }
 
     // AD-HOC: The cancel button of a search input element, a button element in its shadow tree, clears the input.
-    if hooks::clear_search_input_of_cancel_button(main_thread, element) {
+    if crate::html::input_interaction::clear_search_input_of_cancel_button(main_thread, element) {
         return;
     }
 
@@ -563,45 +563,4 @@ pub unsafe extern "C" fn rust_html_is_button(node: &NodeCell) -> bool {
     // SAFETY: The node is live.
     let node = unsafe { NodeRef::from_cell(node, &main_thread) };
     is_button(node)
-}
-
-/// The popover target element of `node`, for C++.
-/// https://html.spec.whatwg.org/multipage/popover.html#popover-target-element
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_popover_target_element(node: &NodeCell) -> Option<&NodeCell> {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
-    let popover = popover_target_element(&main_thread, node)?;
-    // SAFETY: The popover is live as long as the tree or the caller keeps it.
-    Some(unsafe { &*core::ptr::from_ref(popover.cell()) })
-}
-
-/// Runs the popover target attribute activation behavior given `node` and `event_target`, for the activation behavior
-/// of input elements, which C++ runs.
-/// https://html.spec.whatwg.org/multipage/popover.html#popover-target-attribute-activation-behavior
-///
-/// # Safety
-///
-/// The nodes must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_run_popover_target_attribute_activation_behavior(
-    node: &NodeCell,
-    event_target: &NodeCell,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The nodes are live.
-    let (node, event_target) = unsafe {
-        (
-            NodeRef::from_cell(node, &main_thread),
-            NodeRef::from_cell(event_target, &main_thread),
-        )
-    };
-    popover_target_attribute_activation_behavior(&mut main_thread, node, event_target);
 }

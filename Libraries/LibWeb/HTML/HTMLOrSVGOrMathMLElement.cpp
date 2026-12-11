@@ -7,7 +7,6 @@
 #include <AK/NeverDestroyed.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/ElementRareData.h>
-#include <LibWeb/HTML/Focus.h>
 #include <LibWeb/HTML/HTMLElement.h>
 #include <LibWeb/HTML/HTMLOrSVGOrMathMLElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
@@ -77,6 +76,18 @@ void HTMLOrSVGOrMathMLElement<ElementBase>::set_nonce(Utf16View nonce)
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#dom-focus
+static DOM::RustFFI::ScrollIntoViewOnFocus scroll_into_view_on_focus(FocusOptions const& options)
+{
+    return options.prevent_scroll ? DOM::RustFFI::ScrollIntoViewOnFocus::No : DOM::RustFFI::ScrollIntoViewOnFocus::Yes;
+}
+
+static DOM::RustFFI::RequestedFocusVisibility requested_focus_visibility(FocusOptions const& options)
+{
+    if (!options.focus_visible.has_value())
+        return DOM::RustFFI::RequestedFocusVisibility::Unspecified;
+    return *options.focus_visible ? DOM::RustFFI::RequestedFocusVisibility::Visible : DOM::RustFFI::RequestedFocusVisibility::NotVisible;
+}
+
 template<typename ElementBase>
 void HTMLOrSVGOrMathMLElement<ElementBase>::focus(FocusOptions const& options)
 {
@@ -85,6 +96,19 @@ void HTMLOrSVGOrMathMLElement<ElementBase>::focus(FocusOptions const& options)
     // 1. If the allow focus steps given this's node document return false, then return.
     if (!element.document().allow_focus())
         return;
+
+    // AD-HOC: Focusing a label that is not itself focusable focuses its labeled control instead, whether or not the
+    //         label is inert, matching other engines.
+    if constexpr (IsSame<ElementBase, HTMLElement>) {
+        if (element.local_name() == TagNames::label && !DOM::RustFFI::rust_html_is_focusable_area(&element)) {
+            if (auto* control = const_cast<DOM::Node*>(DOM::RustFFI::rust_html_label_control(&element)); control && control != &element) {
+                // NB: The focusing steps run for the control directly rather than through its focus(), so labels that
+                //     label each other can't forward focus in a cycle.
+                DOM::RustFFI::rust_html_run_focusing_steps(control, nullptr, DOM::RustFFI::FocusTrigger::Script, scroll_into_view_on_focus(options), requested_focus_visibility(options));
+            }
+            return;
+        }
+    }
 
     // OPTIMIZATION: Checking whether an element is focusable may update its style. WebKit and Blink
     // also return before that check when focus() is called on the already-focused element.
@@ -107,7 +131,7 @@ void HTMLOrSVGOrMathMLElement<ElementBase>::focus(FocusOptions const& options)
     //    determines it would be best to do so, then indicate focus.
     // NB: The focusing steps record the option, and Element::should_indicate_focus() answers with it while the element
     //     stays focused.
-    run_focusing_steps(&element, nullptr, FocusTrigger::Script, options.prevent_scroll ? ScrollIntoView::No : ScrollIntoView::Yes, options.focus_visible);
+    DOM::RustFFI::rust_html_run_focusing_steps(&element, nullptr, DOM::RustFFI::FocusTrigger::Script, scroll_into_view_on_focus(options), requested_focus_visibility(options));
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#dom-blur
@@ -116,7 +140,7 @@ void HTMLOrSVGOrMathMLElement<ElementBase>::blur()
 {
     // 1. The user agent should run the unfocusing steps given this.
     //    User agents may instead selectively or uniformly do nothing, for usability reasons.
-    run_unfocusing_steps(static_cast<ElementBase*>(this));
+    DOM::RustFFI::rust_html_run_unfocusing_steps(static_cast<ElementBase*>(this));
 }
 
 // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#dom-noncedelement-nonce
@@ -153,6 +177,9 @@ WebIDL::ExceptionOr<void> HTMLOrSVGOrMathMLElement<ElementBase>::cloned(DOM::Nod
 template<typename ElementBase>
 void HTMLOrSVGOrMathMLElement<ElementBase>::inserted()
 {
+    // NB: libweb_rust leaves out the call for an HTML element with neither a nonce nor an autofocus attribute, among
+    //     others, see connecting_element_insertion_steps_do_nothing() in Rust/src/dom/steps.rs.
+
     // Whenever an element including HTMLOrSVGOrMathMLElement becomes browsing-context connected, the user
     // agent must execute the following steps on the element:
     DOM::Element& element = *static_cast<ElementBase*>(this);
@@ -169,8 +196,12 @@ void HTMLOrSVGOrMathMLElement<ElementBase>::inserted()
 
     // 2. If CSP list contains a header-delivered Content Security Policy, and element has a
     //    nonce content attribute whose value is not the empty string, then:
-    // OPTIMIZATION: Most elements have no nonce attribute, which is cheaper to rule out than to find the CSP list.
-    if (element.has_attribute(HTML::AttributeNames::nonce) && element.document().policy_container()->csp_list.contains_header_delivered_policy()) {
+    // OPTIMIZATION: Most elements have no nonce attribute, which is cheaper to rule out than to find the CSP list. The
+    //               subtree attribute name filter rules it out for most elements without a lookup.
+    // NB: The bit of a name comes from the hash of its code units, so it is worked out once.
+    static u64 const s_nonce_name_filter_bit = DOM::Element::name_filter_bit(HTML::AttributeNames::nonce);
+    auto might_have_nonce = (element.subtree_name_filter() & s_nonce_name_filter_bit) != 0;
+    if (might_have_nonce && element.has_attribute(HTML::AttributeNames::nonce) && element.document().policy_container()->csp_list.contains_header_delivered_policy()) {
         // 2.1. Let nonce be element's [[CryptographicNonce]].
         auto nonce = this->nonce();
 
@@ -183,7 +214,8 @@ void HTMLOrSVGOrMathMLElement<ElementBase>::inserted()
 
     // https://html.spec.whatwg.org/multipage/interaction.html#the-autofocus-attribute
     // OPTIMIZATION: The subtree attribute name filter rules out the attribute for most elements without a lookup.
-    auto might_have_autofocus = (element.subtree_name_filter() & DOM::Element::name_filter_bit(HTML::AttributeNames::autofocus)) != 0;
+    static u64 const s_autofocus_name_filter_bit = DOM::Element::name_filter_bit(HTML::AttributeNames::autofocus);
+    auto might_have_autofocus = (element.subtree_name_filter() & s_autofocus_name_filter_bit) != 0;
     if (might_have_autofocus && element.has_attribute(HTML::AttributeNames::autofocus)) {
         // When an element with the autofocus attribute specified is inserted into a document, run the following steps:
 

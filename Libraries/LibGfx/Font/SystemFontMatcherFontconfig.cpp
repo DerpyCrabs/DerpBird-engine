@@ -152,6 +152,18 @@ static OwnedPattern match_font_for_family(StringView family, u16 weight, u16 wid
     if (!font.get())
         return font;
 
+    // The font that fontconfig matches for these generic families is the user's default for them, which no rule of the
+    // configuration has to list as an alias. But a configuration with no rules for serif and sans-serif matches them as
+    // it would any unknown family, to whichever font ranks first, so a monospaced match for either needs an alias.
+    if (family == "monospace"sv)
+        return font;
+    if (family.is_one_of("serif"sv, "sans-serif"sv)) {
+        int spacing = FC_PROPORTIONAL;
+        FcPatternGetInteger(font.get(), FC_SPACING, 0, &spacing);
+        if (spacing < FC_MONO)
+            return font;
+    }
+
     bool has_accepted_family = false;
     for_each_string(font.get(), FC_FAMILY, [&](FcChar8 const* name, int) {
         for (auto const& accepted_family : accepted_families) {
@@ -248,7 +260,12 @@ Optional<SystemFontMatch> match_family_style(StringView family, u16 weight, u16 
     return loadable_match(file);
 }
 
-Optional<SystemFontMatch> match_code_point(u32 code_point, u16 weight, u16 width, u8 slope, bool prefer_color_emoji)
+bool code_point_match_depends_on_base_family()
+{
+    return false;
+}
+
+Optional<SystemFontMatch> match_code_point(u32 code_point, StringView, u16 weight, u16 width, u8 slope, bool prefer_color_emoji)
 {
     auto covers_code_point = [code_point](FcPattern* font) {
         FcCharSet* char_set = nullptr;
@@ -308,7 +325,7 @@ Optional<SystemFontMatch> match_code_point(u32 code_point, u16 weight, u16 width
     return {};
 }
 
-Optional<Utf16FlyString> resolve_generic_family(StringView family, u16 weight, u8 slope)
+Optional<Utf16FlyString> resolve_family(StringView family, u16 weight, u8 slope)
 {
     ByteString family_name;
     {

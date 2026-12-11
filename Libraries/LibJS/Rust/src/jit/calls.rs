@@ -21,12 +21,13 @@ use crate::bytecode::executable::{Executable, PropertyLookupCache};
 use crate::bytecode::instruction::OpCode;
 use crate::bytecode::instruction_at;
 use crate::bytecode::op;
-use crate::bytecode::property_access::remember_vm_cache_get;
+use crate::bytecode::property_access::{get_cached_property_value, remember_vm_cache_get};
 use crate::gc::root::MarkedVec;
 use crate::interpreter::runtime_functions::{Runtime, RuntimeFunctions, SlowPathControl, handle_asm_exception};
 use crate::interpreter::slow_paths;
 use crate::interpreter::slow_paths::calls::{
-    ArgumentStorage, CallType, execute_asm_call, record_callback, throw_error, throw_if_needed_for_asm_call,
+    ArgumentStorage, CallType, call_with_spread_of_rest_parameter, execute_asm_call, record_callback, throw_error,
+    throw_if_needed_for_asm_call,
 };
 use crate::interpreter::slow_paths::feedback::record_forwarded_call;
 use crate::interpreter::slow_paths::property_access::{CachedAccessors, try_get_by_id_cache_with};
@@ -773,6 +774,24 @@ pub unsafe extern "C" fn libjs_jit_call(vm: *const Vm, frame: *mut ExecutionCont
             let control = Runtime::call_with_argument_array(vm, pc, call, &mut values);
             finish_generic_call(vm, &site, control, values.dst)
         }
+        _ if opcode == OpCode::CallWithRestArguments as u8 => {
+            let call = instruction!(CallWithRestArguments);
+            let site = site(call.dst, op::CallWithRestArguments::LENGTH);
+            let callee = load(call.callee);
+            let this_value = load(call.this_value);
+            slow_paths::feedback::record_call(
+                vm,
+                call.call_feedback,
+                callee,
+                crate::bytecode::feedback::call_feedback_flags::NONE,
+            );
+            call_with_spread_of_rest_parameter(vm, pc, call.rest_index, load(call.rest), |arguments| {
+                if let Err(throw) = throw_if_needed_for_asm_call(vm, callee, CallType::Call) {
+                    return handle_asm_exception(vm, pc, throw.value());
+                }
+                call_from_jit_or_generic(vm, &site, callee, this_value, arguments, 0)
+            })
+        }
         _ if opcode == OpCode::CallDirectEvalWithArgumentArray as u8 => {
             let call = instruction!(CallDirectEvalWithArgumentArray);
             let site = site(call.dst, op::CallDirectEvalWithArgumentArray::LENGTH);
@@ -791,7 +810,6 @@ pub unsafe extern "C" fn libjs_jit_call(vm: *const Vm, frame: *mut ExecutionCont
             let mut values = op::CallConstructWithArgumentArrayValues {
                 dst: Value::EMPTY,
                 callee: load(call.callee),
-                this_value: load(call.this_value),
                 arguments: load(call.arguments),
             };
             let control = Runtime::call_construct_with_argument_array(vm, pc, call, &mut values);
@@ -972,12 +990,19 @@ pub unsafe extern "C" fn libjs_jit_finish_direct_call(
     let frame = NonNull::new(frame).expect("JIT code passes its frame");
     let frame_ref = frame_of(frame);
     let executable = Executable::from_head(frame_ref.executable.get().expect("the frame runs an executable"));
-    let call = instruction_at::<op::Call>(&executable, pc);
+    // NB: The call stub makes the calls of CallWithRestArguments instructions too.
+    let (length, dst) = if executable.bytecode()[pc as usize] == OpCode::CallWithRestArguments as u8 {
+        let call = instruction_at::<op::CallWithRestArguments>(&executable, pc);
+        (op::CallWithRestArguments::LENGTH, call.dst)
+    } else {
+        let call = instruction_at::<op::Call>(&executable, pc);
+        (call.length(), call.dst)
+    };
     let site = JitCallSite {
         frame,
         pc,
-        return_pc: pc + call.length(),
-        dst: call.dst.0.into(),
+        return_pc: pc + length,
+        dst: dst.0.into(),
     };
     finish_direct_call_frames(vm, frame, &site, status).0
 }
@@ -1543,7 +1568,8 @@ pub extern "C" fn libjs_jit_slice_arguments(vm: &Vm, frame: &ExecutionContext, s
 
 /// The GetById slow path of JIT code, before the full one. Generic GetById nodes have no inline cache check, so this
 /// tries the property lookup cache first, like the interpreter's GetById does. Getters found there are called the way
-/// calls from JIT code call their callees. Returns nothing if the full slow path should run.
+/// calls from JIT code call their callees where they can be, and called as the full slow path calls them otherwise.
+/// Returns nothing if the full slow path should run.
 pub fn get_by_id_from_jit(
     vm: &Vm,
     pc: u32,
@@ -1560,11 +1586,22 @@ pub fn get_by_id_from_jit(
         values.dst = value;
         return Some(SlowPathControl::continue_at(pc + op::GetById::LENGTH));
     }
-    let function = value
+    let Some(function) = value
         .as_accessor()
-        .getter()
+        .getter(vm)
         .and_then(as_ecmascript_function_object)
-        .filter(|function| function.can_inline_call() && vm.is_in_current_realm(function.as_function_object_gc()))?;
+        .filter(|function| function.can_inline_call() && vm.is_in_current_realm(function.as_function_object_gc()))
+    else {
+        // OPTIMIZATION: Other getters, like the native ones of host objects, are called here as well, rather than by
+        //               the full slow path after it has found the same accessor through the same cache again.
+        return Some(match get_cached_property_value(vm, value, values.base) {
+            Ok(result) => {
+                values.dst = result;
+                SlowPathControl::continue_at(pc + op::GetById::LENGTH)
+            }
+            Err(throw) => handle_asm_exception(vm, pc, throw.value()),
+        });
+    };
     let frame = vm.running_execution_context().expect("a frame is running");
     let site = JitCallSite {
         frame,

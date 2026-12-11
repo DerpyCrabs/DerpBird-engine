@@ -408,11 +408,17 @@ pub unsafe extern "C" fn painting_dump(
     let tree_of_layer_plans = crate::painting::visual_context::VisualContextTree::with_visual_viewport_at_identity(
         &published_visual_context_tree,
     );
+    // Only the compositor knows which scrollers are in use, so the plan here is made as if every scroller that a wheel
+    // can scroll were.
     let planned_layers = plan_layer_stack(&LayerStackInputs {
         list: &display_list,
         tree: &tree_of_layer_plans,
         scroll_offsets,
         viewport_rect: device_viewport_rect,
+        scrollers_in_use: &tree_of_layer_plans
+            .compositor_scroll_table()
+            .scrollers_a_wheel_can_scroll(),
+        still_canvases: &[],
     });
     let presentation_of_media = planned_layers.stack.window_server_presentation_of_media(
         &display_list,
@@ -713,9 +719,9 @@ fn dump_layers(
     jsonl: bool,
 ) {
     let record_id_ranges_by_layer = record_ids.map(|record_ids| {
-        record_ids.record_id_ranges_by_layer_joining_adjacent_ranges(planned_layers.stack.layers.len(), |position| {
+        record_ids.record_id_ranges_by_layer_joining_adjacent_ranges(planned_layers.stack.layers().len(), |position| {
             let (header, _) = display_list.record_at(position);
-            layers_labelling_top_level_record(planned_layers, &header, position)
+            layer_labelling_top_level_record(planned_layers, &header, position)
         })
     });
     let mut layers_with_gain_maps = HashSet::new();
@@ -729,7 +735,7 @@ fn dump_layers(
                     draws_gain_map |= gain_map_size_of_command(gain_map_sizes, command_type, payload).is_some();
                 });
                 if draws_gain_map {
-                    layers_with_gain_maps.extend(layers_labelling_top_level_record(planned_layers, header, position));
+                    layers_with_gain_maps.insert(layer_labelling_top_level_record(planned_layers, header, position));
                 }
             });
         }
@@ -747,7 +753,7 @@ fn dump_layers(
         .map(|(layer, mut line)| {
             if let Some(layer) = layer
                 && layers_with_gain_maps.contains(&layer)
-                && matches!(planned_layers.stack.layers[layer.0].content, LayerContent::Painted)
+                && matches!(planned_layers.stack.layer(layer).content, LayerContent::Painted)
             {
                 write!(
                     line,
@@ -791,20 +797,17 @@ impl VisualContextNodeNamer for DumpNodeNamer<'_> {
     }
 }
 
-fn layers_labelling_top_level_record(
+fn layer_labelling_top_level_record(
     planned_layers: &PlannedLayers,
     header: &DisplayListCommandHeader,
     position: ListPosition,
-) -> Vec<LayerIndex> {
-    let mut layers = if header.command_type.is_compositor_metadata() {
-        Vec::new()
-    } else {
-        planned_layers.layers_of_record(position)
-    };
-    if layers.is_empty() {
-        layers.push(planned_layers.stack.base_layer);
+) -> LayerIndex {
+    if header.command_type.is_compositor_metadata() {
+        return planned_layers.stack.base_layer;
     }
-    layers
+    planned_layers
+        .layer_of_record(position)
+        .unwrap_or(planned_layers.stack.base_layer)
 }
 
 /// The numbers of the records of a list, nested ones too, in paint order, by the top-level record that holds them.
@@ -840,16 +843,15 @@ impl RecordIdsOfTopLevelRecords {
     fn record_id_ranges_by_layer_joining_adjacent_ranges(
         &self,
         layer_count: usize,
-        layers_of_top_level_record: impl Fn(ListPosition) -> Vec<LayerIndex>,
+        layer_of_top_level_record: impl Fn(ListPosition) -> LayerIndex,
     ) -> Vec<Vec<(u32, u32)>> {
         let mut ranges_by_layer: Vec<Vec<(u32, u32)>> = vec![Vec::new(); layer_count];
         for &(position, first_id, last_id) in &self.top_level_records {
-            for layer in layers_of_top_level_record(position) {
-                let ranges = &mut ranges_by_layer[layer.0];
-                match ranges.last_mut() {
-                    Some(range) if range.1 + 1 == first_id => range.1 = last_id,
-                    _ => ranges.push((first_id, last_id)),
-                }
+            let layer = layer_of_top_level_record(position);
+            let ranges = &mut ranges_by_layer[layer.0];
+            match ranges.last_mut() {
+                Some(range) if range.1 + 1 == first_id => range.1 = last_id,
+                _ => ranges.push((first_id, last_id)),
             }
         }
         ranges_by_layer
@@ -1088,11 +1090,8 @@ impl RecordDump<'_> {
                 for_each_command(run_bytes, |header, offset_in_run, payload| {
                     let position =
                         ListPosition::new(ChunkIndexInList(chunk_index as u32), run.offset + offset_in_run as u32);
-                    let layer_names: Vec<String> = layers_labelling_top_level_record(planned_layers, header, position)
-                        .iter()
-                        .map(|layer| format!("L{}", layer.0))
-                        .collect();
-                    self.layer_label_of_current_top_level_record = layer_names.join(",");
+                    let layer = layer_labelling_top_level_record(planned_layers, header, position);
+                    self.layer_label_of_current_top_level_record = format!("L{}", layer.0);
                     let record_bytes = &run_bytes[offset_in_run..offset_in_run + HEADER_SIZE + payload.len()];
                     if self.jsonl {
                         self.dump_command_bytes(record_bytes, run.context, RecordPlace::TOP_LEVEL);
@@ -1145,7 +1144,7 @@ impl RecordDump<'_> {
                     write!(self.output, " gain_map={}x{}", size.width, size.height).unwrap();
                 }
                 if header.inline_clip_count > 0 {
-                    dump_inline_clips(self.output, self.names, header, payload);
+                    dump_inline_clips(self.output, header, payload);
                 }
                 if let Some(transform) = inline_transform_of(header, payload) {
                     self.output.push_str(" inline_transform=");
@@ -1268,7 +1267,7 @@ impl RecordDump<'_> {
             record.insert("gain_map".into(), json!({ "width": size.width, "height": size.height }));
         }
         if header.inline_clip_count > 0 {
-            record.insert("inline_clips".into(), json_inline_clips(self.names, header, payload));
+            record.insert("inline_clips".into(), json_inline_clips(header, payload));
         }
         if let Some(transform) = inline_transform_of(header, payload) {
             record.insert(
@@ -1332,7 +1331,7 @@ fn json_context(names: &mut DumpNames, context: ContextRef) -> serde_json::Value
     serde_json::Value::Object(object)
 }
 
-fn json_inline_clips(names: &mut DumpNames, header: &DisplayListCommandHeader, payload: &[u8]) -> serde_json::Value {
+fn json_inline_clips(header: &DisplayListCommandHeader, payload: &[u8]) -> serde_json::Value {
     use serde_json::json;
     serde_json::Value::Array(
         inline_clips_of(header, payload)
@@ -1349,9 +1348,6 @@ fn json_inline_clips(names: &mut DumpNames, header: &DisplayListCommandHeader, p
                 }
                 if clip.mode == ClipMode::Difference {
                     object.insert("mode".into(), json!("difference"));
-                }
-                if clip.has_own_space {
-                    object.insert("space".into(), json_name(names.spatial(clip.space), clip.space.0));
                 }
                 serde_json::Value::Object(object)
             })
@@ -1408,7 +1404,7 @@ fn command_fields(command_type: DisplayListCommandType, payload: &[u8]) -> Vec<(
     fields
 }
 
-fn dump_inline_clips(output: &mut String, names: &mut DumpNames, header: &DisplayListCommandHeader, payload: &[u8]) {
+fn dump_inline_clips(output: &mut String, header: &DisplayListCommandHeader, payload: &[u8]) {
     output.push_str(" inline_clips=[");
     let count = header.inline_clip_count as usize;
     let entries_size = count * INLINE_CLIP_ENTRY_SIZE;
@@ -1440,9 +1436,6 @@ fn dump_inline_clips(output: &mut String, names: &mut DumpNames, header: &Displa
         }
         if clip.mode == ClipMode::Difference {
             output.push_str(" mode=difference");
-        }
-        if clip.has_own_space {
-            write!(output, " in {}", names.spatial(clip.space)).unwrap();
         }
     }
     output.push(']');
@@ -1578,15 +1571,14 @@ mod tests {
             .collect();
         let ranges = record_ids.record_id_ranges_by_layer_joining_adjacent_ranges(3, |position| {
             match positions.iter().position(|&top_level| top_level == position) {
-                Some(0) => vec![LayerIndex(0)],
-                Some(1) => vec![LayerIndex(1), LayerIndex(2)],
-                _ => vec![LayerIndex(0), LayerIndex(2)],
+                Some(1) => LayerIndex(1),
+                _ => LayerIndex(0),
             }
         });
         assert_eq!(record_ids.record_count, 5);
         assert_eq!(describe_record_id_ranges(&ranges[0]), "#1,#5");
         assert_eq!(describe_record_id_ranges(&ranges[1]), "#2-#4");
-        assert_eq!(describe_record_id_ranges(&ranges[2]), "#2-#5");
+        assert!(ranges[2].is_empty());
     }
 
     #[test]

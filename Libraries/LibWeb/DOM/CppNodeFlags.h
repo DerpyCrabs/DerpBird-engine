@@ -15,11 +15,10 @@ namespace Web::DOM {
 struct CppNodeFlags {
     bool has_layout_box : 1 { false };
     bool has_committed_box : 1 { false };
-    // OPTIMIZATION: Whether an element or Text node holds an assigned slot in its core, see Node::has_assigned_slot()
-    //               and SlottableMixin::set_assigned_slot().
+    // OPTIMIZATION: Whether an element or Text node holds an assigned slot, see Node::has_assigned_slot() and
+    //               SlottableMixin::set_assigned_slot().
     bool has_assigned_slot : 1 { false };
     bool inside_blocking_wheel_event_handler : 1 { false };
-    bool has_spelling_markers : 1 { false };
     bool style_arrival_pending : 1 { false };
     bool descendant_style_arrival_pending : 1 { false };
     bool child_style_arrivals_wait : 1 { false };

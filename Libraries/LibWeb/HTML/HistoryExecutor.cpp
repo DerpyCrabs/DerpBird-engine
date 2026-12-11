@@ -233,9 +233,14 @@ void HistoryExecutor::run_ui_beforeunload_check(Vector<CrossProcessId> navigable
 {
     GC::Ptr<LocalTraversableNavigable> traversable;
     RefPtr<SessionHistoryEntry> target_entry;
-    if (target_entry_descriptor.has_value()) {
-        traversable = as<LocalTraversableNavigable>(*m_page->local_traversable());
-        target_entry = traversable->resolve_local_session_history_entry(target_entry_descriptor.release_value());
+    // NB: The UI process asks for the traverse navigate event of the page it records as hosting the traversable. The
+    //     traversable can already be another process's here, a remote navigable, and then this page runs the check for
+    //     its own documents only.
+    if (target_entry_descriptor.has_value() && m_page->has_top_level_traversable()) {
+        if (auto* local_traversable = as_if<LocalTraversableNavigable>(*m_page->top_level_traversable())) {
+            traversable = local_traversable;
+            target_entry = traversable->resolve_local_session_history_entry(target_entry_descriptor.release_value());
+        }
     }
 
     Vector<GC::Root<LocalNavigable>> navigables;
@@ -449,11 +454,15 @@ void HistoryExecutor::run_ui_changing_navigable_history_job(CrossProcessId opera
             switch (navigation_type.value()) {
             case Bindings::NavigationType::Reload:
                 // - "reload": Assert: targetEntry's document state's reload pending is true.
-                VERIFY(target_entry->document_state()->reload_pending());
+                // AD-HOC: A reload applies the current step to every navigable, so one whose document does not show
+                //         its entry for that step yet, as when a traversal before the reload has not finished, changes
+                //         too, without reload pending.
                 break;
             case Bindings::NavigationType::Traverse:
                 // - "traverse": Assert: targetEntry's document state's ever populated is true.
-                VERIFY(target_entry->document_state()->ever_populated());
+                // AD-HOC: document.open() on an initial about:blank clears its is initial about:blank without
+                //         populating its entry, so the next navigation pushes a new entry rather than replacing it,
+                //         and traversing back reaches an entry that was never populated.
                 break;
             case Bindings::NavigationType::Replace:
                 // FIXME: Add ever populated check
@@ -702,7 +711,7 @@ Optional<HistoryExecutor::DequeuedChangingNavigableContinuation> HistoryExecutor
         }
         // 5. Otherwise, queue a global task on the navigation and traversal task source given targetEntry's document's relevant global object to perform updateDocument
         else {
-            queue_global_task(Task::Source::NavigationAndTraversal, relevant_global_object(*resolved_document), update_document);
+            queue_global_task(Task::Source::NavigationAndTraversal, relevant_settings_object(*resolved_document), update_document);
         }
 
         // 6. Increment completedChangeJobs.

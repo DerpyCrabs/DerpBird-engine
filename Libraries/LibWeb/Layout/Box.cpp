@@ -12,7 +12,6 @@
 #include <LibWeb/HTML/HTMLObjectElement.h>
 #include <LibWeb/Layout/Box.h>
 #include <LibWeb/Layout/ImageProvider.h>
-#include <LibWeb/Layout/NodeArena.h>
 
 namespace Web::Layout {
 
@@ -21,16 +20,12 @@ Box::Box(DOM::Document& document, BindToPreparedArenaSlot bind, Compositing::Rus
 {
 }
 
-Box::~Box()
-{
-}
-
 static ImageProvider const* image_provider_for_element(DOM::Element const& element)
 {
     if (auto const* image = as_if<HTML::HTMLImageElement>(element))
         return image;
     if (auto const* input = as_if<HTML::HTMLInputElement>(element))
-        return input;
+        return &input->image_button_image_provider();
     if (auto const* embed = as_if<HTML::HTMLEmbedElement>(element))
         return embed;
     if (auto const* object = as_if<HTML::HTMLObjectElement>(element))

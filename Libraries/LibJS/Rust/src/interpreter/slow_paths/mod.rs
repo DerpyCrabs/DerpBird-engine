@@ -1104,16 +1104,6 @@ impl RuntimeFunctions for Runtime {
         bindings::initialize_variable_binding(vm, pc, instruction, values)
     }
 
-    fn get_callee_and_this(
-        vm: &Vm,
-        pc: u32,
-        instruction: &op::GetCalleeAndThisFromEnvironment,
-        values: &mut op::GetCalleeAndThisFromEnvironmentValues,
-    ) -> SlowPathControl {
-        let control = bindings::get_callee_and_this(vm, pc, instruction, values);
-        feedback::record_value_after(vm, control, instruction.value_feedback, || values.callee)
-    }
-
     fn get_global(vm: &Vm, pc: u32, instruction: &op::GetGlobal, values: &mut op::GetGlobalValues) -> SlowPathControl {
         let control = bindings::get_global(vm, pc, instruction, values);
         feedback::record_value_after(vm, control, instruction.value_feedback, || values.dst)
@@ -1373,6 +1363,17 @@ impl RuntimeFunctions for Runtime {
         feedback::record_call_value_after(vm, control, instruction.call_feedback, || values.dst)
     }
 
+    fn call_with_rest_arguments(
+        vm: &Vm,
+        pc: u32,
+        instruction: &op::CallWithRestArguments,
+        values: &mut op::CallWithRestArgumentsValues,
+    ) -> SlowPathControl {
+        feedback::record_call(vm, instruction.call_feedback, values.callee, call_feedback_flags::NONE);
+        let control = calls::call_with_rest_arguments(vm, pc, instruction, values);
+        feedback::record_call_value_after(vm, control, instruction.call_feedback, || values.dst)
+    }
+
     fn call_direct_eval_with_argument_array(
         vm: &Vm,
         pc: u32,
@@ -1590,15 +1591,6 @@ impl RuntimeFunctions for Runtime {
         control::iterator_close_slow_path(vm, pc, instruction, values)
     }
 
-    fn iterator_next(
-        vm: &Vm,
-        pc: u32,
-        _instruction: &op::IteratorNext,
-        values: &mut op::IteratorNextValues,
-    ) -> SlowPathControl {
-        control::iterator_next_slow_path(vm, pc, values)
-    }
-
     fn iterator_step(
         vm: &Vm,
         pc: u32,
@@ -1678,15 +1670,6 @@ impl RuntimeFunctions for Runtime {
         values: &mut op::GetCompletionFieldsValues,
     ) -> SlowPathControl {
         control::get_completion_fields(vm, pc, values)
-    }
-
-    fn set_completion_type(
-        vm: &Vm,
-        pc: u32,
-        instruction: &op::SetCompletionType,
-        values: &mut op::SetCompletionTypeValues,
-    ) -> SlowPathControl {
-        control::set_completion_type(vm, pc, instruction, values)
     }
 
     fn debugger(vm: &Vm, pc: u32, _instruction: &op::Debugger, _values: &mut op::DebuggerValues) -> SlowPathControl {

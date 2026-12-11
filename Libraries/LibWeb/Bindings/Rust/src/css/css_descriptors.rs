@@ -34,14 +34,14 @@ macro_rules! descriptors_interface {
             $(
                 pub(crate) fn $getter(
                     &self,
-                    _: &mut $crate::bindings::CallContext,
+                    _: &$crate::bindings::world::BrandedCallContext<'_>,
                 ) -> $crate::bindings::WebIdlResult<ak::Utf16String> {
                     Ok(self.declaration.get($name))
                 }
 
                 pub(crate) fn $setter(
                     &self,
-                    _: &mut $crate::bindings::CallContext,
+                    _: &$crate::bindings::world::BrandedCallContext<'_>,
                     value: ak::Utf16String,
                 ) -> $crate::bindings::WebIdlResult<()> {
                     self.declaration.set($name, value)
@@ -53,13 +53,15 @@ macro_rules! descriptors_interface {
         ///
         /// # Safety
         ///
-        /// `vm` must be the live VM, and `descriptors` the live cell of a Web::CSS::CSSDescriptors.
+        /// `descriptors` must be the live cell of a Web::CSS::CSSDescriptors.
         #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn $create(vm: *mut core::ffi::c_void, descriptors: *mut core::ffi::c_void) {
-            assert!(!vm.is_null(), "C++ passes the VM");
-            // SAFETY: The caller passes the live VM and a live cell.
+        pub unsafe extern "C" fn $create(descriptors: *mut core::ffi::c_void) {
+            // SAFETY: The caller passes a live cell.
             let (vm, descriptors) = unsafe {
-                (&*vm.cast::<libjs_rust::api::Vm>(), $crate::bindings::cpp_cell::CppCell::from_raw(descriptors))
+                (
+                    $crate::bindings::cpp_cell::vm_of_cell(descriptors),
+                    $crate::bindings::cpp_cell::CppCell::from_raw(descriptors),
+                )
             };
             let object = $crate::bindings::interface::allocate(vm, |_| $interface {
                 declaration: $crate::css::css_style_declaration::CSSStyleDeclaration::new(descriptors),

@@ -74,9 +74,9 @@ fn side_of(dominators: &Dominators, split: &Split, block: BlockId) -> Option<usi
 
 /// Whether `block` has the shape of `Split`, and its split if so.
 /// It puts the nodes that each side gets a copy of in `moved`.
-fn find_split(graph: &Graph, dominators: &Dominators, block: BlockId, moved: &mut ZoneVec<NodeId>) -> Option<Split> {
+fn find_split(graph: &Graph, block: BlockId, moved: &mut ZoneVec<NodeId>) -> Option<Split> {
     let data = graph.block(block);
-    if data.phis.is_empty() || data.is_loop_header || data.predecessors.len() != 2 || !dominators.is_reachable(block) {
+    if data.phis.is_empty() || data.is_loop_header || data.predecessors.len() != 2 {
         return None;
     }
     let movable = |body: &[NodeId]| body.iter().all(|node| is_movable(graph, *node));
@@ -181,9 +181,10 @@ fn frame_state_sides(
     work: &Zone,
 ) -> Option<()> {
     sides.clear();
+    let mut clean_frame_states = ZoneBitSet::new_in(graph.frame_states.len(), work);
     for (index, block) in graph.blocks.iter().enumerate() {
         let block_id = BlockId::from_index(index);
-        if !dominators.is_reachable(block_id) || block_id == split.block || block_id == split.branch_block {
+        if block_id == split.block || block_id == split.branch_block || !dominators.dominates(split.block, block_id) {
             continue;
         }
         // NB: Start frame states are renamed too: passes after this one still exit with them (see
@@ -193,12 +194,16 @@ fn frame_state_sides(
             .filter_map(|node| graph.node(node).frame_state)
             .chain(block.start_frame_state);
         for frame_state in frame_states {
+            if clean_frame_states.contains(frame_state.index()) {
+                continue;
+            }
             let holds_phi = |id| {
                 graph
                     .frame_state_values(id, work)
                     .any(|(_, value)| phis.contains(value.index()))
             };
             if !holds_phi(frame_state) {
+                clean_frame_states.insert(frame_state.index());
                 continue;
             }
             let own_holds = graph
@@ -250,16 +255,23 @@ fn renamed(renames: &[(NodeId, NodeId)], value: NodeId) -> NodeId {
 /// phis are on one side of its branch. Returns whether it split one. The
 /// data of the split that `lists` does not keep goes in `step`.
 fn split_one(graph: &mut Graph, dominators: &mut Dominators, lists: &mut Lists, step: &Zone) -> bool {
-    dominators.compute(graph);
-    let dominators = &*dominators;
+    let mut dominators_computed = false;
     // NB: Splits add nodes, so the set grows ahead of them.
     if lists.phis.capacity() < graph.nodes.len() {
         lists.phis = ZoneBitSet::new_in(graph.nodes.len().max(lists.phis.capacity() * 2), lists.zone);
     }
     for index in 0..graph.blocks.len() {
-        let Some(split) = find_split(graph, dominators, BlockId::from_index(index), &mut lists.moved) else {
+        let Some(split) = find_split(graph, BlockId::from_index(index), &mut lists.moved) else {
             continue;
         };
+        if !dominators_computed {
+            dominators.compute(graph);
+            dominators_computed = true;
+        }
+        let dominators = &*dominators;
+        if !dominators.is_reachable(split.block) {
+            continue;
+        }
         let phis = &mut lists.phis;
         phis.clear();
         for phi in &graph.block(split.block).phis {
@@ -284,14 +296,15 @@ fn split_one(graph: &mut Graph, dominators: &mut Dominators, lists: &mut Lists, 
                     }
                 }
             }
-            let side = side_of(dominators, &split, block_id);
+            if !dominators.dominates(split.block, block_id) || side_of(dominators, &split, block_id).is_some() {
+                continue;
+            }
             for node in block.body.iter().chain(block.control.iter()) {
                 if graph
                     .node(*node)
                     .inputs
                     .iter()
                     .any(|input| phis.contains(input.index()))
-                    && side.is_none()
                 {
                     uses_ok = false;
                     break 'blocks;

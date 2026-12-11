@@ -75,8 +75,13 @@ pub(super) struct MatchedContext {
     pub(super) adjustment_facts: u32,
     pub(super) language: StyleAtomID,
     pub(super) directionality: StyleAtomID,
-    /// The tree scope of the element, which orders its own declarations among the rules it matched.
-    pub(super) tree_scope: TreeScopeID,
+    /// How deeply the tree scope of the element is nested and the rank of its unlayered declarations, which order
+    /// the element's own declarations among the rules it matched. The scope itself is not here: the instances of
+    /// one component are each in a tree of their own, and compute the same from the same rules.
+    pub(super) scope_depth: u32,
+    pub(super) scope_unlayered_rank: u64,
+    /// The tree scope whose `@font-feature-values` the element's font names features through.
+    pub(super) font_feature_values_scope: TreeScopeID,
     /// The identity of the counter-style registry of the element's style scope, which its
     /// `list-style-type` or `content` may resolve counter styles against.
     pub(super) counter_style_environment: u64,
@@ -91,6 +96,7 @@ pub(super) enum Declared<'d> {
         winners: &'d [Winner],
         custom_winners: &'d [(CustomDeclaration, RetainedStyleValueData)],
         animation_name_scope: DeclarationScope,
+        position_try_fallbacks_scope: Option<crate::css::style::tree::TreeScopeID>,
     },
 }
 
@@ -117,11 +123,19 @@ pub(super) struct MatchedConditions {
 }
 
 enum EntryDeclarations {
-    Matched(Box<[ElementMatch]>),
+    Matched {
+        matches: Box<[ElementMatch]>,
+        /// Whether the record names the shadow tree its declarations came from, as one with an `animation-name` of a
+        /// shadow tree's sheet does. It then answers for the elements of that tree alone, which the matches of two
+        /// trees with the same sheets tell apart only by their scopes. See
+        /// https://drafts.csswg.org/css-shadow-1/#tree-scoped-name
+        in_one_tree: bool,
+    },
     Picked {
         winners: Box<[Winner]>,
         custom_winners: Box<[(CustomDeclaration, RetainedStyleValueData)]>,
         animation_name_scope: DeclarationScope,
+        position_try_fallbacks_scope: Option<crate::css::style::tree::TreeScopeID>,
     },
 }
 
@@ -130,8 +144,8 @@ struct Entry {
     context: MatchedContext,
     conditions: MatchedConditions,
     declarations: EntryDeclarations,
-    /// What the element declared, which the entry keeps alive so that no other value takes an
-    /// address it is compared by.
+    /// What the element declared. An element declaring values equal to these declares the same, as an inline style
+    /// set through script holds values of its own.
     declared: Box<[(ElementDeclarationKind, DeclarationEntry, RetainedStyleValueData)]>,
     custom_declared: Box<[(CustomDeclaration, RetainedStyleValueData)]>,
     record: Arc<Record>,
@@ -190,11 +204,11 @@ impl<'a> MatchedKey<'a> {
             for (kind, declared, written) in declared_by(state, node) {
                 (kind as u8).hash(&mut hasher);
                 declared.hash(&mut hasher);
-                written.pointer().hash(&mut hasher);
+                crate::css::style_value::style_value_content_hash(written.optional_data()).hash(&mut hasher);
             }
             for (declared, written) in custom_declared_by(state, node) {
                 declared.hash(&mut hasher);
-                written.pointer().hash(&mut hasher);
+                crate::css::style_value::style_value_content_hash(written.optional_data()).hash(&mut hasher);
             }
         }
         context.parent_inherited_groups.hash(&mut hasher);
@@ -208,7 +222,7 @@ impl<'a> MatchedKey<'a> {
             .filter(|matched| matched.pseudo_kind == context.pseudo_kind)
         {
             hasher.write_u32(matched.entry);
-            matched.scope.hash(&mut hasher);
+            hasher.write_u32(matched.context_depth);
         }
         Self {
             hash: hasher.finish(),
@@ -441,21 +455,24 @@ impl MatchedDeclarationsCache {
             context: key.context,
             conditions,
             declarations: match declared_by_cascade {
-                Declared::Matched(matches) => EntryDeclarations::Matched(
-                    matches
+                Declared::Matched(matches) => EntryDeclarations::Matched {
+                    matches: matches
                         .iter()
                         .filter(|matched| matched.pseudo_kind == key.context.pseudo_kind)
                         .copied()
                         .collect(),
-                ),
+                    in_one_tree: record.rare().declaration_scopes.name_shadow_tree(),
+                },
                 Declared::Picked {
                     winners,
                     custom_winners,
                     animation_name_scope,
+                    position_try_fallbacks_scope,
                 } => EntryDeclarations::Picked {
                     winners: winners.into(),
                     custom_winners: custom_winners.into(),
                     animation_name_scope,
+                    position_try_fallbacks_scope,
                 },
             },
             declared,
@@ -541,7 +558,7 @@ impl MatchedDeclarationsCache {
             };
             let bytes = size_of::<Entry>()
                 + match &entry.declarations {
-                    EntryDeclarations::Matched(matches) => std::mem::size_of_val(&**matches),
+                    EntryDeclarations::Matched { matches, .. } => std::mem::size_of_val(&**matches),
                     EntryDeclarations::Picked {
                         winners,
                         custom_winners,
@@ -567,22 +584,35 @@ impl Drop for MatchedDeclarationsCache {
 impl EntryDeclarations {
     fn are(&self, declared: Declared<'_>, pseudo_kind: u8) -> bool {
         match (self, declared) {
-            (Self::Matched(held), Declared::Matched(matches)) => held
-                .iter()
-                .eq(matches.iter().filter(|matched| matched.pseudo_kind == pseudo_kind)),
+            (
+                Self::Matched {
+                    matches: held,
+                    in_one_tree,
+                },
+                Declared::Matched(matches),
+            ) => {
+                let in_tree = |matched: &ElementMatch| (matched.in_any_tree(), in_one_tree.then_some(matched.scope));
+                held.iter().map(in_tree).eq(matches
+                    .iter()
+                    .filter(|matched| matched.pseudo_kind == pseudo_kind)
+                    .map(in_tree))
+            }
             (
                 Self::Picked {
                     winners: held_winners,
                     custom_winners: held_custom_winners,
                     animation_name_scope: held_scope,
+                    position_try_fallbacks_scope: held_position_try_fallbacks_scope,
                 },
                 Declared::Picked {
                     winners,
                     custom_winners,
                     animation_name_scope,
+                    position_try_fallbacks_scope,
                 },
             ) => {
                 *held_scope == animation_name_scope
+                    && *held_position_try_fallbacks_scope == position_try_fallbacks_scope
                     && **held_winners == *winners
                     && held_custom_winners
                         .iter()
@@ -640,13 +670,13 @@ impl Entry {
         }
         self.declared
             .iter()
-            .map(|(kind, declared, written)| (*kind, *declared, written.pointer()))
-            .eq(declared_by(state, node).map(|(kind, declared, written)| (kind, *declared, written.pointer())))
+            .map(|(kind, declared, written)| (*kind, *declared, written))
+            .eq(declared_by(state, node).map(|(kind, declared, written)| (kind, *declared, written)))
             && self
                 .custom_declared
                 .iter()
-                .map(|(declared, written)| (*declared, written.pointer()))
-                .eq(custom_declared_by(state, node).map(|(declared, written)| (*declared, written.pointer())))
+                .map(|(declared, written)| (*declared, written))
+                .eq(custom_declared_by(state, node).map(|(declared, written)| (*declared, written)))
     }
 }
 
@@ -895,7 +925,9 @@ mod tests {
             adjustment_facts: index,
             language: facts.language(),
             directionality: facts.directionality(),
-            tree_scope: TreeScopeID::DOCUMENT,
+            scope_depth: 0,
+            scope_unlayered_rank: 0,
+            font_feature_values_scope: TreeScopeID::DOCUMENT,
             counter_style_environment: 0,
         }
     }

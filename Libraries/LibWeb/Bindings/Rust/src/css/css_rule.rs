@@ -12,7 +12,7 @@ use core::ptr::{NonNull, null_mut};
 use std::rc::Rc;
 
 use ak::Utf16String;
-use libjs_rust::api::{Gc, GcRefCell, Object, ThrowCompletionOr, Trace, Value, Vm};
+use libjs_rust::api::{GcRefCell, ThrowCompletionOr, Trace, Value, Vm};
 use libweb_rust::{NativeRule, NativeRuleList, NativeRuleType, TextSink};
 
 use super::css_condition_rule::CSSConditionRule;
@@ -20,6 +20,7 @@ use super::css_container_rule::CSSContainerRule;
 use super::css_counter_style_rule::CSSCounterStyleRule;
 use super::css_font_face_rule::CSSFontFaceRule;
 use super::css_font_feature_values_rule::CSSFontFeatureValuesRule;
+use super::css_font_palette_values_rule::CSSFontPaletteValuesRule;
 use super::css_function_declarations::CSSFunctionDeclarations;
 use super::css_function_rule::CSSFunctionRule;
 use super::css_grouping_rule::CSSGroupingRule;
@@ -37,14 +38,16 @@ use super::css_position_try_rule::CSSPositionTryRule;
 use super::css_property_rule::CSSPropertyRule;
 use super::css_rule_list::CSSRuleList;
 use super::css_scope_rule::CSSScopeRule;
+use super::css_starting_style_rule::CSSStartingStyleRule;
 use super::css_style_rule::CSSStyleRule;
 use super::css_style_sheet::CSSStyleSheet;
 use super::css_supports_rule::CSSSupportsRule;
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::{CppInterface, ToJs};
 use crate::bindings::cpp_cell::CppCell;
+use crate::bindings::dom_node::wrap_wrappable;
 use crate::bindings::interface::{Interface, Ref, Wrappable, cell_from_abi, cell_into_abi, wrap};
-use crate::bindings::services::web_bindings_wrap_wrappable;
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 
 unsafe extern "C" {
     fn web_css_rule_create_declarations(rule: *mut c_void) -> *mut c_void;
@@ -55,12 +58,10 @@ unsafe extern "C" {
 }
 
 /// The wrapper of the object of an interface implemented in C++ in the world of the call.
-pub(crate) fn wrap_cpp_cell(cx: &CallContext, cell: &CppCell) -> CppInterface {
-    // SAFETY: The realm is live, and the cell is that of an object of an interface implemented in C++.
-    let wrapper = unsafe { web_bindings_wrap_wrappable(cx.realm().as_ptr().cast(), cell.as_ptr()) };
-    let wrapper = NonNull::new(wrapper.cast::<Object>()).expect("LibWeb returns the wrapper of the object");
-    // SAFETY: LibWeb returns a live wrapper of the object.
-    unsafe { CppInterface::from_wrapper(Gc::from_non_null(wrapper)) }
+pub(crate) fn wrap_cpp_cell(cx: &BrandedCallContext<'_>, cell: &CppCell) -> CppInterface {
+    let cell = NonNull::new(cell.as_ptr()).expect("a cell is not null");
+    // SAFETY: The cell is that of a live object of an interface implemented in C++, whose wrapper is a wrapper of it.
+    unsafe { CppInterface::from_wrapper(wrap_wrappable(cx, cell)) }
 }
 
 /// The text of the selector list that the pointer points to, which names the namespaces of the sheet.
@@ -180,38 +181,38 @@ impl CSSRule {
 
     /// The object of an interface implemented in Rust that owns the CSSStyleDeclaration of the rule, which the `style`
     /// attribute of the rule returns.
-    pub(crate) fn declarations_object<T: Interface>(&self, cx: &CallContext) -> Ref<T> {
+    pub(crate) fn declarations_object<T: Interface>(&self, cx: &BrandedCallContext<'_>) -> Ref<T> {
         let declarations = self.declarations(cx.vm());
         // SAFETY: The cell is that of a live CSSStyleDeclaration, whose owner is an object of the interface of the rule.
         unsafe { cell_from_abi(web_css_declaration_owner(declarations.as_ptr())) }
     }
 
     // https://drafts.csswg.org/cssom/#dom-cssrule-csstext
-    pub(crate) fn css_text(&self, cx: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn css_text(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         // The cssText attribute must return a serialization of the CSS rule.
         Ok(self.object().serialized(cx.vm()))
     }
 
     // https://drafts.csswg.org/cssom/#dom-cssrule-csstext
-    pub(crate) fn set_css_text(&self, _: &mut CallContext, _: Utf16String) -> WebIdlResult<()> {
+    pub(crate) fn set_css_text(&self, _: &BrandedCallContext<'_>, _: Utf16String) -> WebIdlResult<()> {
         // On setting the cssText attribute must do nothing.
         Ok(())
     }
 
     // https://drafts.csswg.org/cssom/#dom-cssrule-parentrule
-    pub(crate) fn parent_rule(&self, _: &mut CallContext) -> WebIdlResult<Option<AnyCSSRule>> {
+    pub(crate) fn parent_rule(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<AnyCSSRule>> {
         Ok(self.parent_rule_object())
     }
 
     // https://drafts.csswg.org/cssom/#dom-cssrule-parentstylesheet
-    pub(crate) fn parent_style_sheet(&self, _: &mut CallContext) -> WebIdlResult<Option<Ref<CSSStyleSheet>>> {
+    pub(crate) fn parent_style_sheet(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<Ref<CSSStyleSheet>>> {
         let sheet = self.parent_style_sheet.borrow();
         // SAFETY: The cell is that of a live CSSStyleSheet.
         Ok(sheet.as_ref().map(|sheet| unsafe { cell_from_abi(sheet.as_ptr()) }))
     }
 
     // https://drafts.csswg.org/cssom/#dom-cssrule-type
-    pub(crate) fn type_for_bindings(&self, _: &mut CallContext) -> WebIdlResult<u16> {
+    pub(crate) fn type_for_bindings(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<u16> {
         // NB: Types that aren't defined in the spec must return 0.
         //     To do this, we arbitrarily make non-spec ones start at 100.
         let rule_type = self.native_rule.cssom_type() as u16;
@@ -233,6 +234,7 @@ pub(crate) enum AnyCSSRule {
     CSSCounterStyleRule(Ref<CSSCounterStyleRule>),
     CSSFontFaceRule(Ref<CSSFontFaceRule>),
     CSSFontFeatureValuesRule(Ref<CSSFontFeatureValuesRule>),
+    CSSFontPaletteValuesRule(Ref<CSSFontPaletteValuesRule>),
     CSSFunctionDeclarations(Ref<CSSFunctionDeclarations>),
     CSSFunctionRule(Ref<CSSFunctionRule>),
     CSSGroupingRule(Ref<CSSGroupingRule>),
@@ -249,6 +251,7 @@ pub(crate) enum AnyCSSRule {
     CSSPositionTryRule(Ref<CSSPositionTryRule>),
     CSSPropertyRule(Ref<CSSPropertyRule>),
     CSSScopeRule(Ref<CSSScopeRule>),
+    CSSStartingStyleRule(Ref<CSSStartingStyleRule>),
     CSSStyleRule(Ref<CSSStyleRule>),
     CSSSupportsRule(Ref<CSSSupportsRule>),
 }
@@ -261,6 +264,7 @@ macro_rules! for_each_rule {
             AnyCSSRule::CSSCounterStyleRule($object) => $expression,
             AnyCSSRule::CSSFontFaceRule($object) => $expression,
             AnyCSSRule::CSSFontFeatureValuesRule($object) => $expression,
+            AnyCSSRule::CSSFontPaletteValuesRule($object) => $expression,
             AnyCSSRule::CSSFunctionDeclarations($object) => $expression,
             AnyCSSRule::CSSFunctionRule($object) => $expression,
             AnyCSSRule::CSSImportRule($object) => $expression,
@@ -276,6 +280,7 @@ macro_rules! for_each_rule {
             AnyCSSRule::CSSPositionTryRule($object) => $expression,
             AnyCSSRule::CSSPropertyRule($object) => $expression,
             AnyCSSRule::CSSScopeRule($object) => $expression,
+            AnyCSSRule::CSSStartingStyleRule($object) => $expression,
             AnyCSSRule::CSSStyleRule($object) => $expression,
             AnyCSSRule::CSSSupportsRule($object) => $expression,
             AnyCSSRule::CSSRule(_) | AnyCSSRule::CSSGroupingRule(_) | AnyCSSRule::CSSConditionRule(_) => {
@@ -294,7 +299,7 @@ impl Deref for AnyCSSRule {
 }
 
 impl ToJs for AnyCSSRule {
-    fn to_js(self, cx: &CallContext) -> ThrowCompletionOr<Value> {
+    fn to_js(self, cx: &BrandedCallContext<'_>) -> ThrowCompletionOr<Value> {
         Ok(Value::from_object(for_each_rule!(self, object => wrap(cx, object))))
     }
 }
@@ -317,6 +322,9 @@ impl AnyCSSRule {
             NativeRuleType::FontFeatureValues => {
                 Self::CSSFontFeatureValuesRule(CSSFontFeatureValuesRule::create(vm, rule))
             }
+            NativeRuleType::FontPaletteValues => {
+                Self::CSSFontPaletteValuesRule(CSSFontPaletteValuesRule::create(vm, rule))
+            }
             NativeRuleType::LayerBlock => Self::CSSLayerBlockRule(CSSLayerBlockRule::create(vm, rule)),
             NativeRuleType::LayerStatement => Self::CSSLayerStatementRule(CSSLayerStatementRule::create(vm, rule)),
             NativeRuleType::NestedDeclarations => Self::CSSNestedDeclarations(CSSNestedDeclarations::create(vm, rule)),
@@ -327,6 +335,7 @@ impl AnyCSSRule {
             }
             NativeRuleType::Container => Self::CSSContainerRule(CSSContainerRule::create(vm, rule)),
             NativeRuleType::Scope => Self::CSSScopeRule(CSSScopeRule::create(vm, rule)),
+            NativeRuleType::StartingStyle => Self::CSSStartingStyleRule(CSSStartingStyleRule::create(vm, rule)),
             NativeRuleType::PositionTry => Self::CSSPositionTryRule(CSSPositionTryRule::create(vm, rule)),
         };
         if let Self::CSSImportRule(import) = object {
@@ -350,6 +359,7 @@ impl AnyCSSRule {
             Self::CSSMediaRule(object) => Some(object.grouping_rule()),
             Self::CSSPageRule(object) => Some(object.grouping_rule()),
             Self::CSSScopeRule(object) => Some(object.grouping_rule()),
+            Self::CSSStartingStyleRule(object) => Some(object.grouping_rule()),
             Self::CSSStyleRule(object) => Some(object.grouping_rule()),
             Self::CSSSupportsRule(object) => Some(object.grouping_rule()),
             _ => None,

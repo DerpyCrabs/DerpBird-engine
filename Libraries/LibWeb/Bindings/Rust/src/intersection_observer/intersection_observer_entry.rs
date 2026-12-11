@@ -10,13 +10,16 @@
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
-use libjs_rust::api::{Gc, Object, Trace};
+use libjs_rust::api::{Must, NativeFunction, PropertyKey, Trace, Value, length_of_array_like};
 
+use crate::bindings::WebIdlResult;
+use crate::bindings::callback::create_callback_type;
 use crate::bindings::conversions::CppInterface;
-use crate::bindings::cpp_cell::CppCell;
+use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::dom_node::wrap_wrappable;
+use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::interface::{Ref, Wrappable, implementation_if_wrapper};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use crate::geometry::dom_rect_read_only::DOMRectReadOnly;
 
 // https://w3c.github.io/IntersectionObserver/#intersectionobserverentry
@@ -70,48 +73,84 @@ impl IntersectionObserverEntry {
         }
     }
 
-    pub(crate) fn time(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn time(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.time)
     }
 
-    pub(crate) fn root_bounds(&self, _: &mut CallContext) -> WebIdlResult<Option<Ref<DOMRectReadOnly>>> {
+    pub(crate) fn root_bounds(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<Ref<DOMRectReadOnly>>> {
         Ok(self.root_bounds)
     }
 
-    pub(crate) fn bounding_client_rect(&self, _: &mut CallContext) -> WebIdlResult<Ref<DOMRectReadOnly>> {
+    pub(crate) fn bounding_client_rect(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<DOMRectReadOnly>> {
         Ok(self.bounding_client_rect)
     }
 
-    pub(crate) fn intersection_rect(&self, _: &mut CallContext) -> WebIdlResult<Ref<DOMRectReadOnly>> {
+    pub(crate) fn intersection_rect(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<DOMRectReadOnly>> {
         Ok(self.intersection_rect)
     }
 
-    pub(crate) fn is_intersecting(&self, _: &mut CallContext) -> WebIdlResult<bool> {
+    pub(crate) fn is_intersecting(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
         Ok(self.is_intersecting)
     }
 
-    pub(crate) fn intersection_ratio(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn intersection_ratio(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.intersection_ratio)
     }
 
-    pub(crate) fn target(&self, cx: &mut CallContext) -> WebIdlResult<CppInterface> {
+    pub(crate) fn target(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<CppInterface> {
         let target = NonNull::new(self.target.as_ptr()).expect("an entry has a target");
         // SAFETY: The entry keeps its target alive, an Element, which is a Bindings::GCAllocatedWrappable.
         Ok(unsafe { CppInterface::from_wrapper(wrap_wrappable(cx, target)) })
     }
 }
 
-/// The target of the entry that the object wraps, and whether the entry is intersecting, for the callback of the lazy
-/// load intersection observer, which C++ implements.
+unsafe extern "C" {
+    /// Processes the entry of the lazy load intersection observer of the DOM::Document for the DOM::Element.
+    fn web_dom_document_process_lazy_load_intersection_observer_entry(
+        document: *mut c_void,
+        target: *mut c_void,
+        is_intersecting: bool,
+    );
+}
+
+/// The callback of the lazy load intersection observer of the document, for C++: a WebIDL::CallbackType of a built-in
+/// function in the realm of the document's relevant settings object, which is its callback context.
+/// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#lazy-load-intersection-observer
 #[unsafe(no_mangle)]
-pub extern "C" fn web_intersection_observer_entry_of_wrapper(
-    object: *mut c_void,
-    is_intersecting: &mut bool,
+pub extern "C" fn web_intersection_observer_create_lazy_load_callback(
+    document: &LentCppCell<cpp_class::Document>,
+    settings_object: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
 ) -> *mut c_void {
-    // SAFETY: C++ passes a live object.
-    let object = unsafe { Gc::<Object>::from_non_null(NonNull::new(object.cast()).expect("C++ passes an object")) };
-    let entry = implementation_if_wrapper::<IntersectionObserverEntry>(object)
-        .expect("the callback is invoked with IntersectionObserverEntry objects");
-    *is_intersecting = entry.is_intersecting;
-    entry.target.as_ptr()
+    let vm = settings_object.vm();
+    let settings_object = CppEnvironmentSettingsObject::from_lent(settings_object);
+    // The callback is these steps, with arguments entries and observer:
+    let function = NativeFunction::create_with_name(
+        vm,
+        settings_object.realm(),
+        &Default::default(),
+        CppCell::from_lent(document),
+        |vm, document| {
+            let entries = vm.argument(0).as_object();
+            let length = u32::try_from(length_of_array_like(vm, &entries).must()).expect("the entries fit an array");
+
+            // 1. For each entry in entries:
+            for index in 0..length {
+                let entry = entries
+                    .get_without_side_effects(vm, &PropertyKey::from(index))
+                    .as_object();
+                let entry = implementation_if_wrapper::<IntersectionObserverEntry>(entry)
+                    .expect("the callback is invoked with IntersectionObserverEntry objects");
+                // SAFETY: The function keeps the document alive, and the entry keeps its target alive.
+                unsafe {
+                    web_dom_document_process_lazy_load_intersection_observer_entry(
+                        document.as_ptr(),
+                        entry.target.as_ptr(),
+                        entry.is_intersecting,
+                    );
+                }
+            }
+            Ok(Value::UNDEFINED)
+        },
+    );
+    create_callback_type(vm, function.upcast(), &settings_object)
 }

@@ -18,8 +18,9 @@ use super::sanitizer_configuration::{
     remove_unsafe_from_sanitizer_config, sanitizer_configuration_is_valid, sanitizer_configuration_to_bindings,
     sanitizer_list_contains, sanitizer_list_remove,
 };
+use crate::bindings::WebIdlResult;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SanitizerPresets {
@@ -119,7 +120,7 @@ impl Wrappable for Sanitizer {}
 impl Sanitizer {
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-sanitizer-constructor
     pub(crate) fn construct(
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         configuration: SanitizerConfigOrSanitizerPresets,
     ) -> WebIdlResult<Self> {
         // 1. If configuration is a SanitizerPresets string:
@@ -258,7 +259,7 @@ fn intersection(a: &[SanitizerName], b: &[SanitizerName]) -> Vec<SanitizerName> 
 
 impl Sanitizer {
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-sanitizer-get
-    pub(crate) fn get(&self, _: &mut CallContext) -> WebIdlResult<SanitizerConfig> {
+    pub(crate) fn get(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<SanitizerConfig> {
         // NOTE: Outside of the get() method, the order of the Sanitizer's elements and attributes is unobservable. By
         //       explicitly sorting the result of this method, we give implementations the opportunity to optimize by,
         //       for example, using unordered sets internally.
@@ -332,7 +333,7 @@ impl Sanitizer {
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-sanitizer-allowelement
     pub(crate) fn allow_element(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         element_input: SanitizerElementWithAttributes,
     ) -> WebIdlResult<bool> {
         // 1. Let configuration be this's configuration.
@@ -478,7 +479,7 @@ impl Sanitizer {
     }
 
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-sanitizer-removeelement
-    pub(crate) fn remove_element(&self, _: &mut CallContext, element: SanitizerElement) -> WebIdlResult<bool> {
+    pub(crate) fn remove_element(&self, _: &BrandedCallContext<'_>, element: SanitizerElement) -> WebIdlResult<bool> {
         // The removeElement(element) method steps are to return the result of removing element from this's
         // configuration.
         Ok(remove_an_element_from_sanitizer_config(
@@ -490,7 +491,7 @@ impl Sanitizer {
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-sanitizer-replaceelementwithchildren
     pub(crate) fn replace_element_with_children(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         element_input: SanitizerElement,
     ) -> WebIdlResult<bool> {
         // 1. Let configuration be this's configuration.
@@ -539,7 +540,7 @@ impl Sanitizer {
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-sanitizer-allowattribute
     pub(crate) fn allow_attribute(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         attribute_input: SanitizerAttribute,
     ) -> WebIdlResult<bool> {
         // 1. Let configuration be this's configuration.
@@ -594,7 +595,11 @@ impl Sanitizer {
     }
 
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-sanitizer-removeattribute
-    pub(crate) fn remove_attribute(&self, _: &mut CallContext, attribute: SanitizerAttribute) -> WebIdlResult<bool> {
+    pub(crate) fn remove_attribute(
+        &self,
+        _: &BrandedCallContext<'_>,
+        attribute: SanitizerAttribute,
+    ) -> WebIdlResult<bool> {
         // The removeAttribute(attribute) method steps are to return the result of removing attribute from this's
         // configuration.
         Ok(remove_an_attribute_from_sanitizer_config(
@@ -604,7 +609,7 @@ impl Sanitizer {
     }
 
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-sanitizer-setcomments
-    pub(crate) fn set_comments(&self, _: &mut CallContext, allow: bool) -> WebIdlResult<bool> {
+    pub(crate) fn set_comments(&self, _: &BrandedCallContext<'_>, allow: bool) -> WebIdlResult<bool> {
         // 1. Let configuration be this's configuration.
         let mut configuration = self.configuration.borrow_mut();
 
@@ -624,7 +629,7 @@ impl Sanitizer {
     }
 
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-sanitizer-setdataattributes
-    pub(crate) fn set_data_attributes(&self, _: &mut CallContext, allow: bool) -> WebIdlResult<bool> {
+    pub(crate) fn set_data_attributes(&self, _: &BrandedCallContext<'_>, allow: bool) -> WebIdlResult<bool> {
         // 1. Let configuration be this's configuration.
         let mut configuration = self.configuration.borrow_mut();
 
@@ -677,7 +682,7 @@ impl Sanitizer {
     }
 
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-sanitizer-setjavascripturls
-    pub(crate) fn set_javascript_urls(&self, _: &mut CallContext, allow: bool) -> WebIdlResult<bool> {
+    pub(crate) fn set_javascript_urls(&self, _: &BrandedCallContext<'_>, allow: bool) -> WebIdlResult<bool> {
         // 1. Let configuration be this's configuration.
         let mut configuration = self.configuration.borrow_mut();
 
@@ -699,7 +704,7 @@ impl Sanitizer {
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-sanitizer-allowprocessinginstruction
     pub(crate) fn allow_processing_instruction(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         pi_input: SanitizerPI,
     ) -> WebIdlResult<bool> {
         // 1. Let configuration be this's configuration.
@@ -751,7 +756,7 @@ impl Sanitizer {
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-sanitizer-removeprocessinginstruction
     pub(crate) fn remove_processing_instruction(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         pi_input: SanitizerPI,
     ) -> WebIdlResult<bool> {
         // 1. Let configuration be this's configuration.
@@ -797,7 +802,7 @@ impl Sanitizer {
     }
 
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-sanitizer-removeunsafe
-    pub(crate) fn remove_unsafe(&self, _: &mut CallContext) -> WebIdlResult<bool> {
+    pub(crate) fn remove_unsafe(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
         // The removeUnsafe() method steps are to return the result of removing unsafe from this's configuration.
         Ok(remove_unsafe_from_sanitizer_config(
             &mut self.configuration.borrow_mut(),

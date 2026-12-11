@@ -1277,7 +1277,7 @@ void WebContentView::schedule_vulkan_window_update()
         //     the page all its backing stores, so a hidden view keeps them, and so does one under a floating surface
         //     such as a hover card, which comes and goes quickly. Qt reads the frame back from GPU memory then.
         if (isVisible()) {
-            set_presents_from_cpu_memory(is_page_covered_by_overlay());
+            set_presents_from_cpu_memory(presents_from_cpu_memory_while_covered());
             update_page_surface(PageSurfaceContent::MayHaveChanged);
         } else {
             if (m_page_surface->is_showing())
@@ -1309,9 +1309,7 @@ void WebContentView::schedule_vulkan_window_update()
     }
 #endif
 
-    // NB: Qt paints the page itself while something covers it. Reading every frame back from GPU memory for that would
-    //     be slow, so the Compositor shares the frames in CPU memory until the page is uncovered.
-    set_presents_from_cpu_memory(!m_vulkan_window || m_vulkan_window_cannot_import_frames || is_page_covered_by_overlay());
+    set_presents_from_cpu_memory(!m_vulkan_window || m_vulkan_window_cannot_import_frames || presents_from_cpu_memory_while_covered());
 
     if (is_page_covered_by_overlay()) {
         QTimer::singleShot(0, this, [this] {

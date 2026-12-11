@@ -7,8 +7,8 @@
 
 #include <AK/HashMap.h>
 #include <AK/NeverDestroyed.h>
-#include <LibJS/HostClassBuilder.h>
 #include <LibWeb/CSS/CSSStyleDeclaration.h>
+#include <LibWeb/CSS/CSSStyleProperties.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/DOM/Document.h>
@@ -42,13 +42,11 @@ Bindings::RustInterfaceCell& CSSStyleDeclaration::ensure_owner()
     return *m_rust_owner;
 }
 
-extern "C" JSObject* web_rust_bindings_wrap(JSVM*, void* realm, u16 interface_name, void* cell);
-
-GC::Ref<JS::HostObject> CSSStyleDeclaration::create_wrapper(JS::Realm& realm)
+Bindings::RustInterfaceCell* CSSStyleDeclaration::rust_interface_owner(Bindings::InterfaceName& interface_name)
 {
     auto& owner = ensure_owner();
-    auto* wrapper = web_rust_bindings_wrap(JS::HostABI::vm_to_abi(realm.vm()), &realm, to_underlying(m_rust_owner_interface_name), &owner);
-    return as<JS::HostObject>(*JS::HostABI::object_from_abi(wrapper));
+    interface_name = m_rust_owner_interface_name;
+    return &owner;
 }
 
 void CSSStyleDeclaration::prepare_to_update_style_attribute()
@@ -132,6 +130,8 @@ void web_css_declaration_set_owner(void* declaration, u16 interface_name, void* 
 void* web_css_declaration_owner(void* declaration);
 FlatPtr web_css_declaration_get_by_name(void* declaration, u8 const* name, size_t name_length);
 bool web_css_declaration_set_by_name(void* declaration, u8 const* name, size_t name_length, FlatPtr value, FlatPtr* error_message);
+FlatPtr web_css_style_properties_get_by_id(void* declaration, u16 property_id);
+bool web_css_style_properties_set_by_id(void* declaration, u16 property_id, FlatPtr value, FlatPtr* error_message);
 FlatPtr web_css_declaration_css_text(void* declaration);
 bool web_css_declaration_set_css_text(void* declaration, FlatPtr text, FlatPtr* error_message);
 size_t web_css_declaration_length(void* declaration);
@@ -190,6 +190,20 @@ bool web_css_declaration_set_by_name(void* declaration, u8 const* name, size_t n
 {
     auto text = Utf16String::adopt_raw(value);
     return succeeded_or_store_message(declaration_from_cell(declaration).set_property(property_name_from_static_utf8(name, name_length), text.utf16_view(), u""sv), error_message);
+}
+
+// NB: Only the accessors of the CSSStyleProperties interface call the two functions below, with the declaration of one.
+FlatPtr web_css_style_properties_get_by_id(void* declaration, u16 property_id)
+{
+    auto& properties = static_cast<CSSStyleProperties&>(declaration_from_cell(declaration));
+    return properties.get_property_value(static_cast<PropertyID>(property_id)).into_raw();
+}
+
+bool web_css_style_properties_set_by_id(void* declaration, u16 property_id, FlatPtr value, FlatPtr* error_message)
+{
+    auto text = Utf16String::adopt_raw(value);
+    auto& properties = static_cast<CSSStyleProperties&>(declaration_from_cell(declaration));
+    return succeeded_or_store_message(properties.set_property_value(static_cast<PropertyID>(property_id), text.utf16_view()), error_message);
 }
 
 FlatPtr web_css_declaration_css_text(void* declaration)

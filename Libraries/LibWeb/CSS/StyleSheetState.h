@@ -53,10 +53,6 @@ struct CSSStyleSheetOptions {
     bool disabled { false };
 };
 
-WEB_API StyleSheetState* css_style_sheet_from_value(JS::Value);
-WEB_API JS::Value css_style_sheet(JS::Realm&, StyleSheetState&);
-WEB_API GC::Ref<JS::SyntheticModule> create_css_style_sheet_default_export_module(JS::Realm&, StyleSheetState&, StringView filename);
-
 // Document attachment, resource loading, and style-engine integration for a Rust stylesheet.
 // This is not a CSSOM object. Only cssom_sheet() creates its JavaScript-facing facade.
 // Documents and import loaders own this state. Back-references are weak; lazy CSSOM
@@ -79,7 +75,6 @@ public:
     void visit_edges(GC::Cell::Visitor&);
     size_t external_memory_size() const;
 
-    GC::Ptr<CSSRule const> owner_rule() const;
     GC::Ptr<CSSRule> owner_rule();
     StyleSheetImport* owner_import() const { return m_owner_import.ptr(); }
     void set_owner_import(RefPtr<StyleSheetImport>);
@@ -102,7 +97,7 @@ public:
     void rule_inserted(RustRule const&);
     void remove_rule(u32 index);
 
-    GC::Ref<WebIDL::Promise> replace(Utf16String text);
+    void replace(Utf16String text, GC::Ref<WebIDL::Promise>);
     void replace_rules(Utf16View text);
 
     void for_each_effective_rule_data(TraversalOrder, Function<void(RustRuleView const&, Utf16View)> const&) const;
@@ -148,6 +143,10 @@ public:
     Optional<::URL::URL> style_resource_base_url() const;
 
     bool constructed() const { return m_native_sheet.flag(RustStyleSheet::Flag::Constructed); }
+
+    // Whether the sheet was injected into its document from outside of it, as by a WebExtension. See StyleScope.
+    bool is_injected() const { return m_is_injected; }
+    void set_injected() { m_is_injected = true; }
 
     GC::Ptr<DOM::Document const> constructor_document() const { return m_constructor_document; }
     void set_constructor_document(GC::Ptr<DOM::Document const> constructor_document) { m_constructor_document = constructor_document; }
@@ -261,6 +260,7 @@ private:
     SheetID m_style_engine_sheet_id;
     RefPtr<SharedCompiledStyleSheet> m_shared_compiled_style_sheet;
     bool m_compiled_style_sheet_is_unshareable { false };
+    bool m_is_injected { false };
     bool m_visiting_edges { false };
 };
 

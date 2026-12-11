@@ -14,6 +14,8 @@ use crate::bytecode::executable::{
 };
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
+use crate::layout::function_object::FunctionObject;
+use crate::layout::shape::Shape;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::call_function_object;
 use crate::runtime::class_field_definition::ClassElementName;
@@ -23,7 +25,7 @@ use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::object::{
     CacheableGetPropertyMetadata, CacheableGetPropertyMetadataType, CacheableSetPropertyMetadata,
-    CacheableSetPropertyMetadataType, Object, PropertyLookupPhase,
+    CacheableSetPropertyMetadataType, Object, PropertyLookupPhase, accessor_this_value,
 };
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
@@ -43,6 +45,14 @@ pub enum Strict {
     Yes,
 }
 
+/// Whether `value`, which a property lookup cache led to, is a shared accessor (see NativeAccessor). The entry was made
+/// by a lookup in another object of the same shape then, and this one's property has no accessor of its own yet, which
+/// the lookup without the cache gives it. So the cache misses for such a value.
+#[inline(always)]
+pub fn is_shared_accessor(value: Value) -> bool {
+    value.is_accessor() && value.as_accessor().is_shared()
+}
+
 pub fn get_cached_property_value(vm: &Vm, value: Value, this_value: Value) -> ThrowCompletionOr<Value> {
     if !value.is_accessor() {
         return Ok(value);
@@ -50,10 +60,10 @@ pub fn get_cached_property_value(vm: &Vm, value: Value, this_value: Value) -> Th
 
     // https://tc39.es/ecma262/#sec-ordinaryget
     // If _getter_ is *undefined*, return *undefined*.
-    let Some(getter) = value.as_accessor().getter() else {
+    let Some(getter) = value.as_accessor().getter(vm) else {
         return Ok(Value::UNDEFINED);
     };
-    call_function_object(vm, getter, this_value, &[])
+    call_function_object(vm, getter, accessor_this_value(&getter, this_value), &[])
 }
 
 pub fn object_can_cache_property_additions(object: &Object) -> bool {
@@ -128,14 +138,18 @@ pub fn get_by_value_with_keyed_cache(
             .is_some_and(|validity| validity.is_valid());
         match entry.entry_type {
             PropertyLookupCacheEntryType::GetOwnProperty => {
-                remember(&entry);
-                return get_cached_property_value(vm, base_object.get_direct(entry.property_offset), this_value);
+                let value = base_object.get_direct(entry.property_offset);
+                if !is_shared_accessor(value) {
+                    remember(&entry);
+                    return get_cached_property_value(vm, value, this_value);
+                }
             }
             PropertyLookupCacheEntryType::GetPropertyInPrototypeChain => {
-                if prototype_chain_validity_is_valid {
+                let prototype = entry.prototype.expect("an inherited property has a holder");
+                let value = prototype.get_direct(entry.property_offset);
+                if prototype_chain_validity_is_valid && !is_shared_accessor(value) {
                     remember(&entry);
-                    let prototype = entry.prototype.expect("an inherited property has a holder");
-                    return get_cached_property_value(vm, prototype.get_direct(entry.property_offset), this_value);
+                    return get_cached_property_value(vm, value, this_value);
                 }
             }
             PropertyLookupCacheEntryType::GetMissingProperty
@@ -375,13 +389,19 @@ pub fn cached_property_slot(object: Gc<Object>, cache: &PropertyLookupCache, cac
             }
             PropertyLookupCacheEntryType::GetOwnProperty
             | PropertyLookupCacheEntryType::GetPropertyInPrototypeChain => {
-                let Some(prototype) = entry.prototype.get() else {
-                    return Some(object.get_direct(entry.property_offset.get()));
+                let value = match entry.prototype.get() {
+                    None => object.get_direct(entry.property_offset.get()),
+                    Some(prototype) => {
+                        if !prototype_chain_is_valid() {
+                            continue;
+                        }
+                        prototype.get_direct(entry.property_offset.get())
+                    }
                 };
-                if !prototype_chain_is_valid() {
+                if is_shared_accessor(value) {
                     continue;
                 }
-                return Some(prototype.get_direct(entry.property_offset.get()));
+                return Some(value);
             }
             _ => continue,
         }
@@ -519,6 +539,13 @@ pub fn throw_if_nullish_put_base(
     throw_null_or_undefined_property_access(vm, base, get_base_identifier(), property_name)
 }
 
+/// What a hit in the cache of a put does, see put_by_property_key().
+enum CachedPut {
+    CallSetter(Gc<FunctionObject>),
+    WriteOwnProperty(u32),
+    AddOwnProperty(Gc<Shape>, u32),
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub fn put_by_property_key(
@@ -558,18 +585,16 @@ pub fn put_by_property_key(
             }
         }
         PutKind::Normal => {
-            // NB: The this value of a super property reference need not be an object, e.g. for `super.x = v` in a method
-            //     called with a null this. [[Set]] handles a non-object receiver by failing to create or change a data
-            //     property (https://tc39.es/ecma262/#sec-ordinarysetwithowndescriptor, step 2.b), but the caches below
-            //     assume an object one, so don't use them for such a receiver.
-            let (caches, from_shape) = if this_value.is_object() {
-                (caches, this_value.as_object().shape())
-            } else {
-                (None, object.shape())
-            };
-            let from_shape = ShapeKey::of(from_shape);
+            // NB: The caches below only hold puts whose receiver is the object the lookup starts from, which the this
+            //     value of a super property reference need not be.
+            let caches = caches.filter(|_| this_value.is_object() && this_value.as_object() == object);
+            let from_shape = ShapeKey::of(object.shape());
             if let Some(caches) = caches {
-                for cache in caches.entries_for_shape(object.shape(), cache_key).as_slice() {
+                // NB: The entries are read where they are, and the put they lead to is done after the last look at
+                //     them, since a setter may change the cache.
+                let mut cached_put = None;
+                for entry in caches.entry_slots_for_shape(object.shape(), cache_key) {
+                    let cache = entry.get();
                     // NB: Only the caches of keyed accesses have keys, and named accesses pass a constant 0.
                     if cache_key != 0 && cache.key != cache_key {
                         continue;
@@ -587,12 +612,15 @@ pub fn put_by_property_key(
                                     .is_some_and(|validity| validity.is_valid());
                             if can_use_cache {
                                 let value_in_prototype = cached_prototype.get_direct(cache.property_offset);
+                                if is_shared_accessor(value_in_prototype) {
+                                    continue;
+                                }
                                 if value_in_prototype.is_accessor() {
-                                    let Some(setter) = value_in_prototype.as_accessor().setter() else {
+                                    let Some(setter) = value_in_prototype.as_accessor().setter(vm) else {
                                         continue;
                                     };
-                                    call_function_object(vm, setter, this_value, &[value])?;
-                                    return Ok(());
+                                    cached_put = Some(CachedPut::CallSetter(setter));
+                                    break;
                                 }
                             }
                         }
@@ -602,18 +630,21 @@ pub fn put_by_property_key(
                             }
 
                             let value_in_object = object.get_direct(cache.property_offset);
+                            if is_shared_accessor(value_in_object) {
+                                continue;
+                            }
                             if value_in_object.is_accessor() {
-                                let Some(setter) = value_in_object.as_accessor().setter() else {
+                                let Some(setter) = value_in_object.as_accessor().setter(vm) else {
                                     continue;
                                 };
-                                call_function_object(vm, setter, this_value, &[value])?;
-                                return Ok(());
+                                cached_put = Some(CachedPut::CallSetter(setter));
+                                break;
                             }
                             if !cache.writes_data_property {
                                 continue;
                             }
-                            object.put_direct_from_cache(cache.property_offset, value);
-                            return Ok(());
+                            cached_put = Some(CachedPut::WriteOwnProperty(cache.property_offset));
+                            break;
                         }
                         PropertyLookupCacheEntryType::AddOwnProperty => {
                             // OPTIMIZATION: If the object's shape is the same as the one cached before adding the new property, we can
@@ -635,15 +666,30 @@ pub fn put_by_property_key(
                             {
                                 continue;
                             }
-                            object.unsafe_set_shape(new_shape);
-                            object.initialize_direct(cache.property_offset, value);
-                            return Ok(());
+                            cached_put = Some(CachedPut::AddOwnProperty(new_shape, cache.property_offset));
+                            break;
                         }
                         PropertyLookupCacheEntryType::GetOwnProperty
                         | PropertyLookupCacheEntryType::GetPropertyInPrototypeChain
                         | PropertyLookupCacheEntryType::GetMissingProperty
                         | PropertyLookupCacheEntryType::MissingOwnProperty => {}
                     }
+                }
+                match cached_put {
+                    Some(CachedPut::CallSetter(setter)) => {
+                        call_function_object(vm, setter, accessor_this_value(&setter, this_value), &[value])?;
+                        return Ok(());
+                    }
+                    Some(CachedPut::WriteOwnProperty(property_offset)) => {
+                        object.put_direct_from_cache(property_offset, value);
+                        return Ok(());
+                    }
+                    Some(CachedPut::AddOwnProperty(new_shape, property_offset)) => {
+                        object.unsafe_set_shape(new_shape);
+                        object.initialize_direct(property_offset, value);
+                        return Ok(());
+                    }
+                    None => {}
                 }
             }
 
@@ -739,7 +785,10 @@ pub fn put_by_property_key(
         }
         PutKind::Own => {
             if let Some(caches) = caches {
-                for cache in caches.entries_for_shape(object.shape(), cache_key).as_slice() {
+                // NB: The entries are read where they are, and the property is added after the last look at them.
+                let mut cached_addition = None;
+                for entry in caches.entry_slots_for_shape(object.shape(), cache_key) {
+                    let cache = entry.get();
                     // NB: Only the caches of keyed accesses have keys, and named accesses pass a constant 0.
                     if cache_key != 0 && cache.key != cache_key {
                         continue;
@@ -758,10 +807,14 @@ pub fn put_by_property_key(
                         let Some(new_shape) = cache.new_shape else {
                             continue;
                         };
-                        object.unsafe_set_shape(new_shape);
-                        object.initialize_direct(cache.property_offset, value);
-                        return Ok(());
+                        cached_addition = Some((new_shape, cache.property_offset));
+                        break;
                     }
+                }
+                if let Some((new_shape, property_offset)) = cached_addition {
+                    object.unsafe_set_shape(new_shape);
+                    object.initialize_direct(property_offset, value);
+                    return Ok(());
                 }
             }
 

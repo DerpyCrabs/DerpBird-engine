@@ -35,7 +35,7 @@ namespace Web::HTML {
 
 static GC::Ref<DOM::Event> create_event_for_element(DOM::Element& element, Utf16FlyString const& event_name)
 {
-    return DOM::Event::create(event_name, HighResolutionTime::current_high_resolution_time(relevant_global_object(element)));
+    return DOM::Event::create(event_name, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(element)));
 }
 
 static bool is_in_a_use_element_shadow_tree(DOM::Node const& node)
@@ -57,6 +57,8 @@ void HTMLOrSVGScriptElement::visit_script_element_edges(GC::Cell::Visitor& visit
     visitor.visit(m_preparation_time_document);
 }
 
+// NB: Only SVG script elements run these steps here. libweb_rust runs those of HTML script elements, see
+//     Rust/src/html/script.rs.
 void HTMLOrSVGScriptElement::script_element_attribute_changed(Utf16FlyString const& name)
 {
     // https://html.spec.whatwg.org/multipage/scripting.html#script-processing-model:script-force-async
@@ -85,7 +87,7 @@ WebIDL::ExceptionOr<void> HTMLOrSVGScriptElement::prepare_script_text()
         //          in other engines, consistently with the script text setters.
         m_script_text = TRY(TrustedTypes::get_trusted_type_compliant_string(
             TrustedTypes::TrustedTypeName::TrustedScript,
-            HTML::relevant_global_object(element.document()),
+            HTML::relevant_settings_object(element.document()),
             element.child_text_content(),
             sink,
             TrustedTypes::Script.view()));
@@ -168,11 +170,19 @@ bool HTMLOrSVGScriptElement::rust_script_step(DOM::Node* node, DOM::RustFFI::Scr
     switch (step) {
     case Step::IsInAUseElementShadowTree:
         return is_in_a_use_element_shadow_tree(element);
+    case Step::IsParserInserted:
+        return self.is_parser_inserted();
     case Step::SetParserDocument:
         self.m_parser_document = as_if<DOM::Document>(other);
         return false;
-    case Step::PrepareScriptText:
-        return !self.prepare_script_text().is_exception();
+    case Step::PrepareScriptText: {
+        auto result = self.prepare_script_text();
+        if (result.is_exception()) {
+            WebIDL::discard_exception(result.exception());
+            return false;
+        }
+        return true;
+    }
     case Step::ScriptTextIsEmpty:
         return self.m_script_text.is_empty();
     case Step::HasSourceAttribute:
@@ -248,12 +258,6 @@ bool HTMLOrSVGScriptElement::rust_script_step(DOM::Node* node, DOM::RustFFI::Scr
             return true;
         }
         return self.m_result.has<ResultState::Null>();
-    case Step::FireErrorEvent:
-        element.dispatch_event(create_event_for_element(element, HTML::EventNames::error));
-        return false;
-    case Step::FireLoadEvent:
-        element.dispatch_event(create_event_for_element(element, HTML::EventNames::load));
-        return false;
     case Step::IncrementIgnoreDestructiveWritesCounter:
         as<DOM::Document>(*other).increment_ignore_destructive_writes_counter();
         return false;
@@ -375,7 +379,7 @@ bool HTMLOrSVGScriptElement::fetch_external_script()
     // -> "classic"
     if (script_type() == ScriptType::Classic) {
         // Fetch a classic script given url, settings object, options, classic script CORS setting, encoding, and onComplete.
-        fetch_classic_script(relevant_realm(element), *url, settings_object, move(options), classic_script_cors_setting, encoding.release_value(), on_complete);
+        fetch_classic_script(*url, settings_object, move(options), classic_script_cors_setting, encoding.release_value(), on_complete);
     }
     // -> "module"
     else if (script_type() == ScriptType::Module) {
@@ -398,7 +402,7 @@ bool HTMLOrSVGScriptElement::fetch_external_script()
         });
 
         // Fetch an external module script graph given url, settings object, options, and onComplete.
-        fetch_external_module_script_graph(HTML::relevant_realm(element), *url, settings_object, options, on_complete);
+        fetch_external_module_script_graph(*url, settings_object, options, on_complete);
     }
     return true;
 }
@@ -436,7 +440,7 @@ void HTMLOrSVGScriptElement::fetch_inline_module_script()
     });
 
     // 3. Fetch an inline module script graph, given source text, base URL, settings object, options, and with the following steps given result:
-    HTML::fetch_inline_module_script_graph(HTML::relevant_realm(element), element.document().url().to_byte_string(), m_script_text.utf16_view(), element.document().base_url(), element.document().relevant_settings_object(), options, m_source_line_number, steps);
+    HTML::fetch_inline_module_script_graph(element.document().url().to_byte_string(), m_script_text, element.document().base_url(), element.document().relevant_settings_object(), options, m_source_line_number, steps);
 }
 
 void HTMLOrSVGScriptElement::set_script_text_from_parser()

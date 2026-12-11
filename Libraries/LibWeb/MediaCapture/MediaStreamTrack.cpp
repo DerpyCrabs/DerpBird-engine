@@ -10,7 +10,6 @@
 #include <LibCore/Timer.h>
 #include <LibGC/Heap.h>
 #include <LibGC/Weak.h>
-#include <LibJS/Runtime/Value.h>
 #include <LibWeb/Crypto/Crypto.h>
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/HTML/EventNames.h>
@@ -27,8 +26,6 @@
 namespace Web::MediaCapture {
 
 GC_DEFINE_ALLOCATOR(MediaStreamTrack);
-
-Atomic<u64> MediaStreamTrack::s_next_provider_id { 1 };
 
 static constexpr auto VIDEO_REFRESH_INTERVAL = AK::Duration::from_seconds(1);
 
@@ -137,7 +134,6 @@ void MediaStreamTrack::initialize_track(MediaStreamTrackKind kind, Optional<Utf1
 
     // [[Capabilities]], [[Constraints]], and [[Settings]], all initialized as specified in the ConstrainablePattern.
     // [[Restrictable]], initialized to false.
-    m_provider_id = s_next_provider_id.fetch_add(1, AK::MemoryOrder::memory_order_relaxed);
 }
 
 GC::Ref<MediaStreamTrack> MediaStreamTrack::allocate_clone() const
@@ -254,7 +250,7 @@ void MediaStreamTrack::set_muted(bool muted)
     // 3. If newState is true let eventName be mute, otherwise unmute.
     // 4. Fire an event named eventName on track.
     dispatch_event(DOM::Event::create(muted ? HTML::EventNames::mute : HTML::EventNames::unmute,
-        HighResolutionTime::current_high_resolution_time(HTML::current_global_object())));
+        HighResolutionTime::current_high_resolution_time(HTML::current_settings_object())));
 }
 
 void MediaStreamTrack::end()
@@ -263,7 +259,7 @@ void MediaStreamTrack::end()
         return;
     stop();
     dispatch_event(DOM::Event::create(HTML::EventNames::ended,
-        HighResolutionTime::current_high_resolution_time(HTML::current_global_object())));
+        HighResolutionTime::current_high_resolution_time(HTML::current_settings_object())));
 }
 
 // https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack-clone
@@ -292,7 +288,6 @@ GC::Ref<MediaStreamTrack> MediaStreamTrack::clone() const
     // Initialize the remaining internal slots to match the source track.
     track_clone->m_enabled = m_enabled;
     track_clone->update_audio_silence_state();
-    track_clone->m_provider_id = s_next_provider_id.fetch_add(1, AK::MemoryOrder::memory_order_relaxed);
 
     // 8. Run source MediaStreamTrack source-specific clone steps with track and trackClone as parameters.
     // NB: The one source Ladybird captures from is the microphone, whose tracks end when the permission is taken away;
@@ -366,10 +361,10 @@ MediaTrackSettings const& MediaStreamTrack::get_settings() const
 }
 
 // https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack-applyconstraints
-GC::Ref<WebIDL::Promise> MediaStreamTrack::apply_constraints(JS::Object const& relevant_global_object, Optional<MediaTrackConstraints> constraints)
+void MediaStreamTrack::apply_constraints(Optional<MediaTrackConstraints> constraints, GC::Ref<WebIDL::Promise> promise)
 {
     apply_constraints_impl(move(constraints));
-    return WebIDL::create_resolved_promise_for(relevant_global_object, JS::js_undefined());
+    WebIDL::resolve_promise(promise);
 }
 
 // https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack-applyconstraints

@@ -11,6 +11,8 @@
 #include <LibFetch/Fetch/Infrastructure/HTTP/Responses.h>
 #include <LibWebCommon/HTML/NavigationPopulationRequest.h>
 #include <LibWebCommon/HTML/PolicyContainers.h>
+#include <LibWebView/NavigationRequest.h>
+#include <LibWebView/ServiceWorkerNavigationBody.h>
 
 namespace WebView {
 
@@ -24,6 +26,8 @@ struct NavigationParams {
     RefPtr<Web::Fetch::Infrastructure::FetchTimingInfo const> fetch_timing_info;
     Web::HTML::OpenerPolicyEnforcementResult coop_enforcement_result;
     Optional<Web::HTML::NavigationEnvironmentDescriptor> reserved_environment;
+    RefPtr<ReservedClientLifetime const> reserved_environment_lifetime {};
+    RefPtr<ServiceWorkerNavigationBody> service_worker_response_body {};
     URL::Origin origin;
     NonnullRefPtr<Web::HTML::PolicyContainer const> policy_container;
     Web::HTML::SandboxingFlagSet final_sandboxing_flag_set {};

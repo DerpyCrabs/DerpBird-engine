@@ -8,11 +8,15 @@
 #include <LibWebView/BlobURLStore.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/CookieJar.h>
+#include <LibWebView/FetchController.h>
 #include <LibWebView/FileSystemStore.h>
 #include <LibWebView/HSTSStore.h>
 #include <LibWebView/IndexedDBRegistry.h>
 #include <LibWebView/IndexedDBStore.h>
 #include <LibWebView/PermissionManager.h>
+#include <LibWebView/ServiceWorkerCacheStore.h>
+#include <LibWebView/ServiceWorkerRegistry.h>
+#include <LibWebView/ServiceWorkerStore.h>
 #include <LibWebView/StorageJar.h>
 
 namespace WebView {
@@ -20,7 +24,8 @@ namespace WebView {
 static u64 s_next_id { 1 };
 
 BrowsingSession::BrowsingSession(IsPrivate is_private)
-    : m_id(s_next_id++)
+    : service_worker_registry(make<ServiceWorkerRegistry>(*this))
+    , m_id(s_next_id++)
     , m_is_private(is_private)
 {
 }
@@ -29,8 +34,8 @@ BrowsingSession::~BrowsingSession()
 {
     if (on_derpbird_values_close)
         on_derpbird_values_close();
-    if (navigation_fetch_executor)
-        navigation_fetch_executor->shutdown();
+    if (fetch_executor)
+        fetch_executor->shutdown();
     IndexedDBRegistry::the().remove_session(m_id);
 }
 

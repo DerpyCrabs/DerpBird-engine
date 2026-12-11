@@ -6,6 +6,7 @@
 
 #include <LibCore/Timer.h>
 #include <LibGC/Heap.h>
+#include <LibGC/WeakInlines.h>
 #include <LibGfx/DecodedImageFrame.h>
 #include <LibWeb/HTML/HTMLCanvasElement.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
@@ -81,7 +82,7 @@ void CanvasCaptureSource::set_tracks_muted(HTML::HTMLCanvasElement& canvas, bool
         return;
     m_tracks_are_muted = muted;
     // NB: The capture is not run from script.
-    HTML::TemporaryExecutionContext context(HTML::relevant_realm(canvas));
+    HTML::TemporaryExecutionContext context(HTML::relevant_settings_object(canvas));
     VideoPictureSource::set_tracks_muted(muted);
 }
 

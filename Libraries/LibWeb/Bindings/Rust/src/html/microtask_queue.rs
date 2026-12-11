@@ -15,21 +15,27 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use libjs_rust::api::{
-    EmbedderClass, EmbedderValue, ForeignCellSlot, FunctionObject, Gc, HeapFunction, JobCallback, Object,
-    OwnedExecutionContext, Realm, ScriptOrModule, ThrowCompletionOr, Trace, Value, Vm, call,
+    AgentRecord, EmbedderAgent, EmbedderClass, EmbedderValue, ForeignCellSlot, FunctionObject, Gc, HeapFunction,
+    JSAgent, JSGoalCondition, JSVM, JobCallback, Object, OwnedExecutionContext, Realm, ScriptOrModule,
+    ThrowCompletionOr, Trace, Value, Vm, call,
 };
 
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, settings_object_of_realm};
 use crate::bindings::interface::report_an_exception;
-use crate::bindings::realm_data::realm_data;
+use crate::bindings::realm_data::{host_realm_may_see_frames_of_realm, realm_data};
+use crate::html::async_wait_hooks::install_async_wait_hooks;
+use crate::html::diagnostic_hooks::install_diagnostic_hooks;
 use crate::html::environments::{
     agent_data, clean_up_after_running_a_callback, clean_up_after_running_script, incumbent_settings_object,
-    prepare_to_run_a_callback, prepare_to_run_script, realm_execution_context, set_up_agent_data,
+    prepare_to_run_a_callback, prepare_to_run_script, realm_execution_context, run_in_realm_of_world,
+    set_up_agent_data,
 };
 use crate::html::finalization_registry_cleanup::host_enqueue_finalization_registry_cleanup_job;
-use crate::html::host_hooks::{host_ensure_can_add_private_element, host_get_code_for_eval};
+use crate::html::host_hooks::{
+    host_ensure_can_add_private_element, host_ensure_can_compile_strings, host_get_code_for_eval,
+};
 use crate::html::import_meta::{host_get_import_meta_properties, host_get_supported_import_attributes};
 use crate::html::module_loading::host_load_imported_module;
 use crate::html::promise_rejection_tracking::host_promise_rejection_tracker;
@@ -37,6 +43,13 @@ use crate::indexed_db::internal::algorithms::cleanup_indexed_database_transactio
 use crate::web_assembly::memory::{host_grow_shared_array_buffer, host_resize_array_buffer};
 
 unsafe extern "C" {
+    /// Spins the event loop, an HTML::EventLoop, until goal_condition(goal_context) is true.
+    fn web_html_spin_event_loop_until(
+        event_loop: *mut c_void,
+        goal_condition: JSGoalCondition,
+        goal_context: *mut c_void,
+    );
+
     /// Runs the steps of a microtask that C++ queued, a GC::Function<void()>, in the decoded SVG document if it is not
     /// null, as a task runs its steps.
     fn web_html_run_microtask_steps(steps: *mut c_void, decoded_svg_document: *mut c_void);
@@ -70,6 +83,7 @@ pub(crate) struct MicrotaskCheckpointState {
     flushes_rendering_stats: Cell<bool>,
     execution_pause_depth: Cell<u32>,
     microtask_checkpoint_deferrals: Cell<u32>,
+    script_forbidden_depth: Cell<u32>,
     microtasks_run: Cell<u64>,
     microtask_queue_size: Cell<u64>,
 }
@@ -230,7 +244,7 @@ fn run_microtask(vm: &Vm, microtask: Microtask) {
         }
         Microtask::Callback(microtask) => {
             run_in_decoded_svg_document(microtask.decoded_svg_document.as_ref(), || {
-                microtask.callback.invoke_and_report(vm, &[]);
+                microtask.callback.invoke_and_report(vm, (), ());
             });
         }
         Microtask::Steps(microtask) => {
@@ -300,7 +314,12 @@ fn run_promise_job(vm: &Vm, job: &PromiseJob) {
     }
 
     // 2. Let result be job().
-    let result = HeapFunction::call(job.job, vm);
+    let result = match job.realm.zip(job_settings.as_ref()) {
+        Some((realm, job_settings)) => run_in_realm_of_world(vm, realm, job_settings, job.script_or_module, || {
+            HeapFunction::call(job.job, vm)
+        }),
+        None => HeapFunction::call(job.job, vm),
+    };
 
     // 3. If job settings is not null, then clean up after running script with job settings.
     if let Some(job_settings) = &job_settings {
@@ -325,6 +344,17 @@ fn run_promise_job(vm: &Vm, job: &PromiseJob) {
     }
 }
 
+/// Stops the process if a script or a callback starts where LibWeb forbids script, in an HTML::ForbidScript scope.
+pub(crate) fn verify_script_is_allowed(vm: &Vm) {
+    let data = agent_data(vm);
+    let state = data.event_loop().checkpoint_state();
+    assert_eq!(
+        state.script_forbidden_depth.get(),
+        0,
+        "script runs where script is forbidden"
+    );
+}
+
 // https://html.spec.whatwg.org/multipage/webappapis.html#perform-a-microtask-checkpoint
 pub(crate) fn perform_a_microtask_checkpoint(vm: &Vm) {
     let data = agent_data(vm);
@@ -337,7 +367,7 @@ pub(crate) fn perform_a_microtask_checkpoint(vm: &Vm) {
 
     // NB: The checkpoint at the end of the task, or of taking finished frames in between tasks, takes what is queued
     //     meanwhile.
-    if state.microtask_checkpoint_deferrals.get() > 0 {
+    if state.microtask_checkpoint_deferrals.get() > 0 || state.script_forbidden_depth.get() > 0 {
         return;
     }
 
@@ -459,6 +489,22 @@ fn active_script_realm(record: ScriptOrModule) -> Option<Gc<Realm>> {
     }
 }
 
+/// The active script, https://html.spec.whatwg.org/multipage/webappapis.html#active-script, as the cell of its
+/// HTML::Script, or null if there is none, for C++.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_html_active_script() -> *mut c_void {
+    // 1. Let record be GetActiveScriptOrModule().
+    let record = Vm::of_this_thread().get_active_script_or_module();
+    // 2. If record is null, return null.
+    // 3. Return record.[[HostDefined]].
+    let host_defined = match record {
+        ScriptOrModule::Empty => None,
+        ScriptOrModule::Script(script) => script.host_defined(),
+        ScriptOrModule::Module(module) => module.host_defined(),
+    };
+    host_defined.map_or(core::ptr::null_mut(), |script| script.as_ptr().cast())
+}
+
 /// The [[HostDefined]] field of a JobCallback Record that HostMakeJobCallback makes.
 #[derive(Trace)]
 struct JobCallbackHostDefined {
@@ -566,14 +612,41 @@ fn host_call_job_callback(
     result
 }
 
-/// Sets the agent up with its event loop, and has its VM call the host hooks of this module and of import_meta, for
-/// C++.
+/// Agent::spin_event_loop_until() of the agent of the event loop, which is the data of the agent of the VM.
+unsafe extern "C" fn spin_event_loop_of_agent_until(
+    event_loop: *mut c_void,
+    _vm: *mut JSVM,
+    goal_condition: JSGoalCondition,
+    goal_context: *mut c_void,
+) {
+    // SAFETY: The agent keeps its event loop alive for as long as the VM has the agent, and the VM passes a goal
+    //         condition that takes the goal context.
+    unsafe { web_html_spin_event_loop_until(event_loop, goal_condition, goal_context) };
+}
+
+/// Sets the agent up with its event loop and [[CanBlock]], and has its VM call the host hooks of this module and of
+/// import_meta, for C++. With a weak reference to the event loop of the agent's thread, which the hooks then own, the
+/// VM schedules its asynchronous atomic waits on it as well.
+///
+/// # Safety
+///
+/// `async_wait_event_loop` must be null or the reference that install_async_wait_hooks() takes.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_html_initialize_agent(
-    vm: &Vm,
+pub unsafe extern "C" fn web_html_initialize_agent(
     event_loop: &LentCppCell<cpp_class::EventLoop>,
     checkpoint_state: NonNull<MicrotaskCheckpointState>,
+    async_wait_event_loop: Option<NonNull<c_void>>,
+    can_block: bool,
 ) {
+    let vm = event_loop.vm();
+    vm.set_agent(AgentRecord {
+        can_block,
+        embedder_agent: Some(EmbedderAgent::of(&JSAgent {
+            can_block,
+            spin_event_loop_until: Some(spin_event_loop_of_agent_until),
+            data: core::ptr::from_ref(event_loop).cast_mut().cast(),
+        })),
+    });
     set_up_agent_data(
         vm,
         EventLoopOfAgent {
@@ -591,19 +664,27 @@ pub extern "C" fn web_html_initialize_agent(
     vm.set_host_enqueue_finalization_registry_cleanup_job(host_enqueue_finalization_registry_cleanup_job);
     vm.set_host_load_imported_module(host_load_imported_module);
     vm.set_host_ensure_can_add_private_element(host_ensure_can_add_private_element);
+    vm.set_host_ensure_can_compile_strings(host_ensure_can_compile_strings);
     vm.set_host_get_code_for_eval(host_get_code_for_eval);
     vm.set_host_resize_array_buffer(host_resize_array_buffer);
     vm.set_host_grow_shared_array_buffer(host_grow_shared_array_buffer);
+    vm.set_host_console_will_print(crate::webdriver::bidi::console_steps);
+    vm.set_host_realm_may_see_frames_of_realm(Some(host_realm_may_see_frames_of_realm));
+    install_diagnostic_hooks(vm);
+    if let Some(async_wait_event_loop) = async_wait_event_loop {
+        // SAFETY: Guaranteed by the caller.
+        unsafe { install_async_wait_hooks(vm, async_wait_event_loop) };
+    }
 }
 
 /// Queues a microtask whose steps are the GC::Function<void()>, with the document if it is a decoded SVG document, for
 /// C++. https://html.spec.whatwg.org/multipage/webappapis.html#queue-a-microtask
 #[unsafe(no_mangle)]
 pub extern "C" fn web_html_queue_a_microtask(
-    vm: &Vm,
     steps: &LentCppCell<cpp_class::Cell>,
     decoded_svg_document: Option<&LentCppCell<cpp_class::Document>>,
 ) {
+    let vm = Vm::of_this_thread();
     queue_a_microtask(
         vm,
         Microtask::CppSteps(CppStepsMicrotask {
@@ -615,6 +696,29 @@ pub extern "C" fn web_html_queue_a_microtask(
 
 /// perform_a_microtask_checkpoint(), for C++.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_html_perform_a_microtask_checkpoint(vm: &Vm) {
+pub extern "C" fn web_html_perform_a_microtask_checkpoint() {
+    let vm = Vm::of_this_thread();
     perform_a_microtask_checkpoint(vm);
+}
+
+/// Steps 3 and 4 of spinning the event loop, https://html.spec.whatwg.org/multipage/webappapis.html#spin-the-event-loop:
+/// sets the JavaScript execution context stack aside as the old stack, and empties it.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_html_set_aside_the_javascript_execution_context_stack() {
+    let vm = Vm::of_this_thread();
+    vm.save_execution_context_stack();
+    vm.clear_execution_context_stack();
+}
+
+/// Replaces the JavaScript execution context stack with the old stack that the last unmatched call of
+/// web_html_set_aside_the_javascript_execution_context_stack() set aside.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_html_restore_the_javascript_execution_context_stack() {
+    Vm::of_this_thread().restore_execution_context_stack();
+}
+
+/// Whether the JavaScript execution context stack of the agent is empty.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_html_javascript_execution_context_stack_is_empty() -> bool {
+    Vm::of_this_thread().execution_context_stack_size() == 0
 }

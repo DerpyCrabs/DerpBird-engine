@@ -18,8 +18,8 @@ class WEB_API WorkerEnvironmentSettingsObject final
     GC_DECLARE_ALLOCATOR(WorkerEnvironmentSettingsObject);
 
 public:
-    WorkerEnvironmentSettingsObject(NonnullOwnPtr<JS::ExecutionContext> execution_context, GC::Ref<WorkerGlobalScope> global_scope, URL::Origin origin, bool outside_settings_has_cross_site_ancestor, bool outside_settings_is_part_of_the_browser, HighResolutionTime::DOMHighResTimeStamp unsafe_worker_creation_time, Optional<u64> agent_cluster_id, CrossOriginIsolationMode agent_cluster_cross_origin_isolation_mode)
-        : EnvironmentSettingsObject(move(execution_context))
+    WorkerEnvironmentSettingsObject(GC::Ref<GC::Cell> execution_context, GC::Ref<WorkerGlobalScope> global_scope, URL::Origin origin, bool outside_settings_has_cross_site_ancestor, bool outside_settings_is_part_of_the_browser, HighResolutionTime::DOMHighResTimeStamp unsafe_worker_creation_time, Optional<u64> agent_cluster_id, CrossOriginIsolationMode agent_cluster_cross_origin_isolation_mode)
+        : EnvironmentSettingsObject(execution_context)
         , m_origin(move(origin))
         , m_outside_settings_has_cross_site_ancestor(outside_settings_has_cross_site_ancestor)
         , m_outside_settings_is_part_of_the_browser(outside_settings_is_part_of_the_browser)
@@ -30,7 +30,8 @@ public:
     {
     }
 
-    static GC::Ref<WorkerEnvironmentSettingsObject> setup(GC::Ref<Page> page, NonnullOwnPtr<JS::ExecutionContext> execution_context, SerializedEnvironmentSettingsObject const& outside_settings, HighResolutionTime::DOMHighResTimeStamp unsafe_worker_creation_time, URL::Origin origin, EnvironmentId id);
+    static GC::Ref<WorkerEnvironmentSettingsObject> setup(GC::Ref<Page> page, GC::Ref<GC::Cell> execution_context, SerializedEnvironmentSettingsObject const& outside_settings, HighResolutionTime::DOMHighResTimeStamp unsafe_worker_creation_time, URL::Origin origin, EnvironmentId id);
+    static GC::Ref<WorkerEnvironmentSettingsObject> create_for_service_worker(GC::Ref<Page> page, GC::Ref<GC::Cell> execution_context, URL::Origin origin, bool has_cross_site_ancestor, Optional<URL::Origin> top_level_origin, HighResolutionTime::DOMHighResTimeStamp unsafe_creation_time, EnvironmentId id);
 
     virtual ~WorkerEnvironmentSettingsObject() override = default;
 
@@ -48,7 +49,7 @@ public:
     bool outside_settings_is_part_of_the_browser() const { return m_outside_settings_is_part_of_the_browser; }
 
 private:
-    virtual void visit_edges(JS::Cell::Visitor&) override;
+    virtual void visit_edges(GC::Cell::Visitor&) override;
 
     URL::Origin m_origin;
     bool m_outside_settings_has_cross_site_ancestor;

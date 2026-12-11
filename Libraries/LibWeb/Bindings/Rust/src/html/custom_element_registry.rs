@@ -27,18 +27,18 @@ use crate::bindings::callback::CallbackFunction;
 use crate::bindings::conversions::{CppInterface, sequence_from_js, to_dom_string};
 use crate::bindings::cpp_cell::{CppCell, vm_of_cell};
 use crate::bindings::dom_node::DomNode;
+use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_into_abi};
 use crate::bindings::lent_string::LentUtf16FlyString;
-use crate::bindings::promise::{
-    WebIdlPromise, create_promise, create_rejected_promise_from_exception, create_resolved_promise, resolve_promise,
-};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::realm_data::{is_of_another_world, wrapper_world_of};
+use crate::bindings::world::{self, BrandedCallContext, StoredPromise};
+use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::document::{CppDocument, WeakCppDocument};
 use libweb_rust::dom::node_class::NodeClassId;
 
 unsafe extern "C" {
     /// The realm of the relevant global object of the global custom element registry of the Document, or null.
-    fn web_custom_element_registry_relevant_realm(document: *mut c_void) -> *mut c_void;
+    fn web_custom_element_registry_relevant_settings_object(document: *mut c_void) -> *mut c_void;
 
     /// Whether the name is one that DOM::is_unknown_html_element() says the HTMLUnknownElement interface is for.
     fn web_custom_element_registry_is_unknown_html_element(name: usize) -> bool;
@@ -123,8 +123,6 @@ pub(crate) struct CustomElementDefinition {
     // https://html.spec.whatwg.org/multipage/custom-elements.html#concept-custom-element-definition-constructor
     // A Web IDL CustomElementConstructor callback function type value wrapping the custom element constructor
     constructor: CallbackFunction,
-    /// The function object of the constructor, which lookups by constructor compare.
-    constructor_object: Gc<Object>,
 
     // https://html.spec.whatwg.org/multipage/custom-elements.html#concept-custom-element-definition-observed-attributes
     // A list of observed attributes
@@ -186,6 +184,29 @@ impl CustomElementDefinition {
         self.disable_shadow
     }
 
+    // https://html.spec.whatwg.org/multipage/custom-elements.html#concept-custom-element-definition-name
+    pub(crate) fn name(&self) -> &Utf16FlyString {
+        &self.name
+    }
+
+    // https://html.spec.whatwg.org/multipage/custom-elements.html#concept-custom-element-definition-local-name
+    pub(crate) fn local_name(&self) -> &Utf16FlyString {
+        &self.local_name
+    }
+
+    /// The last entry of the construction stack: None for an empty stack, Some(None) for an already constructed marker,
+    /// or else the element.
+    pub(crate) fn last_entry_in_construction_stack(&self) -> Option<Option<CppCell>> {
+        self.construction_stack.borrow().last().cloned()
+    }
+
+    /// Replaces the last entry of the construction stack with an already constructed marker.
+    pub(crate) fn replace_last_entry_in_construction_stack_with_already_constructed_marker(&self, vm: &Vm) {
+        if let Some(last) = self.construction_stack.borrow_mut(vm).last_mut() {
+            *last = None;
+        }
+    }
+
     /// Adds the element to the end of the construction stack.
     pub(crate) fn push_onto_construction_stack(&self, vm: &Vm, element: CppCell) {
         self.construction_stack.borrow_mut(vm).push(Some(element));
@@ -197,14 +218,23 @@ impl CustomElementDefinition {
     }
 }
 
-type DefinitionRef = Gc<EmbedderCell<CustomElementDefinition>>;
+pub(crate) type DefinitionRef = Gc<EmbedderCell<CustomElementDefinition>>;
+
+/// The constructor of a definition as script of the realm gets it from the registry: the constructor itself, or
+/// undefined for script of another world than that of the constructor, see CustomElementRegistry::define().
+fn constructor_for_realm(vm: &Vm, realm: Gc<Realm>, constructor: Gc<Object>) -> Value {
+    if is_of_another_world(vm, realm, constructor.shape().realm()) {
+        return Value::UNDEFINED;
+    }
+    Value::from_object(constructor)
+}
 
 /// An entry of the when-defined promise map.
 #[derive(Trace)]
 struct WhenDefinedPromise {
     #[gc(untraced)]
     name: Utf16FlyString,
-    promise: WebIdlPromise,
+    promise: StoredPromise,
 }
 
 // https://html.spec.whatwg.org/multipage/custom-elements.html#customelementregistry
@@ -246,10 +276,13 @@ pub(crate) struct CustomElementRegistry {
 impl Wrappable for CustomElementRegistry {
     fn relevant_realm(&self) -> Option<Gc<Realm>> {
         let document = self.global_document.as_ref()?;
-        // SAFETY: The Document is live, and LibWeb returns a live realm or null.
-        let realm = unsafe { web_custom_element_registry_relevant_realm(document.as_ptr()) };
-        // SAFETY: LibWeb returns a live realm, or null.
-        NonNull::new(realm.cast::<Realm>()).map(|realm| unsafe { Gc::from_non_null(realm) })
+        // SAFETY: The Document is live, and LibWeb returns a live settings object or null.
+        let settings_object = unsafe { web_custom_element_registry_relevant_settings_object(document.as_ptr()) };
+        if settings_object.is_null() {
+            return None;
+        }
+        // SAFETY: LibWeb returned a live settings object.
+        Some(unsafe { CppEnvironmentSettingsObject::from_raw(settings_object) }.realm())
     }
 }
 
@@ -297,7 +330,7 @@ impl CustomElementRegistry {
     }
 
     // https://html.spec.whatwg.org/multipage/custom-elements.html#dom-customelementregistry
-    pub(crate) fn construct(cx: &mut CallContext) -> WebIdlResult<Ref<Self>> {
+    pub(crate) fn construct(cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<Self>> {
         // The new CustomElementRegistry() constructor steps are to set this's is scoped to true.
         Ok(Self::create(cx.vm(), None, true))
     }
@@ -313,24 +346,34 @@ impl CustomElementRegistry {
             .copied()
     }
 
-    fn definition_with_constructor(&self, constructor: Gc<Object>) -> Option<DefinitionRef> {
+    pub(crate) fn definition_with_constructor(&self, constructor: Gc<Object>) -> Option<DefinitionRef> {
         self.custom_element_definitions
             .borrow()
             .iter()
-            .find(|definition| definition.constructor_object == constructor)
+            .find(|definition| definition.constructor.callback_object() == constructor)
             .copied()
     }
 
     // https://html.spec.whatwg.org/multipage/custom-elements.html#dom-customelementregistry-define
     pub(crate) fn define(
         this: &Ref<Self>,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         name: Utf16String,
         constructor: CallbackFunction,
         options: ElementDefinitionOptions,
     ) -> WebIdlResult<()> {
         let vm = cx.vm();
         let constructor_object = constructor.callback_object();
+
+        // AD-HOC: Custom elements are those of the main world, whose parser and DOM operations construct them and call
+        //         their callbacks, and whose script gets their constructors. Script of another world cannot define one,
+        //         which would hand the main world a constructor of that world.
+        if !wrapper_world_of(vm, cx.realm()).is_main_world() {
+            return Err(Exception::Dom(
+                "NotSupportedError",
+                Utf16String::from_utf8("Cannot define a custom element in a world other than the main one"),
+            ));
+        }
 
         // 1. If IsConstructor(constructor) is false, then throw a TypeError.
         let constructor_value = Value::from_object(constructor_object);
@@ -442,7 +485,6 @@ impl CustomElementRegistry {
             name: name.clone(),
             local_name: local_name.clone(),
             constructor,
-            constructor_object,
             observed_attributes: attributes.observed_attributes,
             lifecycle_callbacks: attributes.lifecycle_callbacks,
             construction_stack: GcRefCell::new(Vec::new()),
@@ -495,41 +537,47 @@ impl CustomElementRegistry {
         }
 
         // 19. If this's when-defined promise map[name] exists:
-        let position = this
-            .when_defined_promise_map
-            .borrow()
-            .iter()
-            .position(|entry| entry.name == name);
-        if let Some(position) = position {
-            // 1. Resolve this's when-defined promise map[name] with constructor.
-            let promise = this.when_defined_promise_map.borrow()[position].promise;
-            resolve_promise(vm, promise, Value::from_object(constructor_object));
-
-            // 2. Remove this's when-defined promise map[name].
-            let mut map = this.when_defined_promise_map.borrow_mut(vm);
-            if let Some(position) = map.iter().position(|entry| entry.name == name) {
-                map.remove(position);
+        // NB: The map holds a promise for each world that asked, see when_defined().
+        let promises = MarkedVec::new(vm);
+        this.when_defined_promise_map.borrow_mut(vm).retain(|entry| {
+            if entry.name != name {
+                return true;
             }
+            promises.push(entry.promise);
+            false
+        });
+        for promise in promises.values().iter() {
+            // 1. Resolve this's when-defined promise map[name] with constructor.
+            // 2. Remove this's when-defined promise map[name].
+            promise.resolve(vm, constructor_for_realm(vm, promise.realm(), constructor_object));
         }
 
         Ok(())
     }
 
     // https://html.spec.whatwg.org/multipage/custom-elements.html#dom-customelementregistry-get
-    pub(crate) fn get(&self, _: &mut CallContext, name: Utf16String) -> WebIdlResult<Option<CallbackFunction>> {
+    pub(crate) fn get(&self, cx: &BrandedCallContext<'_>, name: Utf16String) -> WebIdlResult<Option<CallbackFunction>> {
         // 1. If this's custom element definition set contains an item with name name, then return that item's
         //    constructor.
         // 2. Return undefined.
+        // AD-HOC: Script of another world than that of the constructor gets undefined, see define().
         let name = Utf16FlyString::from_utf16_string(&name);
         Ok(self
             .definition_with_name(&name)
+            .filter(|definition| {
+                !is_of_another_world(
+                    cx.vm(),
+                    cx.realm(),
+                    definition.constructor.callback_object().shape().realm(),
+                )
+            })
             .map(|definition| definition.constructor.clone()))
     }
 
     // https://html.spec.whatwg.org/multipage/custom-elements.html#dom-customelementregistry-getname
     pub(crate) fn get_name(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         constructor: CallbackFunction,
     ) -> WebIdlResult<Option<Utf16String>> {
         // 1. If this's custom element definition set contains an item with constructor constructor, then return that
@@ -541,13 +589,21 @@ impl CustomElementRegistry {
     }
 
     // https://html.spec.whatwg.org/multipage/custom-elements.html#dom-customelementregistry-whendefined
-    pub(crate) fn when_defined(&self, cx: &mut CallContext, name: Utf16String) -> WebIdlResult<WebIdlPromise> {
+    pub(crate) fn when_defined<'w>(
+        &self,
+        cx: &mut BrandedCallContext<'w>,
+        name: Utf16String,
+    ) -> WebIdlResult<world::Promise<'w>> {
+        Ok(self.when_defined_steps(cx, name)?.load(cx))
+    }
+
+    fn when_defined_steps(&self, cx: &BrandedCallContext<'_>, name: Utf16String) -> WebIdlResult<StoredPromise> {
         let vm = cx.vm();
 
         // 1. If name is not a valid custom element name, then return a promise rejected with a "SyntaxError"
         //    DOMException.
         if !is_valid_custom_element_name(&name) {
-            return Ok(create_rejected_promise_from_exception(
+            return Ok(StoredPromise::create_rejected_with_exception(
                 vm,
                 cx.realm(),
                 Exception::Dom(
@@ -561,25 +617,27 @@ impl CustomElementRegistry {
         //    with that item's constructor.
         let name = Utf16FlyString::from_utf16_string(&name);
         if let Some(definition) = self.definition_with_name(&name) {
-            return Ok(create_resolved_promise(
+            return Ok(StoredPromise::create_resolved(
                 vm,
                 cx.realm(),
-                Value::from_object(definition.constructor_object),
+                constructor_for_realm(vm, cx.realm(), definition.constructor.callback_object()),
             ));
         }
 
         // 3. If this's when-defined promise map[name] does not exist, then set this's when-defined promise map[name] to
         //    a new promise.
+        // AD-HOC: The map holds a promise for each world that asks, as script of one world must not get the promise of
+        //         another.
         let existing = self
             .when_defined_promise_map
             .borrow()
             .iter()
-            .find(|entry| entry.name == name)
+            .find(|entry| entry.name == name && !is_of_another_world(vm, cx.realm(), entry.promise.realm()))
             .map(|entry| entry.promise);
         let promise = match existing {
             Some(promise) => promise,
             None => {
-                let promise = create_promise(vm, cx.realm());
+                let promise = StoredPromise::create(vm, cx.realm());
                 self.when_defined_promise_map
                     .borrow_mut(vm)
                     .push(WhenDefinedPromise { name, promise });
@@ -592,7 +650,7 @@ impl CustomElementRegistry {
     }
 
     // https://html.spec.whatwg.org/multipage/custom-elements.html#dom-customelementregistry-upgrade
-    pub(crate) fn upgrade(this: &Ref<Self>, _: &mut CallContext, root: CppInterface) -> WebIdlResult<()> {
+    pub(crate) fn upgrade(this: &Ref<Self>, _: &BrandedCallContext<'_>, root: CppInterface) -> WebIdlResult<()> {
         // 1. For each shadow-including inclusive descendant candidate of root, in shadow-including tree order:
         // SAFETY: The registry and the root are live.
         unsafe {
@@ -607,7 +665,7 @@ impl CustomElementRegistry {
     }
 
     // https://html.spec.whatwg.org/multipage/custom-elements.html#dom-customelementregistry-initialize
-    pub(crate) fn initialize(this: &Ref<Self>, _: &mut CallContext, root: CppInterface) -> WebIdlResult<()> {
+    pub(crate) fn initialize(this: &Ref<Self>, _: &BrandedCallContext<'_>, root: CppInterface) -> WebIdlResult<()> {
         // 1. If this's is scoped is false and either root is a Document node or root's node document's custom element
         //    registry is not this, then throw a "NotSupportedError" DOMException.
         // SAFETY: The registry and the root are live.
@@ -831,22 +889,6 @@ pub extern "C" fn web_rust_custom_element_registry_definition_with_name_and_loca
         .map_or(core::ptr::null_mut(), |definition| definition.as_ptr().cast())
 }
 
-/// The definition in the custom element definition set of the registry whose constructor is the function object, or
-/// null.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_custom_element_registry_definition_with_constructor(
-    registry: &InterfaceCell,
-    constructor: *mut c_void,
-) -> *mut c_void {
-    registry
-        .implementation::<CustomElementRegistry>()
-        .custom_element_definitions
-        .borrow()
-        .iter()
-        .find(|definition| definition.constructor_object.as_ptr().cast::<c_void>() == constructor)
-        .map_or(core::ptr::null_mut(), |definition| definition.as_ptr().cast())
-}
-
 /// The names of a definition that C++ asks for, as CustomElementDefinition.cpp numbers them.
 #[repr(u8)]
 #[derive(Clone, Copy)]
@@ -939,42 +981,4 @@ pub unsafe extern "C" fn web_rust_custom_element_definition_observes_attribute(
         .observed_attributes
         .iter()
         .any(|observed| observed.raw_identity() == attribute_name)
-}
-
-/// What C++ does with the construction stack of a definition, as CustomElementDefinition.cpp numbers it.
-#[repr(u8)]
-#[derive(Clone, Copy)]
-#[expect(dead_code, reason = "C++ passes the variants")]
-pub(crate) enum ConstructionStackOperation {
-    /// Answers the last entry: 0 for an empty stack, 1 for an already constructed marker, or else the element.
-    Last = 0,
-    /// Replaces the last entry with an already constructed marker.
-    ReplaceLastWithAlreadyConstructedMarker = 1,
-}
-
-/// # Safety
-///
-/// `definition` must be the live cell of a custom element definition.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_custom_element_definition_construction_stack(
-    definition: *mut c_void,
-    operation: ConstructionStackOperation,
-) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    let vm = unsafe { vm_of_cell(definition) };
-    // SAFETY: Guaranteed by the caller.
-    let definition = unsafe { definition_from_abi(definition) };
-    match operation {
-        ConstructionStackOperation::Last => match definition.construction_stack.borrow().last() {
-            None => 0,
-            Some(None) => 1,
-            Some(Some(element)) => element.as_ptr() as usize,
-        },
-        ConstructionStackOperation::ReplaceLastWithAlreadyConstructedMarker => {
-            if let Some(last) = definition.construction_stack.borrow_mut(vm).last_mut() {
-                *last = None;
-            }
-            0
-        }
-    }
 }

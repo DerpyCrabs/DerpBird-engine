@@ -52,6 +52,7 @@
 #include <LibWebCommon/Loader/DownloadFilename.h>
 #include <LibWebCommon/Loader/UserAgent.h>
 #include <LibWebCommon/Page/InputEvent.h>
+#include <LibWebCommon/WebDriver/Screenshot.h>
 #include <LibWebCommon/WebDriver/TimeoutsConfiguration.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/BlobURLStore.h>
@@ -61,6 +62,9 @@
 #include <LibWebView/CrashReport.h>
 #include <LibWebView/CrashReportOutbox.h>
 #include <LibWebView/CrashReportStore.h>
+#include <LibWebView/ExtensionBackgroundPage.h>
+#include <LibWebView/ExtensionPopup.h>
+#include <LibWebView/ExtensionRegistry.h>
 #include <LibWebView/FileSystemStore.h>
 #include <LibWebView/FontService.h>
 #include <LibWebView/FontServiceHost.h>
@@ -79,6 +83,9 @@
 #include <LibWebView/PictureInPictureWindow.h>
 #include <LibWebView/ProcessType.h>
 #include <LibWebView/RequestServerManager.h>
+#include <LibWebView/ServiceWorkerCacheStore.h>
+#include <LibWebView/ServiceWorkerRegistry.h>
+#include <LibWebView/ServiceWorkerStore.h>
 #include <LibWebView/SiteCompatibility.h>
 #include <LibWebView/SpellChecker.h>
 #include <LibWebView/StorageAreaRegistry.h>
@@ -245,6 +252,8 @@ OwnPtr<MediaSessionPlatformBackend> Application::create_media_session_platform_b
 Application::~Application()
 {
     *m_content_blocker_reload_alive = false;
+    close_all_extension_popups();
+
 #if !defined(AK_OS_WINDOWS)
     // No event loop runs the handlers during teardown, so a signal from here on takes its default action again.
     for (auto handler : m_session_signal_handlers)
@@ -280,6 +289,10 @@ Application::~Application()
         m_cpu_profiler_process.clear();
         m_cpu_profiler_control_socket.clear();
     }
+
+    // NB: Unloading the extensions closes their background pages, views that no window owns, while what those views
+    //     use is still here.
+    m_extension_registry = nullptr;
 
     m_spare_web_content_process = nullptr;
 
@@ -516,6 +529,32 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
             return true;
         },
     });
+    args_parser.add_option(Core::ArgsParser::Option {
+        .argument_mode = Core::ArgsParser::OptionArgumentMode::Required,
+        .help_string = "Load the WebExtension in the given unpacked directory, or in the given packed file such as an .xpi file. May be specified multiple times.",
+        .long_name = "load-extension",
+        .value_name = "path",
+        .accept_value = [&](ByteString value) {
+            if (value.is_empty())
+                return false;
+
+            m_extension_directories.append(move(value));
+            return true;
+        },
+    });
+    args_parser.add_option(Core::ArgsParser::Option {
+        .argument_mode = Core::ArgsParser::OptionArgumentMode::Required,
+        .help_string = "Forget the internal UUID of the WebExtension with the given ID, and the directory that the ID is bound to, so that the ID is free for an extension in another directory. May be specified multiple times.",
+        .long_name = "forget-extension",
+        .value_name = "id",
+        .accept_value = [&](ByteString value) {
+            if (value.is_empty())
+                return false;
+
+            m_extension_ids_to_forget.append(move(value));
+            return true;
+        },
+    });
     args_parser.add_option(enable_autoplay, "Enable multimedia autoplay", "enable-autoplay");
     args_parser.add_option(expose_experimental_interfaces, "Expose experimental IDL interfaces", "expose-experimental-interfaces");
     args_parser.add_option(expose_internals_object, "Expose internals object", "expose-internals-object");
@@ -735,6 +774,9 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
         auto replace_from_before = replace_browser_from_before.map([](auto milliseconds) { return UnixDateTime::from_milliseconds_since_epoch(milliseconds); });
         auto disposition = TRY(m_browser_process->connect(m_browser_options.raw_urls, m_browser_options.new_window, m_browser_options.window_name, profile().paths().runtime, profile_identity, ui_process_id(), replace_from_before));
         if (disposition != BrowserProcess::ProcessDisposition::ContinueMainProcess) {
+            // NB: Only a browser that starts loads or forgets extensions, and the one that runs already has.
+            if (!m_extension_directories.is_empty() || !m_extension_ids_to_forget.is_empty())
+                warnln("A browser is already running with this profile, so --load-extension and --forget-extension are ignored");
             m_should_exit_after_profile_coordination = true;
             m_browser_is_unresponsive = disposition == BrowserProcess::ProcessDisposition::BrowserIsUnresponsive;
             return {};
@@ -848,8 +890,50 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
 #endif
 
     initialize_page_options();
+    initialize_extensions();
 
     return {};
+}
+
+// NB: Extensions are loaded before any tab opens, so that they are there for the first document of every tab.
+void Application::initialize_extensions()
+{
+    auto ui_locale = m_settings->languages().is_empty() ? "en-US"_string : m_settings->languages().first();
+    auto uuids_path = LexicalPath::join(profile().paths().data, "Extensions"sv, "ExtensionUUIDs.json"sv).string();
+    m_extension_registry = make<ExtensionRegistry>(move(uuids_path), ui_locale);
+
+    for (auto const& id : m_extension_ids_to_forget) {
+        if (auto result = m_extension_registry->forget(id); result.is_error()) {
+            warnln("\033[31;1mUnable to forget the extension with the ID {}:\033[0m {}", id, result.error());
+            continue;
+        }
+        outln("Forgot the extension with the ID {}", id);
+    }
+
+    for (auto const& directory : m_extension_directories) {
+        auto absolute_directory = FileSystem::absolute_path(directory);
+        if (absolute_directory.is_error()) {
+            warnln("\033[31;1mUnable to load the extension in {}:\033[0m {}", directory, absolute_directory.error());
+            continue;
+        }
+        if (auto result = load_extension(absolute_directory.value()); result.is_error())
+            warnln("\033[31;1mUnable to load the extension in {}:\033[0m {}", directory, result.error());
+    }
+}
+
+ErrorOr<NonnullRefPtr<Extension>, String> Application::load_extension(StringView directory)
+{
+    auto extension = TRY(m_extension_registry->load(directory));
+    if (extension->background_page_url().has_value()) {
+        extension->set_background_page(ExtensionBackgroundPage::create(extension));
+        // NB: The browser may still be starting, so the page opens once the event loop runs.
+        Core::deferred_invoke([extension] {
+            if (auto* background_page = extension->background_page())
+                background_page->start();
+        });
+    }
+    extensions_did_change();
+    return extension;
 }
 
 ErrorOr<void> Application::create_profile([[maybe_unused]] Optional<StringView> profile_name, [[maybe_unused]] Optional<StringView> profile_path, [[maybe_unused]] bool temporary_profile)
@@ -1661,11 +1745,57 @@ Optional<u64> Application::webdriver_page_load_timeout() const
 
 void Application::complete_webdriver_content_command(u64 command_id, Web::WebDriver::Response response)
 {
+    if (auto command = m_webdriver_screenshot_commands.find(command_id); command != m_webdriver_screenshot_commands.end()) {
+        // A command that failed takes no screenshot.
+        if (response.is_error())
+            cancel_screenshot(command->value.request_id);
+        command->value.response = move(response);
+        complete_webdriver_screenshot_command_if_answered(command_id);
+        return;
+    }
+
     if (auto* webdriver_bidi = WebDriverBiDi::the(); webdriver_bidi && webdriver_bidi->did_complete_content_command(command_id, response))
         return;
 
     if (m_webdriver_browser_connection)
         m_webdriver_browser_connection->async_command_complete(command_id, move(response));
+}
+
+Compositing::ScreenshotRequestId Application::begin_webdriver_screenshot_command(u64 command_id, String name, WebContentPage& page)
+{
+    if (auto command = m_webdriver_screenshot_commands.take(command_id); command.has_value())
+        cancel_screenshot(command->request_id);
+
+    auto request_id = request_screenshot(page, [this, command_id](Optional<Gfx::ShareableBitmap> screenshot) {
+        auto command = m_webdriver_screenshot_commands.find(command_id);
+        if (command == m_webdriver_screenshot_commands.end())
+            return;
+        command->value.screenshot = move(screenshot);
+        complete_webdriver_screenshot_command_if_answered(command_id);
+    });
+    m_webdriver_screenshot_commands.set(command_id, { move(name), request_id, {}, {} });
+    return request_id;
+}
+
+// The process answers with what to make of the screenshot, which the Compositor hands to us alone.
+void Application::complete_webdriver_screenshot_command_if_answered(u64 command_id)
+{
+    auto command = m_webdriver_screenshot_commands.find(command_id);
+    VERIFY(command != m_webdriver_screenshot_commands.end());
+    auto const& response = command->value.response;
+    if (!response.has_value() || (!response->is_error() && !command->value.screenshot.has_value()))
+        return;
+
+    auto answered = m_webdriver_screenshot_commands.take(command_id).release_value();
+    auto result = [&]() -> Web::WebDriver::Response {
+        if (answered.response->is_error())
+            return answered.response.release_value();
+        auto const& screenshot = answered.screenshot.value();
+        if (!screenshot.has_value() || !screenshot->is_valid() || !screenshot->bitmap())
+            return Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::UnableToCaptureScreen, "The compositor did not take the screenshot"sv);
+        return Web::WebDriver::complete_screenshot_command(answered.name, *screenshot->bitmap(), answered.response->value());
+    }();
+    complete_webdriver_content_command(command_id, move(result));
 }
 
 void Application::reset_private_browsing_session()
@@ -1712,6 +1842,12 @@ ErrorOr<void> Application::connect_web_content_to_compositor(WebContentClient& w
     auto render_clock_channel = TRY(IPC::TransportHandle::create_pair());
 
     web_content_client.set_compositor_connection_id({}, response.web_content_connection_id());
+    // The process can name the frames of its screenshots to the Compositor once it is handed its end of the connection,
+    // so the Compositor is asked for them first.
+    for (auto const& [request_id, screenshot] : m_pending_screenshots) {
+        if (screenshot.client.ptr() == &web_content_client)
+            ask_compositor_for_screenshot(request_id, response.web_content_connection_id());
+    }
     m_compositor_client->async_connect_render_clock(response.web_content_connection_id(), move(render_clock_channel.first));
     web_content_client.async_connect_to_compositor_process(response.take_handle(), move(render_clock_channel.second));
     return {};
@@ -1923,6 +2059,69 @@ void Application::commit_synchronized_resize(u64 remote_layer_id, u64 token)
     VERIFY(m_compositor_client);
 
     m_compositor_client->async_commit_synchronized_resize(remote_layer_id, token);
+}
+
+Compositing::ScreenshotRequestId Application::request_screenshot(WebContentPage& page, Function<void(Optional<Gfx::ShareableBitmap>)> callback)
+{
+    auto& web_content_client = page.client();
+    auto request_id = Compositing::ScreenshotRequestId { m_next_screenshot_request_id++ };
+    m_pending_screenshots.set(request_id, { web_content_client.make_weak_ptr<WebContentClient>(), page.id(), move(callback) });
+    // A process that is not connected to the Compositor yet has its screenshots asked for once it is.
+    if (auto web_content_connection_id = web_content_client.compositor_connection_id({}); web_content_connection_id.has_value())
+        ask_compositor_for_screenshot(request_id, *web_content_connection_id);
+    return request_id;
+}
+
+void Application::ask_compositor_for_screenshot(Compositing::ScreenshotRequestId request_id, i32 web_content_connection_id)
+{
+    // A Compositor that dies before it is asked is asked once it is replaced.
+    if (can_send_compositor_process_ipc(m_compositor_client))
+        (void)m_compositor_client->try_take_screenshot(web_content_connection_id, request_id);
+}
+
+void Application::cancel_screenshot(Compositing::ScreenshotRequestId request_id)
+{
+    auto screenshot = m_pending_screenshots.take(request_id);
+    if (!screenshot.has_value())
+        return;
+    if (can_send_compositor_process_ipc(m_compositor_client))
+        m_compositor_client->async_cancel_screenshot(request_id);
+    if (screenshot->client && screenshot->client->is_open())
+        screenshot->client->async_screenshot_finished(screenshot->page_id, request_id);
+}
+
+void Application::web_content_did_cancel_screenshot(WebContentClient& web_content_client, Compositing::ScreenshotRequestId request_id)
+{
+    // A process can only cancel the screenshots it was asked for.
+    auto screenshot = m_pending_screenshots.get(request_id);
+    if (!screenshot.has_value() || screenshot->client.ptr() != &web_content_client)
+        return;
+    if (can_send_compositor_process_ipc(m_compositor_client))
+        m_compositor_client->async_cancel_screenshot(request_id);
+    if (auto pending = m_pending_screenshots.take(request_id); pending.has_value())
+        pending->callback({});
+}
+
+void Application::did_take_screenshot(Compositing::ScreenshotRequestId request_id, Optional<Gfx::ShareableBitmap> screenshot)
+{
+    auto pending = m_pending_screenshots.take(request_id);
+    if (!pending.has_value())
+        return;
+    // The process waits to tell a Compositor that replaces a lost one of the screenshot until it hears that we have it.
+    if (pending->client && pending->client->is_open())
+        pending->client->async_screenshot_finished(pending->page_id, request_id);
+    pending->callback(move(screenshot));
+}
+
+void Application::fail_screenshots_of_closed_web_content_clients()
+{
+    Vector<Compositing::ScreenshotRequestId> failed_requests;
+    for (auto const& [request_id, screenshot] : m_pending_screenshots) {
+        if (!screenshot.client || !screenshot.client->is_open())
+            failed_requests.append(request_id);
+    }
+    for (auto request_id : failed_requests)
+        did_take_screenshot(request_id, {});
 }
 
 void Application::take_frame_snapshot(Web::CompositorContextId context_id, Function<void(Optional<Gfx::ShareableBitmap>)> callback)
@@ -2199,8 +2398,9 @@ ErrorOr<void> Application::launch_services()
         auto storage_outcome = TRY(StorageJar::migrate_schema(database, Database::MigrationMode::CheckOnly));
         auto downloads_outcome = TRY(DownloadStore::migrate_schema(database, Database::MigrationMode::CheckOnly));
         auto indexed_db_outcome = TRY(IndexedDBStore::migrate_schema(database, Database::MigrationMode::CheckOnly));
+        auto service_workers_outcome = TRY(ServiceWorkerStore::migrate_schema(database, Database::MigrationMode::CheckOnly));
 
-        if (cookies_outcome == Database::MigrationOutcome::Success && hsts_outcome == Database::MigrationOutcome::Success && storage_outcome == Database::MigrationOutcome::Success && downloads_outcome == Database::MigrationOutcome::Success && indexed_db_outcome == Database::MigrationOutcome::Success) {
+        if (cookies_outcome == Database::MigrationOutcome::Success && hsts_outcome == Database::MigrationOutcome::Success && storage_outcome == Database::MigrationOutcome::Success && downloads_outcome == Database::MigrationOutcome::Success && indexed_db_outcome == Database::MigrationOutcome::Success && service_workers_outcome == Database::MigrationOutcome::Success) {
             // Apply in order, stopping at the first store that finds the database too new
             // (a concurrent process may have migrated it since the preflight).
             cookies_outcome = TRY(CookieJar::migrate_schema(database));
@@ -2216,18 +2416,22 @@ ErrorOr<void> Application::launch_services()
             indexed_db_outcome = downloads_outcome == Database::MigrationOutcome::Success
                 ? TRY(IndexedDBStore::migrate_schema(database))
                 : Database::MigrationOutcome::DatabaseTooNew;
+            service_workers_outcome = indexed_db_outcome == Database::MigrationOutcome::Success
+                ? TRY(ServiceWorkerStore::migrate_schema(database))
+                : Database::MigrationOutcome::DatabaseTooNew;
         }
 
         // If any store finds the shared file too new, including a concurrent process migrating it
         // between the preflight and an apply above, none of them may persist this session, even if
         // an earlier store already migrated. Otherwise, we would keep writing to a vetoed database.
-        if (cookies_outcome != Database::MigrationOutcome::Success || hsts_outcome != Database::MigrationOutcome::Success || storage_outcome != Database::MigrationOutcome::Success || downloads_outcome != Database::MigrationOutcome::Success || indexed_db_outcome != Database::MigrationOutcome::Success) {
-            warnln("Browsing database was created by a newer Ladybird version; cookies, web storage, IndexedDB databases, HSTS policies and unfinished downloads will not be persisted this session");
+        if (cookies_outcome != Database::MigrationOutcome::Success || hsts_outcome != Database::MigrationOutcome::Success || storage_outcome != Database::MigrationOutcome::Success || downloads_outcome != Database::MigrationOutcome::Success || indexed_db_outcome != Database::MigrationOutcome::Success || service_workers_outcome != Database::MigrationOutcome::Success) {
+            warnln("Browsing database was created by a newer Ladybird version; cookies, web storage, IndexedDB databases, service worker registrations, caches of the Cache API, HSTS policies and unfinished downloads will not be persisted this session");
             cookies_outcome = Database::MigrationOutcome::DatabaseTooNew;
             hsts_outcome = Database::MigrationOutcome::DatabaseTooNew;
             storage_outcome = Database::MigrationOutcome::DatabaseTooNew;
             downloads_outcome = Database::MigrationOutcome::DatabaseTooNew;
             indexed_db_outcome = Database::MigrationOutcome::DatabaseTooNew;
+            service_workers_outcome = Database::MigrationOutcome::DatabaseTooNew;
         }
 
         if (cookies_outcome == Database::MigrationOutcome::Success)
@@ -2252,6 +2456,14 @@ ErrorOr<void> Application::launch_services()
         // Backends sharing a profile would overwrite each other's records; potentially shared profiles use memory only.
         if (indexed_db_outcome == Database::MigrationOutcome::Success && !might_share_profile)
             m_default_session->indexed_db_store = TRY(IndexedDBStore::create(database));
+
+        if (service_workers_outcome == Database::MigrationOutcome::Success && !might_share_profile) {
+            auto service_worker_directory = LexicalPath::join(profile().paths().data, "ServiceWorkers"sv).string();
+            m_default_session->service_worker_store = TRY(ServiceWorkerStore::create(database, service_worker_directory));
+            m_default_session->service_worker_cache_store = TRY(ServiceWorkerCacheStore::create(database, service_worker_directory));
+            m_default_session->service_worker_registry->load_stored_registrations();
+            m_default_session->service_worker_registry->load_stored_caches();
+        }
 
         if (downloads_outcome == Database::MigrationOutcome::Success)
             m_download_store = TRY(DownloadStore::create(database));
@@ -2533,12 +2745,24 @@ ErrorOr<void> Application::launch_compositor_process()
     if (exchange(m_compositor_gpu_painting_enabled, gpu_painting_enabled) != gpu_painting_enabled)
         on_compositor_gpu_painting_changed();
     m_compositor_client = TRY(WebView::launch_compositor_process(m_compositor_launched_features));
+    // A launch that fails partway ends the Compositor it started, so that another can be launched in its place.
+    ArmedScopeGuard end_compositor_on_failure = [this] {
+        m_compositor_client->on_death = nullptr;
+        m_compositor_client->shutdown();
+        m_compositor_client = nullptr;
+    };
     ++m_compositor_generation;
-    m_compositor_client->on_death = [this]() {
+    m_compositor_client->on_death = [this, compositor_client = m_compositor_client->make_weak_ptr<CompositorClient>()] {
+        // This runs on a later turn, by which time a launch that failed has given this Compositor up, and retries.
+        if (!compositor_client || compositor_client.ptr() != m_compositor_client.ptr())
+            return;
         handle_compositor_process_death();
     };
     m_compositor_client->on_gpu_device_reported = [this](Optional<Gfx::GpuDeviceIdentity> identity, Optional<Gfx::DrmRenderNode> render_node) {
         compositor_reported_gpu_device({ move(identity), render_node });
+    };
+    m_compositor_client->on_screenshot_taken = [this](Compositing::ScreenshotRequestId request_id, Optional<Gfx::ShareableBitmap> screenshot) {
+        did_take_screenshot(request_id, move(screenshot));
     };
 
     update_compositor_high_dynamic_range_surfaces();
@@ -2557,6 +2781,7 @@ ErrorOr<void> Application::launch_compositor_process()
     m_compositor_presentation_id = presentation.presentation_id();
     m_compositor_presentation_client->async_set_scrollbar_track_press_jumps(platform_scrollbar_track_press_jumps());
     platform_scrollbar_visibility_changed();
+    send_motion_preference_to_compositor();
     m_compositor_presentation_client->on_death = [this, presentation_client = m_compositor_presentation_client->make_weak_ptr<CompositorPresentationClient>()] {
         // NB: This runs on a later turn, by which time a new Compositor can have replaced the one this belonged to.
         if (!presentation_client || presentation_client.ptr() != m_compositor_presentation_client.ptr())
@@ -2568,6 +2793,7 @@ ErrorOr<void> Application::launch_compositor_process()
             m_compositor_client->shutdown();
     };
 
+    end_compositor_on_failure.disarm();
     return {};
 }
 
@@ -2604,6 +2830,14 @@ void Application::platform_scrollbar_visibility_changed()
 {
     if (m_compositor_presentation_client)
         m_compositor_presentation_client->async_set_scrollbars_always_shown(m_settings->appearance().always_show_scrollbars || platform_scrollbars_always_shown());
+}
+
+void Application::send_motion_preference_to_compositor()
+{
+    if (!m_compositor_presentation_client)
+        return;
+    auto reduces_motion = m_motion == Web::CSS::PreferredMotion::Reduce || (m_motion == Web::CSS::PreferredMotion::Auto && platform_prefers_reduced_motion());
+    m_compositor_presentation_client->async_set_reduces_motion(reduces_motion);
 }
 
 void Application::notify_compositor_gpu_presentation_unavailable()
@@ -2715,7 +2949,14 @@ void Application::bring_up_compositor_process()
 
     if (auto result = launch_compositor_process(); result.is_error()) {
         warnln("Unable to launch Compositor process: {}", result.error());
-        VERIFY_NOT_REACHED();
+        // The launch is tried again as a crash, so a Compositor that never launches ends as one that keeps crashing does.
+        m_compositor_relaunch_timer = Core::Timer::create_single_shot(AK::Duration::from_seconds(1), [this] {
+            m_compositor_relaunch_timer = nullptr;
+            if (!m_compositor_client)
+                relaunch_compositor_process(true);
+        });
+        m_compositor_relaunch_timer->start();
+        return;
     }
 
     Vector<NonnullRefPtr<WebContentClient>> clients;
@@ -2731,6 +2972,8 @@ void Application::bring_up_compositor_process()
             VERIFY_NOT_REACHED();
         }
     }
+    // A process that went away while no Compositor ran won't name the frames of its screenshots.
+    fail_screenshots_of_closed_web_content_clients();
     for (auto& client : clients) {
         if (auto result = client->recreate_compositor_contexts({}); result.is_error()) {
             warnln("Unable to recreate Compositor contexts for WebContent process {}: {}", client->pid(), result.error());
@@ -3198,7 +3441,15 @@ NonnullRefPtr<Core::Promise<LexicalPath>> Application::path_for_downloaded_file(
         return Core::Promise<LexicalPath>::resolved(download_path.release_value());
     }
 
-    return ask_user_for_download_path(Web::sanitize_suggested_download_filename(file).to_byte_string(), move(initial_directory))->map<LexicalPath>([](auto& download_path) {
+    // NB: Suggest an absolute path whose name is free in the downloads directory, so that accepting the suggestion does
+    //     not replace an existing file, and so that the dialog opens in the directory that was checked.
+    auto suggested_file = Web::sanitize_suggested_download_filename(file).to_byte_string();
+    if (auto download_path = default_path_for_downloaded_file(file); !download_path.is_error()) {
+        if (auto absolute_path = FileSystem::absolute_path(download_path.value().string()); !absolute_path.is_error())
+            suggested_file = absolute_path.release_value();
+    }
+
+    return ask_user_for_download_path(suggested_file, move(initial_directory))->map<LexicalPath>([](auto& download_path) {
         return LexicalPath { download_path };
     });
 }
@@ -3287,14 +3538,22 @@ NonnullRefPtr<Core::Promise<Application::BrowsingDataSizes>> Application::estima
             auto indexed_db_sizes = m_default_session->indexed_db_store
                 ? m_default_session->indexed_db_store->estimate_size_written_since(since)
                 : Requests::CacheSizes {};
+            auto service_worker_sizes = m_default_session->service_worker_store
+                ? m_default_session->service_worker_store->estimate_size_written_since(since)
+                : Requests::CacheSizes {};
+            if (auto& store = m_default_session->service_worker_cache_store) {
+                auto cache_storage_sizes = store->estimate_size_written_since(since);
+                service_worker_sizes.since_requested_time += cache_storage_sizes.since_requested_time;
+                service_worker_sizes.total += cache_storage_sizes.total;
+            }
 
             BrowsingDataSizes sizes;
 
             sizes.cache_size_since_requested_time = cache_sizes.since_requested_time;
             sizes.total_cache_size = cache_sizes.total;
 
-            sizes.site_data_size_since_requested_time = cookie_sizes.since_requested_time + storage_sizes.since_requested_time + indexed_db_sizes.since_requested_time;
-            sizes.total_site_data_size = cookie_sizes.total + storage_sizes.total + indexed_db_sizes.total;
+            sizes.site_data_size_since_requested_time = cookie_sizes.since_requested_time + storage_sizes.since_requested_time + indexed_db_sizes.since_requested_time + service_worker_sizes.since_requested_time;
+            sizes.total_site_data_size = cookie_sizes.total + storage_sizes.total + indexed_db_sizes.total + service_worker_sizes.total;
 
             promise->resolve(sizes);
         })
@@ -3339,6 +3598,7 @@ NonnullRefPtr<Core::Promise<Empty>> Application::clear_browsing_data(ClearBrowsi
         if (auto& store = m_default_session->file_system_store)
             store->remove_storage_keys_modified_since(options.since);
         IndexedDBRegistry::the().clear_site_data_since(*m_default_session, options.since);
+        m_default_session->service_worker_registry->clear_site_data_since(options.since);
 
         if (auto private_session = m_private_session.strong_ref()) {
             private_session->cookie_jar->expire_cookies_accessed_since(options.since);
@@ -3347,6 +3607,7 @@ NonnullRefPtr<Core::Promise<Empty>> Application::clear_browsing_data(ClearBrowsi
             if (auto& store = private_session->file_system_store)
                 store->remove_storage_keys_modified_since(options.since);
             IndexedDBRegistry::the().clear_site_data_since(*private_session, options.since);
+            private_session->service_worker_registry->clear_site_data_since(options.since);
         }
     }
 
@@ -3404,6 +3665,7 @@ void Application::set_preferred_motion(Web::CSS::PreferredMotion motion)
         view.set_preferred_motion(m_motion);
         return IterationDecision::Continue;
     });
+    send_motion_preference_to_compositor();
 }
 
 void Application::platform_motion_preference_changed()
@@ -3415,6 +3677,7 @@ void Application::platform_motion_preference_changed()
         view.set_preferred_motion(m_motion);
         return IterationDecision::Continue;
     });
+    send_motion_preference_to_compositor();
 }
 
 void Application::set_user_agent_string(String user_agent)

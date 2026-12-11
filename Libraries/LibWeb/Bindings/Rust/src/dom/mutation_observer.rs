@@ -17,7 +17,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::{Utf16FlyString, Utf16String};
-use libjs_rust::api::{GcRefCell, MarkedVec, Trace, Value, Vm};
+use libjs_rust::api::{GcRefCell, MarkedVec, Trace, Vm};
 use libweb_rust::dom::mutation_observers::{
     InterestedObserver, MutationObserverCell, MutationRecordFacts, OBSERVE_ATTRIBUTE_OLD_VALUE, OBSERVE_ATTRIBUTES,
     OBSERVE_CHARACTER_DATA, OBSERVE_CHARACTER_DATA_OLD_VALUE, OBSERVE_CHILD_LIST, OBSERVE_HAS_ATTRIBUTE_FILTER,
@@ -29,16 +29,17 @@ use libweb_rust::dom::node_class::NodeClassId;
 
 use super::mutation_record::{MutationRecord, MutationRecordInit};
 use crate::bindings::callback::CallbackFunction;
-use crate::bindings::conversions::{CppInterface, ToJs, sequence_to_js};
+use crate::bindings::conversions::CppInterface;
 use crate::bindings::cpp_cell::{CppCell, WeakCppCell};
 use crate::bindings::dom_node::DomNode;
-use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_from_abi, wrap};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_from_abi};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::{Exception, WebIdlResult};
 
 unsafe extern "C" {
     /// The relevant agent's mutation observer counter, which the hook then increases by 1, see
     /// DOM/MutationObserver.cpp.
-    fn web_mutation_observer_take_creation_index(global_object: *mut c_void) -> u64;
+    fn web_mutation_observer_take_creation_index() -> u64;
 }
 
 // https://dom.spec.whatwg.org/#dictdef-mutationobserverinit
@@ -90,13 +91,12 @@ fn observer_cell(observer: Ref<MutationObserver>) -> &'static MutationObserverCe
 
 impl MutationObserver {
     // https://dom.spec.whatwg.org/#dom-mutationobserver-mutationobserver
-    pub(crate) fn construct(cx: &mut CallContext, callback: CallbackFunction) -> WebIdlResult<Ref<Self>> {
+    pub(crate) fn construct(cx: &BrandedCallContext<'_>, callback: CallbackFunction) -> WebIdlResult<Ref<Self>> {
         // 1. Set this’s callback to callback.
         // 2. Set this’s creation index to this’s relevant agent’s mutation observer counter.
         // 3. Increase this’s relevant agent’s mutation observer counter by 1.
-        // SAFETY: The global object is live.
-        let creation_index =
-            unsafe { web_mutation_observer_take_creation_index(cx.realm().global_object().as_ptr().cast()) };
+        // SAFETY: The hook has no preconditions.
+        let creation_index = unsafe { web_mutation_observer_take_creation_index() };
         Ok(allocate(cx.vm(), |_| Self {
             callback,
             creation_index,
@@ -109,7 +109,7 @@ impl MutationObserver {
     // https://dom.spec.whatwg.org/#dom-mutationobserver-observe
     pub(crate) fn observe(
         this: &Ref<Self>,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         target: CppInterface,
         mut options: MutationObserverInit,
     ) -> WebIdlResult<()> {
@@ -238,7 +238,7 @@ impl MutationObserver {
     }
 
     // https://dom.spec.whatwg.org/#dom-mutationobserver-disconnect
-    pub(crate) fn disconnect(this: &Ref<Self>, cx: &mut CallContext) -> WebIdlResult<()> {
+    pub(crate) fn disconnect(this: &Ref<Self>, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         // 1. For each node of this’s node list, remove any registered observer from node’s registered observer list for which this is the observer.
         let observer = observer_cell(*this);
         for node in this.node_list.borrow().iter() {
@@ -266,7 +266,7 @@ impl MutationObserver {
     // https://dom.spec.whatwg.org/#dom-mutationobserver-takerecords
     pub(crate) fn take_records<'vm>(
         &self,
-        cx: &mut CallContext<'vm>,
+        cx: &BrandedCallContext<'vm>,
     ) -> WebIdlResult<MarkedVec<'vm, Ref<MutationRecord>>> {
         Ok(self.take_record_queue(cx.vm()))
     }
@@ -312,16 +312,7 @@ impl MutationObserver {
     }
 
     fn invoke_callback(this: Ref<Self>, vm: &Vm, records: &MarkedVec<'_, Ref<MutationRecord>>) {
-        let Some(callback_realm) = this.callback.active_realm() else {
-            return;
-        };
-        let cx = &CallContext::new(vm, callback_realm);
-        let Ok(wrapped_records) = sequence_to_js(cx, records.to_vec(), |record| record.to_js(cx)) else {
-            unreachable!("creating an array of wrappers throws nothing");
-        };
-        let wrapped_observer = Value::from_object(wrap(cx, this));
-        this.callback
-            .invoke_with_this_and_report(vm, wrapped_observer, &[wrapped_records, wrapped_observer]);
+        this.callback.invoke_and_report(vm, this, (records, this));
     }
 }
 
@@ -334,7 +325,8 @@ pub extern "C" fn web_mutation_observer_creation_index(observer: &InterfaceCell)
 /// Steps 6.1 to 6.4 of notifying mutation observers, for the observer, see DOM/MutationObserver.cpp.
 /// https://dom.spec.whatwg.org/#notify-mutation-observers
 #[unsafe(no_mangle)]
-pub extern "C" fn web_mutation_observer_notify(vm: &Vm, observer: &InterfaceCell) {
+pub extern "C" fn web_mutation_observer_notify(observer: &InterfaceCell) {
+    let vm = observer.vm();
     let mutation_observer = observer.object::<MutationObserver>();
 
     // 1. Let records be a clone of mo’s record queue.
@@ -357,7 +349,6 @@ pub extern "C" fn web_mutation_observer_notify(vm: &Vm, observer: &InterfaceCell
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments, reason = "the algorithm takes these arguments")]
 pub extern "C" fn web_mutation_observer_enqueue_records(
-    vm: &Vm,
     record_type: usize,
     target: *mut c_void,
     facts: &MutationRecordFacts,
@@ -367,6 +358,7 @@ pub extern "C" fn web_mutation_observer_enqueue_records(
     next_sibling: *mut c_void,
     interested_observers: ak::Span<'_, InterestedObserver>,
 ) {
+    let vm = Vm::of_this_thread();
     // SAFETY: C++ passes the raw word of a live interned string, and the raw words of the strings of the facts, which
     //         the caller holds.
     let (record_type, attribute_name, attribute_namespace, old_value) = unsafe {
@@ -423,11 +415,8 @@ pub extern "C" fn web_mutation_observer_enqueue_records(
 /// node set, unless it holds one already.
 /// https://dom.spec.whatwg.org/#add-transient-registered-observers
 #[unsafe(no_mangle)]
-pub extern "C" fn web_mutation_observer_append_to_transient_node_set(
-    vm: &Vm,
-    observer: &InterfaceCell,
-    node: *mut c_void,
-) {
+pub extern "C" fn web_mutation_observer_append_to_transient_node_set(observer: &InterfaceCell, node: *mut c_void) {
+    let vm = observer.vm();
     // SAFETY: C++ passes a live node.
     let node = unsafe { CppCell::from_raw(node) };
     let observer = observer.implementation::<MutationObserver>();

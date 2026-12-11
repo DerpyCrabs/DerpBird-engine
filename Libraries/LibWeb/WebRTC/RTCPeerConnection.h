@@ -56,12 +56,11 @@ class RTCPeerConnection final : public DOM::EventTarget {
     GC_DECLARE_ALLOCATOR(RTCPeerConnection);
 
 public:
-    static WebIDL::ExceptionOr<GC::Ref<RTCPeerConnection>> create_for_constructor(JS::Object& relevant_global_object, RTCConfiguration const& = {});
+    static WebIDL::ExceptionOr<GC::Ref<RTCPeerConnection>> create_for_constructor(HTML::EnvironmentSettingsObject&, RTCConfiguration const& = {});
 
     virtual void finalize() override;
 
-    JS::Realm& relevant_realm() const;
-    JS::Object& relevant_global_object() const;
+    HTML::EnvironmentSettingsObject& relevant_settings_object() const;
     virtual GC::Ptr<Bindings::Wrappable> relevant_global_impl() const override { return m_global_object; }
 
     Bindings::RTCSignalingState signaling_state() const { return m_signaling_state; }
@@ -76,6 +75,7 @@ public:
     GC::Ref<WebIDL::Promise> create_offer(RTCOfferOptions const&);
     GC::Ref<WebIDL::Promise> create_an_offer();
     RTCConfiguration const& get_configuration() const { return m_configuration; }
+    WebIDL::ExceptionOr<void> set_configuration(RTCConfiguration const&);
     void restart_ice();
     bool m_restart_ice { false };
     GC::Ref<WebIDL::Promise> create_answer(RTCAnswerOptions const&);
@@ -142,7 +142,7 @@ public:
 private:
     explicit RTCPeerConnection(GC::Ref<DOM::EventTarget> relevant_global_object, RTCConfiguration);
 
-    virtual void visit_edges(JS::Cell::Visitor&) override;
+    virtual void visit_edges(Cell::Visitor&) override;
 
     void close_the_connection_algorithm(bool disappear);
     GC::Ref<WebIDL::Promise> chain_operation(GC::Ref<WebIDL::ReactionSteps>);
@@ -169,6 +169,7 @@ private:
     Bindings::RTCPeerConnectionState m_connection_state { Bindings::RTCPeerConnectionState::New };
     // [[IsClosed]]
     bool m_is_closed { false };
+    bool m_set_local_description_was_called { false };
     // [[SctpTransport]]
     GC::Ptr<RTCSctpTransport> m_sctp;
     // [[Transceivers]]

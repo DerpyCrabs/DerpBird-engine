@@ -253,11 +253,16 @@ ErrorOr<void> FormatBuilder::put_padding(char fill, size_t amount)
 }
 ErrorOr<void> FormatBuilder::put_literal(StringView value)
 {
+    size_t run_start = 0;
     for (size_t i = 0; i < value.length(); ++i) {
-        TRY(append(value[i]));
-        if (value[i] == '{' || value[i] == '}')
+        if (value[i] == '{' || value[i] == '}') {
+            TRY(append(value.substring_view(run_start, i + 1 - run_start)));
             ++i;
+            run_start = i + 1;
+        }
     }
+    if (run_start < value.length())
+        TRY(append(value.substring_view(run_start)));
     return {};
 }
 
@@ -998,13 +1003,6 @@ ErrorOr<void> Formatter<Error>::format(FormatBuilder& builder, Error const& erro
 
 #ifdef AK_OS_ANDROID
 static char const* s_log_tag_name = "Serenity";
-void set_log_tag_name(char const* tag_name)
-{
-    static String s_log_tag_storage;
-    // NOTE: Make sure to copy the null terminator
-    s_log_tag_storage = MUST(String::from_utf8({ tag_name, strlen(tag_name) + 1 }));
-    s_log_tag_name = s_log_tag_storage.bytes_as_string_view().characters_without_null_termination();
-}
 
 void vout(LogLevel log_level, StringView fmtstr, TypeErasedFormatParams& params, bool newline)
 {

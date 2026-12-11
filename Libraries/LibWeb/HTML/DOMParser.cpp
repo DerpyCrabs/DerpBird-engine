@@ -7,6 +7,7 @@
 #include <LibGC/Heap.h>
 #include <LibWeb/Bindings/DOMParser.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
+#include <LibWeb/DOM/ElementFactory.h>
 #include <LibWeb/DOM/XMLDocument.h>
 #include <LibWeb/HTML/DOMParser.h>
 #include <LibWeb/HTML/HTMLDocument.h>
@@ -15,8 +16,7 @@
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/TrustedTypes/RequireTrustedTypesForDirective.h>
 #include <LibWeb/TrustedTypes/TrustedTypePolicy.h>
-#include <LibWeb/XML/XMLDocumentBuilder.h>
-#include <LibXML/Parser/Parser.h>
+#include <LibWeb/XML/XMLParser.h>
 
 namespace Web::HTML {
 
@@ -30,20 +30,23 @@ GC::Ref<DOMParser> DOMParser::create()
 DOMParser::~DOMParser() = default;
 
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-domparser-parsefromstring
-WebIDL::ExceptionOr<GC::Root<DOM::Document>> DOMParser::parse_from_string(JS::Realm& realm, TrustedTypes::TrustedHTMLOrString string, Bindings::DOMParserSupportedType type)
+// NB: relevant_settings_object is the relevant settings object of this.
+WebIDL::ExceptionOr<GC::Root<DOM::Document>> DOMParser::parse_from_string(EnvironmentSettingsObject& relevant_settings_object, TrustedTypes::TrustedHTMLOrString string, Bindings::DOMParserSupportedType type)
 {
     // 1. Let compliantString to the result of invoking the Get Trusted Type compliant string algorithm with
     //    TrustedHTML, this's relevant global object, string, "DOMParser parseFromString", and "script".
     auto const compliant_string = TRY(TrustedTypes::get_trusted_type_compliant_string(
         TrustedTypes::TrustedTypeName::TrustedHTML,
-        realm.global_object(),
+        relevant_settings_object,
         move(string),
         TrustedTypes::InjectionSink::DOMParser_parseFromString,
         TrustedTypes::Script.view()));
 
     // 2. Let document be a new Document, whose content type is type and url is this's relevant global object's associated Document's URL.
     GC::Ptr<DOM::Document> document;
-    auto& associated_document = HTML::relevant_window(realm.global_object()).associated_document();
+    auto* window = as_if<Window>(relevant_settings_object.global_object_impl());
+    VERIFY(window);
+    auto& associated_document = window->associated_document();
 
     // 3. Switch on type:
     if (type == Bindings::DOMParserSupportedType::Text_Html) {
@@ -53,7 +56,6 @@ WebIDL::ExceptionOr<GC::Root<DOM::Document>> DOMParser::parse_from_string(JS::Re
         document->set_document_type(DOM::Document::Type::HTML);
 
         // 1. Parse HTML from a string given document and compliantString.
-        [[maybe_unused]] auto wrapper = Bindings::wrap(Bindings::host_defined_wrapper_world(realm), realm, GC::Ref { *document });
         document->parse_html_from_a_string(compliant_string.utf16_view());
     } else {
         // -> Otherwise
@@ -63,12 +65,10 @@ WebIDL::ExceptionOr<GC::Root<DOM::Document>> DOMParser::parse_from_string(JS::Re
 
         // 1. Create an XML parser parse, associated with document, and with XML scripting support disabled.
         auto const utf8_complaint_string = compliant_string.to_utf8_but_should_be_ported_to_utf16();
-        XML::Parser parser(utf8_complaint_string, { .preserve_comments = true, .resolve_named_html_entity = resolve_named_html_entity });
-        XMLDocumentBuilder builder { *document, XMLScriptingSupport::Disabled };
         // 2. Parse compliantString using parser.
-        auto result = parser.parse_with_listener(builder);
+        auto error = XMLParser::parse_document(*document, utf8_complaint_string, XMLScriptingSupport::Disabled, PreserveXMLComments::Yes);
         // 3. If the previous step resulted in an XML well-formedness or XML namespace well-formedness error, then:
-        if (result.is_error() || builder.has_error()) {
+        if (error.has_value()) {
             // NOTE: The XML parsing can produce nodes before it hits an error, just remove them.
             // 1. Assert: document has no child nodes.
             document->remove_all_children(true);

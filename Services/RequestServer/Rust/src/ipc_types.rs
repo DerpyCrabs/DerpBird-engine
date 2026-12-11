@@ -683,6 +683,7 @@ pub struct Requests_RequestTimingInfo {
     pub connect_end_microseconds: i64,
     pub secure_connect_start_microseconds: i64,
     pub request_start_microseconds: i64,
+    pub request_end_microseconds: i64,
     pub response_start_microseconds: i64,
     pub response_end_microseconds: i64,
     pub encoded_body_size: i64,
@@ -724,6 +725,21 @@ pub struct Requests_ExportedRequest {
     pub canonical_host_names: Utf8String,
     pub policy_ip_addresses: Utf8String,
     pub may_rely_on_certificate_exception: bool,
-    pub body: File,
-    pub status: File,
+    pub body: Requests_ExportedRequestBody,
+}
+
+/// `Requests::ExportedRequest`'s body: a pipe that streams it and a pipe for the transfer's outcome, or the file that
+/// holds a complete response from the disk cache.
+#[derive(Debug, Encode, Decode)]
+pub enum Requests_ExportedRequestBody {
+    Streamed {
+        body: File,
+        status: File,
+    },
+    File {
+        file: File,
+        offset: u64,
+        size: u64,
+        timing_info: Requests_RequestTimingInfo,
+    },
 }

@@ -20,14 +20,50 @@
 
 namespace Web::DOM {
 
-template<typename ElementType>
-static GC::Ref<ElementType> create_element_on_heap(Document& document, QualifiedName qualified_name)
+// How a new element starts out where that is not as the constructors of its class make it: the ELEMENT_* flags of its
+// core, and its custom element state.
+struct NewElementState {
+    u8 core_flags { 0 };
+    CustomElementState custom_element_state { CustomElementState::Undefined };
+};
+
+// A new element of the class T with the node document `document`, the name `qualified_name` and the state `state`, and
+// otherwise as T's constructor makes it. libweb_rust allocates every element (see Rust/src/dom/element_objects.rs), and
+// makes it whole, or makes its prefix, over which C++ then constructs the payload of T.
+template<typename T>
+static GC::Ref<T> allocate_element(Document& document, QualifiedName const& qualified_name, NewElementState state)
 {
-    auto element = allocate_element<ElementType>(document, qualified_name);
+    auto custom_element_state = to_underlying(state.custom_element_state);
+    auto& element = *RustFFI::rust_dom_create_element(&document, NodeClassTraits<T>::id, qualified_name.identity(), state.core_flags, custom_element_state);
+    // OPTIMIZATION: The constructor of DOM::Element gives an element with a payload the state that libweb_rust gave it
+    //               again, so the state is not set once more after the payload is constructed. Setting it would compare
+    //               the states and call the style invalidation for the change, which does nothing for a new element.
+    if constexpr (element_class_has_payload<T>)
+        return GC::CellConstructionHook<T>::construct_payload_over(element, RustMadePrefix { .custom_element_state = custom_element_state });
+    else
+        return static_cast<T&>(element);
+}
+
+// Whether the class T keeps the initialize_element() of DOM::Element, which does nothing. A class that overrides it, or
+// one that derives from a class that does, has an initialize_element() of another type, and one that overrides it out of
+// reach of this file is found to override it as well.
+template<typename T>
+static constexpr bool keeps_initialize_element_of_element = requires {
+    requires IsSame<decltype(&T::initialize_element), void (Element::*)()>;
+};
+
+template<typename ElementType>
+static GC::Ref<ElementType> create_element_on_heap(Document& document, QualifiedName const& qualified_name, NewElementState state = {})
+{
+    auto element = allocate_element<ElementType>(document, qualified_name, state);
     // NB: A class whose objects libweb_rust makes whole keeps the initialize_element() of DOM::Element, which does
     //     nothing, see GC::CellConstructionHook::adds_nothing_to().
-    if constexpr (element_class_has_payload<ElementType>)
-        static_cast<Element&>(*element).initialize_element();
+    if constexpr (element_class_has_payload<ElementType>) {
+        // OPTIMIZATION: Most classes with a payload keep it too, such as HTMLInputElement, so the call through the table
+        //               of virtual functions, which would do nothing, is left out for them.
+        if constexpr (!keeps_initialize_element_of_element<ElementType>)
+            static_cast<Element&>(*element).initialize_element();
+    }
     return element;
 }
 
@@ -69,20 +105,20 @@ bool is_unknown_html_element(Utf16FlyString const& tag_name)
 }
 
 template<typename T>
-static GC::Ref<Element> create_element_of_class_on_heap(Document& document, QualifiedName qualified_name)
+static GC::Ref<Element> create_element_of_class_on_heap(Document& document, QualifiedName const& qualified_name, NewElementState state)
 {
     if constexpr (IsBaseOf<Element, T> && !__is_abstract(T))
-        return create_element_on_heap<T>(document, move(qualified_name));
+        return create_element_on_heap<T>(document, qualified_name, state);
     else
         VERIFY_NOT_REACHED();
 }
 
-static GC::Ref<Element> create_element_of_class(NodeClassId class_id, Document& document, QualifiedName qualified_name)
+static GC::Ref<Element> create_element_of_class(NodeClassId class_id, Document& document, QualifiedName const& qualified_name, NewElementState state = {})
 {
     switch (class_id) {
 #define __CREATE_ELEMENT_OF_CLASS(T) \
     case NodeClassTraits<T>::id:     \
-        return create_element_of_class_on_heap<T>(document, move(qualified_name));
+        return create_element_of_class_on_heap<T>(document, qualified_name, state);
         ENUMERATE_NODE_CLASSES(__CREATE_ELEMENT_OF_CLASS)
 #undef __CREATE_ELEMENT_OF_CLASS
     default:
@@ -92,22 +128,22 @@ static GC::Ref<Element> create_element_of_class(NodeClassId class_id, Document& 
 
 // https://html.spec.whatwg.org/multipage/dom.html#elements-in-the-dom%3Aelement-interface
 // NB: libweb_rust finds the element interface for a name, see Rust/src/dom/element_interface.rs.
-static GC::Ref<Element> create_html_element(Document& document, QualifiedName qualified_name)
+static GC::Ref<Element> create_html_element(Document& document, QualifiedName const& qualified_name)
 {
     auto class_id = RustFFI::rust_dom_html_element_interface(qualified_name.identity());
-    return create_element_of_class(class_id, document, move(qualified_name));
+    return create_element_of_class(class_id, document, qualified_name);
 }
 
-static GC::Ref<Element> create_svg_element(Document& document, QualifiedName qualified_name)
+static GC::Ref<Element> create_svg_element(Document& document, QualifiedName const& qualified_name)
 {
     auto class_id = RustFFI::rust_dom_svg_element_interface(qualified_name.identity());
-    return create_element_of_class(class_id, document, move(qualified_name));
+    return create_element_of_class(class_id, document, qualified_name);
 }
 
-static GC::Ref<Element> create_mathml_element(Document& document, QualifiedName qualified_name)
+static GC::Ref<Element> create_mathml_element(Document& document, QualifiedName const& qualified_name)
 {
     auto class_id = RustFFI::rust_dom_mathml_element_interface(qualified_name.identity());
-    return create_element_of_class(class_id, document, move(qualified_name));
+    return create_element_of_class(class_id, document, qualified_name);
 }
 
 // https://dom.spec.whatwg.org/#create-an-element-internal
@@ -128,6 +164,34 @@ GC::Ref<Element> create_element_internal(Document& document, Interface interface
     VERIFY(!element->has_attributes());
 
     // 3. Return element.
+    return element;
+}
+
+HTMLElementInterface html_element_interface_for(Utf16FlyString const& local_name)
+{
+    auto qualified_name = QualifiedName { local_name, {}, Namespace::HTML };
+    auto class_id = RustFFI::rust_dom_html_element_interface(qualified_name.identity());
+    return { move(qualified_name), class_id };
+}
+
+NewElementRegistry new_element_registry(Document const& document, GC::Ptr<HTML::CustomElementRegistry> registry)
+{
+    // NB: This is the test of Element::set_custom_element_registry().
+    return { registry, HTML::is_a_global_custom_element_registry(registry) && registry == document.custom_element_registry() };
+}
+
+GC::Ref<Element> create_uncustomized_html_element(Document& document, HTMLElementInterface const& interface, NewElementRegistry const& registry)
+{
+    // OPTIMIZATION: The element is made with the custom element state "uncustomized", and with the flag that stands for
+    //               the document's global registry where that is its registry, as setting them would give it. Any other
+    //               registry is set as it is for every element.
+    NewElementState state {
+        .core_flags = registry.is_global_registry_of_document ? RustFFI::ELEMENT_USES_DOCUMENT_GLOBAL_CUSTOM_ELEMENT_REGISTRY : static_cast<u8>(0),
+        .custom_element_state = CustomElementState::Uncustomized,
+    };
+    auto element = create_element_of_class(interface.class_id, document, interface.qualified_name, state);
+    if (!registry.is_global_registry_of_document && registry.registry)
+        element->set_custom_element_registry(registry.registry);
     return element;
 }
 
@@ -249,6 +313,34 @@ WebIDL::ExceptionOr<GC::Ref<Element>> create_element(Document& document, Utf16Fl
 
     // 7. Return result.
     return GC::Ref { *result };
+}
+
+// NB: The elements that the legacy factory functions of HTML create, for Libraries/LibWeb/Bindings/Rust/src/html.
+enum class LegacyFactoryFunctionElement : u8 {
+    Audio,
+    Image,
+    Option,
+};
+
+extern "C" WEB_API Element* web_dom_create_element_for_legacy_factory_function(Document&, LegacyFactoryFunctionElement);
+
+// Creates an element given the document, the local name of the element, and the HTML namespace.
+// NB: Without an is value and with the synchronous custom elements flag unset, creating an element whose local name is
+//     not a valid custom element name cannot throw.
+Element* web_dom_create_element_for_legacy_factory_function(Document& document, LegacyFactoryFunctionElement element)
+{
+    auto local_name = [&] {
+        switch (element) {
+        case LegacyFactoryFunctionElement::Audio:
+            return HTML::TagNames::audio;
+        case LegacyFactoryFunctionElement::Image:
+            return HTML::TagNames::img;
+        case LegacyFactoryFunctionElement::Option:
+            return HTML::TagNames::option;
+        }
+        VERIFY_NOT_REACHED();
+    }();
+    return MUST(create_element(document, local_name, Namespace::HTML)).ptr();
 }
 
 }

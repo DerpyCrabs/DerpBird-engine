@@ -334,7 +334,7 @@ PreferredColorScheme ComputedStyleWorkingSet::color_scheme(PreferredColorScheme 
 
 CSSPixels normal_line_height(Gfx::FontPixelMetrics const& font_metrics)
 {
-    return CSSPixels { round_to<i32>(font_metrics.ascent) + round_to<i32>(font_metrics.descent) + round_to<i32>(font_metrics.line_gap) };
+    return CSSPixels { static_cast<i64>(round_to<i32>(font_metrics.ascent)) + round_to<i32>(font_metrics.descent) + round_to<i32>(font_metrics.line_gap) };
 }
 
 CSSPixels ComputedStyleWorkingSet::line_height(FontComputer const& font_computer) const
@@ -387,6 +387,7 @@ FontResolutionFeatureValues ComputedStyleWorkingSet::font_resolution_feature_val
     set(FontResolutionFeatureInput::FontVariantAlternates, PropertyID::FontVariantAlternates, Keyword::Normal);
     set(FontResolutionFeatureInput::FontKerning, PropertyID::FontKerning, Keyword::Auto);
     set(FontResolutionFeatureInput::TextRendering, PropertyID::TextRendering, Keyword::Auto);
+    set(FontResolutionFeatureInput::FontPalette, PropertyID::FontPalette, Keyword::Normal);
     return values;
 }
 

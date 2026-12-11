@@ -198,6 +198,35 @@ mod cache_index {
     }
 
     #[test]
+    fn remove_entries_exceeding_cache_limit_keeps_what_fits_among_entries_accessed_together() {
+        let mut state =
+            create_cache_index("remove_entries_exceeding_cache_limit_keeps_what_fits_among_entries_accessed_together");
+
+        let headers = HeaderList::new();
+
+        // NB: These are created fast enough to usually have the same access time, which is in milliseconds.
+        for cache_key in 1..=3 {
+            create_entry_of_size(
+                &mut state.index,
+                cache_key,
+                "https://example.com",
+                &headers,
+                &headers,
+                30,
+            )
+            .unwrap();
+        }
+        state.index.set_maximum_disk_cache_size(80);
+
+        let mut removed_entry_count = 0;
+        state
+            .index
+            .remove_entries_exceeding_cache_limit(&mut |_, _| removed_entry_count += 1);
+
+        assert_eq!(removed_entry_count, 1);
+    }
+
+    #[test]
     fn remove_entries_exceeding_cache_limit_tolerates_replaced_unloaded_entries() {
         let mut state = create_cache_index("remove_entries_exceeding_cache_limit_tolerates_replaced_unloaded_entries");
 
@@ -241,6 +270,19 @@ mod cache_index {
                 .total,
             80
         );
+    }
+
+    #[test]
+    fn previous_derpbird_cache_index_is_replaced_when_digest_format_changes() {
+        let directory = TemporaryDirectory::new("previous_derpbird_cache_index");
+        let database = Database::create_memory_backed().unwrap();
+        database.execute_raw("CREATE TABLE SchemaVersions (store TEXT PRIMARY KEY, version INTEGER NOT NULL);
+            INSERT INTO SchemaVersions VALUES ('CacheIndex', 5);
+            CREATE TABLE CacheIndex (cache_key INTEGER, vary_key INTEGER, PRIMARY KEY(cache_key, vary_key));
+            INSERT INTO CacheIndex VALUES (1, 1);").unwrap();
+        assert_eq!(CacheIndex::migrate_schema(&database, MigrationMode::Apply).unwrap(), MigrationOutcome::Success);
+        let mut index = CacheIndex::create(&database, &directory.path).unwrap();
+        assert_eq!(index.estimate_cache_size_accessed_since(UnixDateTime::EARLIEST).total, 0);
     }
 
     #[test]
@@ -1296,6 +1338,25 @@ mod disk_cache {
                 .write_status_and_reason(302, Some("Found"), &request_headers, &response_headers)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn canonical_provenance_survives_disk_cache_reopen_and_preserves_body_offset() {
+        let disk_cache = TestDiskCache::new("canonical_provenance");
+        let (_, request) = create_request();
+        let request_headers = create_cacheable_request_headers();
+        let names = "tracker.example\nother.example\n";
+        {
+            let mut writer = create_cache_entry(&disk_cache, &request, URL_A, &request_headers);
+            writer.write_status_and_reason_with_canonical_names(
+                200, Some("OK"), &request_headers, &create_cacheable_response_headers(), names,
+            ).unwrap();
+            writer.write_data(b"canonical cached body").unwrap();
+            writer.flush(&request_headers).unwrap();
+        }
+        let mut reader = open_cache_entry(&disk_cache, &request, URL_A, &request_headers).unwrap();
+        assert_eq!(reader.canonical_host_names(), names);
+        assert_eq!(read_body(&reader.take_body_file().unwrap()), b"canonical cached body");
     }
 
     #[test]

@@ -9,40 +9,23 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/CharacterTypes.h>
 #include <AK/Optional.h>
 #include <AK/OwnPtr.h>
-#include <AK/Utf16String.h>
-#include <LibGfx/DecodedImageFrame.h>
 #include <LibWeb/CSS/ComputedValues.h>
-#include <LibWeb/CSS/CountersSet.h>
 #include <LibWeb/CSS/Enums.h>
 #include <LibWeb/CSS/PseudoElement.h>
 #include <LibWeb/CSS/StyleComputer.h>
-#include <LibWeb/CSS/StyleInvalidation.h>
 #include <LibWeb/CSS/StyleValues/ContentStyleValue.h>
-#include <LibWeb/CSS/StyleValues/DisplayStyleValue.h>
 #include <LibWeb/CSS/StyleValues/ImageStyleValue.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
-#include <LibWeb/DOM/ParentNode.h>
-#include <LibWeb/DOM/ShadowRoot.h>
-#include <LibWeb/DOM/Text.h>
-#include <LibWeb/Dump.h>
-#include <LibWeb/HTML/HTMLInputElement.h>
-#include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/Layout/Box.h>
+#include <LibWeb/Layout/ImageProvider.h>
 #include <LibWeb/Layout/Node.h>
 #include <LibWeb/Layout/NodeArena.h>
-#include <LibWeb/Layout/TextNode.h>
 #include <LibWeb/Layout/TreeBuilder.h>
 #include <LibWeb/Layout/TreeBuilderRustFFI.h>
-#include <LibWeb/Layout/Viewport.h>
 #include <LibWeb/Painting/BoxViews.h>
-#include <LibWeb/Painting/PaintFacts.h>
-#include <LibWeb/SVG/SVGClipPathElement.h>
-#include <LibWeb/SVG/SVGMaskElement.h>
-#include <LibWeb/SVG/SVGPatternElement.h>
 
 namespace Web::Layout {
 
@@ -82,6 +65,9 @@ public:
     virtual Optional<CSSPixelFraction> intrinsic_aspect_ratio() const override { return natural_size().aspect_ratio; }
 
 private:
+    // NB: The provider hears of changes to its image through the image's style value instead.
+    virtual DOM::Element const* element_showing_image() const override { return nullptr; }
+
     class ImageClient final : public CSS::ImageStyleValue::Client {
     public:
         AK_ALLOC_WITH_KMALLOC;
@@ -103,7 +89,7 @@ private:
                 return;
             m_owner.publish_natural_size();
             Painting::push_replaced_image_paint_facts(*m_owner.m_layout_node);
-            m_owner.m_layout_node->set_needs_layout_update(DOM::SetNeedsLayoutReason::GeneratedContentImageFinishedLoading);
+            RustFFI::render_state_set_needs_layout_update(m_owner.m_layout_node->document_host(), Node::slot_id(m_owner.m_layout_node.ptr()));
         }
 
     private:
@@ -215,7 +201,7 @@ bool attach_owed_style_resources(Layout::BegunRead const& read, DOM::Document& d
         attach_content_replacement_image(image_box);
         image_was_available = image_box.image_provider().is_image_available();
         if (image_was_available)
-            image_box.set_needs_layout_update(DOM::SetNeedsLayoutReason::GeneratedContentImageFinishedLoading);
+            RustFFI::render_state_set_needs_layout_update(image_box.document_host(), Node::slot_id(&image_box));
     }
     attach_owed_style_images(as<NodeWithStyle>(*layout_node), images);
     return image_was_available;
@@ -243,11 +229,9 @@ bool attach_owed_generated_image(Layout::BegunRead const& read, DOM::Document& d
     attach_owned_image_provider(image_box, const_cast<CSS::AbstractImageStyleValue&>(*image));
     bool image_was_available = image_box.image_provider().is_image_available();
     if (image_was_available)
-        image_box.set_needs_layout_update(DOM::SetNeedsLayoutReason::GeneratedContentImageFinishedLoading);
+        RustFFI::render_state_set_needs_layout_update(image_box.document_host(), Node::slot_id(&image_box));
     attach_owed_style_images(image_box, images);
     return image_was_available;
 }
-
-// https://drafts.csswg.org/css-tables-3/#fixup-algorithm
 
 }

@@ -12,7 +12,6 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering,
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
-use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ak::waiter_list::AgentWaiter;
@@ -29,6 +28,7 @@ use crate::bytecode::executable::{
 };
 use crate::bytecode::flushing::{CodeFlushing, CodeFlushingOptions};
 use crate::bytecode::property_access::Strict;
+use crate::console::{Console, LogLevel, PrinterArguments};
 use crate::debugger::Debugger;
 use crate::embedding::hooks::Embedder;
 use crate::embedding::host::registry::HostClassRegistry;
@@ -61,6 +61,7 @@ use crate::layout_forward::RawNativeFunctionPointer;
 use crate::lexical_path;
 use crate::runtime::abstract_operations::function_with_frame_as_this_environment;
 use crate::runtime::abstract_operations::get_this_environment;
+use crate::runtime::accessor::NativeAccessorRecords;
 use crate::runtime::agent::AgentRecord;
 use crate::runtime::array_buffer::{ArrayBuffer, ZeroFillNewBytes};
 use crate::runtime::big_int::SignedBigInteger;
@@ -71,7 +72,7 @@ use crate::runtime::declarative_environment::DeclarativeEnvironment;
 use crate::runtime::ecmascript_function_object::as_ecmascript_function_object;
 use crate::runtime::environment_coordinate::EnvironmentCoordinate;
 use crate::runtime::error::ErrorKind;
-use crate::runtime::error_data::StackFrameSyntax;
+use crate::runtime::error_data::{ErrorDataCell, StackFrameSyntax};
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::finalization_registry::FinalizationRegistry;
 use crate::runtime::function_environment::FunctionEnvironment;
@@ -261,6 +262,10 @@ pub type HostSystemUTCEpochNanoseconds = fn(&Vm, &Object) -> SignedBigInteger;
 /// VM::host_unrecognized_date_string, which tells the host about a string that date parsing found no date in.
 pub type HostUnrecognizedDateString = fn(&Vm, Utf16View<'_>);
 
+/// Tells the host what a client of one of its consoles is about to print, with the log level and the printer
+/// arguments, before the client's printer runs.
+pub type HostConsoleWillPrint = for<'vm> fn(&'vm Vm, Gc<Console>, LogLevel, &PrinterArguments<'vm>);
+
 /// VM::on_promise_unhandled_rejection and VM::on_promise_rejection_handled, which the default
 /// HostPromiseRejectionTracker calls.
 pub type PromiseRejectionCallback = fn(&Vm, Gc<Promise>);
@@ -268,6 +273,11 @@ pub type PromiseRejectionCallback = fn(&Vm, Gc<Promise>);
 /// VM::on_unimplemented_property_access, which [[GetOwnProperty]] calls for a missing property that was defined with
 /// Object::define_unimplemented_property.
 pub type OnUnimplementedPropertyAccess = fn(&Vm, &Object, &PropertyKey);
+
+/// VM::host_realm_may_see_frames_of_realm: whether script of the first realm may see that code of the second realm
+/// runs, which decides the frames in the stacks of errors of the first realm, and whether its functions show a caller
+/// of the second realm. It is only asked about two different realms, and must not run JavaScript.
+pub type HostRealmMaySeeFramesOfRealm = fn(&Vm, Gc<Realm>, Gc<Realm>) -> bool;
 
 static STACK_FRAME_SYNTAX: AtomicU8 = AtomicU8::new(StackFrameSyntax::Indented as u8);
 static NATIVE_FUNCTION_SOURCE_SYNTAX: AtomicU8 = AtomicU8::new(NativeFunctionSourceSyntax::SingleLine as u8);
@@ -543,6 +553,8 @@ pub(crate) fn default_host_ensure_can_add_private_element(_: &Vm, _: &Object) ->
 
 pub(crate) fn default_host_unrecognized_date_string(_: &Vm, _: Utf16View<'_>) {}
 
+fn default_host_console_will_print(_: &Vm, _: Gc<Console>, _: LogLevel, _: &PrinterArguments<'_>) {}
+
 // 9.10.4.1 HostEnqueueFinalizationRegistryCleanupJob ( finalizationRegistry ), https://tc39.es/ecma262/#sec-host-cleanup-finalization-registry
 pub(crate) fn default_host_enqueue_finalization_registry_cleanup_job(
     vm: &Vm,
@@ -550,6 +562,10 @@ pub(crate) fn default_host_enqueue_finalization_registry_cleanup_job(
 ) {
     vm.enqueue_finalization_registry_cleanup_job(finalization_registry);
 }
+
+/// A thread that runs a VM should have a stack of at least this size, as JS::VM::MINIMUM_THREAD_STACK_SIZE in
+/// LibJS/Runtime/VM.h says.
+pub const MINIMUM_THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;
 
 pub const STRING_TO_ATOM_CACHE_SIZE: usize = 256;
 pub const CHARACTERS_TO_ATOM_CACHE_SIZE: usize = 256;
@@ -679,8 +695,6 @@ pub struct Vm {
     roots: RootSet,
 
     pub names: CommonPropertyNames,
-    /// What functions without parameter names share, since an empty Rc slice is an allocation of its own.
-    pub(crate) no_parameter_names: Rc<[Utf16FlyString]>,
     /// The fly strings of short ASCII strings that became property keys before they had storage, found by a hash of
     /// their characters. Every collection empties this cache, so that it keeps no fly string alive for long.
     characters_to_atom_cache: RefCell<Box<[CharactersToAtomCacheEntry; CHARACTERS_TO_ATOM_CACHE_SIZE]>>,
@@ -699,6 +713,7 @@ pub struct Vm {
     json_stringify_cache: JsonStringifyCache,
     empty_string: OnceCell<Gc<PrimitiveString>>,
     empty_realm: OnceCell<Gc<Realm>>,
+    error_data_cell_without_frames: OnceCell<Gc<ErrorDataCell>>,
     cached_strings: OnceCell<CachedStrings>,
     single_ascii_character_strings: OnceCell<[Gc<PrimitiveString>; SINGLE_ASCII_CHARACTER_STRING_COUNT]>,
     well_known_symbols: OnceCell<WellKnownSymbols>,
@@ -732,6 +747,7 @@ pub struct Vm {
     host_promise_job_queue_is_empty: Cell<HostPromiseJobQueueIsEmpty>,
     host_system_utc_epoch_nanoseconds: Cell<HostSystemUTCEpochNanoseconds>,
     host_unrecognized_date_string: Cell<HostUnrecognizedDateString>,
+    host_console_will_print: Cell<HostConsoleWillPrint>,
     on_promise_unhandled_rejection: Cell<Option<PromiseRejectionCallback>>,
     on_promise_rejection_handled: Cell<Option<PromiseRejectionCallback>>,
     job_queues: OnceCell<Gc<JobQueues>>,
@@ -743,7 +759,7 @@ pub struct Vm {
     weak_containers: RefCell<Vec<WeakContainer>>,
     /// The finalization registries whose targets died in the collection in progress, which are handed to
     /// HostEnqueueFinalizationRegistryCleanupJob once it is over.
-    finalization_registries_with_dead_cells: GcRefCell<Vec<Gc<FinalizationRegistry>>>,
+    finalization_registries_with_dead_cells: GcRefCell<VecDeque<Gc<FinalizationRegistry>>>,
     host_resize_array_buffer: Cell<HostResizeArrayBuffer>,
     host_grow_shared_array_buffer: Cell<HostGrowSharedArrayBuffer>,
     host_load_imported_module: Cell<HostLoadImportedModule>,
@@ -762,6 +778,11 @@ pub struct Vm {
     /// The properties defined with Object::define_intrinsic_accessor that have not been read yet, by the address of
     /// their object. The objects are weak: the sweep callback forgets the ones that die.
     intrinsic_accessors: RefCell<IntrinsicAccessorMap>,
+    /// What the native accessors of the VM make their functions from (see NativeAccessor).
+    native_accessor_records: NativeAccessorRecords,
+    /// The fly strings of the string literals that static_property_key() made keys of, by the address and length of
+    /// each literal.
+    static_property_names: RefCell<HashMap<(usize, usize), Utf16FlyString, foldhash::fast::RandomState>>,
     /// The debugger, which the head points to while it is attached.
     debugger: RefCell<Option<Box<Debugger>>>,
     /// The last exception thrown, and where. A thrown value that is not an Error carries no location of its own, and
@@ -771,6 +792,7 @@ pub struct Vm {
     /// forgets the ones that die.
     unimplemented_properties: RefCell<UnimplementedPropertyMap>,
     on_unimplemented_property_access: Cell<Option<OnUnimplementedPropertyAccess>>,
+    host_realm_may_see_frames_of_realm: Cell<Option<HostRealmMaySeeFramesOfRealm>>,
 
     options: VmOptions,
     embedder: Cell<Option<Embedder>>,
@@ -864,7 +886,6 @@ impl Vm {
             function_indexed_dictionaries: RefCell::default(),
             roots: RootSet::default(),
             names: CommonPropertyNames::new(),
-            no_parameter_names: Rc::from([]),
             string_to_atom_cache: RefCell::new(Box::new(core::array::from_fn(|_| StringToAtomCacheEntry::default()))),
             characters_to_atom_cache: RefCell::new(Box::new(core::array::from_fn(|_| {
                 CharactersToAtomCacheEntry::default()
@@ -894,6 +915,7 @@ impl Vm {
             json_stringify_cache: JsonStringifyCache::new(),
             empty_string: OnceCell::new(),
             empty_realm: OnceCell::new(),
+            error_data_cell_without_frames: OnceCell::new(),
             cached_strings: OnceCell::new(),
             single_ascii_character_strings: OnceCell::new(),
             well_known_symbols: OnceCell::new(),
@@ -919,13 +941,14 @@ impl Vm {
             host_promise_job_queue_is_empty: Cell::new(default_host_promise_job_queue_is_empty),
             host_system_utc_epoch_nanoseconds: Cell::new(default_host_system_utc_epoch_nanoseconds),
             host_unrecognized_date_string: Cell::new(default_host_unrecognized_date_string),
+            host_console_will_print: Cell::new(default_host_console_will_print),
             on_promise_unhandled_rejection: Cell::new(None),
             on_promise_rejection_handled: Cell::new(None),
             job_queues: OnceCell::new(),
             run_executable_depth: Cell::new(0),
             running_promise_jobs: Cell::new(false),
             weak_containers: RefCell::new(Vec::new()),
-            finalization_registries_with_dead_cells: GcRefCell::new(Vec::new()),
+            finalization_registries_with_dead_cells: GcRefCell::new(VecDeque::new()),
             host_resize_array_buffer: Cell::new(default_host_resize_array_buffer),
             host_grow_shared_array_buffer: Cell::new(default_host_grow_shared_array_buffer),
             host_load_imported_module: Cell::new(Vm::load_imported_module),
@@ -938,16 +961,19 @@ impl Vm {
             module_execution_depth: Cell::new(0),
             module_async_evaluation_count: Cell::new(0),
             intrinsic_accessors: RefCell::new(HashMap::default()),
+            native_accessor_records: NativeAccessorRecords::default(),
+            static_property_names: RefCell::default(),
             debugger: RefCell::new(None),
             last_throw: RefCell::new(None),
             unimplemented_properties: RefCell::new(HashMap::default()),
             on_unimplemented_property_access: Cell::new(None),
+            host_realm_may_see_frames_of_realm: Cell::new(None),
             options,
             embedder: Cell::new(None),
             agent: Cell::new(AgentRecord::default()),
             agent_data: ForeignCellSlot::empty(),
             saved_execution_context_stacks: RefCell::new(Vec::new()),
-            host_classes: RefCell::new(HashMap::default()),
+            host_classes: RefCell::new(HostClassRegistry::default()),
             jit: JitState::new(JitOptions::from_environment()),
             code_flushing: CodeFlushing::new(CodeFlushingOptions::from_environment()),
         };
@@ -961,6 +987,7 @@ impl Vm {
         vm.update_dispatch_tables();
         if options.become_thread_default_heap {
             libregex_rust::vm::set_interrupt_flag_of_this_thread(&raw const vm.interrupt_requested);
+            VM_OF_THIS_THREAD.set(storage.cast_const());
         }
         let context = storage.cast();
         // SAFETY: The VM stays at this address until it is dropped, and it destroys the heap before anything else.
@@ -993,6 +1020,9 @@ impl Vm {
         };
 
         let _ = self.empty_string.set(allocate_interned_string(""));
+        let _ = self
+            .error_data_cell_without_frames
+            .set(ErrorDataCell::without_frames(self));
 
         let _ = self
             .single_ascii_character_strings
@@ -1471,8 +1501,10 @@ impl Vm {
             saved_stack.type_error_realm_override.trace(visitor);
         }
         self.roots.trace(visitor);
+        self.native_accessor_records.trace(visitor);
         self.empty_string.trace(visitor);
         self.empty_realm.trace(visitor);
+        self.error_data_cell_without_frames.trace(visitor);
         self.single_ascii_character_strings.trace(visitor);
         self.json_parse_cache.trace(visitor);
         self.json_stringify_cache.trace(visitor);
@@ -1567,18 +1599,18 @@ impl Vm {
                     .enqueue_post_gc_task(enqueue_cleanup_jobs_of_finalization_registries_with_dead_cells, context);
             };
         }
-        finalization_registries.push(finalization_registry);
+        finalization_registries.push_back(finalization_registry);
     }
 
     fn enqueue_cleanup_jobs_of_finalization_registries_with_dead_cells(&self) {
         // NB: Each registry stays in the rooted list until it is handed to the host, which may allocate.
         loop {
-            let finalization_registry = {
-                let mut finalization_registries = self.finalization_registries_with_dead_cells.borrow_mut(self);
-                if finalization_registries.is_empty() {
-                    break;
-                }
-                finalization_registries.remove(0)
+            let Some(finalization_registry) = self
+                .finalization_registries_with_dead_cells
+                .borrow_mut(self)
+                .pop_front()
+            else {
+                break;
             };
             (self.host_enqueue_finalization_registry_cleanup_job.get())(self, finalization_registry);
         }
@@ -1618,6 +1650,26 @@ impl Vm {
         &self.intrinsic_accessors
     }
 
+    pub fn native_accessor_records(&self) -> &NativeAccessorRecords {
+        &self.native_accessor_records
+    }
+
+    /// The property key of the string literal `name`. The fly string of each literal is made once per VM and found by
+    /// the address of the literal after that, which takes no look at the characters.
+    ///
+    /// NB: Finding the string by the address and the length of `name` is sound, as a `&'static str` never goes away
+    ///     and never changes: an address and length that are found again hold the same characters. A literal with the
+    ///     characters of another at an address of its own only gets an entry of its own.
+    pub fn static_property_key(&self, name: &'static str) -> PropertyKey {
+        let name = self
+            .static_property_names
+            .borrow_mut()
+            .entry((name.as_ptr() as usize, name.len()))
+            .or_insert_with(|| Utf16FlyString::from_utf8(name))
+            .clone();
+        PropertyKey::from(name)
+    }
+
     pub fn unimplemented_properties(&self) -> &RefCell<UnimplementedPropertyMap> {
         &self.unimplemented_properties
     }
@@ -1628,6 +1680,69 @@ impl Vm {
 
     pub fn set_on_unimplemented_property_access(&self, callback: Option<OnUnimplementedPropertyAccess>) {
         self.on_unimplemented_property_access.set(callback);
+    }
+
+    /// Without the hook, script of every realm sees the frames of every other.
+    pub fn set_host_realm_may_see_frames_of_realm(&self, hook: Option<HostRealmMaySeeFramesOfRealm>) {
+        self.host_realm_may_see_frames_of_realm.set(hook);
+    }
+
+    /// Whether script of the observing realm may see the frames of the other realm.
+    pub fn realm_may_see_frames_of_realm(&self, observer: Gc<Realm>, frame_realm: Gc<Realm>) -> bool {
+        match self.host_realm_may_see_frames_of_realm.get() {
+            Some(hook) if observer != frame_realm => hook(self, observer, frame_realm),
+            _ => true,
+        }
+    }
+
+    fn realm_of_frame(frame: &StackFrame<'_>) -> Option<Gc<Realm>> {
+        // NB: The frame of a call that JIT code inlined has the context of its caller, so its realm is its function's.
+        match frame.function {
+            Some(function) if function.is_ecmascript_function_object() => Some(function.shape().realm()),
+            Some(function) => function.function_realm(),
+            None => frame.execution_context.realm(),
+        }
+    }
+
+    /// The realm of the innermost frame that runs code, a function or a script, or none if no frame does, as when the
+    /// host runs steps in an execution context of its own without script below. Unlike the current realm, this is not
+    /// the realm that the host entered for its steps.
+    ///
+    /// NB: While code runs, this is never none, as script of no realm may see every frame. A frame of code always has a
+    ///     realm; should one have none, the realm is that of the next frame of code that has one, or else the current
+    ///     realm. With no frame of code on the stack, the stack has no frames of script for anyone to see.
+    pub fn realm_of_running_code(&self) -> Option<Gc<Realm>> {
+        let mut realm = None;
+        let mut code_runs = false;
+        self.for_each_stack_frame_top_to_bottom(|frame| {
+            if frame.function.is_none() && frame.executable.is_none() {
+                return ControlFlow::Continue(());
+            }
+            code_runs = true;
+            realm = Self::realm_of_frame(&frame);
+            if realm.is_some() {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        if realm.is_none() && code_runs {
+            realm = self.current_realm();
+            assert!(realm.is_some(), "code runs in a realm");
+        }
+        realm
+    }
+
+    /// Whether script of the observing realm may see the frame. Within one realm, this costs one compare of realms.
+    #[inline]
+    pub fn realm_may_see_frame(&self, observer: Option<Gc<Realm>>, frame: &StackFrame<'_>) -> bool {
+        let Some(hook) = self.host_realm_may_see_frames_of_realm.get() else {
+            return true;
+        };
+        match (observer, Self::realm_of_frame(frame)) {
+            (Some(observer), Some(frame_realm)) if observer != frame_realm => hook(self, observer, frame_realm),
+            _ => true,
+        }
     }
 
     pub fn options(&self) -> VmOptions {
@@ -1902,6 +2017,7 @@ impl Vm {
         self.characters_to_atom_cache
             .borrow_mut()
             .fill_with(CharactersToAtomCacheEntry::default);
+        self.json_parse_cache.remove_dead_strings(sweep);
         for entry in self.key_concatenation_cache.iter() {
             entry.lhs.set(0);
             entry.rhs.set(0);
@@ -2100,6 +2216,14 @@ impl Vm {
         self.host_unrecognized_date_string.set(hook);
     }
 
+    pub fn host_console_will_print(&self) -> HostConsoleWillPrint {
+        self.host_console_will_print.get()
+    }
+
+    pub fn set_host_console_will_print(&self, hook: HostConsoleWillPrint) {
+        self.host_console_will_print.set(hook);
+    }
+
     pub fn set_on_promise_unhandled_rejection(&self, callback: Option<PromiseRejectionCallback>) {
         self.on_promise_unhandled_rejection.set(callback);
     }
@@ -2128,7 +2252,7 @@ impl Vm {
             .timeout_jobs
     }
 
-    pub(crate) fn is_running_promise_jobs(&self) -> bool {
+    pub fn is_running_promise_jobs(&self) -> bool {
         self.running_promise_jobs.get()
     }
 
@@ -2355,6 +2479,14 @@ impl Vm {
         *self.empty_string.get().expect("the VM allocates the empty string")
     }
 
+    /// The error data cell with a stack of no frames that an error data cell gives a reader that may not see its frames
+    /// (see ErrorDataCell::error_data_for()).
+    pub(crate) fn error_data_cell_without_frames(&self) -> &ErrorDataCell {
+        self.error_data_cell_without_frames
+            .get()
+            .expect("the VM allocates the error data cell without frames")
+    }
+
     /// A realm with no intrinsics, global object, global environment or host-defined data, which nothing can give it.
     /// An object that belongs to no realm lives in it, and whatever asks that realm for one of those panics.
     pub fn empty_realm(&self) -> Gc<Realm> {
@@ -2481,6 +2613,30 @@ impl Vm {
 
         // 3. If no such execution context exists, return null. Otherwise, return ec's ScriptOrModule.
         script_or_module
+    }
+
+    /// The VM whose heap is the default heap of this thread, for an embedder that is called without being handed a
+    /// VM or a cell. The thread must have such a VM.
+    #[inline]
+    pub fn of_this_thread() -> &'static Vm {
+        let vm = VM_OF_THIS_THREAD.get();
+        assert!(!vm.is_null(), "the thread has a VM");
+        // SAFETY: The VM stays at this address until it is dropped, which clears the pointer, and nothing on the
+        //         thread runs past the drop of its VM.
+        unsafe { &*vm }
+    }
+
+    /// Calls `callback` with the VM whose heap is the default heap of this thread, if it has one. The VM is only
+    /// borrowed for the call, so that no reference to it outlives the VM.
+    #[cfg(feature = "jit")]
+    pub(crate) fn with_vm_of_this_thread_if_any(callback: impl FnOnce(&Vm)) {
+        let vm = VM_OF_THIS_THREAD.get();
+        if vm.is_null() {
+            return;
+        }
+        // SAFETY: The VM stays at this address until it is dropped, which clears the pointer, and it is not dropped
+        //         during the call, which runs on its thread.
+        callback(unsafe { &*vm });
     }
 
     /// The VM whose heap `cell` lives in.
@@ -2693,6 +2849,11 @@ impl Vm {
     }
 }
 
+thread_local! {
+    /// The VM whose heap is the default heap of this thread, if there is one.
+    static VM_OF_THIS_THREAD: Cell<*const Vm> = const { Cell::new(core::ptr::null()) };
+}
+
 impl Drop for Vm {
     fn drop(&mut self) {
         if let Some(agent) = self.async_wait_agent.get() {
@@ -2714,6 +2875,10 @@ impl Drop for Vm {
         self.jit.abandon_compile_jobs();
         // The heap's final collection destroys every cell, so it has to happen while the rest of the VM exists.
         drop(self.heap.take());
+        // NB: Only the VM that the thread's slot holds lets go of it.
+        if VM_OF_THIS_THREAD.get() == core::ptr::from_mut(self).cast_const() {
+            VM_OF_THIS_THREAD.set(core::ptr::null());
+        }
     }
 }
 

@@ -85,7 +85,7 @@ fn namespace_is(namespace: Option<Utf16StringUnits<'_>>, ascii: &str) -> bool {
 }
 
 /// https://html.spec.whatwg.org/multipage/parsing.html#serializes-as-void
-fn serializes_as_void(element: NodeRef) -> bool {
+pub(crate) fn serializes_as_void(element: NodeRef) -> bool {
     let name = element
         .element_core()
         .expect("the node is an element")
@@ -429,6 +429,21 @@ impl Serializer<'_, '_> {
         units_equal_ascii(local_name, "noscript")
             && !hooks::html_serialization_step(self.main_thread, parent, HtmlSerializationStep::ScriptingIsDisabled)
     }
+}
+
+/// The HTML fragment serialization of `node`, given false and no shadow roots, as the fragment serializing algorithm
+/// steps take it for a node of an HTML document.
+/// https://html.spec.whatwg.org/multipage/parsing.html#html-fragment-serialisation-algorithm
+pub(crate) fn html_fragment_serialization(main_thread: &mut MainThread<'_>, node: NodeRef) -> Vec<u16> {
+    let mut markup = Vec::new();
+    let mut serializer = Serializer {
+        main_thread,
+        serializable_shadow_roots: false,
+        shadow_roots: &[],
+        markup: &mut markup,
+    };
+    serializer.serialize_fragment(node);
+    markup
 }
 
 /// The HTML fragment serialization of `node` given `serializable_shadow_roots` and the `shadow_root_count` shadow roots

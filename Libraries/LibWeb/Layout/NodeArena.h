@@ -22,7 +22,6 @@
 namespace Web::Layout {
 
 class Node;
-class TextNode;
 
 // A document's layout node arena, in the render state the document's style engine created, which the host reaches
 // only through the document's host. It is kept alive by the layout shells and paint objects that reach the arena.
@@ -34,7 +33,6 @@ public:
     explicit NodeArena(RenderDocument&);
     ~NodeArena();
 
-    void free_subtree(Layout::BegunRead const& read, Compositing::RustFFI::NodeSlotId);
     Node* node_if_live(Layout::BegunRead const& read, Compositing::RustFFI::NodeSlotId) const;
     RustFFI::DocumentHost* host() const { return m_render_document->host(); }
     RenderDocument const& render_document() const { return *m_render_document; }

@@ -94,6 +94,7 @@ set(SOURCES
     WebDriver/Network.cpp
     WebDriver/Proxy.cpp
     WebDriver/Response.cpp
+    WebDriver/Screenshot.cpp
     WebDriver/TimeoutsConfiguration.cpp
     WebDriver/UserPrompt.cpp
     WebView/AccessibilityNodeData.cpp
@@ -144,6 +145,8 @@ compile_ipc(Page/InputRoutingDecision.ipc Page/InputRoutingDecisionCodecs.h)
 compile_ipc(Page/InputTrace.ipc Page/InputTraceCodecs.h)
 compile_ipc(Page/TextEditingCommand.ipc Page/TextEditingCommandCodecs.h)
 compile_ipc(PixelUnits.ipc PixelUnitsCodecs.h)
+compile_ipc(ServiceWorker/CacheStorageTypes.ipc ServiceWorker/CacheStorageTypesCodecs.h)
+compile_ipc(ServiceWorker/ServiceWorkerTypes.ipc ServiceWorker/ServiceWorkerTypesCodecs.h)
 compile_ipc(UIEvents/KeyCode.ipc UIEvents/KeyCodeCodecs.h)
 compile_ipc(UIEvents/MouseButton.ipc UIEvents/MouseButtonCodecs.h)
 compile_ipc(UpgradeInsecureRequests/InsecureRequestsPolicy.ipc UpgradeInsecureRequests/InsecureRequestsPolicyCodecs.h)

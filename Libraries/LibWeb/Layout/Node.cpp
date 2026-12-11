@@ -6,37 +6,22 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/Demangle.h>
-#include <LibWeb/CSS/ComputedStyleWorkingSet.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleValues/AbstractImageStyleValue.h>
 #include <LibWeb/CSS/StyleValues/CursorStyleValue.h>
 #include <LibWeb/CSS/StyleValues/ImageStyleValue.h>
-#include <LibWeb/DOM/AbstractElement.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
-#include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/DOM/Text.h>
-#include <LibWeb/Dump.h>
 #include <LibWeb/HTML/HTMLElement.h>
-#include <LibWeb/HTML/HTMLHtmlElement.h>
-#include <LibWeb/HTML/HTMLInputElement.h>
-#include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
+#include <LibWeb/Layout/Box.h>
 #include <LibWeb/Layout/Node.h>
 #include <LibWeb/Layout/NodeArena.h>
-#include <LibWeb/Layout/TextNode.h>
-#include <LibWeb/Layout/Viewport.h>
-#include <LibWeb/Page/Page.h>
 #include <LibWeb/PaintTiming/PaintTiming.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Painting/PaintFacts.h>
 #include <LibWeb/Painting/ScrollSnap.h>
-#include <LibWeb/SVG/SVGClipPathElement.h>
-#include <LibWeb/SVG/SVGFilterElement.h>
-#include <LibWeb/SVG/SVGGradientElement.h>
-#include <LibWeb/SVG/SVGPatternElement.h>
-#include <LibWeb/SVG/SVGTextContentElement.h>
 
 #ifndef NDEBUG
 #    define LIBWEB_CHECK_RENDER_STATE_INSTALLS 1
@@ -100,54 +85,6 @@ Compositing::RustFFI::NodeSlotId Node::slot_id(Node const* node)
     return node ? node->m_slot : Compositing::RustFFI::NodeSlotId_INVALID;
 }
 
-StringView Node::class_name() const
-{
-#define LAYOUT_NODE_KIND_NAME_CASE(kind_name) \
-    case RustFFI::NodeKind::kind_name:        \
-        return #kind_name##sv;
-    switch (kind()) {
-        LAYOUT_NODE_KIND_NAME_CASE(AudioBox)
-        LAYOUT_NODE_KIND_NAME_CASE(BlockContainer)
-        LAYOUT_NODE_KIND_NAME_CASE(Box)
-        LAYOUT_NODE_KIND_NAME_CASE(BreakNode)
-        LAYOUT_NODE_KIND_NAME_CASE(CanvasBox)
-        LAYOUT_NODE_KIND_NAME_CASE(CheckBox)
-        LAYOUT_NODE_KIND_NAME_CASE(FieldSetBox)
-        LAYOUT_NODE_KIND_NAME_CASE(FrameSetBox)
-        LAYOUT_NODE_KIND_NAME_CASE(GeneratedTextNode)
-        LAYOUT_NODE_KIND_NAME_CASE(ImageBox)
-        LAYOUT_NODE_KIND_NAME_CASE(InlineNode)
-        LAYOUT_NODE_KIND_NAME_CASE(LegendBox)
-        LAYOUT_NODE_KIND_NAME_CASE(ListItemBox)
-        LAYOUT_NODE_KIND_NAME_CASE(ListItemMarkerBox)
-        LAYOUT_NODE_KIND_NAME_CASE(NavigableContainerViewport)
-        LAYOUT_NODE_KIND_NAME_CASE(Node)
-        LAYOUT_NODE_KIND_NAME_CASE(RadioButton)
-        LAYOUT_NODE_KIND_NAME_CASE(RangeInputBox)
-        LAYOUT_NODE_KIND_NAME_CASE(SVGClipBox)
-        LAYOUT_NODE_KIND_NAME_CASE(SVGForeignObjectBox)
-        LAYOUT_NODE_KIND_NAME_CASE(SVGGeometryBox)
-        LAYOUT_NODE_KIND_NAME_CASE(SVGGraphicsBox)
-        LAYOUT_NODE_KIND_NAME_CASE(SVGImageBox)
-        LAYOUT_NODE_KIND_NAME_CASE(SVGMaskBox)
-        LAYOUT_NODE_KIND_NAME_CASE(SVGPatternBox)
-        LAYOUT_NODE_KIND_NAME_CASE(SVGSVGBox)
-        LAYOUT_NODE_KIND_NAME_CASE(SVGTextBox)
-        LAYOUT_NODE_KIND_NAME_CASE(SVGTextPathBox)
-        LAYOUT_NODE_KIND_NAME_CASE(TableWrapper)
-        LAYOUT_NODE_KIND_NAME_CASE(TextAreaBox)
-        LAYOUT_NODE_KIND_NAME_CASE(TextInputBox)
-        LAYOUT_NODE_KIND_NAME_CASE(TextNode)
-        LAYOUT_NODE_KIND_NAME_CASE(VideoBox)
-        LAYOUT_NODE_KIND_NAME_CASE(Viewport)
-        LAYOUT_NODE_KIND_NAME_CASE(WordBreakOpportunityNode)
-    case RustFFI::NodeKind::Unset:
-        break;
-    }
-#undef LAYOUT_NODE_KIND_NAME_CASE
-    VERIFY_NOT_REACHED();
-}
-
 RustFFI::DocumentHost* Node::document_host() const
 {
     return m_arena->host();
@@ -161,37 +98,6 @@ Box const* Node::containing_block() const
 Box* Node::containing_block()
 {
     return static_cast<Box*>(containing_block_node_if_live());
-}
-
-void Node::pin_style_record_for_detachment()
-{
-    if (auto* node_with_style = as_if<NodeWithStyle>(*this))
-        node_with_style->pin_style_record_for_cxx_consumers();
-}
-
-void Node::prepare_subtree_for_detach_from_layout_tree()
-{
-    RustFFI::render_state_prepare_subtree_for_detach(document_host(), slot_id(this));
-}
-
-bool NodeWithStyle::establishes_an_absolute_positioning_containing_block() const
-{
-    return RustFFI::layout_row_establishes_an_absolute_positioning_containing_block(document_host(), Node::slot_id(this));
-}
-
-bool NodeWithStyle::establishes_a_fixed_positioning_containing_block() const
-{
-    return RustFFI::layout_row_establishes_a_fixed_positioning_containing_block(document_host(), Node::slot_id(this));
-}
-
-bool NodeWithStyle::has_css_transform() const
-{
-    return RustFFI::layout_row_has_css_transform(document_host(), Node::slot_id(this));
-}
-
-GC::Ptr<HTML::LocalNavigable> Node::navigable() const
-{
-    return document().navigable();
 }
 
 bool NodeWithStyle::is_positioned() const
@@ -518,35 +424,6 @@ void NodeWithStyle::refresh_style_from_arena(CSS::StyleRecordID record, CSS::Com
         attach_style_resources();
 }
 
-String Node::debug_description() const
-{
-    StringBuilder builder;
-    builder.append(class_name());
-    if (dom_node()) {
-        builder.appendff("<{}>", dom_node()->node_name());
-        if (dom_node()->is_element()) {
-            auto& element = static_cast<DOM::Element const&>(*dom_node());
-            if (element.id().has_value())
-                builder.appendff("#{}", element.id().value());
-            for (auto const& class_name : element.class_names())
-                builder.appendff(".{}", class_name);
-        }
-    } else {
-        builder.append("(anonymous)"sv);
-    }
-    return MUST(builder.to_string());
-}
-
-bool Node::is_atomic_inline() const
-{
-    return RustFFI::layout_row_is_atomic_inline(document_host(), slot_id(this));
-}
-
-bool Node::is_fragmented_inline() const
-{
-    return RustFFI::layout_row_is_fragmented_inline(document_host(), slot_id(this));
-}
-
 void NodeWithStyle::set_computed_values(Layout::BegunRead const& read, NonnullRefPtr<CSS::ComputedValues const> computed_values)
 {
     CSS::StyleRecordID record;
@@ -682,11 +559,6 @@ void NodeWithStyle::did_update_style_record()
     document().forget_snapped_areas_of_scroll_container(*snap_container);
 }
 
-void NodeWithStyle::synchronize_table_span_data()
-{
-    RustFFI::render_state_restamp_table_spans(document_host(), slot_id(this));
-}
-
 bool overflow_value_makes_box_a_scroll_container(CSS::Overflow overflow)
 {
     switch (overflow) {
@@ -805,46 +677,6 @@ DOM::Document const& Node::document() const
 {
     VERIFY(m_arena->document());
     return *m_arena->document();
-}
-
-// https://drafts.csswg.org/css-ui/#propdef-user-select
-CSS::UserSelect Node::user_select_used_value() const
-{
-    if (!has_style_or_parent_with_style())
-        return CSS::UserSelect::None;
-
-    if (!is_generated_for_pseudo_element()) {
-        if (auto const* node = dom_node())
-            return node->user_select_used_value();
-    }
-
-    auto const* style_source = as_if<NodeWithStyle>(*this);
-    if (!style_source)
-        style_source = parent();
-    auto computed_value = style_source->user_select();
-    if (computed_value != CSS::UserSelect::Auto)
-        return computed_value;
-
-    if (is_generated_for_before_pseudo_element() || is_generated_for_after_pseudo_element())
-        return CSS::UserSelect::None;
-
-    if (auto parent_node = parent())
-        return parent_node->user_select_used_value();
-
-    return CSS::UserSelect::Text;
-}
-
-void Node::set_needs_layout_update(DOM::SetNeedsLayoutReason reason)
-{
-    if constexpr (UPDATE_LAYOUT_DEBUG) {
-        // NOTE: We check some conditions here to avoid debug spam in documents that don't do layout.
-        if (!needs_layout_update()) {
-            auto navigable = this->navigable();
-            if (navigable && navigable->active_document() == GC::Ptr { &document() })
-                dbgln_if(UPDATE_LAYOUT_DEBUG, "NEED LAYOUT {}", DOM::to_string(reason));
-        }
-    }
-    RustFFI::render_state_set_needs_layout_update(document_host(), slot_id(this));
 }
 
 }

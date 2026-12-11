@@ -39,6 +39,10 @@ public:
     // No event announces a change of the seekable ranges alone, so whoever changes them says so.
     void seekable_ranges_changed() { update_timeline(); }
 
+    // No event announces a change of the muted content attribute while the muted state is "default", so whoever
+    // changes it says so.
+    void muted_attribute_changed() { update_volume_and_mute_indicator(); }
+
 private:
     void create_shadow_tree();
 
@@ -48,13 +52,13 @@ private:
     };
 
     template<typename T, CallableAs<bool, MediaControls&, T&> Handler>
-    GC::Ref<DOM::IDLEventListener> add_event_listener(JS::Realm&, DOM::EventTarget&, Utf16FlyString const& event_name, ListenOnce, Handler);
+    GC::Ref<DOM::IDLEventListener> add_event_listener(EnvironmentSettingsObject&, DOM::EventTarget&, Utf16FlyString const& event_name, ListenOnce, Handler);
     template<CallableAs<bool, MediaControls&> Handler>
-    GC::Ref<DOM::IDLEventListener> add_event_listener(JS::Realm&, DOM::EventTarget&, Utf16FlyString const& event_name, Handler);
+    GC::Ref<DOM::IDLEventListener> add_event_listener(EnvironmentSettingsObject&, DOM::EventTarget&, Utf16FlyString const& event_name, Handler);
     template<CallableAs<bool, MediaControls&, UIEvents::MouseEventData const&> Handler>
-    GC::Ref<DOM::IDLEventListener> add_event_listener(JS::Realm&, DOM::EventTarget&, Utf16FlyString const& event_name, Handler);
+    GC::Ref<DOM::IDLEventListener> add_event_listener(EnvironmentSettingsObject&, DOM::EventTarget&, Utf16FlyString const& event_name, Handler);
     template<CallableAs<bool, MediaControls&, UIEvents::MouseEventData const&> Handler>
-    GC::Ref<DOM::IDLEventListener> add_event_listener(JS::Realm&, DOM::EventTarget&, Utf16FlyString const& event_name, ListenOnce, Handler);
+    GC::Ref<DOM::IDLEventListener> add_event_listener(EnvironmentSettingsObject&, DOM::EventTarget&, Utf16FlyString const& event_name, ListenOnce, Handler);
 
     void remove_event_listeners();
     void remove_scrubbing_mousemove_listener();

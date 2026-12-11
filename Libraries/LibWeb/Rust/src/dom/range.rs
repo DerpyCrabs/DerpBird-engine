@@ -148,10 +148,19 @@ pub struct RangeCell {
 
 impl RangeCell {
     #[inline(always)]
-    pub(super) fn core(&self) -> &RangeCore {
+    pub(crate) fn core(&self) -> &RangeCore {
         // SAFETY: Every range embeds its core RANGE_CORE_OFFSET bytes into its cell, which AbstractRange.cpp asserts.
         unsafe { &*(self as *const Self).byte_add(RANGE_CORE_OFFSET).cast::<RangeCore>() }
     }
+}
+
+/// The start and the end of `range`.
+pub(crate) fn range_boundary_points<'a>(
+    main_thread: &'a MainThread<'_>,
+    range: &RangeCell,
+) -> ((Node<'a>, u32), (Node<'a>, u32)) {
+    let core = range.core();
+    (core.start(main_thread), core.end(main_thread))
 }
 
 /// The core of the range whose cell starts at `cell`.
@@ -652,28 +661,60 @@ pub(super) fn adjust_live_ranges_for_normalize(
 ///
 /// Answers which DOMException to throw, if one is thrown. The caller tells the range's document, selection and
 /// highlights of the change.
-pub(super) fn set_the_start_or_end(
+pub(crate) fn set_the_start_or_end(
     main_thread: &MainThread<'_>,
     range: &RangeCore,
     node: Node<'_>,
     node_offset: u32,
     start_or_end: StartOrEnd,
 ) -> RangeException {
+    match start_and_end_after_setting(
+        range.start(main_thread),
+        range.end(main_thread),
+        node,
+        node_offset,
+        start_or_end,
+    ) {
+        Ok(((start_node, start_offset), (end_node, end_offset))) => {
+            range.set_start(start_node.pointer(), start_offset);
+            range.set_end(end_node.pointer(), end_offset);
+            RangeException::None
+        }
+        Err(exception) => exception,
+    }
+}
+
+/// A boundary point, https://dom.spec.whatwg.org/#concept-range-bp, as a node and an offset.
+pub(crate) type NodeAndOffset<'a> = (Node<'a>, u32);
+
+/// https://dom.spec.whatwg.org/#concept-range-bp-set
+///
+/// The start and the end that a range whose start is `start` and whose end is `end` has after its start or end is set
+/// to the boundary point (`node`, `node_offset`), or the DOMException that setting it throws.
+pub(crate) fn start_and_end_after_setting<'a>(
+    start: NodeAndOffset<'a>,
+    end: NodeAndOffset<'a>,
+    node: Node<'a>,
+    node_offset: u32,
+    start_or_end: StartOrEnd,
+) -> Result<(NodeAndOffset<'a>, NodeAndOffset<'a>), RangeException> {
     // To set the start or end of a range to a boundary point (node, offset):
 
     // 1. If node is a doctype, then throw an "InvalidNodeTypeError" DOMException.
     if node.node_type() == NodeType::DOCUMENT_TYPE_NODE {
-        return RangeException::InvalidNodeTypeError;
+        return Err(RangeException::InvalidNodeTypeError);
     }
 
     // 2. If offset is greater than node’s length, then throw an "IndexSizeError" DOMException.
     if node_offset as usize > node.length() {
-        return RangeException::IndexSizeError;
+        return Err(RangeException::IndexSizeError);
     }
 
     // 3. Let boundaryPoint be the boundary point (node, offset).
     let boundary_point = (node, node_offset);
-    let range_root_is_not_node_root = range.root(main_thread) != node.root().pointer();
+    // NB: The root of a live range is the root of its start node.
+    let range_root_is_not_node_root = start.0.root().pointer() != node.root().pointer();
+    let (mut start, mut end) = (start, end);
 
     // 4. Switch on how these steps were invoked:
     match start_or_end {
@@ -682,31 +723,29 @@ pub(super) fn set_the_start_or_end(
             // 1. If range’s root is not node’s root or boundaryPoint is after range’s end, then set range’s end to
             //    boundaryPoint.
             if range_root_is_not_node_root
-                || position_of_boundary_point(boundary_point, range.end(main_thread))
-                    == RelativeBoundaryPointPosition::After
+                || position_of_boundary_point(boundary_point, end) == RelativeBoundaryPointPosition::After
             {
-                range.set_end(node.pointer(), node_offset);
+                end = boundary_point;
             }
 
             // 2. Set range’s start to boundaryPoint.
-            range.set_start(node.pointer(), node_offset);
+            start = boundary_point;
         }
         // -> If these steps were invoked as "set the end"
         StartOrEnd::End => {
             // 1. If range’s root is not node’s root or boundaryPoint is before range’s start, then set range’s start
             //    to boundaryPoint.
             if range_root_is_not_node_root
-                || position_of_boundary_point(boundary_point, range.start(main_thread))
-                    == RelativeBoundaryPointPosition::Before
+                || position_of_boundary_point(boundary_point, start) == RelativeBoundaryPointPosition::Before
             {
-                range.set_start(node.pointer(), node_offset);
+                start = boundary_point;
             }
 
             // 2. Set range’s end to boundaryPoint.
-            range.set_end(node.pointer(), node_offset);
+            end = boundary_point;
         }
     }
-    RangeException::None
+    Ok((start, end))
 }
 
 /// How compareBoundaryPoints() compares, laid out as C++'s DOM::Range::HowToCompareBoundaryPoints, whose values these
@@ -828,7 +867,12 @@ fn is_point_in_range(
 }
 
 /// https://dom.spec.whatwg.org/#dom-range-comparepoint
-fn compare_point(main_thread: &MainThread<'_>, this: &RangeCore, node: Node<'_>, node_offset: u32) -> RangeComparison {
+pub(crate) fn compare_point(
+    main_thread: &MainThread<'_>,
+    this: &RangeCore,
+    node: Node<'_>,
+    node_offset: u32,
+) -> RangeComparison {
     // The comparePoint(node, offset) method steps are:
 
     // 1. If node’s root is not this’s root, then throw a "WrongDocumentError" DOMException.
@@ -863,10 +907,17 @@ fn compare_point(main_thread: &MainThread<'_>, this: &RangeCore, node: Node<'_>,
 
 /// https://dom.spec.whatwg.org/#dom-range-intersectsnode
 fn intersects_node(main_thread: &MainThread<'_>, this: &RangeCore, node: Node<'_>) -> bool {
+    boundary_points_intersect_node(this.start(main_thread), this.end(main_thread), node)
+}
+
+/// The steps of intersectsNode(node) for a range from `start` to `end`.
+/// https://dom.spec.whatwg.org/#dom-range-intersectsnode
+pub(crate) fn boundary_points_intersect_node(start: (Node<'_>, u32), end: (Node<'_>, u32), node: Node<'_>) -> bool {
     // The intersectsNode(node) method steps are:
 
     // 1. If node’s root is not this’s root, then return false.
-    if node.root().pointer() != this.root(main_thread) {
+    // NB: The root of a live range is the root of its start node.
+    if node.root() != start.0.root() {
         return false;
     }
 
@@ -882,9 +933,8 @@ fn intersects_node(main_thread: &MainThread<'_>, this: &RangeCore, node: Node<'_
     let node_offset = offset(node.index());
 
     // 5. If (parent, offset) is before end and (parent, offset + 1) is after start, then return true.
-    if position_of_boundary_point((parent, node_offset), this.end(main_thread)) == RelativeBoundaryPointPosition::Before
-        && position_of_boundary_point((parent, node_offset + 1), this.start(main_thread))
-            == RelativeBoundaryPointPosition::After
+    if position_of_boundary_point((parent, node_offset), end) == RelativeBoundaryPointPosition::Before
+        && position_of_boundary_point((parent, node_offset + 1), start) == RelativeBoundaryPointPosition::After
     {
         return true;
     }
@@ -1168,7 +1218,7 @@ pub(super) fn select(range: &RangeCore, node: Node<'_>) -> RangeException {
 }
 
 /// https://dom.spec.whatwg.org/#dom-range-collapse
-fn collapse(range: &RangeCore, to_start: bool) {
+pub(crate) fn collapse(range: &RangeCore, to_start: bool) {
     // The collapse(toStart) method steps are to, if toStart is true, set end to start; otherwise set start to end.
     match to_start {
         true => range.set_end(range.start_container(), range.start_offset.get()),
@@ -1279,6 +1329,18 @@ fn stringify(main_thread: &MainThread<'_>, range: &RangeCore) -> ak::Utf16String
 
     // 6. Return s.
     s.into_string()
+}
+
+/// Whether `node` is contained in `range`.
+/// https://dom.spec.whatwg.org/#contained
+pub(crate) fn range_contains_node(main_thread: &MainThread<'_>, range: &RangeCell, node: Node<'_>) -> bool {
+    contains_node(main_thread, range.core(), node)
+}
+
+/// The common ancestor of `range`.
+/// https://dom.spec.whatwg.org/#concept-range-common-ancestor
+pub(crate) fn range_common_ancestor<'a>(main_thread: &'a MainThread<'_>, range: &RangeCell) -> Node<'a> {
+    get_the_common_ancestor(main_thread, range.core())
 }
 
 /// https://dom.spec.whatwg.org/#contained

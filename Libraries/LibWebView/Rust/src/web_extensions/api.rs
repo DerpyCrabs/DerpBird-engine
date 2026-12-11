@@ -1,0 +1,356 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! The Hub's side of the APIs that extension pages call through the `browser` and `chrome` objects. The renderer that
+//! sends a request may be compromised, so each request is checked here before the Hub acts on it.
+
+use serde_json::{Value, json};
+
+use super::registry::Extension;
+use super::storage::{self, AreaName, ExtensionStorage, Outcome};
+
+/// The longest JSON of the arguments of a request that the Hub reads, for the functions that take the most.
+pub const MAX_ARGUMENTS_LENGTH: usize = 64 * 1024 * 1024;
+
+/// The longest JSON of the arguments of most functions, which take a few small values.
+pub const SMALL_ARGUMENTS_LENGTH: usize = 4 * 1024;
+
+/// The longest name of a namespace or of a function that the Hub reads.
+const MAX_NAME_LENGTH: usize = 64;
+
+/// The browser, as extensions see it.
+pub struct BrowserInfo<'a> {
+    pub name: &'a str,
+    pub version: &'a str,
+}
+
+/// Whether the manifest asks for the API permission, such as "storage".
+pub fn has_permission(extension: &Extension, permission: &str) -> bool {
+    extension.manifest.permissions.api.iter().any(|name| name == permission)
+}
+
+/// What the pages of the extension need from their start, as JSON, from which the renderer builds their API: the
+/// extension's ID, the base of its URLs, its manifest, its messages in the user's locale, what the browser is, and the
+/// quotas of its storage if it may use storage.
+pub fn bootstrap(extension: &Extension, base_url: &str, browser: &BrowserInfo) -> String {
+    let storage = if has_permission(extension, "storage") {
+        storage::quota_constants()
+    } else {
+        Value::Null
+    };
+    json!({
+        "id": extension.id,
+        "baseURL": base_url,
+        // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime/getBrowserInfo
+        // NB: The browser has no build ID to give.
+        "browserInfo": { "name": browser.name, "vendor": browser.name, "version": browser.version },
+        "manifest": extension.manifest_json,
+        "messages": extension.messages.bootstrap_catalog(),
+        "uiLanguage": extension.messages.ui_locale(),
+        "storage": storage,
+    })
+    .to_string()
+}
+
+/// What the Hub does for a request.
+#[derive(Debug, PartialEq)]
+pub enum Answer {
+    /// The call resolves with the JSON.
+    Result(String),
+    /// The call rejects with the message.
+    Error(String),
+    /// The message, as JSON, goes to the other pages of the extension, whose answer the call resolves with.
+    SendMessage(String),
+    /// The call resolves with nothing. If items of the extension's storage changed, storage.onChanged fires in its
+    /// pages with these arguments, as JSON.
+    StorageChanged(Option<String>),
+}
+
+/// The error of a message that nothing receives.
+// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime/sendMessage
+pub const NO_RECEIVER_ERROR: &str = "Could not establish connection. Receiving end does not exist.";
+
+/// Runs the function of the namespace that a page of the extension with the ID called, with the arguments, a JSON
+/// array. The extension has the storage if it may use storage.
+pub fn handle_request(
+    extension_id: &str,
+    storage: Option<&mut ExtensionStorage>,
+    namespace: &str,
+    function: &str,
+    arguments_json: &str,
+) -> Answer {
+    let arguments = match read_arguments(namespace, function, arguments_json) {
+        Ok(arguments) => arguments,
+        Err(error) => return Answer::Error(error),
+    };
+    if let Some(area) = namespace.strip_prefix("storage.") {
+        return storage_request(storage, area, function, &arguments).unwrap_or_else(Answer::Error);
+    }
+    let answer = match (namespace, function) {
+        ("runtime", "getPlatformInfo") => {
+            expect_no_arguments(&arguments).map(|()| Answer::Result(platform_info().to_string()))
+        }
+        ("runtime", "sendMessage") => send_message(extension_id, &arguments),
+        _ => Err(format!("{namespace}.{function}() is not supported")),
+    };
+    answer.unwrap_or_else(Answer::Error)
+}
+
+/// The longest JSON of the arguments of the function of the namespace, or none if the Hub has no such function.
+fn arguments_limit(namespace: &str, function: &str) -> Option<usize> {
+    match (namespace, function) {
+        ("runtime", "getPlatformInfo") => Some(SMALL_ARGUMENTS_LENGTH),
+        ("runtime", "sendMessage") => Some(MAX_ARGUMENTS_LENGTH),
+        (
+            "storage.local" | "storage.sync" | "storage.session",
+            "get" | "getBytesInUse" | "set" | "remove" | "clear",
+        ) => Some(MAX_ARGUMENTS_LENGTH),
+        _ => None,
+    }
+}
+
+/// Checks a request to the function of the namespace before the Hub reads its arguments: that the Hub has the function,
+/// and that the JSON of its arguments, of the length in bytes of UTF-8, is not too long for it.
+pub fn check_request(namespace: &str, function: &str, arguments_length: usize) -> Result<(), String> {
+    // NB: The names come from a page that may be compromised, so the error repeats only short ones.
+    if namespace.len() > MAX_NAME_LENGTH || function.len() > MAX_NAME_LENGTH {
+        return Err("The name of the function is too long".to_owned());
+    }
+    let Some(limit) = arguments_limit(namespace, function) else {
+        return Err(format!("{namespace}.{function}() is not supported"));
+    };
+    if arguments_length > limit {
+        return Err(format!("The arguments are longer than {limit} bytes of UTF-8"));
+    }
+    Ok(())
+}
+
+/// Reads the arguments of a request to the function of the namespace, a JSON array, once check_request() passes.
+pub fn read_arguments(namespace: &str, function: &str, arguments_json: &str) -> Result<Vec<Value>, String> {
+    check_request(namespace, function, arguments_json.len())?;
+    match parse_json(arguments_json, "The arguments are")? {
+        Value::Array(arguments) => Ok(arguments),
+        _ => Err("The arguments are not a list".to_owned()),
+    }
+}
+
+/// Parses JSON that a page sent, or says why the Hub does not read it, with the subject of the error, such as "The
+/// arguments are".
+// NB: The page counts the length of JSON in UTF-16 code units, and the Hub in bytes of UTF-8, so JSON with characters
+//     outside ASCII can pass the page's check and fail the Hub's. serde_json also refuses JSON that nests deeper than
+//     128, and the escape of a lone surrogate, which JSON.stringify() makes of a string with one.
+fn parse_json(json: &str, subject: &str) -> Result<Value, String> {
+    if json.len() > MAX_ARGUMENTS_LENGTH {
+        return Err(format!("{subject} longer than {MAX_ARGUMENTS_LENGTH} bytes of UTF-8"));
+    }
+    serde_json::from_str::<Value>(json).map_err(|error| format!("{subject} not valid JSON: {error}"))
+}
+
+/// Why the text is not JSON that a page may answer a message with, if it is not.
+pub fn response_error(json: &str) -> Option<String> {
+    parse_json(json, "The response is").err()
+}
+
+// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime/sendMessage
+fn send_message(extension_id: &str, arguments: &[Value]) -> Result<Answer, String> {
+    let [target, message, options] = arguments else {
+        return Err("Wrong number of arguments".to_owned());
+    };
+    if !options.is_null() && !options.is_object() {
+        return Err("The options are not an object".to_owned());
+    }
+    // FIXME: Let extensions send messages to other extensions.
+    if !target.is_null() && target.as_str() != Some(extension_id) {
+        return Err(NO_RECEIVER_ERROR.to_owned());
+    }
+    Ok(Answer::SendMessage(message.to_string()))
+}
+
+// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/storage
+fn storage_request(
+    storage: Option<&mut ExtensionStorage>,
+    area: &str,
+    function: &str,
+    arguments: &[Value],
+) -> Result<Answer, String> {
+    let Some(storage) = storage else {
+        return Err("The extension does not have the storage permission".to_owned());
+    };
+    let Some(area) = AreaName::parse(area) else {
+        return Err(format!("storage.{area} is not supported"));
+    };
+    Ok(match storage.handle(area, function, arguments)? {
+        Outcome::Result(json) => Answer::Result(json),
+        Outcome::Changed(event_arguments) => Answer::StorageChanged(event_arguments),
+    })
+}
+
+fn expect_no_arguments(arguments: &[Value]) -> Result<(), String> {
+    if arguments.iter().any(|argument| !argument.is_null()) {
+        return Err("Too many arguments".to_owned());
+    }
+    Ok(())
+}
+
+// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime/PlatformInfo
+fn platform_info() -> Value {
+    let os = if cfg!(target_os = "macos") {
+        "mac"
+    } else if cfg!(target_os = "windows") {
+        "win"
+    } else if cfg!(target_os = "android") {
+        "android"
+    } else if cfg!(target_os = "openbsd") {
+        "openbsd"
+    } else {
+        "linux"
+    };
+    let arch = if cfg!(target_arch = "x86_64") {
+        "x86-64"
+    } else if cfg!(target_arch = "x86") {
+        "x86-32"
+    } else if cfg!(target_arch = "aarch64") {
+        "aarch64"
+    } else if cfg!(target_arch = "arm") {
+        "arm"
+    } else {
+        "noarch"
+    };
+    json!({ "os": os, "arch": arch })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ID: &str = "test@extensions.tests.ladybird.org";
+
+    fn is_error(answer: &Answer) -> bool {
+        matches!(answer, Answer::Error(_))
+    }
+
+    #[test]
+    fn platform_info_takes_no_arguments() {
+        let Answer::Result(info) = handle_request(ID, None, "runtime", "getPlatformInfo", "[]") else {
+            panic!("getPlatformInfo() fails");
+        };
+        let info: Value = serde_json::from_str(&info).unwrap();
+        assert!(info["os"].is_string());
+        assert!(info["arch"].is_string());
+        assert!(!is_error(&handle_request(
+            ID,
+            None,
+            "runtime",
+            "getPlatformInfo",
+            "[null]"
+        )));
+        assert!(is_error(&handle_request(ID, None, "runtime", "getPlatformInfo", "[1]")));
+    }
+
+    #[test]
+    fn messages_go_only_to_the_extension_itself() {
+        let message = Answer::SendMessage(r#"{"b":1,"a":[2]}"#.to_owned());
+        assert_eq!(
+            handle_request(ID, None, "runtime", "sendMessage", r#"[null,{"b":1,"a":[2]},null]"#),
+            message
+        );
+        let to_itself = format!(r#"["{ID}",{{"b":1,"a":[2]}},{{}}]"#);
+        assert_eq!(handle_request(ID, None, "runtime", "sendMessage", &to_itself), message);
+        assert_eq!(
+            handle_request(ID, None, "runtime", "sendMessage", r#"["other@example.org",1,null]"#),
+            Answer::Error(NO_RECEIVER_ERROR.to_owned())
+        );
+        assert!(is_error(&handle_request(
+            ID,
+            None,
+            "runtime",
+            "sendMessage",
+            "[null,1]"
+        )));
+        assert!(is_error(&handle_request(
+            ID,
+            None,
+            "runtime",
+            "sendMessage",
+            "[null,1,2]"
+        )));
+    }
+
+    #[test]
+    fn storage_needs_the_permission() {
+        let mut storage = ExtensionStorage::new(None, false);
+        assert_eq!(
+            handle_request(ID, Some(&mut storage), "storage.local", "set", r#"[{"a":1}]"#),
+            Answer::StorageChanged(Some(r#"[{"a":{"newValue":1}},"local"]"#.to_owned()))
+        );
+        assert_eq!(
+            handle_request(ID, Some(&mut storage), "storage.local", "get", r#"["a"]"#),
+            Answer::Result(r#"{"a":1}"#.to_owned())
+        );
+        assert!(is_error(&handle_request(
+            ID,
+            Some(&mut storage),
+            "storage.other",
+            "get",
+            "[null]"
+        )));
+        assert_eq!(
+            handle_request(ID, None, "storage.local", "get", "[null]"),
+            Answer::Error("The extension does not have the storage permission".to_owned())
+        );
+    }
+
+    #[test]
+    fn requests_that_are_not_understood_fail() {
+        assert_eq!(
+            handle_request(ID, None, "runtime", "nothing", "[]"),
+            Answer::Error("runtime.nothing() is not supported".to_owned())
+        );
+        assert!(is_error(&handle_request(ID, None, "runtime", "getPlatformInfo", "{}")));
+        assert!(is_error(&handle_request(ID, None, "runtime", "getPlatformInfo", "[")));
+        assert!(is_error(&handle_request(
+            ID,
+            None,
+            "runtime",
+            "getPlatformInfo",
+            &"[".repeat(100_000)
+        )));
+        assert!(response_error("{").is_some_and(|error| error.starts_with("The response is not valid JSON")));
+        assert!(response_error("[1]").is_none());
+        assert!(response_error(&format!("{}{}", "[".repeat(200), "]".repeat(200))).is_some());
+        assert!(response_error(r#""\ud800""#).is_some());
+    }
+
+    #[test]
+    fn requests_are_checked_before_their_arguments_are_read() {
+        let long_name = "a".repeat(MAX_NAME_LENGTH + 1);
+        for (namespace, function) in [(long_name.as_str(), "getPlatformInfo"), ("runtime", long_name.as_str())] {
+            assert_eq!(
+                handle_request(ID, None, namespace, function, "["),
+                Answer::Error("The name of the function is too long".to_owned())
+            );
+        }
+        assert_eq!(
+            handle_request(ID, None, "nothing", "nothing", "["),
+            Answer::Error("nothing.nothing() is not supported".to_owned())
+        );
+        let long_arguments = format!("[{}]", " ".repeat(SMALL_ARGUMENTS_LENGTH));
+        assert_eq!(
+            handle_request(ID, None, "runtime", "getPlatformInfo", &long_arguments),
+            Answer::Error(format!(
+                "The arguments are longer than {SMALL_ARGUMENTS_LENGTH} bytes of UTF-8"
+            ))
+        );
+        let arguments = format!("[{}]", " ".repeat(SMALL_ARGUMENTS_LENGTH - 2));
+        assert!(!is_error(&handle_request(
+            ID,
+            None,
+            "runtime",
+            "getPlatformInfo",
+            &arguments
+        )));
+    }
+}

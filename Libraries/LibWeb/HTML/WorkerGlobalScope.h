@@ -11,7 +11,6 @@
 #include <AK/RefCounted.h>
 #include <AK/Utf16String.h>
 #include <LibCore/Socket.h>
-#include <LibJS/Forward.h>
 #include <LibURL/URL.h>
 #include <LibWeb/DOM/EventTarget.h>
 #include <LibWeb/Export.h>
@@ -33,22 +32,7 @@ class WorkerGlobalScope;
 
 namespace Web::Bindings {
 
-WEB_API HTML::WorkerGlobalScope* worker_global_scope_from_global_object(JS::Object&);
-WEB_API HTML::WorkerGlobalScope const* worker_global_scope_from_global_object(JS::Object const&);
-WEB_API JS::Realm& main_world_realm(HTML::WorkerGlobalScope const&);
 WEB_API void initialize_worker_web_interfaces(HTML::WorkerGlobalScope&);
-
-}
-
-namespace Web::ServiceWorker {
-
-class ServiceWorkerGlobalScope;
-
-}
-
-namespace Web::Bindings {
-
-WEB_API ServiceWorker::ServiceWorkerGlobalScope* service_worker_global_scope_from_global_object(JS::Object&);
 
 }
 
@@ -63,15 +47,12 @@ class WEB_API WorkerGlobalScope
     WEB_WRAPPABLE(WorkerGlobalScope, DOM::EventTarget);
     GC_DECLARE_ALLOCATOR(WorkerGlobalScope);
 
-    friend JS::Realm& Bindings::main_world_realm(WorkerGlobalScope const&);
     friend void Bindings::initialize_worker_web_interfaces(WorkerGlobalScope&);
 
 public:
     using Owner = Variant<SerializedDocument, SerializedWorkerGlobalScope>;
 
     virtual ~WorkerGlobalScope() override;
-
-    JS::Realm& realm() const;
 
     // ^WindowOrWorkerGlobalScopeMixin
     virtual DOM::EventTarget& this_impl() override { return *this; }
@@ -87,7 +68,10 @@ public:
 
     GC::Ref<WorkerLocation> location() const;
     GC::Ref<WorkerNavigator> navigator() const;
-    WebIDL::ExceptionOr<void> import_scripts(Vector<Utf16String> const& urls, PerformTheFetchHook = nullptr);
+    // NB: The Rust bindings run each classic script with rethrow errors set to true. run_classic_script returns false if
+    //     the script rethrew an exception, which aborts these steps and which the bindings then rethrow.
+    WebIDL::ExceptionOr<void> import_scripts(Vector<Utf16String> const& urls, Function<bool(ClassicScript&)> const& run_classic_script, PerformTheFetchHook = nullptr);
+    virtual PerformTheFetchHook import_scripts_perform_the_fetch_hook() { return nullptr; }
 
     GC::Ref<CSS::FontFaceSet> fonts();
 
@@ -123,6 +107,7 @@ public:
     void terminate_a_worker();
 
     void initialize_policy_container(GC::Ref<Fetch::Infrastructure::ResponseView const> response, GC::Ref<EnvironmentSettingsObject> environment);
+    void set_policy_container(NonnullRefPtr<PolicyContainer>);
     [[nodiscard]] bool check_embedder_policy(EmbedderPolicy const& owner_policy) const;
     [[nodiscard]] ContentSecurityPolicy::Directives::Directive::Result run_csp_initialization() const;
 

@@ -40,14 +40,13 @@ class HTMLOrSVGScriptElement {
 public:
     virtual ~HTMLOrSVGScriptElement() = default;
 
-    bool is_force_async() const { return has_script_flag(DOM::RustFFI::SCRIPT_FORCE_ASYNC); }
     bool is_ready_to_be_parser_executed() const { return has_script_flag(DOM::RustFFI::SCRIPT_READY_TO_BE_PARSER_EXECUTED); }
     bool is_parser_inserted() const { return !!m_parser_document; }
 
-    void set_parser_document(Badge<XMLDocumentBuilder, HTMLParser>, DOM::Document& document) { m_parser_document = &document; }
-    void set_force_async(Badge<XMLDocumentBuilder, HTMLParser>, bool force_async) { set_script_flag(DOM::RustFFI::SCRIPT_FORCE_ASYNC, force_async); }
-    void set_already_started(Badge<XMLDocumentBuilder, HTMLParser>, bool already_started) { set_script_flag(DOM::RustFFI::SCRIPT_ALREADY_STARTED, already_started); }
-    void prepare_script(Badge<XMLDocumentBuilder, HTMLParser>) { prepare_script(); }
+    void set_parser_document(Badge<XMLParser, HTMLParser>, DOM::Document& document) { m_parser_document = &document; }
+    void set_force_async(Badge<XMLParser, HTMLParser>, bool force_async) { set_script_flag(DOM::RustFFI::SCRIPT_FORCE_ASYNC, force_async); }
+    void set_already_started(Badge<XMLParser, HTMLParser>, bool already_started) { set_script_flag(DOM::RustFFI::SCRIPT_ALREADY_STARTED, already_started); }
+    void prepare_script(Badge<XMLParser, HTMLParser>) { prepare_script(); }
 
     void execute_script();
 
@@ -57,6 +56,10 @@ public:
     void set_source_line_number(Badge<HTMLParser>, size_t source_line_number) { m_source_line_number = source_line_number; }
     void set_string_text(Utf16View value) { m_script_text = Utf16String::from_utf16(value); }
     void set_script_text_from_parser();
+
+    // NB: What ParserChildrenChangeScope does, for the HTML parser in Rust/src/html/parser.rs.
+    bool begin_parser_children_change() { return exchange(m_parser_is_changing_children, true); }
+    void end_parser_children_change(bool was_changing_children) { m_parser_is_changing_children = was_changing_children; }
 
     class ParserChildrenChangeScope {
         AK_MAKE_NONCOPYABLE(ParserChildrenChangeScope);

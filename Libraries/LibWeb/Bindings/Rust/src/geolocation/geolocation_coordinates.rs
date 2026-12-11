@@ -11,8 +11,9 @@ use core::ffi::c_void;
 
 use libjs_rust::api::{Trace, Vm};
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::interface::{Ref, Wrappable, allocate, cell_into_abi};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 
 /// Web::Geolocation::CoordinatesData.
 #[repr(C)]
@@ -65,37 +66,38 @@ impl GeolocationCoordinates {
         })
     }
 
-    pub(crate) fn accuracy(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn accuracy(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.accuracy)
     }
 
-    pub(crate) fn latitude(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn latitude(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.latitude)
     }
 
-    pub(crate) fn longitude(&self, _: &mut CallContext) -> WebIdlResult<f64> {
+    pub(crate) fn longitude(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
         Ok(self.longitude)
     }
 
-    pub(crate) fn altitude(&self, _: &mut CallContext) -> WebIdlResult<Option<f64>> {
+    pub(crate) fn altitude(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<f64>> {
         Ok(self.altitude)
     }
 
-    pub(crate) fn altitude_accuracy(&self, _: &mut CallContext) -> WebIdlResult<Option<f64>> {
+    pub(crate) fn altitude_accuracy(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<f64>> {
         Ok(self.altitude_accuracy)
     }
 
-    pub(crate) fn heading(&self, _: &mut CallContext) -> WebIdlResult<Option<f64>> {
+    pub(crate) fn heading(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<f64>> {
         Ok(self.heading)
     }
 
-    pub(crate) fn speed(&self, _: &mut CallContext) -> WebIdlResult<Option<f64>> {
+    pub(crate) fn speed(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<f64>> {
         Ok(self.speed)
     }
 }
 
 /// A new GeolocationCoordinates with the data.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_geolocation_create_geolocation_coordinates(vm: &Vm, data: &CoordinatesData) -> *mut c_void {
+pub extern "C" fn web_rust_geolocation_create_geolocation_coordinates(data: &CoordinatesData) -> *mut c_void {
+    let vm = Vm::of_this_thread();
     cell_into_abi(GeolocationCoordinates::create(vm, data))
 }

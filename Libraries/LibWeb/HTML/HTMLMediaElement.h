@@ -20,7 +20,6 @@
 #include <LibGC/Function.h>
 #include <LibGC/RootVector.h>
 #include <LibGfx/Rect.h>
-#include <LibJS/Forward.h>
 #include <LibMedia/Forward.h>
 #include <LibMedia/SeekMode.h>
 #include <LibMedia/VideoSinkHandle.h>
@@ -165,9 +164,16 @@ public:
     // NB: A MediaStream is not seekable, so the playback rate is 1.0 while one plays.
     //     https://w3c.github.io/mediacapture-main/#mediastreams-in-media-elements
     double playback_rate() const { return has_media_stream_provider() ? 1.0 : m_media_core.playback_rate; }
+    bool can_change_playback_rate() const { return !has_media_stream_provider(); }
+    void set_playback_rate_from_user(double);
 
     bool muted() const { return has_media_flag(DOM::RustFFI::MEDIA_MUTED); }
     void set_muted(bool);
+
+    // When a media element is created by an HTML or XML parser, and when it is popped off the stack of open elements of
+    // one: https://html.spec.whatwg.org/multipage/media.html#blocked-on-parser
+    void set_blocked_on_parser();
+    void did_pop_off_parser_stack_of_open_elements();
 
     void toggle_fullscreen();
 
@@ -267,7 +273,6 @@ protected:
     virtual void finalize() override;
     virtual void visit_edges(Cell::Visitor&) override;
 
-    virtual WebIDL::ExceptionOr<void> cloned(DOM::Node&, bool) const override;
     virtual void attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_) override;
     virtual void removed_from(IsSubtreeRoot, DOM::Node* old_ancestor, DOM::Node& old_root) override;
     virtual void adopted_from(DOM::Document&) override;
@@ -292,12 +297,6 @@ private:
     class ActiveVideoSink;
     struct RemoteFetchData;
 
-    struct EntireResource { };
-    struct UntilEnd {
-        u64 first;
-    };
-    using ByteRange = Variant<EntireResource, UntilEnd>;
-
     WebIDL::ExceptionOr<void> load_element();
     void load_assigned_media_provider_object();
     void load_src_attribute();
@@ -305,17 +304,17 @@ private:
     void end_source_selection();
 
     void load_url_resource(URL::URL const&, GC::Ref<GC::Function<void(Utf16String)>> failure_callback);
-    void load_remote_resource(ByteRange const&);
+    void load_remote_resource(u64 first_byte);
     void load_local_resource(MediaProvider const&, GC::Ref<GC::Function<void(Utf16String)>> failure_callback);
     void update_download_suspension();
     void stop_suspending_the_download_after_first_frame();
     void stop_suspending_the_download_after_a_track_change();
-    void run_remote_mode_resource_fetch_steps(ByteRange, u32 fetch_generation);
+    void run_remote_mode_resource_fetch_steps(u64 first_byte, u32 fetch_generation);
 
     void add_current_video_sink(Media::VideoSinkHandle);
     void release_active_video_sink();
 
-    Optional<Utf16String> verify_response_or_get_failure_reason(GC::Ref<Fetch::Infrastructure::ResponseView>, ByteRange const&);
+    Optional<Utf16String> verify_response_or_get_failure_reason(GC::Ref<Fetch::Infrastructure::ResponseView>, u64 first_byte);
     bool should_hold_screen_wake_lock() const;
 
     void handle_data_request(Optional<u64> offset);
@@ -399,9 +398,7 @@ private:
     template<typename ErrorType>
     void reject_pending_play_promises(ReadonlySpan<GC::Ref<WebIDL::Promise>> promises, Utf16String message)
     {
-        auto& realm = document().relevant_settings_object().realm();
-
-        auto error = ErrorType::create(realm, move(message));
+        auto error = ErrorType::create(move(message));
         reject_pending_play_promises(promises, error);
     }
 
@@ -481,7 +478,3 @@ private:
 };
 
 }
-
-GC_UNTRACED_CAPTURE(Web::HTML::HTMLMediaElement::EntireResource);
-
-GC_UNTRACED_CAPTURE(Web::HTML::HTMLMediaElement::UntilEnd);

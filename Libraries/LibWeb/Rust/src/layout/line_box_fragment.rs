@@ -5,6 +5,7 @@
  */
 
 use super::*;
+use ak::character_types::is_ascii_space;
 
 pub(crate) const GLYPH_TEXT_TYPE_COMMON: u8 = 0;
 pub(crate) const GLYPH_TEXT_TYPE_CONTEXT_DEPENDENT: u8 = 1;
@@ -12,14 +13,12 @@ pub(crate) const GLYPH_TEXT_TYPE_END_PADDING: u8 = 2;
 pub(crate) const GLYPH_TEXT_TYPE_LTR: u8 = 3;
 pub(crate) const GLYPH_TEXT_TYPE_RTL: u8 = 4;
 
-pub(crate) fn is_ascii_space(code_unit: u16) -> bool {
-    matches!(code_unit, 0x09..=0x0d | 0x20)
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct GlyphData {
     pub(crate) glyphs: libgfx_rust::text_layout::GlyphBuffer,
     pub(crate) font: libgfx_rust::font::FontHandle,
+    /// The language the glyphs were shaped in.
+    pub(crate) language: libgfx_rust::text_layout::ShapingLanguage,
     pub(crate) text_type: u8,
     // GlyphRun::width is not updated by the C++ fragment merge machine.
     pub(crate) width: f32,
@@ -33,6 +32,7 @@ pub(crate) struct GlyphData {
 pub(crate) struct ItemGlyphRun<'run> {
     pub(crate) glyphs: std::borrow::Cow<'run, libgfx_rust::text_layout::GlyphBuffer>,
     pub(crate) font: &'run libgfx_rust::font::FontHandle,
+    pub(crate) language: libgfx_rust::text_layout::ShapingLanguage,
     pub(crate) text_type: u8,
     pub(crate) width: f32,
     pub(crate) is_upright: bool,
@@ -45,6 +45,7 @@ impl ItemGlyphRun<'_> {
         GlyphData {
             glyphs: self.glyphs.into_owned(),
             font: self.font.clone(),
+            language: self.language,
             text_type: self.text_type,
             width: self.width,
             is_upright: self.is_upright,
@@ -248,10 +249,47 @@ impl LineBoxFragmentData {
     pub(super) fn remove_trailing_whitespace(&mut self, whitespace: TrailingWhitespace) {
         self.length_in_code_units -= whitespace.length_in_code_units;
         self.inline_length -= whitespace.inline_size;
+        if whitespace.length_in_code_units > 0 {
+            self.remove_glyphs_from(self.length_in_code_units);
+        }
         self.trailing_whitespace.length_in_code_units -= whitespace.length_in_code_units;
         self.trailing_whitespace.inline_size -= whitespace.inline_size;
         self.trailing_whitespace.ascii_inline_size -= whitespace.ascii_inline_size;
         self.record.trimmed_trailing_whitespace += whitespace;
+    }
+
+    /// Removes the glyphs of the clusters from `end`, a code unit offset into this fragment, on, and makes the glyph
+    /// run as wide as the fragment's new inline length. A removed RTL glyph comes before the rest of its run on the line,
+    /// so the glyphs to its right close up behind it. A removed LTR glyph ends its run, so nothing moves.
+    fn remove_glyphs_from(&mut self, end: usize) {
+        let inline_length = self.inline_length.to_double() as f32;
+        let Some(glyph_data) = &mut self.glyphs else { return };
+        let end = u32::try_from(end).expect("text offset fits a shaping cluster index");
+        let old: Vec<_> = glyph_data.glyphs.placed().collect();
+        if old.iter().all(|placed| placed.cluster_start < end) {
+            return;
+        }
+        let removed_rtl: Vec<_> = old
+            .iter()
+            .filter(|placed| placed.cluster_start >= end && placed.is_rtl)
+            .map(|placed| (placed.x, placed.glyph.advance))
+            .collect();
+        let mut retained = libgfx_rust::text_layout::GlyphBuffer::default();
+        retained.reserve(old.len());
+        for placed in old.into_iter().filter(|placed| placed.cluster_start < end) {
+            let closed_up: f32 = removed_rtl
+                .iter()
+                .filter(|&&(x, _)| x < placed.x)
+                .map(|&(_, advance)| advance)
+                .sum();
+            retained.push_placed(libgfx_rust::text_layout::PlacedGlyph {
+                x: placed.x - closed_up,
+                ..placed
+            });
+        }
+        glyph_data.width = inline_length;
+        glyph_data.glyphs = retained;
+        glyph_data.derived_placements_end = None;
     }
 
     pub(crate) fn reshape_prefix_for_block_ellipsis(
@@ -281,11 +319,13 @@ impl LineBoxFragmentData {
                 word_spacing,
                 text_chunker::joining_context(full_text, start..run_end),
                 glyphs.is_upright,
+                glyphs.language,
             );
             let inline_size = CssPixels::nearest_value_for_f32(shape.width());
             let run = ItemGlyphRun {
                 glyphs: std::borrow::Cow::Borrowed(shape.glyphs()),
                 font: &glyphs.font,
+                language: glyphs.language,
                 text_type,
                 width: shape.width(),
                 is_upright: glyphs.is_upright,
@@ -313,6 +353,12 @@ impl LineBoxFragmentData {
     /// displaced doesn't, but content that a text-overflow ellipsis hides does.
     pub(crate) fn takes_part_in_line_alignment(&self) -> bool {
         !self.is_fully_truncated || self.is_hidden_by_text_overflow
+    }
+
+    /// Whether line alignment places the fragment on its line: The box of an atomic inline that a block overflow
+    /// ellipsis displaced is hidden but stays where its line puts it, even though it doesn't count toward the line.
+    pub(crate) fn is_placed_by_line_alignment(&self) -> bool {
+        self.takes_part_in_line_alignment() || self.is_atomic_inline
     }
 
     pub(crate) fn ends_in_whitespace(&self) -> bool {

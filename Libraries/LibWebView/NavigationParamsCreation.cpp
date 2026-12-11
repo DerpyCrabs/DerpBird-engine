@@ -26,11 +26,12 @@
 #include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/NavigationParamsCreation.h>
 #include <LibWebView/NavigationRequest.h>
+#include <LibWebView/ServiceWorkerRegistry.h>
 #include <LibWebView/ViewImplementation.h>
 
 namespace WebView {
 
-RefPtr<NavigationParamsCreation> NavigationParamsCreation::start(BrowsingSession& session, CanonicalNavigable& navigable, Web::HTML::NavigationPopulationRequest const& request, OngoingNavigation expected_ongoing_navigation, RefPtr<Web::Fetch::Infrastructure::ClientContextSnapshot const> source_client_context, AllowPOST allow_POST, OtherProcessSteps other_process_steps, NonnullRefPtr<NavigationNetworkLoader> network_loader, CompletionSteps completion_steps)
+RefPtr<NavigationParamsCreation> NavigationParamsCreation::start(BrowsingSession& session, CanonicalNavigable& navigable, Web::HTML::NavigationPopulationRequest const& request, OngoingNavigation expected_ongoing_navigation, RefPtr<Web::Fetch::Infrastructure::ClientContextSnapshot const> source_client_context, AllowPOST allow_POST, OtherProcessSteps other_process_steps, NonnullRefPtr<NetworkLoader> network_loader, CompletionSteps completion_steps)
 {
     auto creation = adopt_ref(*new NavigationParamsCreation(session, navigable, request, move(expected_ongoing_navigation), allow_POST, move(other_process_steps), move(network_loader), move(completion_steps)));
     if (creation->create_the_navigation_params(move(source_client_context)).is_error())
@@ -153,7 +154,7 @@ static NavigationPopulationResult null_navigation_population_result()
     };
 }
 
-NavigationParamsCreation::NavigationParamsCreation(BrowsingSession& session, CanonicalNavigable& navigable, Web::HTML::NavigationPopulationRequest const& request, OngoingNavigation expected_ongoing_navigation, AllowPOST allow_POST, OtherProcessSteps other_process_steps, NonnullRefPtr<NavigationNetworkLoader> network_loader, CompletionSteps completion_steps)
+NavigationParamsCreation::NavigationParamsCreation(BrowsingSession& session, CanonicalNavigable& navigable, Web::HTML::NavigationPopulationRequest const& request, OngoingNavigation expected_ongoing_navigation, AllowPOST allow_POST, OtherProcessSteps other_process_steps, NonnullRefPtr<NetworkLoader> network_loader, CompletionSteps completion_steps)
     : m_session(session)
     , m_navigable(navigable)
     , m_population_request(request)
@@ -188,8 +189,18 @@ void NavigationParamsCreation::cancel()
     if (m_cancelled || !m_completion_steps)
         return;
     m_cancelled = true;
-    if (m_fetch)
-        m_fetch->cancel();
+    cancel_fetch();
+}
+
+void NavigationParamsCreation::cancel_fetch()
+{
+    if (auto fetch_event = exchange(m_navigation_fetch_event, {}); fetch_event.has_value())
+        m_session->service_worker_registry->cancel_fetch_event_of_navigation(*fetch_event);
+    if (auto preload = exchange(m_navigation_preload, {}); preload.has_value())
+        m_session->service_worker_registry->cancel_navigation_preload(*preload);
+    m_service_worker_response_body = nullptr;
+    if (m_fetch_controller)
+        m_fetch_controller->cancel();
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#create-navigation-params-by-fetching
@@ -204,8 +215,7 @@ void NavigationParamsCreation::ongoing_navigation_changed()
     if (m_navigable.ongoing_navigation() == m_expected_ongoing_navigation)
         return;
     m_cancelled = true;
-    if (m_fetch)
-        m_fetch->cancel();
+    cancel_fetch();
 
     // NB: Returning nothing makes the caller's navigationParams null.
     auto completion_steps = move(m_completion_steps);
@@ -314,6 +324,7 @@ void NavigationParamsCreation::fetch_the_next_response()
         // 2. Set request's reserved client to null.
         m_request->set_reserved_client_snapshot(nullptr);
         m_reserved_client_id.clear();
+        m_reserved_client_lifetime = nullptr;
 
         // 3. Set commitEarlyHints to null.
         // FIXME: Set commitEarlyHints to null, once processEarlyHintsResponse sets it.
@@ -324,6 +335,7 @@ void NavigationParamsCreation::fetch_the_next_response()
         auto reserved_client = create_a_navigation_reserved_client(m_navigable, m_current_url);
         m_request->set_reserved_client_snapshot(move(reserved_client.context));
         m_reserved_client_id = reserved_client.id;
+        m_reserved_client_lifetime = move(reserved_client.lifetime);
     }
 
     // 3. If the result of should navigation request of type be blocked by Content Security Policy? given request and
@@ -336,18 +348,20 @@ void NavigationParamsCreation::fetch_the_next_response()
 
     // 4. Set response to null.
     m_response = nullptr;
+    m_service_worker_response_body = nullptr;
+    m_service_worker_response_has_a_null_body = false;
 
     // 5. If fetchController is null, then set fetchController to the result of fetching request, with
     //    processEarlyHintsResponse set to processEarlyHintsResponse as defined below, processResponse set to
     //    processResponse as defined below, and useParallelQueue set to true.
-    if (!m_fetch) {
+    if (!m_fetch_controller) {
         // FIXME: Let processEarlyHintsResponse be the following algorithm given a response earlyResponse:
         //        1. If commitEarlyHints is null, then set commitEarlyHints to the result of processing early hint
         //           headers given earlyResponse and request's reserved client.
 
         // Let processResponse be the following algorithm given a response fetchedResponse:
         auto weak_this = make_weak_ptr();
-        m_fetch = NavigationFetch::start(m_session, *m_request, m_network_loader,
+        m_fetch_controller = WebView::fetch(m_session, *m_request, m_network_loader, FetchController::ResponseBody::LeftInRequestServer, FetchController::ManualRedirects::Processed,
             {
                 .process_response = [weak_this](auto fetched_response, auto body) {
                     if (auto self = weak_this.strong_ref())
@@ -358,16 +372,123 @@ void NavigationParamsCreation::fetch_the_next_response()
                 .on_transport_activity = [weak_this](auto const& activity) {
                     if (auto self = weak_this.strong_ref(); self && !self->m_cancelled)
                         self->report_transport_activity(activity); },
+                .handle_fetch = [weak_this](auto request, auto on_complete) {
+                    if (auto self = weak_this.strong_ref(); self && !self->m_cancelled)
+                        self->handle_fetch(move(request), move(on_complete)); },
             });
     }
     // 6. Otherwise, process the next manual redirect for fetchController.
     else {
-        m_fetch->process_the_next_manual_redirect();
+        m_fetch_controller->process_the_next_manual_redirect();
     }
 
     // 7. Wait until either response is non-null, or navigable's ongoing navigation changes to no longer equal
     //    navigationId. If the latter condition occurs, then abort fetchController, and return.
     // NB: The owner of the navigation cancels this when its ongoing navigation changes.
+}
+
+// https://w3c.github.io/ServiceWorker/#on-fetch-request-algorithm
+void NavigationParamsCreation::handle_fetch(NonnullRefPtr<Web::Fetch::Infrastructure::Request> const& request, Function<void(RefPtr<Web::Fetch::Infrastructure::Response>)> on_complete)
+{
+    // 1. Let registration be null.
+    // 2. Let client be request's client.
+    // 3. Let reservedClient be request's reserved client.
+    auto const& reserved_client = request->reserved_client_snapshot();
+
+    // 4. Let preloadResponse be a new promise.
+    // NB: The worker's process creates it.
+    // 5. Let workerRealm be null.
+    // FIXME: 6. Let timingInfo be a new service worker timing info.
+
+    // 7. Assert: request's destination is not "serviceworker".
+    // 8. If request's destination is either "embed" or "object", then:
+    //    1. Return null.
+    // 9. Else if request is a non-subresource request, then:
+    //    1. If reservedClient is not null and is an environment settings object, then:
+    //       1. If reservedClient is not a secure context, return null.
+    //    2. Else:
+    //       1. If request's url is not a potentially trustworthy URL, return null.
+    //    3. If request is a navigation request and the navigation triggering it was initiated with a shift+reload or
+    //       equivalent, return null.
+    //    4. Assert reservedClient is not null.
+    // NB: The fetch engine offers no request that these steps return null for.
+    VERIFY(request->is_navigation_request());
+    VERIFY(reserved_client);
+
+    // AD-HOC: A navigation whose document gets an opaque origin from its sandboxing flags is not matched to a service
+    //         worker registration. The steps match the request's URL whatever the document's origin will be.
+    //         https://github.com/w3c/ServiceWorker/issues/1390
+    if (has_flag(m_population_request.target_snapshot_params.sandboxing_flags, Web::HTML::SandboxingFlagSet::SandboxedOrigin)) {
+        on_complete(nullptr);
+        return;
+    }
+
+    // NB: The session's service worker registry runs the steps that follow.
+    m_service_worker_response_body = nullptr;
+    auto weak_this = make_weak_ptr();
+    m_navigation_fetch_event = m_session->service_worker_registry->handle_fetch_of_navigation(*reserved_client, *request, [weak_this, on_complete = move(on_complete)](Web::ServiceWorker::FetchEventResult result) {
+        auto self = weak_this.strong_ref();
+        if (!self || self->m_cancelled)
+            return;
+        self->m_navigation_fetch_event = {};
+        on_complete(self->response_from_fetch_event_result(move(result)));
+    });
+
+    // NB: The preload of a navigation is that of the request's current URL, which a redirect leaves behind. A preload
+    //     outlives its fetch event.
+    if (auto preload = exchange(m_navigation_preload, m_navigation_fetch_event); preload.has_value())
+        m_session->service_worker_registry->cancel_navigation_preload(*preload);
+}
+
+// https://w3c.github.io/ServiceWorker/#create-fetch-event-and-dispatch
+RefPtr<Web::Fetch::Infrastructure::Response> NavigationParamsCreation::response_from_fetch_event_result(Web::ServiceWorker::FetchEventResult result)
+{
+    return result.visit(
+        // 21.4. Return null.
+        [](Web::ServiceWorker::FetchEventFallback) -> RefPtr<Web::Fetch::Infrastructure::Response> { return nullptr; },
+        // 21.1.2. Return networkError.
+        // 22.2. Return networkError.
+        [](Web::ServiceWorker::FetchEventNetworkError) -> RefPtr<Web::Fetch::Infrastructure::Response> {
+            return Web::Fetch::Infrastructure::Response::network_error("The service worker did not respond to the fetch event with a response"_string);
+        },
+        // 24. Return response.
+        [&](Web::ServiceWorker::FetchEventResponseWithBody& response_with_body) -> RefPtr<Web::Fetch::Infrastructure::Response> {
+            auto& descriptor = response_with_body.response;
+
+            // https://fetch.spec.whatwg.org/#concept-http-fetch
+            // 3.5.7. If one of the following is true
+            //        [...]
+            //        - request's redirect mode is not "follow" and response's URL list has more than one item
+            //        then return a network error.
+            // NB: A navigation request's redirect mode is "manual". The steps below can empty the URL list, so the
+            //     check of this condition is made here.
+            if (descriptor.url_list.size() > 1)
+                return Web::Fetch::Infrastructure::Response::network_error("The service worker responded with a redirected response"_string);
+
+            // AD-HOC: The response's URL decides the origin of the navigation's document, so a URL list from the
+            //         service worker's process is used only if every URL in it is of the origin of the request's
+            //         current URL. Main fetch sets an empty URL list to a clone of the request's URL list.
+            auto const& served_origin = m_request->current_url().origin();
+            if (any_of(descriptor.url_list, [&](URL::URL const& url) { return !url.origin().is_same_origin(served_origin); }))
+                descriptor.url_list.clear();
+
+            if (descriptor.type == Web::Fetch::Infrastructure::Response::Type::Error)
+                return Web::Fetch::Infrastructure::Response::network_error("The service worker responded with a network error"_string);
+
+            // https://w3c.github.io/ServiceWorker/#fetch-event-respondwith
+            // 10.2.5.7. Set potentialResponse's body to a new body whose stream is newStream.
+            // NB: The process that creates the navigation's document has newStream. The response has no body here.
+            if (response_with_body.body.has_value()) {
+                auto body = ServiceWorkerNavigationBody::create(*response_with_body.body);
+                if (body.is_error()) {
+                    dbgln("Unable to take up the channel of a service worker's response body: {}", body.error());
+                    return Web::Fetch::Infrastructure::Response::network_error("The body of the service worker's response could not be read"_string);
+                }
+                m_service_worker_response_body = body.release_value();
+            }
+            m_service_worker_response_has_a_null_body = !response_with_body.body.has_value();
+            return Web::ServiceWorker::response_of_type(descriptor.type, Web::ServiceWorker::internal_response_from(descriptor));
+        });
 }
 
 void NavigationParamsCreation::set_entry_url(URL::URL const& url, bool replaces_fragment)
@@ -404,6 +525,7 @@ void NavigationParamsCreation::continue_after_response()
             auto new_reserved_client = create_a_navigation_reserved_client(m_navigable, m_current_url);
             m_request->set_reserved_client_snapshot(move(new_reserved_client.context));
             m_reserved_client_id = new_reserved_client.id;
+            m_reserved_client_lifetime = move(new_reserved_client.lifetime);
         }
     }
 
@@ -452,7 +574,7 @@ void NavigationParamsCreation::continue_after_response()
         // https://github.com/web-platform-tests/wpt/blob/master/html/cross-origin-opener-policy/coop-navigate-same-origin-csp-sandbox.html
         if (target_sandboxing_flags != Web::HTML::SandboxingFlagSet {} && m_response_coop.value != Web::HTML::OpenerPolicyValue::UnsafeNone) {
             // AD-HOC: Stop the fetch, as nothing will consume the response this replaces.
-            m_fetch->cancel();
+            m_fetch_controller->cancel();
             m_response = Web::Fetch::Infrastructure::Response::network_error("Opener policy on a sandboxed navigation response"_string);
             finish();
             return;
@@ -470,7 +592,7 @@ void NavigationParamsCreation::continue_after_response()
     if (auto const* container_document = m_navigable.container_document(); container_document && !response->is_network_error() && Web::Fetch::Infrastructure::is_http_or_https_scheme(response->url()->scheme())) {
         if (Web::Fetch::Fetching::cross_origin_resource_policy_check(container_document->origin(), container_document->embedder_policy(), *response, Web::Fetch::Fetching::ForNavigation::Yes) == Web::Fetch::Infrastructure::RequestOrResponseBlocking::Blocked) {
             // AD-HOC: Stop the fetch, as nothing will consume the response this replaces.
-            m_fetch->cancel();
+            m_fetch_controller->cancel();
             m_response = Web::Fetch::Infrastructure::Response::network_error("Blocked by Cross-Origin-Resource-Policy"_string);
             finish();
             return;
@@ -478,7 +600,10 @@ void NavigationParamsCreation::continue_after_response()
     }
 
     // 14. Set locationURL to response's location URL given currentURL's fragment.
-    m_location_url = response->location_url(m_current_url.fragment());
+    // AD-HOC: A service worker can respond to the navigation with an opaque-redirect filtered response, whose own
+    //         status is 0. The redirect to follow is that of its internal response.
+    auto redirect_response = response->type() == Web::Fetch::Infrastructure::Response::Type::OpaqueRedirect ? response->unsafe_response() : response;
+    m_location_url = redirect_response->location_url(m_current_url.fragment());
 
     // 15. If locationURL is failure or null, then break.
     if (m_location_url.is_error() || !m_location_url.value().has_value()) {
@@ -491,7 +616,7 @@ void NavigationParamsCreation::continue_after_response()
 
     // NB: A fragment that the redirect names itself replaces the entry's fragment directive, which a fragment
     //     inherited from currentURL keeps.
-    auto own_location_url = response->location_url({});
+    auto own_location_url = redirect_response->location_url({});
     bool replaces_fragment = !own_location_url.is_error() && own_location_url.value().has_value() && own_location_url.value()->fragment().has_value();
 
     // 17. Set entry's classic history API state to StructuredSerializeForStorage(null).
@@ -633,7 +758,7 @@ bool NavigationParamsCreation::should_the_request_be_blocked_by_content_security
 NonnullRefPtr<Web::HTML::PolicyContainer> NavigationParamsCreation::create_a_policy_container_from_a_fetch_response(Web::Fetch::Infrastructure::Response const& response, bool environment_is_a_non_secure_context) const
 {
     RefPtr<Web::HTML::PolicyContainer const> blob_url_entry_environment_policy_container;
-    if (auto const& entry = m_fetch->blob_url_entry(); entry.has_value())
+    if (auto const& entry = m_fetch_controller->blob_url_entry(); entry.has_value())
         blob_url_entry_environment_policy_container = Web::HTML::create_a_policy_container_from_serialized_policy_container(entry->environment_policy_container);
     return Web::HTML::create_a_policy_container_from_a_fetch_response(response, blob_url_entry_environment_policy_container, environment_is_a_non_secure_context);
 }
@@ -675,11 +800,11 @@ void NavigationParamsCreation::finish()
 {
     // AD-HOC: Tell the fetch whether a manual redirect it handed over is the navigation's response, which is the case
     //         when neither step 22 nor step 23 returns.
-    if (m_fetch) {
+    if (m_fetch_controller) {
         if (!m_response->is_network_error() && !m_location_url.is_error() && !m_location_url.value().has_value())
-            m_fetch->accept_redirect_as_final();
+            m_fetch_controller->accept_redirect_as_final();
         else
-            m_fetch->abandon_redirect();
+            m_fetch_controller->abandon_redirect();
     }
 
     auto const& history_entry = m_population_request.history_entry;
@@ -777,8 +902,8 @@ void NavigationParamsCreation::finish()
         .request = m_request,
         .response = NonnullRefPtr { *m_response },
         .response_body = navigation_response_body(*m_response, m_devtools_request_ids),
-        .webdriver_bidi_network_response = m_fetch->webdriver_bidi_network_response(*m_response),
-        .fetch_timing_info = m_fetch->timing_info(),
+        .webdriver_bidi_network_response = m_fetch_controller->webdriver_bidi_network_response(*m_response),
+        .fetch_timing_info = m_fetch_controller->timing_info(),
         .coop_enforcement_result = *m_coop_enforcement_result,
         .reserved_environment = Web::HTML::NavigationEnvironmentDescriptor {
             .id = *m_reserved_client_id,
@@ -787,6 +912,8 @@ void NavigationParamsCreation::finish()
             .top_level_origin = reserved_client.environment.top_level_origin,
             .is_secure_context = reserved_client.is_secure_context == Web::Fetch::Infrastructure::ReservedClientContext::IsSecureContext::Yes,
         },
+        .reserved_environment_lifetime = m_reserved_client_lifetime,
+        .service_worker_response_body = m_service_worker_response_body,
         .origin = *m_response_origin,
         .policy_container = move(result_policy_container),
         .final_sandboxing_flag_set = m_final_sandbox_flags,
@@ -798,8 +925,13 @@ void NavigationParamsCreation::finish()
     // NB: A response with no body in RequestServer holds its body here, which the process creating the document gets
     //     with the navigation params.
     auto& descriptor = m_result.navigation_params.get<NavigationParams>();
+    // AD-HOC: A response that a service worker gave the navigation's fetch event can have a null body, which loading a
+    //         document does not expect.
+    if (m_service_worker_response_has_a_null_body)
+        descriptor.response_body = ByteBuffer {};
+
     auto const* delivered_body = m_response_body.get_pointer<Web::Fetch::Engine::Delivered<Web::Fetch::Engine::NonNullLocalBodyHandle>>();
-    if (!descriptor.response_body.has<Empty>() || !delivered_body) {
+    if (!descriptor.response_body.has<Empty>() || !delivered_body || descriptor.service_worker_response_body) {
         complete();
         return;
     }

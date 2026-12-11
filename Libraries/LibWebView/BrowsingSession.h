@@ -60,9 +60,11 @@ public:
     // NB: Null if the store could not be created, which leaves the session without an origin private file system.
     OwnPtr<FileSystemStore> file_system_store;
     OwnPtr<HSTSStore> hsts_store;
+    OwnPtr<ServiceWorkerStore> service_worker_store;
+    OwnPtr<ServiceWorkerCacheStore> service_worker_cache_store;
     OwnPtr<PermissionManager> permission_manager;
-    // Runs the fetches of the navigations that the UI process fetches, once one starts.
-    RefPtr<Web::Fetch::Engine::FetchExecutor> navigation_fetch_executor;
+    RefPtr<Web::Fetch::Engine::FetchExecutor> fetch_executor;
+    HashMap<u64, NonnullRefPtr<FetchController>> pending_download_fetches;
 
     struct CertificateException {
         ByteString host;
@@ -85,6 +87,7 @@ public:
 
     // Every RequestServer of the session accepts these, including those launched after the user trusted them.
     Vector<CertificateException> trusted_certificates;
+    NonnullOwnPtr<ServiceWorkerRegistry> service_worker_registry;
 
 private:
     explicit BrowsingSession(IsPrivate);

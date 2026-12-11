@@ -7,7 +7,6 @@
 #pragma once
 
 #include <AK/Utf16FlyString.h>
-#include <LibJS/Forward.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/DOM/EventTarget.h>
 #include <LibWeb/Export.h>
@@ -45,7 +44,9 @@ public:
     // FIXME: These need explicit marking somehow.
     using TouchTargetList = Vector<GC::Ptr<EventTarget>>;
 
-    [[nodiscard]] static GC::Ref<Event> create(JS::Object const& relevant_global_object, Utf16FlyString const& event_name, EventInit const& event_init = {});
+    // NB: This takes the relevant settings object of the global object that the event is created in, which gives the
+    //     time stamp of the event.
+    [[nodiscard]] static GC::Ref<Event> create(HTML::EnvironmentSettingsObject const& relevant_settings_object, Utf16FlyString const& event_name, EventInit const& event_init = {});
     [[nodiscard]] static GC::Ref<Event> create(Utf16FlyString const& event_name, HighResolutionTime::DOMHighResTimeStamp);
     [[nodiscard]] static GC::Ref<Event> create_bubbling_composed(Utf16FlyString const& event_name, HighResolutionTime::DOMHighResTimeStamp);
     [[nodiscard]] static GC::Ref<Event> create(Utf16FlyString const& event_name, EventInit const& event_init, HighResolutionTime::DOMHighResTimeStamp);
@@ -76,14 +77,9 @@ public:
 
     GC::Ptr<EventTarget> target() const { return m_event_core.target; }
     void set_target(EventTarget* target) { m_event_core.target = target; }
-    static constexpr GC::MemberOffset target_offset() { return GC_FIELD_OFFSET(Event, m_event_core.target); }
-
-    // NOTE: This is intended for the JS bindings.
-    GC::Ptr<EventTarget> src_element() const { return target(); }
 
     GC::Ptr<EventTarget> related_target() const { return m_event_core.related_target; }
     void set_related_target(GC::Ptr<EventTarget> related_target) { m_event_core.related_target = related_target; }
-    static constexpr GC::MemberOffset related_target_offset() { return GC_FIELD_OFFSET(Event, m_event_core.related_target); }
 
     bool cancelled() const { return m_event_core.canceled; }
     void set_cancelled(bool cancelled) { m_event_core.canceled = cancelled; }
@@ -93,24 +89,11 @@ public:
     bool composed() const { return m_event_core.composed; }
     void set_composed(bool composed) { m_event_core.composed = composed; }
 
-    bool initialized() const { return m_event_core.initialized; }
     void set_initialized(bool initialized) { m_event_core.initialized = initialized; }
 
-    bool dispatched() const { return m_event_core.dispatch; }
-
     void prevent_default() { set_cancelled_flag(); }
-    bool default_prevented() const { return cancelled(); }
-
-    u16 event_phase() const { return m_event_core.event_phase; }
 
     GC::Ptr<EventTarget> current_target() const { return m_event_core.current_target; }
-
-    bool return_value() const { return !m_event_core.canceled; }
-    void set_return_value(bool return_value)
-    {
-        if (!return_value)
-            set_cancelled_flag();
-    }
 
     // https://dom.spec.whatwg.org/#event-path, which the dispatch in libweb_rust builds in the event's core.
     ReadonlySpan<RustFFI::EventPathItem> path() const { return { m_event_core.path.items, m_event_core.path.size }; }
@@ -127,26 +110,9 @@ public:
     bool is_trusted() const { return m_event_core.is_trusted; }
     void set_is_trusted(bool is_trusted) { m_event_core.is_trusted = is_trusted; }
 
-    void stop_propagation() { m_event_core.stop_propagation = true; }
-
-    bool cancel_bubble() const { return m_event_core.stop_propagation; }
-    void set_cancel_bubble(bool cancel_bubble)
-    {
-        if (cancel_bubble)
-            m_event_core.stop_propagation = true;
-    }
-
-    void stop_immediate_propagation()
-    {
-        m_event_core.stop_propagation = true;
-        m_event_core.stop_immediate_propagation = true;
-    }
-
     void init_event(Utf16FlyString const&, bool, bool);
 
     void set_time_stamp(double time_stamp) { m_time_stamp = time_stamp; }
-
-    Vector<GC::Root<EventTarget>> composed_path() const;
 
     template<typename T>
     bool fast_is() const = delete;

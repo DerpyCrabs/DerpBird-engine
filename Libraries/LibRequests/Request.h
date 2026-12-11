@@ -173,9 +173,15 @@ private:
     Optional<u8> m_response_header_policy;
     Request(RequestClient&, u64 request_id, Optional<RequestTransferLeaseKey>);
 
+    class CallbackScope;
+
     void attach_read_stream();
     void set_up_internal_stream_data(DataReceived on_data_available);
-    void defer_teardown();
+    void tear_down();
+    void tear_down_and_report(TeardownReason);
+    void finish_teardown();
+    void enter_callback();
+    void leave_callback();
     void account_body_delivery(size_t byte_count);
     [[nodiscard]] bool has_undelivered_file_backed_bytes() const;
     void deliver_file_backed_payload();
@@ -240,6 +246,8 @@ private:
     bool m_body_delivery_paused { false };
     bool m_response_headers_delivered { false };
     bool m_finished { false };
+    u32 m_callback_depth { 0 };
+    bool m_teardown_pending { false };
     ByteString m_http_version;
     Optional<URL::URL> m_response_url;
 };

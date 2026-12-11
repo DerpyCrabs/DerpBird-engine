@@ -15,10 +15,11 @@ use core::ptr::NonNull;
 use ak::Utf16String;
 use libjs_rust::api::{GcRefCell, Trace, Vm};
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_into_abi};
 use crate::bindings::lent_string::LentUtf16String;
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use crate::html::media_track::MediaTrackBase;
 use crate::html::video_track_list::VideoTrackList;
 
@@ -175,32 +176,32 @@ impl VideoTrack {
     }
 
     // https://html.spec.whatwg.org/multipage/media.html#dom-videotrack-id
-    pub(crate) fn id(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn id(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.base.id())
     }
 
     // https://html.spec.whatwg.org/multipage/media.html#dom-videotrack-kind
-    pub(crate) fn kind(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn kind(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.base.kind())
     }
 
     // https://html.spec.whatwg.org/multipage/media.html#dom-videotrack-label
-    pub(crate) fn label(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn label(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.base.label())
     }
 
     // https://html.spec.whatwg.org/multipage/media.html#dom-videotrack-language
-    pub(crate) fn language(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn language(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.base.language())
     }
 
     // https://html.spec.whatwg.org/multipage/media.html#dom-videotrack-selected
-    pub(crate) fn selected(&self, _: &mut CallContext) -> WebIdlResult<bool> {
+    pub(crate) fn selected(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
         Ok(self.selected.get())
     }
 
     // https://html.spec.whatwg.org/multipage/media.html#dom-videotrack-selected
-    pub(crate) fn set_selected(&self, cx: &mut CallContext, value: bool) -> WebIdlResult<()> {
+    pub(crate) fn set_selected(&self, cx: &BrandedCallContext<'_>, value: bool) -> WebIdlResult<()> {
         self.set_selected_value(cx.vm(), value);
         Ok(())
     }
@@ -210,7 +211,6 @@ impl VideoTrack {
 /// and the language.
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_video_track_create(
-    vm: &Vm,
     media_element: &LentCppCell<cpp_class::Cell>,
     track_in_playback_manager: NonNull<c_void>,
     id: LentUtf16String<'_>,
@@ -218,6 +218,7 @@ pub extern "C" fn web_rust_video_track_create(
     label: LentUtf16String<'_>,
     language: LentUtf16String<'_>,
 ) -> *mut c_void {
+    let vm = media_element.vm();
     let base = MediaTrackBase::new(
         CppCell::from_lent(media_element),
         track_in_playback_manager,
@@ -242,17 +243,18 @@ pub extern "C" fn web_rust_video_track_selected(track: &InterfaceCell) -> bool {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_video_track_set_selected(vm: &Vm, track: &InterfaceCell, selected: bool) {
+pub extern "C" fn web_rust_video_track_set_selected(track: &InterfaceCell, selected: bool) {
+    let vm = track.vm();
     track.implementation::<VideoTrack>().set_selected_value(vm, selected);
 }
 
 /// Unselects the other tracks in the media element's list of video tracks, the list, where the track is selected.
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_video_track_unselect_the_other_tracks_in_the_media_element(
-    vm: &Vm,
     track: &InterfaceCell,
     media_element_tracks: &InterfaceCell,
 ) {
+    let vm = track.vm();
     track
         .implementation::<VideoTrack>()
         .unselect_the_other_tracks_in_the_media_element(vm, &media_element_tracks.object::<VideoTrackList>());

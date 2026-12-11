@@ -25,20 +25,12 @@ public:
     WebIDL::ExceptionOr<float> get_total_length();
     WebIDL::ExceptionOr<GC::Ref<Geometry::DOMPoint>> get_point_at_length(float distance);
 
-    GC::Ref<SVGAnimatedNumber> path_length();
-
-    // The pathLength attribute's value, where it parses as a number.
-    Optional<float> author_path_length() const;
-
 protected:
     explicit SVGGeometryElement(DOM::RustMadePrefix);
-    virtual void visit_edges(Cell::Visitor&) override;
     virtual void attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_) override;
 
 private:
     bool with_computed_values(Function<void(CSSPixelSize viewport_size, CSS::ComputedValues const&)> const&);
-
-    GC::Ptr<SVGAnimatedNumber> m_path_length;
 };
 
 }

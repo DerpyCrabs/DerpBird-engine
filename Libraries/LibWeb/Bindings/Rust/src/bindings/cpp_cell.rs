@@ -28,9 +28,11 @@ pub(crate) mod cpp_class {
 
     /// A GC::Function<void()> that runs an abort algorithm.
     pub(crate) enum AbortAlgorithm {}
+    /// A Fetch::Fetching::BodyStreamPullSource.
+    pub(crate) enum BodyStreamPullSource {}
     /// A GC::Function<void(ByteBuffer)>, a Streams::ReadableStreamDefaultReader::SuccessSteps.
     pub(crate) enum BytesSteps {}
-    /// A WebIDL::CallbackType.
+    /// A WebIDL::CallbackType, a cell of the bindings that C++ names as a GC::ForeignCell, see bindings::callback.
     pub(crate) enum CallbackType {}
     /// A CSS::CSSRule.
     pub(crate) enum CSSRule {}
@@ -52,27 +54,28 @@ pub(crate) mod cpp_class {
     pub(crate) enum EventLoop {}
     /// A DOM::EventTarget.
     pub(crate) enum EventTarget {}
+    /// A GC::Function<void(Streams::StreamError)>, a Streams::ReadableStreamDefaultReader::FailureSteps.
+    pub(crate) enum FailureSteps {}
     /// A Fetch::Infrastructure::FetchController.
     pub(crate) enum FetchController {}
+    /// A WebIDL::NativeCallbackSteps, a GC::Function<void(DOM::Event*)>.
+    pub(crate) enum NativeCallbackSteps {}
     /// A DOM::Node.
     pub(crate) enum Node {}
-    /// A GC::Function<GC::Ref<WebIDL::Promise>()>, a Streams::PullAlgorithm or a Streams::FlushAlgorithm.
+    /// A GC::Function<GC::Ref<WebIDL::Promise>()>, a Streams::PullAlgorithm.
     pub(crate) enum PromiseAlgorithm {}
-    /// A GC::Function<GC::Ref<WebIDL::Promise>(JS::Value)>, a Streams::CancelAlgorithm, a Streams::TransformAlgorithm
-    /// or a Streams::WriteAlgorithm.
-    pub(crate) enum PromiseAlgorithmWithArgument {}
     /// A Streams::ReadRequest.
     pub(crate) enum ReadRequest {}
     /// A Fetch::Infrastructure::ResponseView.
     pub(crate) enum ResponseView {}
+    /// A GC::Function<void()> that streams run.
+    pub(crate) enum Steps {}
     /// A CSS::StyleSheetImportCell.
     pub(crate) enum StyleSheetImportCell {}
     /// A CSS::StyleSheetStateCell.
     pub(crate) enum StyleSheetStateCell {}
     /// An HTML::TextTrack.
     pub(crate) enum TextTrack {}
-    /// A GC::Function<void(JS::Value)>, a Streams::ReadableStreamDefaultReader::FailureSteps.
-    pub(crate) enum ValueSteps {}
     /// An HTML::Window.
     pub(crate) enum Window {}
 }
@@ -128,6 +131,10 @@ impl CppCell {
 
     pub(crate) fn as_ptr(&self) -> *mut c_void {
         self.0.as_ptr()
+    }
+
+    pub(crate) fn non_null(&self) -> NonNull<c_void> {
+        self.0.get().expect("a CppCell holds a cell")
     }
 }
 

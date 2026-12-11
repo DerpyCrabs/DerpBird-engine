@@ -27,6 +27,44 @@ test("for-of and destructuring step through packed and holey arrays", () => {
     expect(jit.exitCount(collect)).toBe(0);
 });
 
+test("destructuring stays done when a default initializer grows the array", () => {
+    function unpack() {
+        const array = [];
+        const [first = array.push(1, 2), , third] = array;
+        return [first, third];
+    }
+    compileIteration(unpack);
+    expect(unpack()).toEqual([2, undefined]);
+});
+
+test("an elision reads an array element even when its value is discarded", () => {
+    function skipFirst(iterable) {
+        const [, second] = iterable;
+        return second;
+    }
+
+    compileIteration(skipFirst, [1, 2]);
+    const array = [, 2];
+    let reads = 0;
+    let fromArray, fromIterator;
+    Object.defineProperty(Array.prototype, 0, {
+        configurable: true,
+        get() {
+            ++reads;
+            return 1;
+        },
+    });
+    try {
+        fromArray = skipFirst(array);
+        fromIterator = skipFirst(array.values());
+    } finally {
+        delete Array.prototype[0];
+    }
+    expect(fromArray).toBe(2);
+    expect(fromIterator).toBe(2);
+    expect(reads).toBe(2);
+});
+
 test("holes read the prototype chain", () => {
     compileIteration(collect, [1, 2, 3]);
     Array.prototype[1] = "from prototype";

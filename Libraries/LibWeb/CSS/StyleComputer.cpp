@@ -122,11 +122,19 @@ StyleComputer::StyleComputer(DOM::Document& document)
     , m_root_element_font_metrics(16, Platform::FontPlugin::the().default_font(16)->pixel_metrics(), normal_line_height(Platform::FontPlugin::the().default_font(16)->pixel_metrics()))
     , m_style_engine(this)
 {
+    m_style_change_generation = next_style_change_generation();
+}
+
+u64 StyleComputer::next_style_change_generation()
+{
+    static u64 s_next_style_change_generation = 0;
+    return ++s_next_style_change_generation;
 }
 
 void StyleComputer::begin_style_update() const
 {
     ++m_style_update_depth;
+    m_style_change_generation = next_style_change_generation();
 }
 
 void StyleComputer::end_style_update() const
@@ -224,7 +232,7 @@ void StyleComputer::register_style_node(StyleNodeID style_node_id, DOM::Node& no
     if (auto* svg_element = as_if<SVG::SVGElement>(node))
         Layout::publish_svg_attribute_facts(*svg_element);
     else if (auto* mathml_element = as_if<MathML::MathMLElement>(node))
-        Layout::publish_math_attribute_facts(*mathml_element);
+        DOM::RustFFI::rust_mathml_publish_attribute_facts(mathml_element->document().layout_node_arena().host(), mathml_element);
 }
 
 static void ensure_slot(auto& nodes, u32 index)
@@ -292,25 +300,65 @@ GC::Ptr<DOM::Node> StyleComputer::node_for_style_node(StyleNodeID style_node_id)
     return m_text_style_nodes[index];
 }
 
+// Whether the root a scope numbered no longer holds it here. An adopted root gives its scope up, and the document it
+// moved to numbers it again, perhaps with this number.
+static bool tree_scope_is_retired(DOM::Document const& document, TreeScopeID tree_scope, DOM::ShadowRoot const* shadow_root)
+{
+    return !shadow_root || &shadow_root->document() != &document || shadow_root->style_engine_tree_scope() != tree_scope;
+}
+
 TreeScopeID StyleComputer::allocate_tree_scope(DOM::ShadowRoot& shadow_root)
 {
-    m_shadow_roots_by_tree_scope.append(shadow_root);
-    return TreeScopeID { static_cast<u32>(m_shadow_roots_by_tree_scope.size()) };
+    // OPTIMIZATION: A page that keeps making and dropping shadow roots, such as the user-agent shadow tree of each form
+    //               control in a list it renders again, numbers a scope for each. The entries of the retired ones are
+    //               dropped once they could make up half of the table, which keeps every walk over it proportional to
+    //               the roots alive in it, at a constant cost per scope numbered.
+    if (m_numbered_tree_scopes.size() >= max<size_t>(64, 2 * m_tree_scopes_after_last_prune)) {
+        m_numbered_tree_scopes.remove_all_matching([&](NumberedTreeScope const& entry) {
+            return tree_scope_is_retired(document(), entry.tree_scope, entry.shadow_root.ptr().ptr());
+        });
+        m_tree_scopes_after_last_prune = m_numbered_tree_scopes.size();
+    }
+
+    // NB: A number is never given out twice, not even once the root it numbered is gone.
+    VERIFY(m_last_tree_scope.value() < NumericLimits<u32>::max());
+    m_last_tree_scope = TreeScopeID { m_last_tree_scope.value() + 1 };
+    m_numbered_tree_scopes.append({ m_last_tree_scope, GC::Weak<DOM::ShadowRoot> { shadow_root } });
+    return m_last_tree_scope;
 }
 
 DOM::ShadowRoot* StyleComputer::shadow_root_for_tree_scope(TreeScopeID tree_scope) const
 {
-    if (tree_scope == TreeScopeID {} || tree_scope.value() > m_shadow_roots_by_tree_scope.size())
+    auto const* entry = binary_search(m_numbered_tree_scopes, tree_scope, nullptr, [](TreeScopeID needle, NumberedTreeScope const& entry) {
+        if (needle.value() < entry.tree_scope.value())
+            return -1;
+        if (needle.value() > entry.tree_scope.value())
+            return 1;
+        return 0;
+    });
+    if (!entry)
         return nullptr;
-    auto shadow_root = m_shadow_roots_by_tree_scope[tree_scope.value() - 1].ptr();
-    // An adopted root gives its scope up, and the document it moved to numbers it again, perhaps with this number.
-    if (!shadow_root || &shadow_root->document() != &document() || shadow_root->style_engine_tree_scope() != tree_scope)
+    auto shadow_root = entry->shadow_root.ptr();
+    if (tree_scope_is_retired(document(), tree_scope, shadow_root.ptr()))
         return nullptr;
     return shadow_root.ptr();
 }
 
+size_t StyleComputer::index_of_first_numbered_tree_scope_after(TreeScopeID tree_scope, size_t index_of_tree_scope) const
+{
+    // NB: Where the table was not pruned since the scope was found at the index, the next scope follows it.
+    if (index_of_tree_scope < m_numbered_tree_scopes.size() && m_numbered_tree_scopes[index_of_tree_scope].tree_scope == tree_scope)
+        return index_of_tree_scope + 1;
+    size_t index = 0;
+    while (index < m_numbered_tree_scopes.size() && m_numbered_tree_scopes[index].tree_scope.value() <= tree_scope.value())
+        ++index;
+    return index;
+}
+
 void StyleComputer::prepare_elements_for_style_computation()
 {
+    HTML::ForbidScript forbid_script { HTML::main_thread_event_loop() };
+
     for (;;) {
         auto elements = m_style_engine.take_elements_awaiting_preparation_for_style_computation();
         if (elements.is_empty())
@@ -342,28 +390,56 @@ void StyleComputer::visit_edges(Visitor& visitor)
     }
 }
 
+static u64 first_pass_transition_baseline_key(StyleNodeID style_node, u8 pseudo_kind)
+{
+    return static_cast<u64>(style_node.value()) << 8 | pseudo_kind;
+}
+
 void StyleComputer::record_transition_stabilization_baseline(DOM::AbstractElement abstract_element, InstalledStyle const& before_change_style) const
 {
     auto style_node_id = abstract_element.element().style_node_id();
     if (style_node_id == 0)
         return;
+    auto const pseudo_kind = pseudo_element_to_ffi(abstract_element.pseudo_element());
+
     // Few epochs record a baseline, so only one that does asks for or releases them.
     m_transition_baselines_recorded = true;
-    StyleEngineFFI::style_engine_record_transition_baseline(m_style_engine.host(), style_node_id, pseudo_element_to_ffi(abstract_element.pseudo_element()), before_change_style.record_pointer());
+
+    // The first record named for a target is its baseline, so a record kept from the first pass takes precedence.
+    auto const kept = m_first_pass_transition_baselines.take(first_pass_transition_baseline_key(style_node_id, pseudo_kind));
+    auto const& baseline = kept.has_value() ? *kept : before_change_style;
+    StyleEngineFFI::style_engine_record_transition_baseline(m_style_engine.host(), style_node_id, pseudo_kind, baseline.record_pointer());
 }
 
 // https://drafts.csswg.org/css-transitions-2/#defining-before-change-style
 // A later pass of this stabilization epoch can give the element a transition it does not declare yet, which is decided
-// against the style the element moved away from in this one. Size container queries and the feedback epoch run such
+// against the style the element moved away from in this one. Size container queries and style reactions run such
 // passes.
+// OPTIMIZATION: Most epochs run a single pass, so the host keeps the baselines of the first until a second begins.
 void StyleComputer::record_transition_baseline_for_later_passes(DOM::AbstractElement abstract_element, InstalledStyle const& before_change_style) const
 {
-    if (abstract_element.style_scope().rule_cache().has_size_container_queries() || document().is_in_style_stabilization_feedback_epoch())
+    if (document().is_in_style_stabilization_feedback_epoch()) {
         record_transition_stabilization_baseline(abstract_element, before_change_style);
+        return;
+    }
+    auto const style_node = abstract_element.element().style_node_id();
+    if (style_node == 0 || !document().is_in_style_stabilization_epoch())
+        return;
+    m_first_pass_transition_baselines.ensure(first_pass_transition_baseline_key(style_node, pseudo_element_to_ffi(abstract_element.pseudo_element())), [&] { return before_change_style; });
+}
+
+void StyleComputer::record_first_pass_transition_baselines() const
+{
+    for (auto const& [key, before_change_style] : m_first_pass_transition_baselines)
+        StyleEngineFFI::style_engine_record_transition_baseline(m_style_engine.host(), StyleNodeID { static_cast<u32>(key >> 8) }, static_cast<u8>(key), before_change_style.record_pointer());
+    if (!m_first_pass_transition_baselines.is_empty())
+        m_transition_baselines_recorded = true;
+    m_first_pass_transition_baselines.clear();
 }
 
 void StyleComputer::commit_transition_stabilization_epoch()
 {
+    m_first_pass_transition_baselines.clear();
     Animations::RustFFI::animations_document_animations_commit_provisional_transitions(&document().document_animations(), Animations::in_execution_context_of_animation, nullptr, Animations::web_animation_perform_host_effect);
     if (exchange(m_transition_baselines_recorded, false))
         StyleEngineFFI::style_engine_release_transition_baselines(m_style_engine.host());
@@ -566,7 +642,7 @@ NonnullOwnPtr<StyleComputer::AnimationSample> StyleComputer::begin_animation_sam
         .custom_property_registration_generation = document().custom_property_registration_generation(),
         .inheritance_parent_record = inheritance_parent.has_value() ? inheritance_parent->installed_style().record_pointer() : nullptr,
         .environment = &sample->environment,
-        .element_box_slot = Layout::Node::slot_id(abstract_element.element().unsafe_layout_node(read)).index,
+        .element_box_slot = Layout::Node::slot_id(abstract_element.unsafe_layout_node(read)).index,
         .callback_context = &sample->context,
         .prepare_overlay_for_mutation = [](void* context) -> void* {
             auto& sample = *static_cast<SampleContext*>(context);
@@ -861,12 +937,13 @@ static void collect_aspect_ratio_from_dimension_values(Vector<PresentationalHint
 RequiredInvalidationAfterStyleChange StyleComputer::run_transition_step_for_installed_record(Layout::BegunRead const& read, DOM::AbstractElement abstract_element, InstalledStyle const& before_change_style) const
 {
     auto const installed_style = abstract_element.installed_style();
-    if (!installed_style || !before_change_style)
+    if (!installed_style)
         return {};
     auto& element = abstract_element.element();
     auto pseudo_element = abstract_element.pseudo_element();
 
-    record_transition_baseline_for_later_passes(abstract_element, before_change_style);
+    if (before_change_style)
+        record_transition_baseline_for_later_passes(abstract_element, before_change_style);
 
     // OPTIMIZATION: The transition entries and existing transitions `start_needed_transitions` decides over, plus this
     //               element's own provisional states. With none of them there is nothing to decide, and the
@@ -878,14 +955,58 @@ RequiredInvalidationAfterStyleChange StyleComputer::run_transition_step_for_inst
 
     // A transition starts from the before-change style the epoch keeps, if any, and never from a style under
     // display: none. The installed record may itself be display: none; checking it would skip the discrete transition
-    // into that state.
-    InstalledStyle const baseline { m_transition_baselines_recorded ? StyleEngineFFI::style_engine_transition_baseline(m_style_engine.host(), element.style_node_id().value(), pseudo_element_to_ffi(pseudo_element)) : nullptr };
-    auto const& before_change = baseline ? baseline : before_change_style;
-    if (has_flag(before_change.dependency_flags(), StyleRecordDependencyFlag::InDisplayNoneSubtree))
-        return {};
-    if (auto parent = abstract_element.element_to_inherit_style_from(); parent.has_value()) {
-        if (auto parent_style = parent->computed_style(); parent_style && parent_style->in_display_none_subtree())
+    // into that state. An element that held no style has no before-change style, whatever sampling its animations over
+    // the installed record kept, and neither has one that held none before the epoch.
+    InstalledStyle before_change = before_change_style;
+    if (m_transition_baselines_recorded && before_change_style) {
+        bool recorded = false;
+        InstalledStyle baseline { StyleEngineFFI::style_engine_transition_baseline(m_style_engine.host(), element.style_node_id().value(), pseudo_element_to_ffi(pseudo_element), &recorded) };
+        if (recorded)
+            before_change = baseline;
+    }
+
+    // https://drafts.csswg.org/css-transitions-2/#starting-style
+    // If an element does not have a before-change style for a given style change event, the starting style is used
+    // instead of the before-change style to compare with the after-change style to start transitions.
+    bool const starts_from_starting_style = !before_change || has_flag(before_change.dependency_flags(), StyleRecordDependencyFlag::InDisplayNoneSubtree);
+    if (starts_from_starting_style)
+        before_change = starting_style(read, abstract_element);
+
+    // The engine holds the starting style it answered for an element until the step has read it.
+    bool const holds_starting_style = starts_from_starting_style && before_change && !pseudo_element.has_value();
+    ScopeGuard release_starting_style = [&] {
+        if (holds_starting_style)
+            StyleEngineFFI::style_engine_release_starting_style(m_style_engine.host(), element.style_node_id());
+    };
+
+    auto has_rendered_before_change_style = [&] {
+        if (!before_change)
+            return false;
+        if (auto parent = abstract_element.element_to_inherit_style_from(); parent.has_value()) {
+            if (auto parent_style = parent->computed_style(); parent_style && parent_style->in_display_none_subtree())
+                return false;
+        }
+
+        // The element's animations compose over its starting style as over the after-change style, which they render.
+        // One that sets display over the starting style gives it the display it gives the after-change style.
+        // FIXME: The effects only sample display alike over both styles where they hold the same underlying display
+        //        and, where keyframes substitute against them, custom properties. Sample them over the starting style
+        //        instead of giving up where they do not.
+        auto const installed_view = installed_style.view();
+        if (auto const* overlay = static_cast<ComputedValuesFFI::AnimatedOverlay const*>(installed_view.animated_overlay); starts_from_starting_style && overlay
+            && ComputedValuesFFI::rust_animated_overlay_animates_over_record(overlay, before_change.record_pointer(), to_underlying(PropertyID::Display))) {
+            return (before_change.custom_property_environment() == installed_style.custom_property_environment() || !ComputedValuesFFI::rust_animated_overlay_may_read_custom_properties(overlay))
+                && ComputedValuesFFI::rust_style_records_compute_alike(installed_view.longhand_table_record, before_change.record_pointer(), to_underlying(PropertyID::Display));
+        }
+        return !has_flag(before_change.dependency_flags(), StyleRecordDependencyFlag::InDisplayNoneSubtree);
+    };
+
+    // An element without a rendered starting style starts no transitions, and the step withdraws any transitions
+    // started from its starting style by an earlier pass of the epoch.
+    if (!has_rendered_before_change_style()) {
+        if (!starts_from_starting_style || !has_provisional_transition_states(abstract_element))
             return {};
+        before_change = {};
     }
 
     begin_style_update();
@@ -979,7 +1100,7 @@ RefPtr<ComputedStyleWorkingSet> StyleComputer::start_needed_transitions(Layout::
     if (!event_loop.running_rendering_task() && !event_loop.has_rendering_update_in_flight_of(document())) {
         auto generation = document().transition_generation();
         if (!m_style_change_event_time_outside_rendering.has_value() || m_style_change_event_time_generation != generation) {
-            m_style_change_event_time_outside_rendering = HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(*m_document));
+            m_style_change_event_time_outside_rendering = HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*m_document));
             m_style_change_event_time_generation = generation;
         }
         style_change_event_time = max(style_change_event_time, *m_style_change_event_time_outside_rendering);
@@ -1008,7 +1129,7 @@ RefPtr<ComputedStyleWorkingSet> StyleComputer::start_needed_transitions(Layout::
         .after = abstract_element.installed_style().record_pointer(),
         .target_node = element.style_node_id().value(),
         .target_pseudo_kind = pseudo_element_to_ffi(pseudo_element),
-        .element_box_slot = Layout::Node::slot_id(element.unsafe_layout_node(read)).index,
+        .element_box_slot = Layout::Node::slot_id(abstract_element.unsafe_layout_node(read)).index,
         .tree_order = Animations::compare_elements_in_tree_order_for_composite_order,
     };
     // NB: Starting and discarding transitions settles their promises in the document's realm.
@@ -1030,6 +1151,8 @@ RefPtr<ComputedStyleWorkingSet> StyleComputer::start_needed_transitions(Layout::
         effects.append(*animation.effect());
     if (!effects.is_empty())
         collect_animations_into(read, abstract_element, effects, *new_style);
+    else
+        stop_publishing_animated_custom_properties(abstract_element);
 
     if (outcome.started_transitions) {
         // NB: Construction does not invalidate animated style because the effects were just evaluated. Request the
@@ -1040,6 +1163,33 @@ RefPtr<ComputedStyleWorkingSet> StyleComputer::start_needed_transitions(Layout::
             m_document->clear_needs_animated_style_update();
     }
     return new_style;
+}
+
+// https://drafts.csswg.org/css-transitions-2/#starting-style
+// The starting style is the after-change style with @starting-style rules applied in addition. It inherits from the
+// parent's after-change style, as the after-change style does.
+InstalledStyle StyleComputer::starting_style(Layout::BegunRead const& read, DOM::AbstractElement abstract_element) const
+{
+    // An element that is not rendered after the change has no starting style.
+    if (has_flag(abstract_element.installed_style().dependency_flags(), StyleRecordDependencyFlag::InDisplayNoneSubtree))
+        return {};
+    if (!m_style_engine.has_starting_style_rules())
+        return {};
+
+    // FIXME: Size container queries inside @starting-style read the containers as the last layout sized them. Where
+    //        this update resizes a container, a later pass of the epoch should start the transitions again from the
+    //        starting style the new size gives.
+    auto const node = abstract_element.element().style_node_id();
+    if (auto pseudo_element = abstract_element.pseudo_element(); pseudo_element.has_value()) {
+        auto demanded = StyleEngine::demanded_pseudo_element(*pseudo_element);
+        if (!demanded.has_value())
+            return {};
+        // The engine holds the pseudo-element's starting style until its next read of the pseudo-element.
+        auto answer = StyleEngineFFI::style_engine_answer_pseudo_element_record_demand(m_style_engine.host(), &read, node.value(), to_underlying(StyleEngine::PseudoElementRecordDemand::StartingStyle), to_underlying(*demanded), 0);
+        return InstalledStyle { answer.record.host_record };
+    }
+    auto answer = m_style_engine.answer_record_demand(read, node, StyleEngine::RecordDemand::ElementStartingStyle);
+    return InstalledStyle { answer.record.host_record };
 }
 
 bool StyleComputer::has_provisional_transition_states(DOM::AbstractElement abstract_element) const
@@ -1497,28 +1647,6 @@ NonnullRefPtr<ComputedStyleWorkingSet> StyleComputer::reconstruct_computed_prope
 u64 StyleComputer::style_environment_version_for_sharing() const
 {
     return document().style_environment_version() ^ (m_viewport_environment_version << 32);
-}
-
-NonnullRefPtr<StyleValue const> StyleComputer::compute_font_size(NonnullRefPtr<StyleValue const> const& absolutized_value, int computed_math_depth, Optional<DOM::AbstractElement> const& inheritance_parent, CSSPixels initial_font_size)
-{
-    auto inherited_font_size = inheritance_parent.has_value() && inheritance_parent->has_style()
-        ? inheritance_parent->computed_style()->font_size()
-        : initial_font_size;
-
-    auto inherited_math_depth = inheritance_parent.has_value() && inheritance_parent->has_style()
-        ? inheritance_parent->computed_style()->math_depth()
-        : InitialValues::math_depth();
-
-    // The size keyword tables and the math scaling rules live in the Rust style computation core.
-    auto result = ComputedValuesFFI::rust_compute_font_size(absolutized_value->rust_style_value_data(), computed_math_depth, inherited_font_size.raw_value(), inherited_math_depth, default_user_font_size().raw_value());
-    if (result.handled) {
-        if (result.unchanged)
-            return absolutized_value;
-        return LengthStyleValue::create(Length::make_px(result.value));
-    }
-
-    VERIFY(absolutized_value->is_calculated());
-    return LengthStyleValue::create(absolutized_value->as_calculated().resolve_length({ .percentage_basis = Length::make_px(inherited_font_size) }).value());
 }
 
 // The FontStyleKeyword discriminants cross the boundary as the mapped keyword code; pin them.

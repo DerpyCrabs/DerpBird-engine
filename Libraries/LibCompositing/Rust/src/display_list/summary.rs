@@ -14,7 +14,6 @@ use super::nested_records::{for_each_nested_record_span, span_bytes};
 use super::storage::{ChunkIndexInList, ListPosition};
 use libgfx_rust::CompositingAndBlendingOperator;
 use libgfx_rust::filter::Filter;
-use libipc_rust::wire::{Decode, Encode};
 use std::collections::HashSet;
 
 /// A top-level record, by the index of its run among the runs of its list and its position in the list. In the summary
@@ -35,7 +34,7 @@ impl IndexedRecord {
 }
 
 /// Content that changes under the list's immutable commands. A record that draws it can be a layer of its own.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LiveContent {
     Canvas(CanvasId),
     VideoFrame(VideoSinkHandle),
@@ -56,6 +55,10 @@ impl LiveContent {
     /// list.
     pub fn is_drawn_by_its_record(self) -> bool {
         matches!(self, LiveContent::Caret | LiveContent::ScrollBar { .. })
+    }
+
+    pub fn is_shown_from_surface_of_its_layer(self) -> bool {
+        self.is_drawn_by_its_record() || matches!(self, LiveContent::CompositedContext(_))
     }
 }
 
@@ -82,8 +85,9 @@ pub struct DisplayListSummary {
     pub canvas_ids: Vec<u64>,
     pub composited_context_ids: Vec<u64>,
     pub live_content_records: Vec<LiveContentRecord>,
-    pub destination_blending_records: Vec<IndexedRecord>,
     pub mask_declarations: Vec<MaskDeclarationRecord>,
+    /// The distinct innermost effects named by the runs.
+    pub(crate) effects_of_runs: Vec<EffectNodeIndex>,
 }
 
 #[derive(Default)]
@@ -212,7 +216,8 @@ fn note_referenced_ids(command_type: DisplayListCommandType, payload: &[u8], ids
         | T::Canvas2DClipPath
         | T::Canvas2DReset
         | T::Canvas2DClearCanvas
-        | T::Canvas2DPutImageFrame => {}
+        | T::Canvas2DPutImageFrame
+        | T::Canvas2DPutPixels => {}
     }
 }
 
@@ -235,6 +240,10 @@ pub fn summarize(tape: &[u8], command_runs: &[DisplayListCommandRun]) -> Display
     let mut ids = ReferencedIds::default();
     let mut summary = DisplayListSummary::default();
     for (run_index, run) in command_runs.iter().enumerate() {
+        let effect = run.context.effect;
+        if !effect.is_none() && summary.effects_of_runs.last() != Some(&effect) {
+            summary.effects_of_runs.push(effect);
+        }
         let run_start = run.offset as usize;
         let records = &tape[run_start..run_start + run.size as usize];
         for_each_command(records, |header, offset_in_run, payload| {
@@ -247,12 +256,6 @@ pub fn summarize(tape: &[u8], command_runs: &[DisplayListCommandRun]) -> Display
                     record: indexed_record,
                     mask_effect: read_command::<DeclareMaskContent>(payload).effect,
                 });
-            }
-            if let Some((blend, blends_with_isolated_backdrop_color)) = command_blend(header.command_type, payload)
-                && blend != CompositingAndBlendingOperator::Normal
-                && !blends_with_isolated_backdrop_color
-            {
-                summary.destination_blending_records.push(indexed_record);
             }
             note_referenced_ids(header.command_type, payload, &mut ids);
             let mut note_live_content = |command_type, payload: &[u8]| {
@@ -272,6 +275,8 @@ pub fn summarize(tape: &[u8], command_runs: &[DisplayListCommandRun]) -> Display
             });
         });
     }
+    summary.effects_of_runs.sort_unstable();
+    summary.effects_of_runs.dedup();
     summary.font_ids = sorted(ids.fonts);
     summary.image_frame_ids = sorted(ids.image_frames);
     summary.video_sink_handles = sorted(ids.video_sinks);
@@ -301,9 +306,6 @@ pub fn summary_of_pieces<'a>(
                     }),
             );
         summary
-            .destination_blending_records
-            .extend(chunk_summary.destination_blending_records.iter().map(shift_into_list));
-        summary
             .mask_declarations
             .extend(
                 chunk_summary
@@ -314,6 +316,9 @@ pub fn summary_of_pieces<'a>(
                         mask_effect: declaration.mask_effect,
                     }),
             );
+        summary
+            .effects_of_runs
+            .extend_from_slice(&chunk_summary.effects_of_runs);
         summary.font_ids.extend_from_slice(&chunk_summary.font_ids);
         summary
             .image_frame_ids
@@ -329,6 +334,8 @@ pub fn summary_of_pieces<'a>(
             .composited_context_ids
             .extend_from_slice(&chunk_summary.composited_context_ids);
     }
+    summary.effects_of_runs.sort_unstable();
+    summary.effects_of_runs.dedup();
     for ids in [
         &mut summary.font_ids,
         &mut summary.image_frame_ids,
@@ -343,58 +350,39 @@ pub fn summary_of_pieces<'a>(
     summary
 }
 
-/// The blend a command composites with, and whether it blends with a backdrop color of its own instead of the
-/// destination.
-pub(crate) fn command_blend(
-    command_type: DisplayListCommandType,
-    payload: &[u8],
-) -> Option<(CompositingAndBlendingOperator, bool)> {
+/// The operator a command applies to its destination. A shader that blends with its own backdrop draws normally.
+fn destination_blend(command_type: DisplayListCommandType, payload: &[u8]) -> Option<CompositingAndBlendingOperator> {
     use DisplayListCommandType as T;
     match command_type {
-        T::FillRect => Some((
-            read_command::<FillRect>(payload).compositing_and_blending_operator,
-            false,
-        )),
+        T::FillRect => Some(read_command::<FillRect>(payload).compositing_and_blending_operator),
         T::DrawScaledDecodedImageFrame => {
             let command = read_command::<DrawScaledDecodedImageFrame>(payload);
-            Some((
-                command.compositing_and_blending_operator,
-                command.isolated_backdrop_color.has_value,
-            ))
+            (!command.isolated_backdrop_color.has_value).then_some(command.compositing_and_blending_operator)
         }
         T::DrawRepeatedDecodedImageFrame => {
             let command = read_command::<DrawRepeatedDecodedImageFrame>(payload);
-            Some((
-                command.compositing_and_blending_operator,
-                command.isolated_backdrop_color.has_value,
-            ))
+            (!command.isolated_backdrop_color.has_value).then_some(command.compositing_and_blending_operator)
         }
-        T::DrawRepeatedTile => Some((
-            read_command::<DrawRepeatedTile>(payload).compositing_and_blending_operator,
-            false,
-        )),
-        T::PaintLinearGradient => Some((
-            read_command::<PaintLinearGradient>(payload).compositing_and_blending_operator,
-            false,
-        )),
-        T::PaintRadialGradient => Some((
-            read_command::<PaintRadialGradient>(payload).compositing_and_blending_operator,
-            false,
-        )),
-        T::PaintConicGradient => Some((
-            read_command::<PaintConicGradient>(payload).compositing_and_blending_operator,
-            false,
-        )),
-        T::FillPath => Some((
-            read_command::<FillPath>(payload).compositing_and_blending_operator,
-            false,
-        )),
-        T::DrawIsolatedGroup => Some((
-            read_command::<DrawIsolatedGroup>(payload).compositing_and_blending_operator,
-            false,
-        )),
+        T::DrawRepeatedTile => {
+            let command = read_command::<DrawRepeatedTile>(payload);
+            (!command.isolated_backdrop_color.has_value).then_some(command.compositing_and_blending_operator)
+        }
+        T::PaintLinearGradient => {
+            let command = read_command::<PaintLinearGradient>(payload);
+            (!command.isolated_backdrop_color.has_value).then_some(command.compositing_and_blending_operator)
+        }
+        T::PaintRadialGradient => {
+            let command = read_command::<PaintRadialGradient>(payload);
+            (!command.isolated_backdrop_color.has_value).then_some(command.compositing_and_blending_operator)
+        }
+        T::PaintConicGradient => {
+            let command = read_command::<PaintConicGradient>(payload);
+            (!command.isolated_backdrop_color.has_value).then_some(command.compositing_and_blending_operator)
+        }
+        T::DrawIsolatedGroup => Some(read_command::<DrawIsolatedGroup>(payload).compositing_and_blending_operator),
         T::DrawGlyphRun
         | T::PaintCaret
+        | T::FillPath
         | T::DrawTiledDecodedImageFrame
         | T::DrawCompositedContext
         | T::DrawCanvas
@@ -433,7 +421,8 @@ pub(crate) fn command_blend(
         | T::Canvas2DClipPath
         | T::Canvas2DReset
         | T::Canvas2DClearCanvas
-        | T::Canvas2DPutImageFrame => None,
+        | T::Canvas2DPutImageFrame
+        | T::Canvas2DPutPixels => None,
     }
 }
 
@@ -451,9 +440,8 @@ fn draws_live_content(command_type: DisplayListCommandType) -> bool {
 pub fn records_blend_with_content_painted_before_them(records: &[u8]) -> bool {
     let mut blends = false;
     for_each_command(records, |header, _, payload| {
-        if let Some((blend, blends_with_isolated_backdrop_color)) = command_blend(header.command_type, payload)
-            && blend != CompositingAndBlendingOperator::Normal
-            && !blends_with_isolated_backdrop_color
+        if destination_blend(header.command_type, payload)
+            .is_some_and(|blend| blend != CompositingAndBlendingOperator::Normal)
         {
             blends = true;
         }

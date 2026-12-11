@@ -4,21 +4,15 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibJS/HostClassBuilder.h>
 #include <LibWeb/CSS/Angle.h>
 #include <LibWeb/CSS/Parser/Parser.h>
 #include <LibWeb/CSS/StyleValues/AngleStyleValue.h>
 #include <LibWeb/CSS/StyleValues/NumberStyleValue.h>
 #include <LibWeb/SVG/SVGAngle.h>
-#include <LibWeb/SVG/SVGAnimatedAngle.h>
-#include <LibWeb/SVG/SVGMarkerElement.h>
 
 namespace Web::SVG {
 
 extern "C" {
-// Defined in Bindings/Rust/src/svg/.
-SVGAnimatedAngle* web_rust_svg_animated_angle_create_for_orient(JSVM*, SVGMarkerElement*);
-
 // Called by Bindings/Rust/src/svg/svg_angle.rs.
 bool web_svg_angle_parse(size_t input, float* out_factor, u8* out_unit);
 }
@@ -46,11 +40,6 @@ bool web_svg_angle_parse(size_t input, float* out_factor, u8* out_unit)
     *out_factor = value->factor;
     *out_unit = value->unit.has_value() ? to_underlying(*value->unit) + 1 : 0;
     return true;
-}
-
-GC::Ref<SVGAnimatedAngle> SVGAnimatedAngle::create_for_orient(SVGMarkerElement& element)
-{
-    return *web_rust_svg_animated_angle_create_for_orient(JS::HostABI::vm_to_abi(JS::VM::the()), &element);
 }
 
 }

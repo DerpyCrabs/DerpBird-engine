@@ -27,6 +27,7 @@ static constexpr u32 HISTORY_SCHEMA_BASELINE_VERSION = 1u;
 static constexpr u32 HISTORY_SCHEMA_RANKING_SIGNALS_VERSION = 2u;
 static constexpr u32 HISTORY_SCHEMA_OMNIBOX_ENGAGEMENTS_VERSION = 3u;
 static constexpr u32 HISTORY_SCHEMA_FAVICON_STORE_VERSION = 4u;
+static constexpr u32 HISTORY_SCHEMA_ROOT_FAVICON_VERSION = 5u;
 
 static Optional<StringView> url_without_scheme(StringView url)
 {
@@ -200,6 +201,16 @@ ErrorOr<Database::MigrationOutcome> HistoryStore::migrate_schema(Database::Datab
                 ALTER TABLE History ADD COLUMN favicon_hash TEXT;
             )#"sv,
         },
+        {
+            .version = HISTORY_SCHEMA_ROOT_FAVICON_VERSION,
+            .sql = R"#(
+                ALTER TABLE History ADD COLUMN favicon_root_site TEXT;
+
+                CREATE INDEX HistoryRootFaviconIndex
+                ON History(favicon_root_site, last_visited_time DESC, url)
+                WHERE favicon_root_site IS NOT NULL;
+            )#"sv,
+        },
     });
 
     return database.migrate("History"sv, migrations, mode);
@@ -251,7 +262,7 @@ ErrorOr<NonnullOwnPtr<HistoryStore>> HistoryStore::create(Database::Database& da
     )#"sv));
     statements.update_favicon = TRY(database.prepare_statement(R"#(
         UPDATE History
-        SET favicon_hash = ?
+        SET favicon_hash = ?, favicon_root_site = ?
         WHERE url = ?;
     )#"sv));
     statements.get_entry = TRY(database.prepare_statement(R"#(
@@ -265,7 +276,8 @@ ErrorOr<NonnullOwnPtr<HistoryStore>> HistoryStore::create(Database::Database& da
             h.last_direct_visit_time,
             h.decayed_visit_score,
             h.decayed_direct_score,
-            h.score_updated_at
+            h.score_updated_at,
+            COALESCE(h.favicon_root_site, '')
         FROM History AS h
         LEFT JOIN Favicons AS f ON f.hash = h.favicon_hash
         WHERE h.url = ?;
@@ -285,6 +297,22 @@ ErrorOr<NonnullOwnPtr<HistoryStore>> HistoryStore::create(Database::Database& da
         FROM History AS h
         WHERE h.url = ?;
     )#"sv));
+    statements.get_root_favicon = TRY(database.prepare_statement(R"#(
+        SELECT f.png_data
+        FROM History AS h
+        JOIN Favicons AS f ON f.hash = h.favicon_hash
+        WHERE h.favicon_root_site = ?
+        ORDER BY h.last_visited_time DESC, h.url ASC
+        LIMIT 1;
+    )#"sv));
+    statements.get_favicon_for_urls_in_range = TRY(database.prepare_statement(R"#(
+        SELECT f.png_data
+        FROM History AS h
+        JOIN Favicons AS f ON f.hash = h.favicon_hash
+        WHERE h.url >= ?1 AND h.url < ?2
+        ORDER BY h.last_visited_time DESC
+        LIMIT 1;
+    )#"sv));
     statements.search_entries = TRY(database.prepare_statement(R"#(
         SELECT
             h.url,
@@ -297,7 +325,8 @@ ErrorOr<NonnullOwnPtr<HistoryStore>> HistoryStore::create(Database::Database& da
             h.last_direct_visit_time,
             h.decayed_visit_score,
             h.decayed_direct_score,
-            h.score_updated_at
+            h.score_updated_at,
+            COALESCE(h.favicon_root_site, '')
         FROM (
             SELECT
                 url,
@@ -305,6 +334,7 @@ ErrorOr<NonnullOwnPtr<HistoryStore>> HistoryStore::create(Database::Database& da
                 visit_count,
                 last_visited_time,
                 favicon_hash,
+                favicon_root_site,
                 direct_visit_count,
                 last_qualifying_visit_time,
                 last_direct_visit_time,
@@ -324,6 +354,7 @@ ErrorOr<NonnullOwnPtr<HistoryStore>> HistoryStore::create(Database::Database& da
                     visit_count,
                     last_visited_time,
                     favicon_hash,
+                    favicon_root_site,
                     direct_visit_count,
                     last_qualifying_visit_time,
                     last_direct_visit_time,
@@ -382,7 +413,8 @@ ErrorOr<NonnullOwnPtr<HistoryStore>> HistoryStore::create(Database::Database& da
             h.last_direct_visit_time,
             h.decayed_visit_score,
             h.decayed_direct_score,
-            h.score_updated_at
+            h.score_updated_at,
+            COALESCE(h.favicon_root_site, '')
         FROM (
             SELECT
                 url,
@@ -390,6 +422,7 @@ ErrorOr<NonnullOwnPtr<HistoryStore>> HistoryStore::create(Database::Database& da
                 visit_count,
                 last_visited_time,
                 favicon_hash,
+                favicon_root_site,
                 direct_visit_count,
                 last_qualifying_visit_time,
                 last_direct_visit_time,
@@ -403,6 +436,7 @@ ErrorOr<NonnullOwnPtr<HistoryStore>> HistoryStore::create(Database::Database& da
                     visit_count,
                     last_visited_time,
                     favicon_hash,
+                    favicon_root_site,
                     direct_visit_count,
                     last_qualifying_visit_time,
                     last_direct_visit_time,
@@ -609,7 +643,7 @@ void HistoryStore::update_title(URL::URL const& url, String const& title)
     m_storage->update_title(*normalized_url, title);
 }
 
-void HistoryStore::update_favicon(URL::URL const& url, String const& favicon_hash)
+void HistoryStore::update_favicon(URL::URL const& url, String const& favicon_hash, bool is_root_favicon)
 {
     if (favicon_hash.is_empty()) {
         dbgln_if(WEBVIEW_HISTORY_DEBUG, "[History] Ignoring empty history favicon update for {}", url);
@@ -625,7 +659,7 @@ void HistoryStore::update_favicon(URL::URL const& url, String const& favicon_has
         *normalized_url,
         favicon_hash);
 
-    m_storage->update_favicon(*normalized_url, favicon_hash);
+    m_storage->update_favicon(*normalized_url, favicon_hash, is_root_favicon ? favicon_site_key(url) : OptionalNone {});
 }
 
 Optional<HistoryEntry> HistoryStore::entry_for_url(URL::URL const& url)
@@ -810,7 +844,7 @@ void HistoryStore::TransientStorage::update_title(String const& url, String cons
     entry->value.title = move(title);
 }
 
-void HistoryStore::TransientStorage::update_favicon(String const& url, String const& favicon_hash)
+void HistoryStore::TransientStorage::update_favicon(String const& url, String const& favicon_hash, Optional<String> root_site)
 {
     if (!m_favicon_store.has_value())
         return;
@@ -820,6 +854,29 @@ void HistoryStore::TransientStorage::update_favicon(String const& url, String co
         return;
 
     entry->value.favicon_png = m_favicon_store->favicon_png(favicon_hash);
+    entry->value.favicon_root_site = move(root_site);
+}
+
+Optional<ByteBuffer> HistoryStore::root_favicon_for_url(URL::URL const& url)
+{
+    if (m_is_disabled)
+        return {};
+
+    if (auto site = favicon_site_key(url); site.has_value())
+        return m_storage->root_favicon_for_site(*site);
+    return {};
+}
+
+Optional<ByteBuffer> HistoryStore::favicon_for_origin(URL::URL const& url)
+{
+    if (m_is_disabled || !url.scheme().is_one_of("http"sv, "https"sv))
+        return {};
+
+    // NB: History keeps a URL as it serializes, which begins with the serialization of its origin and a slash.
+    auto origin = url.origin();
+    if (origin.is_opaque())
+        return {};
+    return m_storage->favicon_for_urls_starting_with(MUST(String::formatted("{}/", origin.serialize())));
 }
 
 Optional<HistoryEntry> HistoryStore::TransientStorage::entry_for_url(String const& url)
@@ -829,6 +886,35 @@ Optional<HistoryEntry> HistoryStore::TransientStorage::entry_for_url(String cons
         return {};
 
     return *entry;
+}
+
+Optional<ByteBuffer> HistoryStore::TransientStorage::root_favicon_for_site(String const& site)
+{
+    HistoryEntry const* last_visited = nullptr;
+    for (auto const& entry : m_entries) {
+        if (entry.value.favicon_root_site != site || !entry.value.favicon_png.has_value())
+            continue;
+        if (!last_visited || entry.value.last_visited_time > last_visited->last_visited_time
+            || (entry.value.last_visited_time == last_visited->last_visited_time && entry.key < last_visited->url))
+            last_visited = &entry.value;
+    }
+    if (!last_visited)
+        return {};
+    return last_visited->favicon_png;
+}
+
+Optional<ByteBuffer> HistoryStore::TransientStorage::favicon_for_urls_starting_with(String const& prefix)
+{
+    HistoryEntry const* last_visited = nullptr;
+    for (auto const& entry : m_entries) {
+        if (!entry.value.favicon_png.has_value() || !entry.key.starts_with_bytes(prefix))
+            continue;
+        if (!last_visited || entry.value.last_visited_time > last_visited->last_visited_time)
+            last_visited = &entry.value;
+    }
+    if (!last_visited)
+        return {};
+    return last_visited->favicon_png;
 }
 
 Vector<HistoryEntry> HistoryStore::TransientStorage::autocomplete_entries(StringView title_query, StringView url_query, size_t limit)
@@ -1030,13 +1116,49 @@ void HistoryStore::PersistedStorage::update_title(String const& url, String cons
         url);
 }
 
-void HistoryStore::PersistedStorage::update_favicon(String const& url, String const& favicon_hash)
+void HistoryStore::PersistedStorage::update_favicon(String const& url, String const& favicon_hash, Optional<String> root_site)
 {
     m_database->execute_statement(
         m_statements.update_favicon,
         {},
         favicon_hash,
+        root_site,
         url);
+}
+
+Optional<ByteBuffer> HistoryStore::PersistedStorage::root_favicon_for_site(String const& site)
+{
+    Optional<ByteBuffer> favicon_png;
+    m_database->execute_statement(
+        m_statements.get_root_favicon,
+        [&](auto statement_id) -> ErrorOr<void> {
+            if (auto png = m_database->result_column<ByteBuffer>(statement_id, 0); !png.is_empty())
+                favicon_png = move(png);
+            return {};
+        },
+        site);
+    return favicon_png;
+}
+
+Optional<ByteBuffer> HistoryStore::PersistedStorage::favicon_for_urls_starting_with(String const& prefix)
+{
+    auto prefix_view = prefix.bytes_as_string_view();
+    VERIFY(prefix_view.ends_with('/'));
+
+    // NB: Every URL that starts with the prefix sorts between the prefix and the prefix with its slash replaced by the
+    //     character after the slash, so the lookup uses the index on the URLs.
+    auto end_of_range = MUST(String::formatted("{}{}", prefix_view.substring_view(0, prefix_view.length() - 1), static_cast<char>('/' + 1)));
+
+    Optional<ByteBuffer> favicon_png;
+    m_database->execute_statement(
+        m_statements.get_favicon_for_urls_in_range,
+        [&](auto statement_id) -> ErrorOr<void> {
+            if (auto png = m_database->result_column<ByteBuffer>(statement_id, 0); !png.is_empty())
+                favicon_png = move(png);
+            return {};
+        },
+        prefix, end_of_range);
+    return favicon_png;
 }
 
 Optional<HistoryEntry> HistoryStore::PersistedStorage::entry_for_url(String const& url)
@@ -1055,6 +1177,7 @@ Optional<HistoryEntry> HistoryStore::PersistedStorage::read_entry(String const& 
             auto visit_count = m_database->result_column<i64>(statement_id, 1);
             auto favicon_png = m_database->result_column<ByteBuffer>(statement_id, 3);
             auto direct_visit_count = m_database->result_column<i64>(statement_id, 4);
+            auto favicon_root_site = m_database->result_column<String>(statement_id, 10);
             if (visit_count < 0 || direct_visit_count < 0)
                 return {};
 
@@ -1070,6 +1193,7 @@ Optional<HistoryEntry> HistoryStore::PersistedStorage::read_entry(String const& 
                 .decayed_visit_score = m_database->result_column<double>(statement_id, 7),
                 .decayed_direct_score = m_database->result_column<double>(statement_id, 8),
                 .score_updated_at = m_database->result_column<UnixDateTime>(statement_id, 9),
+                .favicon_root_site = favicon_root_site.is_empty() ? OptionalNone {} : Optional<String> { move(favicon_root_site) },
             };
             return {};
         },
@@ -1093,6 +1217,7 @@ Vector<HistoryEntry> HistoryStore::PersistedStorage::autocomplete_entries(String
             auto visit_count = m_database->result_column<i64>(statement_id, 2);
             auto favicon_png = m_database->result_column<ByteBuffer>(statement_id, 4);
             auto direct_visit_count = m_database->result_column<i64>(statement_id, 5);
+            auto favicon_root_site = m_database->result_column<String>(statement_id, 11);
             if (visit_count < 0 || direct_visit_count < 0)
                 return {};
 
@@ -1108,6 +1233,7 @@ Vector<HistoryEntry> HistoryStore::PersistedStorage::autocomplete_entries(String
                 .decayed_visit_score = m_database->result_column<double>(statement_id, 8),
                 .decayed_direct_score = m_database->result_column<double>(statement_id, 9),
                 .score_updated_at = m_database->result_column<UnixDateTime>(statement_id, 10),
+                .favicon_root_site = favicon_root_site.is_empty() ? OptionalNone {} : Optional<String> { move(favicon_root_site) },
             });
             return {};
         },
@@ -1136,6 +1262,7 @@ Vector<HistoryEntry> HistoryStore::PersistedStorage::list_entries(StringView tit
             auto visit_count = m_database->result_column<i64>(statement_id, 2);
             auto favicon_png = m_database->result_column<ByteBuffer>(statement_id, 4);
             auto direct_visit_count = m_database->result_column<i64>(statement_id, 5);
+            auto favicon_root_site = m_database->result_column<String>(statement_id, 11);
             if (visit_count < 0 || direct_visit_count < 0)
                 return {};
 
@@ -1151,6 +1278,7 @@ Vector<HistoryEntry> HistoryStore::PersistedStorage::list_entries(StringView tit
                 .decayed_visit_score = m_database->result_column<double>(statement_id, 8),
                 .decayed_direct_score = m_database->result_column<double>(statement_id, 9),
                 .score_updated_at = m_database->result_column<UnixDateTime>(statement_id, 10),
+                .favicon_root_site = favicon_root_site.is_empty() ? OptionalNone {} : Optional<String> { move(favicon_root_site) },
             });
             return {};
         },

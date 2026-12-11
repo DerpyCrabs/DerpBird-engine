@@ -503,10 +503,18 @@ impl<'a> SelectorParser<'a> {
                 pseudo_element_count += 1;
             }
         }
+        // https://drafts.csswg.org/css-shadow-1/#slotted-pseudo
+        // The ::slotted() pseudo-element can be followed by a tree-abiding pseudo-element, like ::slotted()::marker.
         if pseudo_element_count > 1
             && !(pseudo_element_count == 2
                 && pseudo_elements[0] == PseudoElementType::Part
                 && pseudo_elements[1] != PseudoElementType::Part)
+            && !(pseudo_element_count == 2
+                && pseudo_elements[0] == PseudoElementType::Slotted
+                && matches!(
+                    pseudo_elements[1],
+                    PseudoElementType::Before | PseudoElementType::After | PseudoElementType::Marker
+                ))
         {
             return Err(());
         }
@@ -987,6 +995,15 @@ impl<'a> SelectorParser<'a> {
 
     #[inline(never)]
     fn parse_pseudo_element(&mut self, stream: &mut Values<'_>) -> Result<SimpleSelector, ()> {
+        // https://drafts.csswg.org/selectors-4/#logical-combination
+        // Pseudo-elements are not valid within :is(), :where(), :not() or :has(). In the forgiving lists of :is() and
+        // :where() that makes the selector an invalid item, which matches nothing and adds no specificity.
+        if matches!(
+            self.pseudo_class_context.last(),
+            Some(PseudoClassType::Is | PseudoClassType::Where | PseudoClassType::Not | PseudoClassType::Has)
+        ) {
+            return Err(());
+        }
         if !stream.next().is_some_and(|value| value.is_colon()) {
             return Err(());
         }

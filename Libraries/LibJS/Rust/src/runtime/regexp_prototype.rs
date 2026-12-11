@@ -14,7 +14,6 @@ use libgc_api::Trace;
 use libjs_abi::Builtin;
 
 use crate::bytecode::executable::StaticPropertyLookupCacheSite as CacheSite;
-use crate::bytecode::property_access::get_own_property_without_side_effects;
 use crate::gc::class::{GcCell, define_cell};
 use crate::gc::root::MarkedVec;
 use crate::interpreter::vm::Vm;
@@ -29,7 +28,7 @@ use crate::runtime::abstract_operations::{
 };
 use crate::runtime::array::Array;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
-use crate::runtime::ecmascript_regex::{EcmaScriptRegex, MatchResult};
+use crate::runtime::ecmascript_regex::{EcmaScriptRegex, MatchPair, MatchResult};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::native_function::raw_native;
@@ -40,14 +39,12 @@ use crate::runtime::property_key::PropertyKey;
 use crate::runtime::prototype_object::{this_object, typed_this_object};
 use crate::runtime::realm::Realm;
 use crate::runtime::realm_watchpoints;
-use crate::runtime::regexp_constructor::is_raw_native_function_running;
 use crate::runtime::regexp_legacy_static_properties::{
     LegacyCaptureSlots, invalidate_legacy_regexp_static_properties, update_legacy_regexp_static_properties_lazy,
 };
-#[cfg(feature = "jit")]
-use crate::runtime::regexp_object::NEW_REGEXP_OBJECT_LAST_INDEX_OFFSET;
 use crate::runtime::regexp_object::{
-    REGEXP_FLAGS_WITH_CHARACTERS, RegExpFlags, RegExpObject, compile_flags_for, parse_regex_pattern,
+    NEW_REGEXP_OBJECT_LAST_INDEX_OFFSET, REGEXP_FLAGS_WITH_CHARACTERS, RegExpFlags, RegExpObject, compile_flags_for,
+    parse_regex_pattern,
 };
 use crate::runtime::regexp_string_iterator::RegExpStringIterator;
 use crate::runtime::string_prototype::code_point_at;
@@ -337,15 +334,20 @@ fn exec_with_unicode_last_index(
 }
 
 fn legacy_capture_slots(compiled_regex: &EcmaScriptRegex, n_capture_groups: u32) -> LegacyCaptureSlots {
-    let total_groups = compiled_regex.total_groups();
-    LegacyCaptureSlots::new(n_capture_groups as usize, |slot| {
-        let slot = u32_from_usize(slot);
-        if slot / 2 < total_groups {
-            compiled_regex.capture_slot(slot)
-        } else {
-            -1
-        }
-    })
+    LegacyCaptureSlots::new(n_capture_groups as usize, |slot| capture_slot(compiled_regex, slot))
+}
+
+/// Capture slot `slot` of the last exec, or -1 for a group that did not participate.
+fn capture_slot(compiled_regex: &EcmaScriptRegex, slot: usize) -> i32 {
+    let Some(capture) = compiled_regex.capture(u32_from_usize(slot / 2)) else {
+        return -1;
+    };
+    let index = if slot.is_multiple_of(2) {
+        capture.start
+    } else {
+        capture.end
+    };
+    index as i32
 }
 
 fn throw_backtrack_limit_exceeded<T>(vm: &Vm) -> ThrowCompletionOr<T> {
@@ -452,29 +454,10 @@ fn regexp_builtin_exec(
     // Track which group names have been matched (non-undefined) to handle duplicate names.
     let mut matched_group_names: HashSet<Utf16FlyString> = HashSet::new();
 
-    let total_groups = compiled_regex.total_groups();
-
     for i in 1..=n_capture_groups {
-        let capture_start = if i < total_groups {
-            compiled_regex.capture_slot(i * 2)
-        } else {
-            -1
-        };
-        let capture_end = if i < total_groups {
-            compiled_regex.capture_slot(i * 2 + 1)
-        } else {
-            -1
-        };
-
-        let captured_value = if capture_start >= 0 && capture_end >= 0 {
-            substring(
-                vm,
-                string,
-                capture_start as usize,
-                (capture_end - capture_start) as usize,
-            )
-        } else {
-            Value::UNDEFINED
+        let captured_value = match compiled_regex.capture(i) {
+            Some(capture) => substring(vm, string, capture.start, capture.length()),
+            None => Value::UNDEFINED,
         };
 
         array.set_packed_indexed_element(i, captured_value);
@@ -529,25 +512,11 @@ fn regexp_builtin_exec(
         // Index 0: full match
         indices_array.indexed_put(0, indices_pair(vm, realm, match_index, end_index), DEFAULT_ATTRIBUTES);
         for i in 1..=n_capture_groups {
-            let index_start = if i < total_groups {
-                compiled_regex.capture_slot(i * 2)
-            } else {
-                -1
+            let index_pair = match compiled_regex.capture(i) {
+                Some(capture) => indices_pair(vm, realm, capture.start, capture.end),
+                None => Value::UNDEFINED,
             };
-            let index_end = if i < total_groups {
-                compiled_regex.capture_slot(i * 2 + 1)
-            } else {
-                -1
-            };
-            if index_start >= 0 && index_end >= 0 {
-                indices_array.indexed_put(
-                    i,
-                    indices_pair(vm, realm, index_start as usize, index_end as usize),
-                    DEFAULT_ATTRIBUTES,
-                );
-            } else {
-                indices_array.indexed_put(i, Value::UNDEFINED, DEFAULT_ATTRIBUTES);
-            }
+            indices_array.indexed_put(i, index_pair, DEFAULT_ATTRIBUTES);
         }
 
         let indices_groups = if has_groups {
@@ -562,20 +531,9 @@ fn regexp_builtin_exec(
                 if matched_index_group_names.contains(group_name) {
                     continue;
                 }
-                let group_index = named_group.index;
-                let group_start = if group_index < total_groups {
-                    compiled_regex.capture_slot(group_index * 2)
-                } else {
-                    -1
-                };
-                let group_end = if group_index < total_groups {
-                    compiled_regex.capture_slot(group_index * 2 + 1)
-                } else {
-                    -1
-                };
-                if group_start >= 0 && group_end >= 0 {
+                if let Some(capture) = compiled_regex.capture(named_group.index) {
                     matched_index_group_names.insert(group_name.clone());
-                    let pair = indices_pair(vm, realm, group_start as usize, group_end as usize);
+                    let pair = indices_pair(vm, realm, capture.start, capture.end);
                     indices_groups
                         .as_object()
                         .create_data_property_or_throw(vm, &PropertyKey::from(group_name.clone()), pair)
@@ -651,11 +609,9 @@ fn regexp_builtin_match(
     let mut matched = exec_result.result == MatchResult::Match;
 
     // For sticky mode, the match must start at exactly lastIndex.
-    if matched && sticky {
-        let match_start = compiled_regex.capture_slot(0);
-        if match_start < 0 || match_start as usize != exec_result.effective_last_index {
-            matched = false;
-        }
+    if matched && sticky && compiled_regex.capture(0).map(|found| found.start) != Some(exec_result.effective_last_index)
+    {
+        matched = false;
     }
 
     if !matched {
@@ -671,8 +627,10 @@ fn regexp_builtin_match(
     }
 
     // Group 0 is the full match -- read directly from internal capture buffer.
-    let match_index = compiled_regex.capture_slot(0) as usize;
-    let end_index = compiled_regex.capture_slot(1) as usize;
+    let MatchPair {
+        start: match_index,
+        end: end_index,
+    } = compiled_regex.whole_match();
 
     // In Unicode mode, match_index and end_index are already in code unit indices from the VM.
     // Update lastIndex.
@@ -798,15 +756,14 @@ fn has_intrinsic_getter(
     let Some(accessor) = own_property_value(object, name).filter(|value| value.is_accessor()) else {
         return false;
     };
-    let Some(getter) = accessor.as_accessor().getter() else {
-        return false;
-    };
-    is_raw_native_function_running(vm, getter, intrinsic_getter)
+    accessor
+        .as_accessor()
+        .getter_is_raw_native_function(vm, intrinsic_getter)
 }
 
 impl RegExpPrototype {
     pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<RegExpPrototype> {
-        realm.create_object(vm, |_| RegExpPrototype {
+        realm.create_prototype_object(vm, |_| RegExpPrototype {
             base: Object::new_with_prototype(
                 vm,
                 Self::CLASS,
@@ -989,61 +946,35 @@ impl RegExpPrototype {
         ]
     }
 
-    // Whether this is a plain RegExp carrying this realm's intrinsic prototype, with nothing of its own to shadow what the
-    // algorithm reads, and the properties of the prototype that the fast paths skip reading still as the realm made them.
+    // Whether this is a RegExp that still has the shape a RegExp of this realm is created with, and the properties of
+    // the prototype that the fast paths skip reading are still as the realm made them. That shape carries this realm's
+    // intrinsic prototype and has lastIndex, writable, as its one own property, so nothing of the object's own shadows
+    // exec, a flag, constructor, or @@match, and writing lastIndex back never throws.
+    // OPTIMIZATION: One comparison of the shape confirms all of that, where asking for each would cost a lookup.
     fn is_unmodified_regexp_instance(vm: &Vm, realm: Gc<Realm>, regexp_object: &Object) -> bool {
-        if !regexp_object.is::<RegExpObject>() {
-            return false;
-        }
-
-        let regexp_prototype = realm.intrinsics().regexp_prototype(vm);
-        if regexp_object.prototype() != Some(regexp_prototype) {
-            return false;
-        }
-
-        // A RegExp is created with lastIndex as its one own property, and lastIndex can't be deleted, so a lone own
-        // property is sufficient to confirm that nothing of the object's own shadows exec, a flag, constructor, or @@match.
-        // One count confirms it for all of them at once, whereas asking by name would cost a slot lookup for each.
-        if regexp_object.shape().property_count() != 1 {
-            return false;
-        }
-
-        realm_watchpoints::regexp_primordial_properties_are_unchanged(vm, realm)
+        regexp_object.shape() == realm.intrinsics().new_regexp_object_shape(vm)
+            && regexp_object.is::<RegExpObject>()
+            && realm_watchpoints::regexp_primordial_properties_are_unchanged(vm, realm)
     }
 
-    // ToLength(Get(R, "lastIndex")) runs whatever valueOf the property holds, so the fast path needs a plain number there.
-    // V8's BranchIfFastRegExp states its smi check "is required to omit ToLength(lastIndex) calls with possible user-code
-    // execution on the fast path". JSC's getLastIndex().isNumber() is the same check.
-    fn reading_last_index_is_unobservable(vm: &Vm, regexp_object: &Object) -> bool {
-        get_own_property_without_side_effects(
-            regexp_object,
-            &vm.names.lastIndex,
-            cache(vm, CacheSite::RegExpLastIndexUnobservableLastIndex),
-        )
-        .is_number()
-    }
-
-    // RegExpBuiltinExec writes lastIndex back only if the pattern's global|sticky, and a non-writable lastIndex turns that
-    // Set into a throw. So only an op reaching the write needs the property writable. This one asks the receiver by name,
-    // where the read above goes thru a cache: It runs on the ops that walk a match, whose cost the lookup disappears into.
-    fn writing_last_index_is_unobservable(vm: &Vm, regexp_object: &Object) -> bool {
+    // ToLength(Get(R, "lastIndex")) runs whatever valueOf the property holds, so the fast path needs a plain number
+    // there. Only for a RegExp that is_unmodified_regexp_instance() accepts, whose lastIndex is where its shape has it.
+    fn reading_last_index_is_unobservable(regexp_object: &Object) -> bool {
         regexp_object
-            .storage_get(vm, &vm.names.lastIndex)
-            .is_some_and(|last_index| last_index.attributes.is_writable())
+            .get_direct(NEW_REGEXP_OBJECT_LAST_INDEX_OFFSET)
+            .is_number()
     }
 
     // 22.2.6.11 RegExp.prototype [ @@replace ] reads flags, writes lastIndex back when the pattern is global, and reads
     // it again to advance past an empty match.
     fn replace_is_fast_and_non_observable(vm: &Vm, realm: Gc<Realm>, regexp_object: &Object) -> bool {
         Self::is_unmodified_regexp_instance(vm, realm, regexp_object)
-            && Self::reading_last_index_is_unobservable(vm, regexp_object)
-            && Self::writing_last_index_is_unobservable(vm, regexp_object)
+            && Self::reading_last_index_is_unobservable(regexp_object)
     }
 
     // 22.2.6.8 RegExp.prototype [ @@match ] reads flags, and a global match writes lastIndex on every match.
     fn match_is_fast_and_non_observable(vm: &Vm, realm: Gc<Realm>, regexp_object: &Object) -> bool {
         Self::is_unmodified_regexp_instance(vm, realm, regexp_object)
-            && Self::writing_last_index_is_unobservable(vm, regexp_object)
     }
 
     // 22.2.6.14 RegExp.prototype [ @@split ] reads flags, resolves the species constructor, and constructs a splitter
@@ -1057,7 +988,7 @@ impl RegExpPrototype {
     // path runs only on a pattern that's neither global nor sticky — which is exactly when lastIndex is never written back.
     fn test_is_fast_and_non_observable(vm: &Vm, realm: Gc<Realm>, regexp_object: &Object) -> bool {
         Self::is_unmodified_regexp_instance(vm, realm, regexp_object)
-            && Self::reading_last_index_is_unobservable(vm, regexp_object)
+            && Self::reading_last_index_is_unobservable(regexp_object)
     }
 
     // 22.2.6.2 RegExp.prototype.exec ( string ), https://tc39.es/ecma262/#sec-regexp.prototype.exec
@@ -1139,26 +1070,22 @@ impl RegExpPrototype {
 
         let string_data = string.utf16_string();
         let utf16_view = Utf16View::of_string(&string_data);
-        let num_matches = compiled_regex.find_all(utf16_view, 0);
-        if num_matches < 0 {
+        let Some(found_matches) = compiled_regex.find_all(utf16_view, 0) else {
             return Ok(None);
-        }
-        if num_matches == 0 {
+        };
+        let Some(last_match) = found_matches.last() else {
             return Ok(Some(Value::NULL));
-        }
+        };
+        let last_match_start = last_match.start();
+        let last_match_end = last_match.end();
 
-        let matches: MarkedVec<'_, Value> = MarkedVec::with_capacity(vm, num_matches as usize);
-        let mut last_match_start = 0;
-        let mut last_match_end = 0;
-        for i in 0..num_matches {
-            let found_match = compiled_regex.find_all_match(i);
-            last_match_start = found_match.start as usize;
-            last_match_end = found_match.end as usize;
+        let matches: MarkedVec<'_, Value> = MarkedVec::with_capacity(vm, found_matches.len());
+        for found_match in found_matches.iter() {
             matches.push(Value::from_string(PrimitiveString::create_from_substring(
                 vm,
                 string,
-                last_match_start,
-                last_match_end - last_match_start,
+                found_match.start(),
+                found_match.length(),
             )));
         }
 
@@ -1431,21 +1358,20 @@ impl RegExpPrototype {
 
         // OPTIMIZATION: For global, non-sticky patterns, use batch find_all
         // to find all matches in a single Rust call.
-        let num_matches = if is_global && !is_sticky && !full_unicode {
+        let found_matches = if is_global && !is_sticky && !full_unicode {
             compiled_regex.find_all(utf16_view, last_index as usize)
         } else {
-            -1
+            None
         };
-        if num_matches >= 0 {
-            if num_matches > 0 {
+        if let Some(found_matches) = found_matches {
+            if let Some(last_match) = found_matches.last() {
                 had_match = true;
-                let last_match = compiled_regex.find_all_match(num_matches - 1);
-                last_match_start = last_match.start as usize;
-                last_match_end = last_match.end as usize;
+                last_match_start = last_match.start();
+                last_match_end = last_match.end();
 
-                for i in 0..num_matches {
-                    let found_match = compiled_regex.find_all_match(i);
-                    let (match_start, match_end) = (found_match.start as usize, found_match.end as usize);
+                for found_match in found_matches.iter() {
+                    let match_start = found_match.start();
+                    let match_end = found_match.end();
                     if match_start >= next_source_position {
                         let match_len = match_end - match_start;
                         let is_noop = if let Some(unit) = single_replace_unit {
@@ -1507,7 +1433,10 @@ impl RegExpPrototype {
                 let mut matched = exec_result.result == MatchResult::Match;
 
                 // For sticky, match must start at exactly lastIndex.
-                if matched && is_sticky && compiled_regex.capture_slot(0) as usize != exec_result.effective_last_index {
+                if matched
+                    && is_sticky
+                    && compiled_regex.capture(0).map(|found| found.start) != Some(exec_result.effective_last_index)
+                {
                     matched = false;
                 }
 
@@ -1523,8 +1452,10 @@ impl RegExpPrototype {
                     break;
                 }
 
-                let match_start = compiled_regex.capture_slot(0) as usize;
-                let match_end = compiled_regex.capture_slot(1) as usize;
+                let MatchPair {
+                    start: match_start,
+                    end: match_end,
+                } = compiled_regex.whole_match();
                 let match_length = match_end - match_start;
                 had_match = true;
                 last_match_start = match_start;
@@ -1686,13 +1617,15 @@ impl RegExpPrototype {
                 break;
             }
             for slot in 0..slots_per_match {
-                slots.push(compiled_regex.capture_slot(slot as u32));
+                slots.push(capture_slot(&compiled_regex, slot));
             }
             if !global {
                 break;
             }
-            let match_start = compiled_regex.capture_slot(0) as usize;
-            let match_end = compiled_regex.capture_slot(1) as usize;
+            let MatchPair {
+                start: match_start,
+                end: match_end,
+            } = compiled_regex.whole_match();
             last_index = if match_end == match_start {
                 advance_string_index(string_view, match_end as u64, full_unicode) as usize
             } else {
@@ -1852,6 +1785,15 @@ impl RegExpPrototype {
             }
         }
 
+        let result_count = native_matches.as_ref().map_or(results.len(), |native_matches| {
+            native_matches.slots.len() / native_matches.slots_per_match
+        });
+
+        // OPTIMIZATION: Without results, steps 13 to 17 put together a copy of S, which S itself can stand in for.
+        if result_count == 0 {
+            return Ok(Value::from_string(string));
+        }
+
         // 13. Let accumulatedResult be the empty String.
         // NB: Most results are about as long as S.
         let mut accumulated_result = Utf16StringBuilder::with_capacity(string.length_in_utf16_code_units());
@@ -1864,9 +1806,6 @@ impl RegExpPrototype {
         let string_view = Utf16View::of_string(&string_data);
 
         // 15. For each element result of results, do
-        let result_count = native_matches.as_ref().map_or(results.len(), |native_matches| {
-            native_matches.slots.len() / native_matches.slots_per_match
-        });
         let captures: MarkedVec<'_, Value> = MarkedVec::new(vm);
         let replacer_args = MarkedVec::new(vm);
         for result_index in 0..result_count {
@@ -2257,7 +2196,6 @@ impl RegExpPrototype {
         let mut last_match_end: usize = 0;
         let mut next_search_from: usize = 0;
         let n_capture_groups = compiled_regex.capture_count();
-        let total_groups = compiled_regex.total_groups();
 
         let need_legacy = typed_regexp.legacy_features_enabled() && realm == typed_regexp.realm();
 
@@ -2275,8 +2213,10 @@ impl RegExpPrototype {
                 break;
             }
 
-            let match_start = compiled_regex.capture_slot(0) as usize;
-            let match_end = compiled_regex.capture_slot(1) as usize;
+            let MatchPair {
+                start: match_start,
+                end: match_end,
+            } = compiled_regex.whole_match();
             let last_index = match_end.min(size);
 
             // If the match starts at or past the end of string, it's not
@@ -2326,31 +2266,11 @@ impl RegExpPrototype {
 
             // Add captures.
             for i in 1..=n_capture_groups {
-                let capture_start = if i < total_groups {
-                    compiled_regex.capture_slot(i * 2)
-                } else {
-                    -1
+                let captured_value = match compiled_regex.capture(i) {
+                    Some(capture) => substring(vm, string, capture.start, capture.length()),
+                    None => Value::UNDEFINED,
                 };
-                let capture_end = if i < total_groups {
-                    compiled_regex.capture_slot(i * 2 + 1)
-                } else {
-                    -1
-                };
-
-                if capture_start >= 0 && capture_end >= 0 {
-                    array.indexed_put(
-                        array_length,
-                        substring(
-                            vm,
-                            string,
-                            capture_start as usize,
-                            (capture_end - capture_start) as usize,
-                        ),
-                        DEFAULT_ATTRIBUTES,
-                    );
-                } else {
-                    array.indexed_put(array_length, Value::UNDEFINED, DEFAULT_ATTRIBUTES);
-                }
+                array.indexed_put(array_length, captured_value, DEFAULT_ATTRIBUTES);
                 array_length += 1;
                 if array_length == limit {
                     return Ok(Some(Value::from_object(array)));
@@ -2622,8 +2542,10 @@ impl RegExpPrototype {
                 //     of the current realm.
                 if matched && realm == typed_regexp.realm() {
                     let n_capture_groups = compiled_regex.capture_count();
-                    let match_start = compiled_regex.capture_slot(0) as usize;
-                    let match_end = compiled_regex.capture_slot(1) as usize;
+                    let MatchPair {
+                        start: match_start,
+                        end: match_end,
+                    } = compiled_regex.whole_match();
                     let legacy_captures = legacy_capture_slots(&compiled_regex, n_capture_groups);
                     update_legacy_regexp_static_properties_lazy(
                         vm,

@@ -111,6 +111,7 @@ public:
     void report_hosted_state();
     void report_opener_browsing_context();
     void report_state_to_remote_container();
+    void set_natural_size_of_active_document_for_remote_container(CSS::SizeWithAspectRatio const&);
     bool is_script_closable();
 
     void stop_loading();
@@ -184,8 +185,6 @@ public:
     GC::Ptr<Navigable> find_a_navigable_by_target_name(Utf16View name);
     bool is_familiar_with(Navigable&);
 
-    void handle_as_a_download(GC::Ref<Fetch::Infrastructure::ResponseView>, URL::URL const& fallback_url, GC::Ptr<Fetch::Infrastructure::FetchController>, Optional<ByteString> proposed_filename, Optional<URL::Origin> interface_origin);
-
     void inform_the_navigation_api_about_aborting_navigation();
 
     enum class Traversal {
@@ -203,6 +202,8 @@ public:
     // The navigation keeps delaying load events while it is the ongoing navigation.
     void navigation_params_creation_started(Utf16String const& navigation_id);
     void adopt_navigation_started_in_ui_process(Utf16String navigation_id);
+    void adopt_navigation_held_in_ui_process(Utf16String navigation_id);
+    bool is_superseded_by_newer_navigation(Utf16String const& navigation_id) const;
     void navigate_to_a_javascript_url_from_ui_process(URL::URL const&, HistoryHandlingBehavior, URL::Origin const& initiator_origin, NavigationSourceSnapshot const&, UserNavigationInvolvement, ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type, Utf16String navigation_id);
     void navigate_to_a_fragment(URL::URL const&, HistoryHandlingBehavior, UserNavigationInvolvement, GC::Ptr<DOM::Element> source_element, Optional<StorageSerializationRecord> navigation_api_state, Utf16String navigation_id, GC::Ptr<NavigationAPIMethodTracker> api_method_tracker, Optional<URL::Origin> initiator_origin);
     void deliver_posted_message_from_another_process(MessageDescriptor);
@@ -266,6 +267,8 @@ public:
     // once it is. An operation that ends before then is remembered until the wait begins.
     void expect_wait_for_async_scroll_operation(Compositing::AsyncScrollOperationID);
     void forget_expected_wait_for_async_scroll_operation(Compositing::AsyncScrollOperationID);
+    // Answers the last scroll request made for each box, which the wheel step the page lets through comes after.
+    Vector<u64> note_wheel_step_let_through(ReadonlySpan<Web::AsyncScrollNodeStableID> scroll_chain);
     void wait_for_wheel_scrolls(Vector<GC::Ref<WebIDL::Promise>>&);
     // Answers whether a scroll of the user's is still moving, which updates the hover once it stops.
     bool leave_hover_update_to_end_of_user_scroll();
@@ -279,7 +282,7 @@ public:
     Utf16String cut_selected_text() const;
     void select_all();
     void paste(Utf16View);
-    void paste_from_clipboard(Vector<Clipboard::SystemClipboardItem> const&);
+    void paste_from_clipboard(Vector<Clipboard::SystemClipboardItem>);
     void undo();
     void redo();
     void set_marked_text_from_input_method(Utf16View text);
@@ -325,9 +328,10 @@ public:
     bool take_recording_in_flight_in(TakeIn);
     bool has_recording_in_flight() const { return m_recording_in_flight; }
 
-    // Paints into the target, which must be a shareable bitmap, then calls the callback. The target's top left corner is
-    // at origin, in device pixels from the viewport's.
-    void render_screenshot(NonnullRefPtr<Gfx::Bitmap> target, PaintConfig, Function<void(Compositor::ScreenshotResult)>&& callback, Gfx::IntPoint origin = {});
+    // Paints the frame of the screenshot the Browser asked for, which is of the area of the given size whose top left
+    // corner is at origin, in device pixels from the viewport's. Calls the callback once the frame has been named to the
+    // compositor, or once it won't be, which the Browser is told of.
+    void render_screenshot(Compositing::ScreenshotRequestId, Gfx::IntSize, PaintConfig, Function<void(Compositor::ScreenshotResult)>&& callback, Gfx::IntPoint origin = {});
 
     // Tells the clock lanes of the active document whether a task begins or the event loop goes idle: a task that begins
     // lets them sample the animations they held, at once. Answers whether the navigable still has lanes to tell.
@@ -370,6 +374,9 @@ public:
         return *m_compositor_context;
     }
     bool has_compositor_context() const { return m_compositor_context; }
+    // The scale the compositor rasters the navigable at where another navigable draws it, once it reported one.
+    Optional<double> raster_scale_of_embedding() const { return m_raster_scale_of_embedding; }
+    void adopt_compositor_raster_scale_of_embedding(double raster_scale);
     // The context, for the page to retire when the navigable stops hosting the tab's document.
     OwnPtr<Compositor::CompositorContextHandle> take_compositor_context();
 
@@ -454,8 +461,16 @@ protected:
     Variant<Empty, Traversal, Utf16String> m_ongoing_navigation;
 
 private:
-    void render_screenshot_once(NonnullRefPtr<Gfx::Bitmap> target, PaintConfig, Gfx::IntPoint origin, Function<void(Compositor::ScreenshotResult)>&& callback);
-    void render_screenshot_of_painted_subtree(NonnullRefPtr<Gfx::Bitmap> target, PaintConfig, Gfx::IntPoint origin, Function<void(Compositor::ScreenshotResult)>&& callback);
+    struct ScreenshotFrame {
+        Compositing::ScreenshotRequestId request_id;
+        Gfx::IntSize size;
+        PaintConfig paint_config;
+        Gfx::IntPoint origin;
+    };
+    void render_screenshot_frame(ScreenshotFrame, Function<void(Compositor::ScreenshotResult)>);
+    void commit_screenshot_frame(ScreenshotFrame const&, Function<void(Compositor::ScreenshotResult)>);
+    void render_screenshot_frame_once_compositor_reconnects(ScreenshotFrame const&, Function<void(Compositor::ScreenshotResult)>);
+    static void fail_screenshot_frame(Page&, Compositing::ScreenshotRequestId, Function<void(Compositor::ScreenshotResult)>);
     void record_rendering_invalidation();
 
     // A rendering update's recording that flies beside the event loop, with what its frame is finished with.
@@ -485,8 +500,6 @@ private:
     void did_store_scroll_offset(Web::AsyncScrollNodeStableID, Painting::CompositorScrollRequest);
     void clear_parent_compositor_context();
     void destroy_compositor_context();
-
-    void start_download_for_response(GC::Ref<Fetch::Infrastructure::ResponseView>, URL::URL const& download_url, ByteString suggested_filename, GC::Ptr<Fetch::Infrastructure::FetchController>);
 
     // A request toward the position a scroll is already headed for joins that scroll rather than restarting it, so one
     // scroll can owe more than one promise.
@@ -526,6 +539,7 @@ private:
     PerformedScroll perform_a_scroll_of_a_scrolling_box(Web::AsyncScrollNodeStableID, ScrollOfScrollingBox const&);
     PerformedScroll perform_a_scroll_of_the_layout_viewport(CSSPixelPoint delta, Bindings::ScrollBehavior, ScrollTrigger, Optional<CSSPixelPoint> relative_displacement, Painting::ScrollKind, Compositing::ScrollAnimationKind, InstantScrollRequester);
     bool adopt_compositor_visual_viewport_scale(Optional<float> scale);
+    void decode_images_of_shown_documents_at_sizes_drawn();
     Gfx::FloatPoint device_scroll_offset(CSSPixelPoint) const;
     GC::Ptr<WebIDL::Promise> continue_in_flight_user_smooth_scroll(Web::AsyncScrollNodeStableID, CSSPixelPoint position, Optional<CSSPixelPoint> relative_displacement, Compositing::ScrollAnimationKind);
     Optional<CSSPixelPoint> scroll_offset_for(Web::AsyncScrollNodeStableID) const;
@@ -635,6 +649,7 @@ private:
     GC::Ptr<RemoteNavigable> m_provisional_for;
 
     ReplicatedContainerState m_root_container_state;
+    CSS::SizeWithAspectRatio m_natural_size_of_active_document;
 
     CSSPixelSize m_viewport_size;
     Optional<CSSPixelSize> m_viewport_size_held_for_rendering_update_in_flight;
@@ -673,6 +688,7 @@ private:
     NonnullOwnPtr<Compositor::NavigablePresenter> m_presenter { make<Compositor::NavigablePresenter>() };
     u64 m_committed_generation { 0 };
     OwnPtr<Compositor::CompositorContextHandle> m_compositor_context;
+    Optional<double> m_raster_scale_of_embedding;
     RefPtr<Core::Timer> m_async_scroll_hover_update_timer;
     Vector<ScrollSequence> m_scroll_sequences;
     u64 m_last_scroll_move_ordinal { 0 };
@@ -695,6 +711,8 @@ private:
         Optional<CSSPixelPoint> destination_scroll_offset;
         ScrollTrigger trigger { ScrollTrigger::Programmatic };
         Compositing::ScrollAnimationKind animation_kind { Compositing::ScrollAnimationKind::SmoothScroll };
+        // A layout clamped the box while the scroll ran, which the box's offset learns from the compositor once it ends.
+        bool box_clamped_by_layout { false };
     };
     Vector<PendingAsyncScrollOperation> m_pending_async_scroll_operations;
     // The operations whose wait is expected to begin, and whether each has ended already.
@@ -718,6 +736,8 @@ private:
     };
     HashMap<Web::AsyncScrollNodeStableID, ScrollRequestState> m_scroll_request_states;
     u64 m_last_scroll_request_id { 0 };
+    // The last request that a wheel step the page let through came after.
+    u64 m_last_scroll_request_id_before_wheel_step { 0 };
     Compositing::AsyncScrollOperationID m_last_requested_operation_id { Compositing::first_operation_id_the_main_thread_requests };
     // How many times the compositor reported having scrolled each box for its own user input.
     HashMap<Web::AsyncScrollNodeStableID, u64> m_compositor_user_input_scroll_counts;
@@ -726,6 +746,7 @@ private:
     // which it asks for nothing about.
     Compositing::ScrollRequest& unsent_scroll_request_for(Web::AsyncScrollNodeStableID);
     u64 last_scroll_request_id_for(Web::AsyncScrollNodeStableID) const;
+    void request_offset_report(Web::AsyncScrollNodeStableID);
     void request_scroll_jump(Web::AsyncScrollNodeStableID, ScrollTrigger);
     void request_relative_scroll(Web::AsyncScrollNodeStableID, CSSPixelPoint displacement, ScrollTrigger);
     void request_viewport_scroll_by_a_distance(CSSPixelPoint displacement, double visual_viewport_max_x, double visual_viewport_max_y, ScrollTrigger);

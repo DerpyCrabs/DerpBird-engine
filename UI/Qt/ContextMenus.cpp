@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibGfx/ImageFormats/PNGWriter.h>
 #include <LibURL/Parser.h>
 #include <LibWebView/SearchEngine.h>
 #include <LibWebView/Settings.h>
@@ -13,6 +12,7 @@
 #include <UI/Qt/ContextMenus.h>
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/Menu.h>
+#include <UI/Qt/StringUtils.h>
 #include <UI/Qt/Tab.h>
 #include <UI/Qt/WebContentView.h>
 
@@ -157,9 +157,10 @@ static void add_search_action(QMenu& menu, u64 view_id, Optional<String> const& 
     auto url = URL::Parser::basic_parse(search_engine->format_search_query_for_navigation(*selected_text));
     VERIFY(url.has_value());
 
-    add_menu_action(menu, search_engine->format_search_query_for_display(*selected_text), on_view(view_id, [url = url.release_value()](RemoteView& view) {
+    auto* action = add_menu_action(menu, search_engine->format_search_query_for_display(*selected_text), on_view(view_id, [url = url.release_value()](RemoteView& view) {
         view.open_url_in_new_tab(url, Web::HTML::ActivateTab::Yes);
     }));
+    action->setText(escape_ampersands(action->text()));
 }
 
 static void add_spelling_actions(QMenu& menu, u64 view_id, ContextMenuRequest const& request)
@@ -279,17 +280,10 @@ static QMenu& create_image_context_menu(WebContentView& view, ContextMenuRequest
     auto url = navigation.url;
 
     auto* menu = new QMenu("Image Context Menu", &view);
-    auto* copy_image_action = create_action(*menu, "Copy Image"sv, [bitmap = request.image_bitmap]() {
-        if (!bitmap.has_value() || !bitmap->is_valid())
-            return;
-
-        auto encoded = Gfx::PNGWriter::encode(*bitmap->bitmap());
-        if (encoded.is_error())
-            return;
-
-        Application::the().insert_clipboard_item({ { { "image/png"_string, ByteString { encoded.value().bytes() } } } });
+    auto* copy_image_action = create_action(*menu, "Copy Image"sv, [view_id]() {
+        HubConnection::the().async_view_copy_context_menu_image(view_id);
     });
-    copy_image_action->setEnabled(request.image_bitmap.has_value());
+    copy_image_action->setEnabled(request.image_can_be_copied);
 
     if (request.link_navigation.has_value()) {
         add_link_actions(*menu, view, *request.link_navigation);
@@ -338,6 +332,18 @@ static QMenu& create_media_context_menu(WebContentView& view, ContextMenuRequest
         add_menu_action(*menu, "Show Controls"sv, send(ContextMenuMediaAction::ToggleControls));
     auto* loop_action = add_checkable_menu_action(*menu, "Loop"sv, [toggle_loop = send(ContextMenuMediaAction::ToggleLoop)](bool) { toggle_loop(); });
     loop_action->setChecked(media.is_looping);
+    if (media.playback_rate.has_value()) {
+        auto set_playback_rate = [view_id] {
+            return [view_id](double playback_rate) {
+                HubConnection::the().async_view_set_context_menu_media_playback_rate(view_id, playback_rate);
+            };
+        };
+        auto* speed_row = new MenuPlaybackSpeedRow(*menu, media.playback_rate.value(), set_playback_rate());
+        menu->addAction(speed_row);
+#if defined(AK_OS_MACOS)
+        use_native_playback_speed_view(*menu, *speed_row, media.playback_rate.value(), set_playback_rate());
+#endif
+    }
     if (media.is_video && Application::settings().config_variable_as_bool(WebView::ConfigVariableID::ShowAdvancedDebugMenu)) {
         auto* statistics_action = add_checkable_menu_action(*menu, "Statistics"sv, [toggle_statistics = send(ContextMenuMediaAction::ToggleStatistics)](bool) { toggle_statistics(); });
         statistics_action->setChecked(media.is_showing_statistics);

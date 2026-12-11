@@ -7,16 +7,13 @@
 
 #pragma once
 
-#include <AK/NonnullOwnPtr.h>
 #include <AK/NonnullRefPtr.h>
 #include <AK/OwnPtr.h>
-#include <AK/RefCounted.h>
 #include <AK/Vector.h>
 #include <AK/WeakPtr.h>
 #include <AK/Weakable.h>
 #include <AK/kmalloc.h>
 #include <LibGC/Cell.h>
-#include <LibGC/Root.h>
 #include <LibGC/Weak.h>
 #include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/CSS/StyleEngineIdentifiers.h>
@@ -54,7 +51,6 @@ public:
 
     virtual ~Node();
     static void delete_arena_owned_shell(Node&);
-    StringView class_name() const;
 
     static Compositing::RustFFI::NodeSlotId slot_id(Node const*);
     RustFFI::NodeKind kind() const { return m_kind; }
@@ -139,16 +135,10 @@ public:
     GC::Ptr<DOM::Element> pseudo_element_generator();
     DOM::NodeIdentity pseudo_element_generator_identity() const;
 
-    bool needs_layout_update() const { return has_flag(RustFFI::NodeFlag::NeedsLayoutUpdate); }
-    bool retains_compositor_animated_content() const { return has_flag(RustFFI::NodeFlag::HasAnimatedOpacityOrTransform); }
-    bool compensates_for_default_anchor_scroll() const { return has_flag(RustFFI::NodeFlag::CompensatesForHorizontalScroll) || has_flag(RustFFI::NodeFlag::CompensatesForVerticalScroll); }
-    void set_retains_compositor_animated_content(bool value) { set_flag(RustFFI::NodeFlag::HasAnimatedOpacityOrTransform, value); }
     bool needs_compositor_effects_layer() const { return has_compositor_animation_frame(RustFFI::CompositorAnimationFrameKind::Opacity); }
     void set_needs_compositor_effects_layer(bool value) { set_needs_compositor_animation_frame(RustFFI::CompositorAnimationFrameKind::Opacity, value); }
     bool needs_compositor_background_color_frame() const { return has_compositor_animation_frame(RustFFI::CompositorAnimationFrameKind::BackgroundColor); }
     void set_needs_compositor_background_color_frame(bool value) { set_needs_compositor_animation_frame(RustFFI::CompositorAnimationFrameKind::BackgroundColor, value); }
-
-    void set_needs_layout_update(DOM::SetNeedsLayoutReason);
 
     bool is_generated_for_pseudo_element() const { return generated_for() != 0; }
     Optional<CSS::PseudoElement> generated_for_pseudo_element() const
@@ -173,32 +163,21 @@ public:
     static CSS::StyleNodeID style_node_of(DOM::Node const*);
     static void dom_node_style_node_changed(DOM::Node&, CSS::StyleNodeID old_style_node);
 
-    void prepare_subtree_for_detach_from_layout_tree();
-    void pin_style_record_for_detachment();
-
     DOM::Document& document();
     DOM::Document const& document() const;
-
-    GC::Ptr<HTML::LocalNavigable> navigable() const;
-
-    String debug_description() const;
 
     bool has_style() const { return has_flag(RustFFI::NodeFlag::HasStyle); }
     bool has_style_or_parent_with_style() const;
 
-    bool is_atomic_inline() const;
-    bool is_fragmented_inline() const;
-
     // These optimize hot is<T> variants for the surviving layout classes where dynamic_cast is too slow.
     virtual bool is_box() const { return false; }
-    virtual bool is_text_node() const { return false; }
-    virtual bool is_viewport() const { return false; }
+    bool is_text_node() const { return kind() == RustFFI::NodeKind::TextNode || kind() == RustFFI::NodeKind::GeneratedTextNode; }
+    bool is_viewport() const { return kind() == RustFFI::NodeKind::Viewport; }
     virtual bool is_node_with_style() const { return false; }
 
     bool is_inline_node() const { return kind() == RustFFI::NodeKind::InlineNode; }
     bool is_svg_box() const { return RustFFI::layout_node_kind_is_svg_box(kind()); }
     bool is_svg_pattern_box() const { return kind() == RustFFI::NodeKind::SVGPatternBox; }
-    bool is_replaced_box() const { return RustFFI::layout_node_kind_is_replaced_box(kind()); }
     bool is_table_wrapper() const { return kind() == RustFFI::NodeKind::TableWrapper; }
 
     template<typename T>
@@ -215,12 +194,9 @@ public:
 
     static u8 dom_paint_facts_of(DOM::Node const*);
 
-    // https://drafts.csswg.org/css-ui/#propdef-user-select
-    CSS::UserSelect user_select_used_value() const;
-
-protected:
     Node(DOM::Document&, BindToPreparedArenaSlot, Compositing::RustFFI::NodeSlotId, RustFFI::NodeKind);
 
+protected:
     bool has_flag(RustFFI::NodeFlag flag) const
     {
         return (RustFFI::layout_row_flags(document_host(), m_slot) & static_cast<u32>(flag)) != 0;
@@ -350,7 +326,6 @@ public:
     CSS::Display display() const { return CSS::display_from_ffi_display(style_group<CSS::ComputedValues::BoxValues>().display); }
     CSS::ComputedValuesFFI::ResetBits reset_bits() const { return CSS::style_record_reset_bits(m_style_record); }
     CSS::Positioning position() const { return CSS::position_from_reset_bits(reset_bits()); }
-    CSS::BoxSizing box_sizing() const { return CSS::box_sizing_from_reset_bits(reset_bits()); }
     CSS::Overflow overflow_x() const { return CSS::overflow_x_from_reset_bits(reset_bits()); }
     CSS::Overflow overflow_y() const { return CSS::overflow_y_from_reset_bits(reset_bits()); }
     CSS::Resize resize() const { return static_cast<CSS::Resize>(style_group<CSS::ComputedValues::BoxValues>().resize); }
@@ -370,7 +345,6 @@ public:
     ReadonlySpan<CSS::ComputedValuesFFI::ComputedCursor> cursor() const { return style_group<CSS::ComputedValues::InheritedUIValues>().cursor_span(); }
     ReadonlySpan<RefPtr<CSS::CursorStyleValue const>> cursor_style_values() const;
     CSS::PointerEvents pointer_events() const { return CSS::pointer_events_from_inherited_bits(inherited_set_values().bits); }
-    CSS::UserSelect user_select() const { return static_cast<CSS::UserSelect>(style_group<CSS::ComputedValues::MiscInteractionValues>().user_select); }
     Optional<Utf16FlyString> view_transition_name() const { return style_group<CSS::ComputedValues::MiscInteractionValues>().view_transition_name_value(); }
     Color background_color() const { return style_group<CSS::ComputedValues::BackgroundValues>().background_color_value(color()); }
     // One image per background layer, null where the layer has no image.
@@ -414,7 +388,6 @@ public:
         return m_border_image_source->ptr();
     }
     Color color() const { return style_group<CSS::ComputedValues::InheritedTextValues>().color_value(); }
-    CSSPixels letter_spacing() const { return style_group<CSS::ComputedValues::InheritedTextValues>().letter_spacing_value(); }
     CSSPixels line_height() const { return style_group<CSS::ComputedValues::FontValues>().line_height_used_value(); }
     double font_size_for_lengths() const { return style_group<CSS::ComputedValues::FontValues>().font_size_for_lengths(); }
     Gfx::FontCascadeList const& font_list() const { return style_group<CSS::ComputedValues::FontValues>().font_list_value(); }
@@ -440,18 +413,11 @@ public:
     bool is_fixed_position() const;
     bool is_sticky_position() const;
 
-    bool establishes_an_absolute_positioning_containing_block() const;
-    bool establishes_a_fixed_positioning_containing_block() const;
-
-    [[nodiscard]] bool has_css_transform() const;
-
     void clear_image_observers();
     void apply_style(CSS::StyleRecordID);
     void attach_style_resources();
     // Like attach_style_resources(), where the style engine answered whether `style_record` holds image values.
     void attach_style_resources(CSS::StyleRecordID style_record, Painting::StyleHoldsImageValues);
-    // Gives the row the spans its element published again; where they moved, the row lays out again.
-    void synchronize_table_span_data();
 
     Gfx::Font const& first_available_font() const;
 

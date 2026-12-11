@@ -20,46 +20,6 @@
 
 namespace JS {
 
-struct ResolvedBinding {
-    enum Type {
-        BindingName,
-        Namespace,
-        Ambiguous,
-        Null,
-    };
-
-    static ResolvedBinding null()
-    {
-        return {};
-    }
-
-    static ResolvedBinding ambiguous()
-    {
-        ResolvedBinding binding;
-        binding.type = Ambiguous;
-        return binding;
-    }
-
-    Type type { Null };
-    GC::Ptr<Module> module;
-    Utf16FlyString export_name;
-
-    bool is_valid() const
-    {
-        return type == BindingName || type == Namespace;
-    }
-
-    bool is_namespace() const
-    {
-        return type == Namespace;
-    }
-
-    bool is_ambiguous() const
-    {
-        return type == Ambiguous;
-    }
-};
-
 // 16.2.1.4 Abstract Module Records, https://tc39.es/ecma262/#sec-abstract-module-records
 // A Module Record of the Rust runtime. The facade types of its kinds derive from Module. The abstract methods dispatch
 // to the record's kind inside the runtime.
@@ -75,14 +35,7 @@ public:
     ThrowCompletionOr<void> link(VM& vm);
     ThrowCompletionOr<GC::Ref<PromiseCapability>> evaluate(VM& vm);
 
-    // The runtime resolves an export with a resolve set of its own, so a host passes none.
-    ResolvedBinding resolve_export(VM& vm, Utf16FlyString const& export_name);
-
     PromiseCapability& load_requested_modules(GC::Ptr<GC::Cell> host_defined);
-
-protected:
-    // Only for host modules, whose initialize_environment hook creates their environment.
-    void set_environment(GC::Ref<ModuleEnvironment> environment);
 };
 
 }

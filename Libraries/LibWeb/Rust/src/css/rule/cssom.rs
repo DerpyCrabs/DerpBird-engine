@@ -173,6 +173,7 @@ impl NativeRule {
             | RulePayload::FunctionDeclarations(block)
             | RulePayload::Page { descriptors: block, .. } => block,
             RulePayload::CounterStyle(rule) => rule.descriptor_block(),
+            RulePayload::FontPaletteValues(rule) => rule.descriptor_block(),
             _ => unreachable!("expected a rule with descriptors"),
         }
     }
@@ -487,6 +488,23 @@ impl NativeRule {
         rule
     }
 
+    fn font_palette_values(&self) -> &crate::css::font_palette_values::FfiFontPaletteValues {
+        let RulePayload::FontPaletteValues(rule) = &self.payload else {
+            unreachable!("expected a @font-palette-values rule")
+        };
+        rule
+    }
+
+    pub fn font_palette_values_name(&self) -> Utf16String {
+        Utf16String::from_utf16(self.font_palette_values().name().units())
+    }
+
+    /// The descriptor of a @font-palette-values rule, serialized, or the empty string if the rule does not have it.
+    pub fn font_palette_values_descriptor(&self, name: &str) -> Utf16String {
+        self.descriptor_text(crate::css::font_palette_values::FONT_PALETTE_VALUES_AT_RULE, name)
+            .unwrap_or_else(|| utf16(&[]))
+    }
+
     pub fn counter_style_name(&self) -> Utf16String {
         self.counter_style().name_text()
     }
@@ -589,12 +607,6 @@ impl NativeRuleList {
 
     pub fn cssom_identity_at(&self, index: usize) -> u64 {
         super::rust_rule_list_identity_at(self, index)
-    }
-
-    /// The path of indices from the list down to the rule with the identity.
-    pub fn cssom_path_to_rule(&self, identity: u64) -> Option<Vec<usize>> {
-        let mut path = Vec::new();
-        self.find_path(identity, &mut path).then_some(path)
     }
 
     pub fn cssom_insert_rule(&self, index: usize, rule: Rc<NativeRule>, nested: bool) -> RuleInsertionResult {

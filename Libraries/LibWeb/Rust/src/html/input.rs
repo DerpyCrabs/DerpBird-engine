@@ -34,6 +34,7 @@ use crate::dom::hooks;
 use crate::dom::hooks::InputStep;
 use crate::dom::node::NodeCell;
 use crate::dom::node_ref::NodeRef;
+use crate::html::date_time_fields;
 use crate::html::dates;
 use crate::html::dates::MAX_TIME_VALUE;
 use crate::html::dates::MS_PER_DAY;
@@ -43,7 +44,6 @@ use crate::html::dates::MS_PER_SECOND;
 use crate::html::input_state;
 use crate::html::microsyntaxes::CodeUnits;
 use crate::html::microsyntaxes::code_units;
-use crate::html::microsyntaxes::is_ascii_whitespace;
 use crate::html::microsyntaxes::is_valid_floating_point_number;
 use crate::html::microsyntaxes::parse_floating_point_number;
 use crate::html::microsyntaxes::parse_non_negative_integer;
@@ -51,8 +51,9 @@ use crate::html::presentational_hints::attribute;
 use crate::html::presentational_hints::has_attribute;
 use crate::html::text_control;
 use crate::html::text_control::text_control_core;
-use crate::painting::dump::format_double_like_ak;
 use crate::stage::MainThread;
+use ak::float_format::format_f64;
+use libwebcommon_rust::infra::strings::strip_leading_and_trailing_ascii_whitespace;
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
@@ -323,7 +324,7 @@ pub(crate) fn convert_number_to_string(type_state: u8, input: f64) -> String {
     match type_state {
         // https://html.spec.whatwg.org/multipage/input.html#number-state-(type=number):concept-input-value-number-string
         // https://html.spec.whatwg.org/multipage/input.html#range-state-(type=range):concept-input-value-number-string
-        INPUT_TYPE_STATE_NUMBER | INPUT_TYPE_STATE_RANGE => format_double_like_ak(input),
+        INPUT_TYPE_STATE_NUMBER | INPUT_TYPE_STATE_RANGE => format_f64(input),
         INPUT_TYPE_STATE_MONTH => convert_number_to_month_string(input),
         INPUT_TYPE_STATE_WEEK => convert_number_to_week_string(input),
         INPUT_TYPE_STATE_DATE => convert_number_to_date_string(input),
@@ -790,8 +791,8 @@ pub(crate) fn suffering_from_bad_input(main_thread: &mut MainThread<'_>, input: 
         | INPUT_TYPE_STATE_WEEK
         | INPUT_TYPE_STATE_TIME
         | INPUT_TYPE_STATE_LOCAL_DATE_AND_TIME => {
-            if hooks::input_step(main_thread, input, InputStep::HasDateTimeFields, false) {
-                return hooks::input_step(main_thread, input, InputStep::DateTimeFieldsDescribeBadInput, false);
+            if date_time_fields::has_fields(input) {
+                return date_time_fields::describe_bad_input(input);
             }
             let relevant_value = text_control::relevant_value(main_thread, input);
             !relevant_value.is_empty() && !is_valid_value_string(type_state, &relevant_value.to_utf16())
@@ -841,19 +842,6 @@ pub(crate) fn has_newline(units: ak::Utf16StringUnits<'_>) -> bool {
     }
 }
 
-/// https://infra.spec.whatwg.org/#strip-leading-and-trailing-ascii-whitespace
-fn trim_ascii_whitespace(value: &[u16]) -> &[u16] {
-    let start = value
-        .iter()
-        .position(|&unit| !is_ascii_whitespace(unit))
-        .unwrap_or(value.len());
-    let end = value
-        .iter()
-        .rposition(|&unit| !is_ascii_whitespace(unit))
-        .map_or(start, |position| position + 1);
-    &value[start..end.max(start)]
-}
-
 /// https://html.spec.whatwg.org/multipage/input.html#value-sanitization-algorithm
 ///
 /// For any type attribute state but the Color state, whose algorithm C++ runs. `dirty_value` is the dirty value flag
@@ -876,14 +864,14 @@ pub(crate) fn value_sanitization_algorithm(
         // https://html.spec.whatwg.org/multipage/input.html#url-state-(type=url):value-sanitization-algorithm
         INPUT_TYPE_STATE_URL => {
             // Strip newlines from the value, then strip leading and trailing ASCII whitespace from the value.
-            trim_ascii_whitespace(&strip_newlines(value)).to_vec()
+            strip_leading_and_trailing_ascii_whitespace(&strip_newlines(value)).to_vec()
         }
         // https://html.spec.whatwg.org/multipage/input.html#email-state-(type=email):value-sanitization-algorithm
         // https://html.spec.whatwg.org/multipage/input.html#email-state-(type=email):value-sanitization-algorithm-2
         INPUT_TYPE_STATE_EMAIL => {
             if !input_has_attribute(main_thread, input, "multiple") {
                 // Strip newlines from the value, then strip leading and trailing ASCII whitespace from the value.
-                return trim_ascii_whitespace(&strip_newlines(value)).to_vec();
+                return strip_leading_and_trailing_ascii_whitespace(&strip_newlines(value)).to_vec();
             }
 
             // 1. Split on commas the element's value, strip leading and trailing ASCII whitespace from each resulting
@@ -896,7 +884,7 @@ pub(crate) fn value_sanitization_algorithm(
                 if index > 0 {
                     result.push(u16::from(b','));
                 }
-                result.extend_from_slice(trim_ascii_whitespace(token));
+                result.extend_from_slice(strip_leading_and_trailing_ascii_whitespace(token));
             }
             result
         }
@@ -990,18 +978,18 @@ pub(crate) fn value_sanitization_algorithm(
                 if step_mismatch >= 0.5 {
                     let nearest_number = step_base + (allowed_step * steps.ceil());
                     if is_within_range(nearest_number) {
-                        return utf16_units(&format_double_like_ak(nearest_number));
+                        return utf16_units(&format_f64(nearest_number));
                     }
                 }
                 if step_mismatch <= 0.5 {
                     let nearest_number = step_base + (allowed_step * steps.floor());
                     if is_within_range(nearest_number) {
-                        return utf16_units(&format_double_like_ak(nearest_number));
+                        return utf16_units(&format_f64(nearest_number));
                     }
                 }
             }
 
-            utf16_units(&format_double_like_ak(number_value))
+            utf16_units(&format_f64(number_value))
         }
         _ => value.to_vec(),
     }
@@ -1120,18 +1108,6 @@ pub(crate) fn set_value_as_date(
     // otherwise, run the algorithm to convert a Date object to a string, as defined for that state, on the new value,
     // and set the value of the element to the resulting string.
     set_value(main_thread, input, &convert_date_to_string(type_state, value))
-}
-
-/// What stepping the value of an input element did.
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StepOutcome {
-    /// The value of the element is as it was.
-    NotStepped,
-    /// The value of the element changed.
-    Stepped,
-    /// A step threw.
-    Threw,
 }
 
 /// https://html.spec.whatwg.org/multipage/input.html#dom-input-stepup
@@ -1393,6 +1369,49 @@ pub unsafe extern "C" fn rust_html_input_minimum(input: &NodeCell) -> InputNumbe
     minimum(&main_thread, input).into()
 }
 
+/// Where `input`, an input element, is with regard to its range limitations.
+#[repr(u8)]
+pub enum InputRangeState {
+    /// The element has no range limitations.
+    NoRangeLimitations,
+    /// The element has range limitations, and is suffering from neither an underflow nor an overflow.
+    InRange,
+    /// The element has range limitations, and is suffering from an underflow or an overflow.
+    OutOfRange,
+}
+
+/// Where `input`, an input element, is with regard to its range limitations, for C++.
+/// https://html.spec.whatwg.org/multipage/input.html#have-range-limitations
+///
+/// # Safety
+///
+/// The element must be live, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_input_range_state(input: &NodeCell) -> InputRangeState {
+    use crate::html::constraint_validation::{VALIDITY_RANGE_OVERFLOW, VALIDITY_RANGE_UNDERFLOW};
+
+    // SAFETY: Guaranteed by the caller.
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: The element is live.
+    let input = unsafe { NodeRef::from_cell(input, &main_thread) };
+    // If an element has a minimum or a maximum, it has range limitations.
+    if !value_as_number_applies(type_state(input))
+        || (minimum(&main_thread, input).is_none() && maximum(&main_thread, input).is_none())
+    {
+        return InputRangeState::NoRangeLimitations;
+    }
+    if range_and_step_validity_flags(
+        &mut main_thread,
+        input,
+        VALIDITY_RANGE_UNDERFLOW | VALIDITY_RANGE_OVERFLOW,
+    ) != 0
+    {
+        InputRangeState::OutOfRange
+    } else {
+        InputRangeState::InRange
+    }
+}
+
 /// The maximum of `input`, an input element, for C++.
 ///
 /// # Safety
@@ -1480,28 +1499,4 @@ pub unsafe extern "C" fn rust_html_input_value_as_number(input: &NodeCell) -> f6
     // SAFETY: The element is live.
     let input = unsafe { NodeRef::from_cell(input, &main_thread) };
     value_as_number(input)
-}
-
-/// Steps the value of `input`, an input element, down where `is_down` and up otherwise, `n` times, as the stepUp() and
-/// stepDown() methods do, with `user_interaction` as [`step_up_or_down`] has it, for C++.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_input_step_up_or_down(
-    input: &NodeCell,
-    is_down: bool,
-    n: i32,
-    user_interaction: bool,
-) -> StepOutcome {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let input = unsafe { NodeRef::from_cell(input, &main_thread) };
-    match step_up_or_down(&mut main_thread, input, is_down, n, user_interaction) {
-        Ok(true) => StepOutcome::Stepped,
-        Ok(false) => StepOutcome::NotStepped,
-        Err(_) => StepOutcome::Threw,
-    }
 }

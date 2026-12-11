@@ -76,6 +76,9 @@ pub struct ExecutableSnapshot {
     pub frames_read_private_environment_from_function: bool,
     /// The same, for the variable environment, which is the function's `[[Environment]]`.
     pub frames_read_variable_environment_from_function: bool,
+    /// Whether the code makes no array for its rest parameter, which only its one `CallWithRestArguments` reads, to
+    /// pass the arguments of its frame on (see `ExecutableData::rest_parameter_is_only_forwarded` in the runtime).
+    pub rest_parameter_is_only_forwarded: bool,
     /// A copy of the assembled bytecode, exactly as the interpreter runs it.
     pub bytecode: List<u8>,
     /// The address of the executable's own bytecode on the main thread
@@ -594,6 +597,10 @@ pub struct ForwardedCallSnapshot {
     pub bound_this: u64,
     pub bound_arguments_start: u32,
     pub bound_argument_count: u32,
+    /// `target`, if it is a raw native function, for calls forwarded through
+    /// `Function.prototype.call`, which JIT code can make directly if it has
+    /// an `entry` (see `Op::CallNative`).
+    pub native_call: Option<NativeCallTarget>,
 }
 
 impl ForwardedCallSnapshot {
@@ -895,6 +902,8 @@ pub enum Intrinsic {
     FunctionPrototypeApply,
     /// `Function.prototype.call`.
     FunctionPrototypeCall,
+    /// `Array.isArray`.
+    ArrayIsArray,
     /// `Array.prototype.push`.
     ArrayPrototypePush,
     /// `Array.prototype.slice`.
@@ -2334,6 +2343,8 @@ pub struct RuntimeLayout {
     /// `GeneratorObject::pending_completion_type` (u32): the type of that
     /// completion, as `GetCompletionFields` writes it.
     pub generator_object_pending_completion_type: u32,
+    /// The class (pointer) of `ProxyObject`s, which has no subclasses.
+    pub proxy_object_class: u64,
     /// `DeclarativeEnvironment::binding_count` (u32).
     pub declarative_environment_binding_values_size: u32,
     /// `Environment::inline_binding_capacity` (u8), zero if the binding values are not in the cell.

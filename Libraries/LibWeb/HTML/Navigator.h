@@ -10,7 +10,6 @@
 #include <LibWeb/Forward.h>
 #include <LibWeb/Gamepad/NavigatorGamepad.h>
 #include <LibWeb/HTML/MimeTypeArray.h>
-#include <LibWeb/HTML/NavigatorBeacon.h>
 #include <LibWeb/HTML/PluginArray.h>
 #include <LibWeb/HTML/UserActivation.h>
 #include <LibWeb/MediaCapabilitiesAPI/MediaCapabilities.h>
@@ -20,7 +19,6 @@ namespace Web::HTML {
 
 class Navigator
     : public Bindings::GCAllocatedWrappable
-    , public NavigatorBeaconPartial
     , public Gamepad::NavigatorGamepadPartial {
     WEB_WRAPPABLE(Navigator, Bindings::GCAllocatedWrappable);
     GC_DECLARE_ALLOCATOR(Navigator);
@@ -54,8 +52,6 @@ public:
     GC::Ref<MediaCapture::MediaDevices> media_devices();
     void webkit_get_user_media(MediaCapture::MediaStreamConstraints const&, GC::Ref<WebIDL::CallbackType> success_callback, GC::Ref<WebIDL::CallbackType> error_callback);
     GC::Ptr<MediaCapture::MediaDevices> media_devices_if_created() const { return m_media_devices; }
-
-    static WebIDL::Long max_touch_points();
 
     virtual ~Navigator() override;
 

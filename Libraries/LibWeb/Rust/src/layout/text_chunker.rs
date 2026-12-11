@@ -8,6 +8,12 @@ use super::*;
 
 use std::borrow::Cow;
 
+use ak::character_types::is_ascii_space;
+use ak::unicode_utils::{
+    code_point_at, code_unit_length_for_code_point, is_utf16_high_surrogate, is_utf16_low_surrogate,
+    previous_code_point_at,
+};
+
 use libgfx_rust::font::{EmojiPresentation, FontHandle, FrozenFontList, emoji_presentation_for_code_point};
 
 #[derive(Clone, Copy)]
@@ -280,7 +286,7 @@ pub(crate) fn breaks_at_soft_hyphen(text: &[u16], end: usize) -> bool {
         && text[end - 1] == SOFT_HYPHEN
         && text
             .get(end)
-            .is_none_or(|&code_unit| !(code_unit < 0x80 && code_point_is_ascii_space(u32::from(code_unit))))
+            .is_none_or(|&code_unit| !(code_unit < 0x80 && is_ascii_space(code_unit)))
 }
 
 // LibUnicode's JoiningType, in declaration order.
@@ -399,19 +405,18 @@ mod unicode_test_stubs {
     }
 
     #[unsafe(no_mangle)]
-    extern "C" fn ladybird_layout_code_point_category_facts(
-        code_point: u32,
-    ) -> crate::layout::tree_builder::FfiCodePointCategoryFacts {
+    extern "C" fn unicode_layout_general_category(code_point: u32) -> u8 {
         let code_point = u8::try_from(code_point).expect("unit tests only match ASCII first-letter text");
         assert!(code_point.is_ascii_alphanumeric() || code_point.is_ascii_whitespace());
-        crate::layout::tree_builder::FfiCodePointCategoryFacts {
-            is_space_separator: code_point == b' ',
-            is_punctuation: false,
-            is_letter: code_point.is_ascii_alphabetic(),
-            is_number: code_point.is_ascii_digit(),
-            is_symbol: false,
-            is_open_punctuation: false,
-            is_dash_punctuation: false,
+        // NB: The values of ICU's UCharCategory for letters, digits and spaces.
+        if code_point.is_ascii_alphabetic() {
+            1
+        } else if code_point.is_ascii_digit() {
+            9
+        } else if code_point == b' ' {
+            12
+        } else {
+            0
         }
     }
 
@@ -772,14 +777,6 @@ impl<'text> LineSegmenter<'text> {
     }
 }
 
-fn is_utf16_high_surrogate(code_unit: u16) -> bool {
-    (0xd800..=0xdbff).contains(&code_unit)
-}
-
-fn is_utf16_low_surrogate(code_unit: u16) -> bool {
-    (0xdc00..=0xdfff).contains(&code_unit)
-}
-
 /// Whether a code point is typeset upright in vertical text whose text orientation is 'mixed'.
 // https://drafts.csswg.org/css-writing-modes-4/#vertical-orientations
 // "When text-orientation is mixed, the UA must determine the orientation of each typographic character unit by its
@@ -789,43 +786,6 @@ pub(crate) fn code_point_is_upright_in_mixed_orientation(code_point: u32) -> boo
     // LibUnicode's VerticalOrientation, in declaration order: Rotated comes first.
     const ROTATED: u8 = 0;
     unicode_layout_vertical_orientation(code_point) != ROTATED
-}
-
-/// Mirrors AK::Utf16View::code_point_at, including its lone-surrogate
-/// pass-through behavior.
-pub(crate) fn code_point_at(text: &[u16], index: usize) -> u32 {
-    let code_unit = text[index];
-    let code_point = u32::from(code_unit);
-    if !is_utf16_high_surrogate(code_unit) && !is_utf16_low_surrogate(code_unit) {
-        return code_point;
-    }
-    if is_utf16_low_surrogate(code_unit) || index + 1 == text.len() {
-        return code_point;
-    }
-    let second = text[index + 1];
-    if !is_utf16_low_surrogate(second) {
-        return code_point;
-    }
-    0x10000 + ((code_point - 0xd800) << 10) + (u32::from(second) - 0xdc00)
-}
-
-/// Mirrors AK::Utf16View::previous_code_point_at: steps `index` back over one
-/// code point (surrogate-pair aware) and decodes it.
-fn previous_code_point_at(text: &[u16], index: &mut usize) -> u32 {
-    assert!(*index > 0 && *index <= text.len());
-    *index -= 1;
-    if *index > 0 && is_utf16_low_surrogate(text[*index]) && is_utf16_high_surrogate(text[*index - 1]) {
-        *index -= 1;
-    }
-    code_point_at(text, *index)
-}
-
-pub(super) fn code_unit_length_for_code_point(code_point: u32) -> usize {
-    if code_point >= 0x10000 { 2 } else { 1 }
-}
-
-fn code_point_is_ascii_space(code_point: u32) -> bool {
-    matches!(code_point, 0x09..=0x0d | 0x20)
 }
 
 fn is_interword_space(code_point: u32) -> bool {
@@ -879,7 +839,6 @@ fn ascii_line_break_at_whitespace_or_text_edge(text: &[u16], index: usize) -> Op
     let (Ok(before), Ok(after)) = (u8::try_from(before), u8::try_from(after)) else {
         return None;
     };
-    let is_ascii_space = |code_unit: u8| matches!(code_unit, b'\t'..=b'\r' | b' ');
     if !is_ascii_space(before) && !is_ascii_space(after) {
         return None;
     }
@@ -971,9 +930,7 @@ pub(crate) fn soft_wrap_opportunity_between(
         return false;
     }
     // NB: Whitespace gives its own soft wrap opportunities.
-    if (last <= 0x7f && code_point_is_ascii_space(u32::from(last)))
-        || (first <= 0x7f && code_point_is_ascii_space(u32::from(first)))
-    {
+    if (last <= 0x7f && is_ascii_space(last)) || (first <= 0x7f && is_ascii_space(first)) {
         return false;
     }
     // NB: Only the number of regional indicators before the boundary tells whether it splits a flag, and they can
@@ -1032,7 +989,7 @@ pub(crate) fn soft_wrap_opportunity_after_atomic_inline(after: &[u16]) -> bool {
         return false;
     };
     // NB: Whitespace gives its own soft wrap opportunities.
-    if first <= 0x7f && code_point_is_ascii_space(u32::from(first)) {
+    if first <= 0x7f && is_ascii_space(first) {
         return false;
     }
     // https://drafts.csswg.org/css-text-3/#line-break-details
@@ -1199,7 +1156,7 @@ impl<'text> LineBreaker<'text> {
                 //     letter unit too.
                 let keeps_together = |code_point| match line_break_class(code_point) {
                     ALPHABETIC | NUMERIC | AMBIGUOUS | IDEOGRAPHIC | CONDITIONAL_JAPANESE_STARTER | HANGUL_JAMO => true,
-                    OTHER => super::tree_builder::ladybird_layout_code_point_category_facts(code_point).is_letter,
+                    OTHER => super::tree_builder::code_point_category_facts(code_point).is_letter,
                     _ => false,
                 };
                 if let Some(previous_code_point) = get_previous_code_point()
@@ -1333,7 +1290,7 @@ impl<'text> TextChunker<'text> {
         // NB: A line feed that white-space-collapse: preserve-breaks keeps is a forced line break, not white space that
         //     collapses with the white space around it.
         self.should_collapse_whitespace
-            && code_point_is_ascii_space(code_point)
+            && is_ascii_space(code_point)
             && !(self.should_respect_linebreaks && code_point == '\n' as u32)
     }
 
@@ -1482,7 +1439,7 @@ impl<'text> TextChunker<'text> {
         }
         let is_all_whitespace = self.text[start..end]
             .iter()
-            .all(|unit| *unit <= 0x7f && code_point_is_ascii_space(u32::from(*unit)));
+            .all(|unit| *unit <= 0x7f && is_ascii_space(*unit));
         let grapheme_continuation = if start >= pending.grapheme_end_at_start {
             GraphemeContinuation::None
         } else if end <= pending.grapheme_end_at_start {
@@ -1606,7 +1563,7 @@ impl<'text> TextChunker<'text> {
 
                 // NB: Leading collapsible whitespace must be a separate chunk even when wrapping is disabled.
                 if self.should_wrap_lines || (self.should_collapse_whitespace && self.current_index == pending.start) {
-                    if code_point_is_ascii_space(code_point) {
+                    if is_ascii_space(code_point) {
                         // Whitespace encountered, and we're allowed to break on whitespace.
                         // If we have accumulated some code points in the current chunk, commit them now and continue
                         // with the whitespace next time.
@@ -1683,12 +1640,32 @@ impl<'text> TextChunker<'text> {
     }
 }
 
+/// The language that text of `node`, a text node or a box, is shaped in: the OpenType language system that the
+/// font-language-override of `style`, the style the text is set in, names, or else the language of the node.
+pub(crate) fn shaping_language(
+    pass: &LayoutPass<'_>,
+    node: Node,
+    style: &StyleValues<'_>,
+) -> libgfx_rust::text_layout::ShapingLanguage {
+    if let Some(crate::css::style_value::StyleValueData::String { string, .. }) =
+        style.font().font_language_override.style_value()
+    {
+        let mut tag = [b' '; 4];
+        for (byte, &unit) in tag.iter_mut().zip(string.units()) {
+            *byte = unit as u8;
+        }
+        return libgfx_rust::text_layout::ShapingLanguage::from_opentype_tag(tag);
+    }
+    pass.arena().shaping_language(node)
+}
+
 pub(crate) fn text_chunks(
     pass: &LayoutPass<'_>,
     node: Node,
     should_wrap_lines: bool,
     should_respect_linebreaks: bool,
     bidi_levels: Option<&[u8]>,
+    shaping_language: libgfx_rust::text_layout::ShapingLanguage,
 ) -> std::sync::Arc<super::rendered_text::CachedTextChunks> {
     let parent_style = StyleValues::for_node(pass, pass.parent(node));
     let frozen_font_list = parent_style.frozen_font_list();
@@ -1717,6 +1694,7 @@ pub(crate) fn text_chunks(
             parent_style.writing_mode(),
             writing_mode::VERTICAL_RL | writing_mode::VERTICAL_LR
         ) && parent_style.text_orientation() == text_orientation::MIXED,
+        shaping_language,
     };
     let text = &pass.text_content(node).text;
     let make_chunks = || ChunkedText {

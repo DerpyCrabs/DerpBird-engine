@@ -16,15 +16,19 @@
 #include <Compositor/PaintingSurface.h>
 #include <Compositor/SkiaBackendContext.h>
 #include <Compositor/SkiaUtils.h>
+#include <LibCompositing/CanvasColorSpace.h>
 #include <LibCompositing/DisplayList/DisplayListCommand.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/Color.h>
 #include <LibGfx/DecodedImageFrame.h>
 #include <LibGfx/Font/Font.h>
+#include <core/SkBlurTypes.h>
 #include <core/SkCanvas.h>
+#include <core/SkColorFilter.h>
 #include <core/SkColorSpace.h>
 #include <core/SkFont.h>
 #include <core/SkImage.h>
+#include <core/SkMaskFilter.h>
 #include <core/SkPaint.h>
 #include <core/SkPath.h>
 #include <core/SkPathBuilder.h>
@@ -218,8 +222,8 @@ Optional<SkPaint> Canvas2DCommandPlayer::paint_from(Canvas2DPaint const& style, 
         auto repeat_x = first_is_one_of(style.pattern_repetition, Canvas2DPatternRepetition::Repeat, Canvas2DPatternRepetition::RepeatX);
         auto repeat_y = first_is_one_of(style.pattern_repetition, Canvas2DPatternRepetition::Repeat, Canvas2DPatternRepetition::RepeatY);
 
-        // FIXME: Implement sampling configuration.
-        SkSamplingOptions sampling_options { SkFilterMode::kLinear };
+        // FIXME: Honor the image smoothing quality.
+        SkSamplingOptions sampling_options { style.pattern_smoothing_disabled ? SkFilterMode::kNearest : SkFilterMode::kLinear };
         Optional<SkMatrix> pattern_matrix;
         if (style.pattern_transform.has_value())
             pattern_matrix = Gfx::to_skia_matrix(*style.pattern_transform);
@@ -257,6 +261,7 @@ struct DrawnShape {
     // The fill or the stroke of one path reaches each pixel one time only. Glyphs can overlap, and an image has an
     // alpha of its own in each pixel.
     bool is_one_path { false };
+    bool is_one_glyph { false };
 };
 
 // The rect of the output bitmap that holds all that a draw paints, if it is known.
@@ -288,6 +293,20 @@ static bool shadow_is_moved_path(Canvas2DCompositing const& compositing, SkPaint
         && shadow.offset_y == AK::round(shadow.offset_y)
         && first_is_one_of(compositing.compositing_and_blending_operator, Gfx::CompositingAndBlendingOperator::Normal, Gfx::CompositingAndBlendingOperator::SourceOver)
         && !paint.getShader()
+        && !paint.getImageFilter();
+}
+
+// A blurred shadow of one path or of one glyph in one color is the same geometry blurred by a mask filter, which costs no
+// layer. The blurs of several glyphs would composite where they meet rather than blur as one shape, and a mask filter
+// blurs the geometry before a shader gives it its alpha.
+static bool blurred_shadow_is_blurred_geometry(Canvas2DCompositing const& compositing, SkPaint const& paint, DrawnShape const& shape)
+{
+    return (shape.is_one_path || shape.is_one_glyph)
+        && compositing.shadow.blur > 0
+        && compositing.shadow.blur / 2 <= Gfx::max_mask_filter_blur_sigma
+        && first_is_one_of(compositing.compositing_and_blending_operator, Gfx::CompositingAndBlendingOperator::Normal, Gfx::CompositingAndBlendingOperator::SourceOver)
+        && !paint.getShader()
+        && !paint.getColorFilter()
         && !paint.getImageFilter();
 }
 
@@ -332,6 +351,19 @@ static void draw_with_compositing(SkCanvas& canvas, SkPaint& paint, Canvas2DComp
         auto shadow_paint = paint;
         shadow_paint.setColor(Gfx::to_skia_color4f(shadow.color), canvas.imageInfo().colorSpace());
         shadow_paint.setAlphaf(shadow_paint.getAlphaf() * paint.getAlphaf());
+        canvas.save();
+        canvas.setMatrix(shadow_matrix);
+        draw(canvas, shadow_paint);
+        canvas.restore();
+    } else if (compositing.has_shadow && blurred_shadow_is_blurred_geometry(compositing, paint, shape)) {
+        // NB: The current transformation matrix affects neither the offset nor the blur of a shadow, so the offset is
+        //     applied after the matrix, and the blur ignores it. The kSrcIn blend gives the shadow the alpha of image B.
+        auto const& shadow = compositing.shadow;
+        auto shadow_matrix = canvas.getTotalMatrix();
+        shadow_matrix.postTranslate(shadow.offset_x, shadow.offset_y);
+        auto shadow_paint = paint;
+        shadow_paint.setColorFilter(SkColorFilters::Blend(Gfx::to_skia_color4f(shadow.color), sk_ref_sp(canvas.imageInfo().colorSpace()), SkBlendMode::kSrcIn));
+        shadow_paint.setMaskFilter(SkMaskFilter::MakeBlur(kNormal_SkBlurStyle, shadow.blur / 2, false));
         canvas.save();
         canvas.setMatrix(shadow_matrix);
         draw(canvas, shadow_paint);
@@ -529,6 +561,10 @@ void Canvas2DCommandPlayer::play_command(Canvas2DDrawGlyphRuns const& command)
         skia_runs.unchecked_append(move(skia_run));
     }
 
+    size_t glyph_count = 0;
+    for (auto const& run : skia_runs)
+        glyph_count += run.glyph_ids.size();
+
     // NB: Only the layer of a shadow uses the bounds of the glyphs.
     Optional<SkRect> glyph_bounds;
     if (command.compositing.has_shadow) {
@@ -546,7 +582,7 @@ void Canvas2DCommandPlayer::play_command(Canvas2DDrawGlyphRuns const& command)
     // NB: Not drawTextBlob(). Skia caches a drawn SkTextBlob once per subpixel origin, and finds a cached entry by
     //     scanning every entry of that blob. Canvas text is often redrawn at moving fractional positions, which
     //     piles up thousands of entries per blob and makes each draw scan all of them.
-    draw_with_compositing(m_surface->canvas(), *paint, command.compositing, { .bounds = glyph_bounds }, [&](SkCanvas& canvas, SkPaint const& paint) {
+    draw_with_compositing(m_surface->canvas(), *paint, command.compositing, { .bounds = glyph_bounds, .is_one_glyph = glyph_count == 1 }, [&](SkCanvas& canvas, SkPaint const& paint) {
         auto draw_runs = [&](SkPaint const& run_paint) {
             for (auto const& run : skia_runs)
                 canvas.drawGlyphs({ run.glyph_ids.data(), run.glyph_ids.size() }, { run.glyph_positions.data(), run.glyph_positions.size() }, Gfx::to_skia_point(command.translation), run.font, run_paint);
@@ -618,10 +654,32 @@ void Canvas2DCommandPlayer::play_command(Canvas2DDrawVideoFrame const& command)
 {
     if (!m_resolvers.video_frame_image)
         return;
-    auto image = m_resolvers.video_frame_image(command.video_sink_handle, command.generation);
+    Gfx::IntSize picture_size;
+    auto image = m_resolvers.video_frame_image(command.video_sink_handle, command.generation, picture_size);
     if (!image)
         return;
-    draw_image(*image, command.dst_rect, command.src_rect, command.scaling_mode, command.compositing);
+
+    // https://html.spec.whatwg.org/multipage/canvas.html#drawing-images
+    // "When the source rectangle is outside the source image, the source rectangle must be clipped to the source
+    // image and the destination rectangle must be clipped in the same proportion."
+    // NB: The image of a decoder's surface holds whatever the decoder left around the picture, and the renderer that
+    //     sent the rectangle is not trusted to keep within the picture.
+    auto src_rect = command.src_rect;
+    auto dst_rect = command.dst_rect;
+    if (!isfinite(src_rect.x()) || !isfinite(src_rect.y()) || !isfinite(src_rect.width()) || !isfinite(src_rect.height()))
+        return;
+    auto clipped_src_rect = src_rect.intersected(Gfx::FloatRect { 0, 0, static_cast<float>(picture_size.width()), static_cast<float>(picture_size.height()) });
+    if (clipped_src_rect.is_empty())
+        return;
+    auto horizontal_scale = dst_rect.width() / src_rect.width();
+    auto vertical_scale = dst_rect.height() / src_rect.height();
+    Gfx::FloatRect clipped_dst_rect {
+        dst_rect.x() + ((clipped_src_rect.x() - src_rect.x()) * horizontal_scale),
+        dst_rect.y() + ((clipped_src_rect.y() - src_rect.y()) * vertical_scale),
+        clipped_src_rect.width() * horizontal_scale,
+        clipped_src_rect.height() * vertical_scale,
+    };
+    draw_image(*image, clipped_dst_rect, clipped_src_rect, command.scaling_mode, command.compositing);
 }
 
 void Canvas2DCommandPlayer::draw_image(SkImage const& image, Gfx::FloatRect const& dst_rect, Gfx::FloatRect const& src_rect, Gfx::ScalingMode scaling_mode, Canvas2DCompositing const& compositing)
@@ -704,6 +762,17 @@ void Canvas2DCommandPlayer::play_command(Canvas2DPutImageFrame const& command)
     if (!frame)
         return;
     m_surface->write_from_bitmap(*frame->bitmap_sharing_pixels(), command.position, frame->color_space());
+}
+
+void Canvas2DCommandPlayer::play_command(Canvas2DPutPixels const& command)
+{
+    auto pixels = inline_objects<Gfx::RawPixel>(inline_data(command.pixels));
+    auto bitmap = Gfx::Bitmap::create_wrapper(Gfx::BitmapFormat::RGBA8888, Gfx::AlphaType::Unpremultiplied, command.size,
+        static_cast<size_t>(command.size.width()) * sizeof(Gfx::RawPixel), pixels.data());
+    if (bitmap.is_error())
+        return;
+    auto color_space = Compositing::gfx_color_space_for(static_cast<Web::Bindings::PredefinedColorSpace>(to_underlying(command.color_space)));
+    m_surface->write_from_bitmap(*bitmap.release_value(), command.position, color_space);
 }
 
 }

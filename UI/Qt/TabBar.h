@@ -418,6 +418,7 @@ private:
     bool toolbar_is_in_sidebar() const;
     int vertical_tabs_header_spacing() const;
     int minimum_vertical_tabs_expanded_width() const;
+    int vertical_tabs_expanded_width() const;
 
     void rebuild_layout();
     void rebuild_layout_for_horizontal_tabs();
@@ -491,6 +492,8 @@ private:
     QWidget* m_ladybird_buttons { nullptr };
     ChromeHeaderButton* m_vertical_tabs_toggle_button { nullptr };
     bool m_show_sidebar_button { true };
+    // NB: The home button widens the navigation buttons that the open sidebar holds when everything is in it.
+    bool m_show_home_button { false };
     QToolButton* m_minimize_window_button { nullptr };
     QToolButton* m_maximize_window_button { nullptr };
     QToolButton* m_close_window_button { nullptr };
@@ -548,6 +551,7 @@ private:
     bool m_is_updating_chrome_style { false };
     bool m_tab_updates_deferred { false };
     int m_vertical_tabs_expanded_width { 0 };
+    int m_sidebar_footer_width { 0 };
     int m_vertical_tabs_resize_start_global_x { 0 };
     int m_vertical_tabs_resize_start_width { 0 };
 };

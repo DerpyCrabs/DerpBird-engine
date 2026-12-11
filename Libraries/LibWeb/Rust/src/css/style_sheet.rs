@@ -132,7 +132,10 @@ impl NativeStyleSheet {
             );
             result.font_rule_inputs_changed |= matches!(
                 rule.rule_type(),
-                NativeRuleType::FontFace | NativeRuleType::FontFeatureValues | NativeRuleType::Import
+                NativeRuleType::FontFace
+                    | NativeRuleType::FontFeatureValues
+                    | NativeRuleType::FontPaletteValues
+                    | NativeRuleType::Import
             );
             let _ = rule.visit_children(&mut |child| {
                 note_changed(child, result);
@@ -217,6 +220,7 @@ impl NativeStyleSheet {
                     NativeRuleType::Style
                     | NativeRuleType::Container
                     | NativeRuleType::Scope
+                    | NativeRuleType::StartingStyle
                     | NativeRuleType::Function
                     | NativeRuleType::LayerBlock => true,
                     _ => false,
@@ -735,6 +739,12 @@ pub unsafe extern "C" fn rust_style_sheet_publish_layer_order(
             origin,
             names,
         });
+        // NB: A @position-try name with rules in several layers resolves by the layer order, which a media query can
+        //     move without any rule moving.
+        crate::layout::layout_changes::queue(
+            host,
+            crate::layout::layout_changes::LayoutChange::RelayoutBoxesWithPositionOptions,
+        );
     }
     has_layers
 }
@@ -790,6 +800,7 @@ mod tests {
             ("@media all { .target { color: red; } }", false),
             ("@media all { @keyframes motion { from { opacity: 0; } } }", true),
             ("@container (width > 1px) { .target { color: red; } }", true),
+            ("@media all { @starting-style { .target { color: red; } } }", true),
         ] {
             let sheet = sheet(&parse(text));
             let owners = crate::css::rule::RULE_OWNER_ALLOCATIONS.get();

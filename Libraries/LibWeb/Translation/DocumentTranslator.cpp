@@ -775,7 +775,8 @@ u64 DocumentTranslator::priority_of(Unit const& unit) const
     if (!element || !navigable)
         return priority(PriorityClass::NotRendered, 0);
 
-    auto rect = element->get_bounding_client_rect();
+    CSSPixelRect rect;
+    DOM::RustFFI::rust_dom_element_bounding_client_rect(element.ptr(), &rect);
     if (rect.is_empty())
         return priority(PriorityClass::NotRendered, 0);
     auto viewport_size = navigable->viewport_rect().size();
@@ -1155,7 +1156,7 @@ void DocumentTranslator::schedule_rescan()
     if (m_rescan_scheduled)
         return;
     m_rescan_scheduled = true;
-    HTML::queue_global_task(HTML::Task::Source::DOMManipulation, HTML::relevant_global_object(m_document), GC::create_function(m_document->heap(), GC::captures(GC::Weak<DOM::Document> { m_document }), [](auto& document) {
+    HTML::queue_global_task(HTML::Task::Source::DOMManipulation, HTML::relevant_settings_object(m_document), GC::create_function(m_document->heap(), GC::captures(GC::Weak<DOM::Document> { m_document }), [](auto& document) {
         auto strong_document = document.ptr();
         if (!strong_document)
             return;

@@ -35,6 +35,10 @@
 #    include <UI/Qt/MacWindow.h>
 #endif
 
+#if defined(AK_OS_LINUX) || defined(AK_OS_FREEBSD)
+#    include <LibWebView/GeolocationProviderPortal.h>
+#endif
+
 #if defined(AK_OS_WINDOWS)
 #    include <AK/Windows.h>
 
@@ -113,6 +117,11 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     auto surface_format = QSurfaceFormat::defaultFormat();
     surface_format.setColorSpace(QColorSpace::SRgb);
     QSurfaceFormat::setDefaultFormat(surface_format);
+#endif
+
+#if defined(AK_OS_LINUX) || defined(AK_OS_FREEBSD)
+    if (WebView::GeolocationProviderPortal::should_be_used())
+        WebView::GeolocationProviderPortal::install();
 #endif
 
 #if defined(LADYBIRD_QT_HAVE_POSITIONING)

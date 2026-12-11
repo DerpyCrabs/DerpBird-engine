@@ -31,15 +31,12 @@
 #include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
 #include <LibWeb/HTML/HTMLVideoElement.h>
-#include <LibWeb/HTML/ImageRequest.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/Layout/Box.h>
 #include <LibWeb/Layout/ImageProvider.h>
 #include <LibWeb/Layout/LayoutRustFFI.h>
 #include <LibWeb/Layout/Node.h>
-#include <LibWeb/Layout/TextNode.h>
-#include <LibWeb/Layout/Viewport.h>
 #include <LibWeb/Page/EventHandler.h>
 #include <LibWeb/Page/MiddleButtonScrollHandler.h>
 #include <LibWeb/Page/Page.h>
@@ -58,7 +55,6 @@
 #include <LibWeb/SVG/SVGClipPathElement.h>
 #include <LibWeb/SVG/SVGDecodedImageData.h>
 #include <LibWeb/SVG/SVGFilterElement.h>
-#include <LibWeb/SVG/SVGGradientElement.h>
 #include <LibWeb/SVG/SVGGraphicsElement.h>
 #include <LibWeb/SVG/SVGImageElement.h>
 #include <LibWeb/SVG/SVGMaskElement.h>
@@ -217,8 +213,9 @@ void register_geometry_host(Layout::NodeArena& arena)
             VERIFY(layout_node);
             // NB: The compositor keeps the box in the same scroll range as it takes in the frame of this layout, from
             //     wherever the user has scrolled it since. A jump to the offset this thread knows would take that
-            //     scroll back.
-            (void)set_scroll_offset(*layout_node, offset, CompositorScrollRequest::None); },
+            //     scroll back. But a later layout can widen the range again before any frame has this one's in it, and
+            //     the compositor then never clamps the box, so it reports where it keeps the box instead.
+            (void)set_scroll_offset(*layout_node, offset, CompositorScrollRequest::OffsetReport); },
     };
     Layout::RustFFI::document_host_set_geometry_host(arena.host(), callbacks);
 }
@@ -232,11 +229,7 @@ void rust_update_visual_viewport_transform(Layout::BegunRead const& read, DOM::D
 static void push_debug_description(DOM::Document const& document, Compositing::RustFFI::NodeSlotId slot, void* description_sink)
 {
     Layout::ForcedReadScope read { document };
-    auto const* layout_node = const_cast<DOM::Document&>(document).layout_node_arena().node_if_live(read, slot);
-    VERIFY(layout_node);
-    auto description = layout_node->debug_description();
-    auto bytes = description.bytes();
-    Layout::RustFFI::layout_arena_paint_push_bytes(description_sink, bytes.data(), bytes.size());
+    DOM::RustFFI::rust_layout_row_describe(&document, const_cast<DOM::Document&>(document).layout_node_arena().host(), read, slot, description_sink, Layout::RustFFI::layout_arena_paint_push_bytes);
 }
 
 Utf16String serialize_painting_dump(Layout::BegunRead const& read, DOM::Document const& document, DisplayListDumpOptions const& options)
@@ -380,17 +373,17 @@ static void dump_layout_tree(Layout::Node const& root, size_t initial_indent, bo
             push_bytes_to_dump_sink(url_sink, serialized_url.bytes());
             // The nested document's tree is the dump's own read of that document's render state.
             Layout::ForcedReadScope read { *content_document };
-            return { .has_document = true, .layout_root = const_cast<Layout::Viewport*>(content_document->layout_node(read)) }; },
+            return { .has_document = true, .layout_root = const_cast<Layout::Box*>(content_document->layout_node(read)) }; },
         .svg_as_image_layout_root = [](void* document, Layout::RustFFI::FfiNodeIdentity node) -> void* {
             auto const* image_element = as_if<HTML::HTMLImageElement>(node_identity_of(node).resolve(*static_cast<DOM::Document*>(document)).ptr());
             if (!image_element)
                 return nullptr;
-            auto const* svg_image_data = as_if<SVG::SVGDecodedImageData>(image_element->current_request().image_data().ptr());
-            if (!svg_image_data)
+            auto svg_image_data = image_element->decoded_image_data();
+            if (!svg_image_data || !svg_image_data->is_vector())
                 return nullptr;
             // The image's tree is the dump's own read of its document's render state.
             Layout::ForcedReadScope read { svg_image_data->svg_document() };
-            return const_cast<Layout::Viewport*>(svg_image_data->svg_document().unsafe_layout_node(read)); },
+            return const_cast<Layout::Box*>(svg_image_data->svg_document().unsafe_layout_node(read)); },
         .dump_nested_layout_tree = [](void*, void* layout_root, size_t indent, bool interactive, void* output_sink) { dump_layout_tree(*static_cast<Layout::Node const*>(layout_root), indent, interactive, output_sink, Layout::RustFFI::layout_arena_paint_push_bytes); },
         .append_text = append_text,
     };
@@ -432,15 +425,10 @@ static Layout::RustFFI::FfiRecordingPublishCallbacks recording_publish_callbacks
             } else if (auto const* observer = layer_image_observer(*layout_node, request->list, request->computed_index)) {
                 decoded_image_data = observer->decoded_image_data();
             }
-            auto const* svg_image_data = as_if<SVG::SVGDecodedImageData>(decoded_image_data.ptr());
-            if (!svg_image_data)
+            if (!decoded_image_data || !decoded_image_data->is_vector())
                 return nullptr;
-            // The image's content darkens with the page that draws it, so a force-dark page renders it force-dark too.
-            HTML::PaintConfig paint_config;
-            paint_config.force_dark_enabled = request->force_dark_enabled;
-            paint_config.force_dark_foreground_threshold = request->force_dark_foreground_threshold;
-            paint_config.force_dark_background_threshold = request->force_dark_background_threshold;
-            return svg_image_data->render_at_scale({ { request->css_width, request->css_height }, request->raster_scale, static_cast<CSS::PreferredColorScheme>(request->color_scheme), paint_config });
+            VectorImageKey key { { request->css_width, request->css_height }, request->raster_scale, static_cast<CSS::PreferredColorScheme>(request->color_scheme) };
+            return decoded_image_data->render_at_scale(key, request->classifies_for_force_dark ? HTML::DecodedImageData::ClassifiesForForceDark::Yes : HTML::DecodedImageData::ClassifiesForForceDark::No);
         },
     };
 }
@@ -520,8 +508,8 @@ static void fill_recording_inputs(RecordingInputsStorage& storage, Layout::Begun
             auto* text = as_if<DOM::Text>(&node);
             if (!text)
                 return TraversalDecision::Continue;
-            auto* layout_text = as_if<Layout::TextNode>(text->unsafe_layout_node(read));
-            if (!layout_text)
+            auto* layout_text = text->unsafe_layout_node(read);
+            if (!layout_text || !layout_text->is_text_node())
                 return TraversalDecision::Continue;
 
             for (auto const& range : document.text_fragment_ranges()) {
@@ -596,7 +584,11 @@ static void fill_recording_inputs(RecordingInputsStorage& storage, Layout::Begun
     if (overlay_inputs.highlighted_layout_node) {
         auto const& layout_node = *overlay_inputs.highlighted_layout_node;
         auto border_rect = absolute_border_box_rect(layout_node);
-        inspector_highlight_label_text = ByteString::formatted("{} {}x{} @ {},{}", layout_node.debug_description(), border_rect.width(), border_rect.height(), border_rect.x(), border_rect.y());
+        StringBuilder description;
+        DOM::RustFFI::rust_layout_row_describe(&layout_node.document(), layout_node.document_host(), &read, Layout::Node::slot_id(&layout_node), &description, [](void* sink, u8 const* bytes, size_t length) {
+            static_cast<StringBuilder*>(sink)->append(StringView { bytes, length });
+        });
+        inspector_highlight_label_text = ByteString::formatted("{} {}x{} @ {},{}", description.string_view(), border_rect.width(), border_rect.height(), border_rect.x(), border_rect.y());
         inspector_label_fonts = overlay_label_fonts(12.0f, device_pixels_per_css_pixel);
         inputs.inspector_highlight_label = {
             .fonts = inspector_label_fonts.ffi(),
@@ -786,9 +778,6 @@ Layout::RustFFI::FfiVectorImageKey vector_image_key_to_ffi(VectorImageKey const&
         .css_height = key.css_size.height(),
         .raster_scale = key.raster_scale,
         .color_scheme = static_cast<u8>(key.color_scheme),
-        .force_dark_enabled = key.paint_config.force_dark_enabled,
-        .force_dark_foreground_threshold = key.paint_config.force_dark_foreground_threshold,
-        .force_dark_background_threshold = key.paint_config.force_dark_background_threshold,
     };
 }
 

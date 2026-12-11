@@ -9,8 +9,8 @@
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
+#include <LibWeb/Layout/Box.h>
 #include <LibWeb/Layout/Node.h>
-#include <LibWeb/Layout/Viewport.h>
 #include <LibWeb/Page/AutoScrollHandler.h>
 #include <LibWeb/Page/MiddleButtonScrollHandler.h>
 #include <LibWeb/Painting/BoxViews.h>
@@ -54,7 +54,7 @@ void MiddleButtonScrollHandler::request_indicator_repaint()
     static_cast<DOM::Node&>(*m_document).set_needs_repaint(InvalidateDisplayList::PaintCommands);
 }
 
-void MiddleButtonScrollHandler::visit_edges(JS::Cell::Visitor& visitor) const
+void MiddleButtonScrollHandler::visit_edges(GC::Cell::Visitor& visitor) const
 {
     visitor.visit(m_document);
     visitor.visit(m_scrollers.horizontal);

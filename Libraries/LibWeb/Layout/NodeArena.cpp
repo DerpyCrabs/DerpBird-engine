@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/Assertions.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Node.h>
@@ -23,11 +22,6 @@ NodeArena::NodeArena(RenderDocument& render_document)
 }
 
 NodeArena::~NodeArena() = default;
-
-void NodeArena::free_subtree(Layout::BegunRead const& read, Compositing::RustFFI::NodeSlotId root)
-{
-    RustFFI::render_state_drop_subtree(host(), &read, root);
-}
 
 Node* NodeArena::node_if_live(Layout::BegunRead const& read, Compositing::RustFFI::NodeSlotId slot) const
 {

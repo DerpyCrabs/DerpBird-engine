@@ -53,7 +53,7 @@ public:
 
 private:
     explicit RTCRtpReceiver(GC::Ref<MediaCapture::MediaStreamTrack>);
-    virtual void visit_edges(JS::Cell::Visitor&) override;
+    virtual void visit_edges(Cell::Visitor&) override;
 
     struct FrameSources {
         u32 ssrc;
@@ -70,7 +70,7 @@ private:
 
     // [[ReceiverTrack]]
     GC::Ref<MediaCapture::MediaStreamTrack> m_track;
-    GC::Ptr<Bindings::Wrappable> m_transform;
+    RTCRtpReceiverTransform m_transform { Empty {} };
     Vector<GC::Ref<MediaCapture::MediaStream>> m_associated_remote_streams;
     RefPtr<MediaCapture::EncodedVideoSource> m_encoded_video_source;
 };

@@ -14,9 +14,10 @@
 #include <AK/Time.h>
 #include <LibCore/Forward.h>
 #include <LibFetch/HTML/Scripting/EnvironmentSettingsObjectAddress.h>
+#include <LibGC/Cell.h>
+#include <LibGC/CellAllocator.h>
 #include <LibGC/Ptr.h>
 #include <LibGC/Weak.h>
-#include <LibJS/Forward.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/HTML/EventLoop/TaskQueue.h>
 #include <LibWebCommon/HighResolutionTime/DOMHighResTimeStamp.h>
@@ -63,25 +64,29 @@ struct MicrotaskCheckpointState {
     // NB: Style and layout run no script. A temporary execution context they use ends with an empty stack, which would
     //     otherwise perform a checkpoint in the middle of them, for microtasks queued outside any script.
     u32 microtask_checkpoint_deferrals { 0 };
+    // How many HTML::ForbidScript scopes are open. Checkpoints wait, and a script or callback that starts asserts.
+    u32 script_forbidden_depth { 0 };
     // How many microtasks have run so far, which tells one microtask from the next.
     u64 microtasks_run { 0 };
     // The size of the microtask queue, https://html.spec.whatwg.org/multipage/webappapis.html#microtask-queue
     u64 microtask_queue_size { 0 };
 };
 
-class WEB_API EventLoop : public JS::Cell {
-    GC_CELL(EventLoop, JS::Cell);
+class ForbidScript;
+
+class WEB_API EventLoop : public GC::Cell {
+    GC_CELL(EventLoop, GC::Cell);
     GC_DECLARE_ALLOCATOR(EventLoop);
 
     struct WEB_API PauseHandle {
-        PauseHandle(EventLoop&, JS::Object const& global, HighResolutionTime::DOMHighResTimeStamp);
+        PauseHandle(EventLoop&, EnvironmentSettingsObject const& global_settings_object, HighResolutionTime::DOMHighResTimeStamp);
         ~PauseHandle();
 
         AK_MAKE_NONCOPYABLE(PauseHandle);
         AK_MAKE_NONMOVABLE(PauseHandle);
 
         GC::Ref<EventLoop> event_loop;
-        GC::Ref<JS::Object const> global;
+        GC::Ref<EnvironmentSettingsObject const> global_settings_object;
         HighResolutionTime::DOMHighResTimeStamp const time_before_pause;
     };
 
@@ -178,9 +183,19 @@ public:
         --m_microtask_checkpoint_state.microtask_checkpoint_deferrals;
     }
 
+    void forbid_script(Badge<ForbidScript>) { ++m_microtask_checkpoint_state.script_forbidden_depth; }
+    void allow_script(Badge<ForbidScript>)
+    {
+        VERIFY(m_microtask_checkpoint_state.script_forbidden_depth > 0);
+        --m_microtask_checkpoint_state.script_forbidden_depth;
+    }
+
     void register_document(Badge<DOM::Document>, DOM::Document&);
     void unregister_document(Badge<DOM::Document>, DOM::Document&);
     void document_navigable_did_change(Badge<DOM::Document>);
+
+    // An SVG image document with animations asked for a frame, so the next rendering update updates its animations.
+    void decoded_svg_document_with_animations_did_request_frame(DOM::Document&);
 
     [[nodiscard]] Vector<GC::Root<DOM::Document>> documents_in_this_event_loop_matching(Function<bool(DOM::Document&)> callback) const;
     void add_stats(JsonObject&) const;
@@ -191,6 +206,7 @@ public:
     void unregister_environment_settings_object(Badge<EnvironmentSettingsObject>, EnvironmentSettingsObject&);
     GC::Ptr<EnvironmentSettingsObject> environment_settings_object_at(EnvironmentSettingsObjectAddress) const;
     GC::Ptr<EnvironmentSettingsObject> environment_settings_object_with_id(EnvironmentId const&) const;
+    void for_each_related_environment_settings_object(Function<void(EnvironmentSettingsObject&)> const&) const;
 
     double compute_deadline() const;
 
@@ -203,7 +219,7 @@ public:
     };
 
     [[nodiscard]] PauseHandle pause(UpdateTheRendering = UpdateTheRendering::Yes);
-    void unpause(Badge<PauseHandle>, JS::Object const& global, HighResolutionTime::DOMHighResTimeStamp);
+    void unpause(Badge<PauseHandle>, EnvironmentSettingsObject const& global_settings_object, HighResolutionTime::DOMHighResTimeStamp);
     bool execution_paused() const { return m_microtask_checkpoint_state.execution_pause_depth > 0; }
 
     bool running_rendering_task() const { return m_running_rendering_task; }
@@ -321,6 +337,9 @@ private:
     mutable bool m_documents_sort_dirty { false };
     void ensure_documents_sorted() const;
 
+    // NB: A document removes itself from this through unregister_document() when it is finalized.
+    OrderedHashTable<RawPtr<DOM::Document>> m_decoded_svg_documents_that_requested_frames;
+
     // Used to implement step 4 of "perform a microtask checkpoint".
     // NOTE: These are weak references! ESO registers and unregisters itself from the event loop manually.
     OrderedHashMap<EnvironmentSettingsObjectAddress, RawPtr<EnvironmentSettingsObject>> m_related_environment_settings_objects;
@@ -371,6 +390,27 @@ private:
     Function<void()> m_on_destroyed;
 };
 
+class [[nodiscard]] ForbidScript {
+    AK_MAKE_NONCOPYABLE(ForbidScript);
+    AK_MAKE_NONMOVABLE(ForbidScript);
+
+public:
+    explicit ForbidScript(EventLoop& event_loop)
+        : m_event_loop(event_loop)
+    {
+        m_event_loop->forbid_script({});
+    }
+
+    ~ForbidScript() { m_event_loop->allow_script({}); }
+
+    // Forbids script from one call until a later one, for a caller that cannot hold a ForbidScript across the two.
+    static void begin(EventLoop& event_loop) { event_loop.forbid_script({}); }
+    static void end(EventLoop& event_loop) { event_loop.allow_script({}); }
+
+private:
+    GC::Ref<EventLoop> m_event_loop;
+};
+
 // The event loop of the window agent, from that agent's thread only. Code that a worker can reach has to use
 // current_event_loop().
 WEB_API EventLoop& main_thread_event_loop();
@@ -383,8 +423,11 @@ void note_rendering_trace_event(StringView);
 
 WEB_API void run_when_event_loop_reaches_step_1(GC::Ref<GC::Function<void()>> steps);
 WEB_API TaskID queue_a_task(HTML::Task::Source, GC::Ptr<EventLoop>, GC::Ptr<DOM::Document>, GC::Ref<GC::Function<void()>> steps, Task::Priority = Task::Priority::Normal, GC::Ptr<GC::Function<void()>> discard_steps = {});
-WEB_API TaskID queue_global_task(HTML::Task::Source, JS::Object&, GC::Ref<GC::Function<void()>> steps, Task::Priority = Task::Priority::Normal, GC::Ptr<GC::Function<void()>> discard_steps = {});
+// NB: This takes the relevant settings object of the global object.
+WEB_API TaskID queue_global_task(HTML::Task::Source, EnvironmentSettingsObject&, GC::Ref<GC::Function<void()>> steps, Task::Priority = Task::Priority::Normal, GC::Ptr<GC::Function<void()>> discard_steps = {});
 WEB_API void queue_a_microtask(GC::Ptr<DOM::Document const>, GC::Ref<GC::Function<void()>> steps);
 WEB_API void perform_a_microtask_checkpoint();
+// NB: Whether the JavaScript execution context stack of the current agent is empty.
+WEB_API bool javascript_execution_context_stack_is_empty();
 
 }

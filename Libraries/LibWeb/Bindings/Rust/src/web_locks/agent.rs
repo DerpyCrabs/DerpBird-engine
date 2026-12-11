@@ -19,7 +19,6 @@ use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell,
 
 use crate::bindings::Exception;
 use crate::bindings::interface::with_temporary_execution_context_and_callbacks;
-use crate::bindings::promise::reject_promise_with_exception;
 use crate::html::message_port::EventLoopReference;
 use crate::web_locks::lock::LockDataRef;
 use crate::web_locks::lock_manager::LockManager;
@@ -29,7 +28,7 @@ use crate::web_locks::lock_table::{self, AgentId, EntryId, Notice};
 unsafe extern "C" {
     fn gc_root_create(cell: *mut c_void) -> *mut c_void;
     fn gc_root_destroy(root: *mut c_void);
-    fn web_locks_queue_notices_task(steps: unsafe extern "C" fn(*mut c_void));
+    fn web_locks_queue_notices_task(steps: unsafe extern "C" fn());
 }
 
 #[derive(Trace)]
@@ -136,9 +135,8 @@ pub(crate) fn act_on_notices(vm: &Vm) {
                     // https://w3c.github.io/web-locks/#request-a-lock, step 3.4.1.1.2:
                     // 2. Reject lock’s released promise with an "AbortError" DOMException.
                     with_temporary_execution_context_and_callbacks(lock.realm, || {
-                        reject_promise_with_exception(
+                        lock.released_promise.reject_with_exception(
                             vm,
-                            lock.released_promise,
                             Exception::Dom("AbortError", Utf16String::from_utf8("Lock was stolen")),
                         );
                     });
@@ -150,9 +148,8 @@ pub(crate) fn act_on_notices(vm: &Vm) {
 
 /// Runs on the thread of an agent that the lock table left notices for, from its event loop.
 pub(crate) unsafe extern "C" fn wake_agent(_: AgentId) {
-    unsafe extern "C" fn run(vm: *mut c_void) {
-        // SAFETY: LibWeb passes the VM of the thread.
-        act_on_notices(unsafe { &*vm.cast::<Vm>() });
+    unsafe extern "C" fn run() {
+        act_on_notices(Vm::of_this_thread());
     }
     // SAFETY: The steps are a plain function.
     unsafe { web_locks_queue_notices_task(run) };

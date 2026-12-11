@@ -23,6 +23,7 @@ use core::marker::PhantomData;
 use core::mem::ManuallyDrop;
 
 use super::node_ref::NodeRef;
+use crate::stage::MainThread;
 
 /// The storage of a list of nodes that C++ roots, which DOM::RootedNodeList embeds. Rust alone writes it. C++ only reads
 /// the nodes as it hands them to the heap as roots, and has Rust free the storage as it destroys the list.
@@ -148,6 +149,18 @@ impl<'a> RootedNodes<'a> {
         self.core.set_vector(vector);
     }
 
+    /// Makes room for `additional` more nodes, so that pushing that many does not grow the buffer again.
+    #[inline]
+    pub fn reserve(&mut self, additional: usize) {
+        if self.core.capacity.get() - self.len() >= additional {
+            return;
+        }
+        // SAFETY: The core keeps the buffer the vector grows into, and the old one is not read again.
+        let mut vector = unsafe { self.core.vector() };
+        vector.reserve(additional);
+        self.core.set_vector(vector);
+    }
+
     /// Swaps the nodes at `a` and `b`, which must be less than the length.
     #[inline(always)]
     pub fn swap(&mut self, a: usize, b: usize) {
@@ -205,6 +218,17 @@ pub(crate) unsafe fn with_rooted_node_list<R>(steps: impl FnOnce(&mut RootedNode
     RUST_ROOTED_NODE_LISTS.0.set(list.next);
     list.core.destroy();
     result
+}
+
+/// Runs `steps` with the main thread and an empty list of nodes, which roots the nodes pushed to it for as long as
+/// `steps` run, and answers what they answer, as [`with_rooted_node_list`] does.
+#[inline(always)]
+pub(crate) fn with_rooted_nodes<R>(
+    main_thread: &mut MainThread<'_>,
+    steps: impl FnOnce(&mut MainThread<'_>, &mut RootedNodes<'_>) -> R,
+) -> R {
+    // SAFETY: The main thread is the one that holds `main_thread`.
+    unsafe { with_rooted_node_list(|list| steps(main_thread, list)) }
 }
 
 /// The innermost list that Rust code made in a frame of its own, the top of the stack of them, or null, for

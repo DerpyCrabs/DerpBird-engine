@@ -22,10 +22,11 @@ use libjs_rust::api::{GcRefCell, MarkedVec, Trace, Vm};
 use super::event_modifier::EventModifierInit;
 use super::touch::Touch;
 use super::touch_list::TouchList;
+use crate::bindings::WebIdlResult;
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::event_target::{CppEvent, CppEventTarget, UIEventKind};
 use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_from_abi};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 
 unsafe extern "C" {
     fn web_ui_events_set_touch_target_list(event: *mut c_void, touch_targets: ak::Span<'_, *mut c_void>);
@@ -120,7 +121,7 @@ impl TouchEvent {
     }
 
     pub(crate) fn construct(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         r#type: Utf16String,
         event_init_dict: TouchEventInit<'_>,
     ) -> WebIdlResult<Ref<Self>> {
@@ -218,45 +219,57 @@ impl TouchEvent {
         self.changed_touches.set(changed_touches);
     }
 
-    pub(crate) fn touches(&self, _: &mut CallContext) -> WebIdlResult<Ref<TouchList>> {
+    pub(crate) fn touches(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<TouchList>> {
         Ok(self.touches.get())
     }
 
-    pub(crate) fn target_touches(&self, _: &mut CallContext) -> WebIdlResult<Ref<TouchList>> {
+    pub(crate) fn target_touches(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<TouchList>> {
         Ok(self.target_touches.get())
     }
 
-    pub(crate) fn changed_touches(&self, _: &mut CallContext) -> WebIdlResult<Ref<TouchList>> {
+    pub(crate) fn changed_touches(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<TouchList>> {
         Ok(self.changed_touches.get())
     }
 
-    pub(crate) fn alt_key(&self, _: &mut CallContext) -> WebIdlResult<bool> {
+    pub(crate) fn alt_key(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
         Ok(self.modifiers.alt_key)
     }
 
-    pub(crate) fn meta_key(&self, _: &mut CallContext) -> WebIdlResult<bool> {
+    pub(crate) fn meta_key(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
         Ok(self.modifiers.meta_key)
     }
 
-    pub(crate) fn ctrl_key(&self, _: &mut CallContext) -> WebIdlResult<bool> {
+    pub(crate) fn ctrl_key(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
         Ok(self.modifiers.ctrl_key)
     }
 
-    pub(crate) fn shift_key(&self, _: &mut CallContext) -> WebIdlResult<bool> {
+    pub(crate) fn shift_key(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
         Ok(self.modifiers.shift_key)
     }
+}
+
+/// Makes the RustUIEvent a TouchEvent whose touch lists are empty and whose modifier keys are not pressed, for
+/// createEvent().
+pub(crate) fn initialize_touch_event_for_create_event(vm: &Vm, event: CppEvent) {
+    let modifiers = TouchEventModifiers {
+        alt_key: false,
+        meta_key: false,
+        ctrl_key: false,
+        shift_key: false,
+    };
+    TouchEvent::create(vm, event, &[], &[], &[], modifiers);
 }
 
 /// Makes the RustUIEvent a TouchEvent with the touch lists, whose Touch objects C++ lends, and the modifier keys.
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn web_ui_events_initialize_touch_event(
-    vm: &Vm,
     event: &LentCppCell<cpp_class::Event>,
     touches: ak::Span<'_, NonNull<c_void>>,
     target_touches: ak::Span<'_, NonNull<c_void>>,
     changed_touches: ak::Span<'_, NonNull<c_void>>,
     modifiers: TouchEventModifiers,
 ) {
+    let vm = event.vm();
     let to_touches = |cells: ak::Span<'_, NonNull<c_void>>| {
         let touches = MarkedVec::with_capacity(vm, cells.as_slice().len());
         for &cell in cells.as_slice() {
@@ -281,10 +294,10 @@ pub(crate) extern "C" fn web_ui_events_initialize_touch_event(
 /// Retargets the touch lists of the TouchEvent to the event's touch target list, which C++ lends.
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn web_ui_events_touch_event_retarget_touch_lists(
-    vm: &Vm,
     owner: &InterfaceCell,
     touch_targets: ak::Span<'_, *mut c_void>,
 ) {
+    let vm = owner.vm();
     if let Some(touch_event) = owner.implementation_if::<TouchEvent>() {
         touch_event.retarget_touch_lists(vm, touch_targets.as_slice());
     }

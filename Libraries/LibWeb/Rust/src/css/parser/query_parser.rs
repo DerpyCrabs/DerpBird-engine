@@ -1622,6 +1622,41 @@ impl FfiQueryHandle {
         reads
     }
 
+    /// Visits the value components of each `style()` feature of a container query.
+    pub(crate) fn for_each_style_feature_value(&self, visit: &mut impl FnMut(&[ComponentValue])) {
+        fn walk(expression: &Expression, visit: &mut impl FnMut(&[ComponentValue])) {
+            match expression {
+                Expression::Not(child)
+                | Expression::InParens(child)
+                | Expression::StyleFunction(child)
+                | Expression::ScrollStateFunction(child) => walk(child, visit),
+                Expression::And(children) | Expression::Or(children) => {
+                    children.iter().for_each(|child| walk(child, visit));
+                }
+                Expression::StyleFeature(feature) => match &**feature {
+                    StyleFeature::Boolean(_) => {}
+                    StyleFeature::Plain { value, .. } => visit(value),
+                    StyleFeature::Range {
+                        left, middle, right, ..
+                    } => {
+                        for value in [Some(left), Some(middle), right.as_ref().map(|(_, value)| value)]
+                            .into_iter()
+                            .flatten()
+                        {
+                            if let StyleRangeValue::Components(values) = value {
+                                visit(values);
+                            }
+                        }
+                    }
+                },
+                _ => {}
+            }
+        }
+        if let QueryTree::Expression { expression, .. } = &self.tree {
+            walk(expression, visit);
+        }
+    }
+
     pub(crate) fn container_requirements(&self) -> u8 {
         let QueryTree::Expression {
             expression,
@@ -2419,7 +2454,20 @@ fn compare_feature_values(
                 denominator: right_denominator,
             },
         ) => {
-            comparison_matches((left_numerator / left_denominator).partial_cmp(&(right_numerator / right_denominator)))
+            // https://drafts.csswg.org/css-values-4/#ratios
+            // "If two <ratio>s need to be compared, divide the first number by the second, and compare the results."
+            // INTEROP: Earlier drafts of the spec had a 0/0 ratio behave as 1/0, and other engines still do, so it
+            //          compares as infinite rather than as NaN, which would match nothing.
+            let value = |numerator: f64, denominator: f64| {
+                if numerator == 0.0 && denominator == 0.0 {
+                    f64::INFINITY
+                } else {
+                    numerator / denominator
+                }
+            };
+            comparison_matches(
+                value(*left_numerator, *left_denominator).partial_cmp(&value(*right_numerator, *right_denominator)),
+            )
         }
         _ => false,
     };

@@ -147,7 +147,6 @@ public:
         // steal that control's pointer press or interrupt a drag gesture.
         setAttribute(Qt::WA_TransparentForMouseEvents);
         setFont(QToolTip::font());
-        setMouseTracking(true);
         ensurePolished();
         setWindowOpacity(style()->styleHint(QStyle::SH_ToolTipLabel_Opacity, nullptr, this) / 255.0);
     }
@@ -323,17 +322,6 @@ private:
         option.initFrom(this);
         if (style()->styleHint(QStyle::SH_ToolTip_Mask, &option, this, &frame_mask))
             setMask(frame_mask.region);
-    }
-
-    virtual void mouseMoveEvent(QMouseEvent* event) override
-    {
-        if (!m_rect.isNull()) {
-            auto position = event->globalPosition();
-            if (m_widget)
-                position = m_widget->mapFromGlobal(position);
-            if (!m_rect.contains(position.toPoint()))
-                hide_soon();
-        }
     }
 
     virtual void timerEvent(QTimerEvent* event) override

@@ -20,7 +20,6 @@
 #include <LibWeb/Layout/Box.h>
 #include <LibWeb/Layout/LayoutRustBridge.h>
 #include <LibWeb/Layout/Node.h>
-#include <LibWeb/Layout/Viewport.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Painting/DocumentPaintState.h>
@@ -148,18 +147,6 @@ BoxModelMetrics box_model(Layout::Node const& node)
     };
 }
 
-CSSPixels border_box_width(Layout::Node const& node)
-{
-    auto border_box = box_model(node).border_box();
-    return content_width(node) + border_box.left + border_box.right;
-}
-
-CSSPixels border_box_height(Layout::Node const& node)
-{
-    auto border_box = box_model(node).border_box();
-    return content_height(node) + border_box.top + border_box.bottom;
-}
-
 bool has_scrollable_overflow(Layout::Node const& node)
 {
     Layout::RustFFI::FfiOptionalOverflowData overflow;
@@ -210,11 +197,6 @@ CSS::Display display(Layout::Node const& node)
     return as<Layout::NodeWithStyle>(node).display();
 }
 
-bool is_positioned(Layout::Node const& node)
-{
-    return Layout::RustFFI::layout_row_paintable_is_positioned(node.document_host(), committed_row_slot(node));
-}
-
 bool is_navigable_container_viewport_paintable(Layout::Node const& node)
 {
     return has_committed_box(node) && node.kind() == Layout::RustFFI::NodeKind::NavigableContainerViewport;
@@ -225,49 +207,15 @@ bool is_viewport_paintable(Layout::Node const& node)
     return has_committed_box(node) && node.kind() == Layout::RustFFI::NodeKind::Viewport;
 }
 
-bool is_paintable_with_lines(Layout::Node const& node)
-{
-    if (!has_committed_box(node))
-        return false;
-    switch (node.kind()) {
-    case Layout::RustFFI::NodeKind::Viewport:
-    case Layout::RustFFI::NodeKind::BlockContainer:
-    case Layout::RustFFI::NodeKind::LegendBox:
-    case Layout::RustFFI::NodeKind::TableWrapper:
-    case Layout::RustFFI::NodeKind::TextAreaBox:
-    case Layout::RustFFI::NodeKind::TextInputBox:
-    case Layout::RustFFI::NodeKind::RangeInputBox:
-    case Layout::RustFFI::NodeKind::ListItemMarkerBox:
-    case Layout::RustFFI::NodeKind::SVGForeignObjectBox:
-        return true;
-    case Layout::RustFFI::NodeKind::ListItemBox:
-        return !node.is_fragmented_inline();
-    default:
-        return false;
-    }
-}
-
 static bool is_inline_paintable(Layout::Node const& node)
 {
-    return has_committed_box(node) && node.is_fragmented_inline();
-}
-
-bool has_accumulated_visual_context(Layout::Node const& node)
-{
-    auto row = committed_row(node);
-    return row.has_value() && row->has_accumulated_visual_context;
+    return has_committed_box(node) && Layout::RustFFI::layout_row_is_fragmented_inline(node.document_host(), Layout::Node::slot_id(&node));
 }
 
 Compositing::ContextRef accumulated_visual_context(Layout::Node const& node)
 {
     auto row = committed_row(node);
     return row.has_value() ? row->accumulated_visual_context : Compositing::ContextRef {};
-}
-
-Compositing::ContextRef accumulated_visual_context_for_descendants(Layout::Node const& node)
-{
-    auto row = committed_row(node);
-    return row.has_value() ? row->accumulated_visual_context_for_descendants : Compositing::ContextRef {};
 }
 
 Optional<Layout::RustFFI::SvgGeometry> svg_geometry(Layout::Node const& node)
@@ -288,21 +236,6 @@ Vector<Layout::RustFFI::FfiSvgTextCharacterCell> svg_text_character_cells(Layout
     for (size_t index = 0; index < result.count; ++index)
         cells.unchecked_append(result.cells[index]);
     return cells;
-}
-
-Optional<Gfx::AffineTransform> svg_viewport_transform(Layout::Node const& node)
-{
-    auto result = Layout::RustFFI::render_state_paintable_svg_viewport_transform(node.document_host(), committed_row_slot(node));
-    if (!result.has_value)
-        return {};
-    auto const& transform = result.transform;
-    return Gfx::AffineTransform { transform.a, transform.b, transform.c, transform.d, transform.e, transform.f };
-}
-
-Gfx::AffineTransform svg_element_transform(Layout::Node const& node)
-{
-    auto transform = Layout::RustFFI::render_state_paintable_svg_element_transform(node.document_host(), committed_row_slot(node));
-    return { transform.a, transform.b, transform.c, transform.d, transform.e, transform.f };
 }
 
 CSS::RustStyleValueHandle used_value_for_grid_template(Layout::Node const& node, CSS::PropertyID property)
@@ -636,29 +569,6 @@ void repaint_after_style_change(Layout::Node const& node, CSS::RequiredInvalidat
         invalidate_propagated_text_decoration_caches(node);
     if (invalidation.needs_stacking_context_tree_rebuild())
         const_cast<DOM::Document&>(node.document()).schedule_accumulated_visual_context_update(node, DOM::Document::AccumulatedVisualContextUpdateScope::Structure);
-}
-
-Vector<CSSPixelRect> client_rects(Layout::Node const& node, Layout::RustFFI::FfiViewportMapping const& viewport_mapping)
-{
-    Vector<CSSPixelRect> rects;
-    Layout::RustFFI::layout_script_client_rects(
-        node.document_host(), committed_row_slot(node), viewport_mapping, &rects,
-        [](void* context, CSSPixelRect rect) {
-            static_cast<Vector<CSSPixelRect>*>(context)->append(rect);
-        });
-    return rects;
-}
-
-bool has_sticky_positioned_inclusive_ancestor(Layout::Node const& node)
-{
-    return Layout::RustFFI::layout_script_has_sticky_positioned_inclusive_ancestor(node.document_host(), committed_row_slot(node));
-}
-
-CSSPixelPoint accumulated_sticky_offset(Layout::Node const& node)
-{
-    CSSPixelPoint offset;
-    Layout::RustFFI::layout_script_accumulated_sticky_offset(node.document_host(), committed_row_slot(node), viewport_mapping(node.document()), &offset);
-    return offset;
 }
 
 CSSPixelRect bounding_client_rect(Layout::Node const& node, Layout::RustFFI::FfiViewportMapping const& viewport_mapping)

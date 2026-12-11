@@ -55,7 +55,6 @@ use super::rooted_nodes::with_rooted_node_list;
 use super::strings::BorrowedString;
 use super::strings::OptionalFlyStringField;
 use super::strings::raw_strings_equal;
-use super::strings::units_are_empty;
 use super::strings::units_equal;
 use crate::stage::MainThread;
 
@@ -181,6 +180,11 @@ impl NodeListField {
             core::ptr::copy(items.add(index + 1), items.add(index), size - index - 1);
         }
         self.size.set(self.size.get() - 1);
+    }
+
+    /// Empties the list, which keeps its buffer.
+    pub(crate) fn clear(&self) {
+        self.size.set(0);
     }
 
     /// Makes the list hold the nodes `pointers` names, in that order.
@@ -1007,7 +1011,7 @@ pub(super) fn run_name_attribute_change_steps(
     let is_empty = |value: usize| {
         // SAFETY: The caller borrows the values for the call.
         let string = unsafe { BorrowedString::from_raw(value) };
-        units_are_empty(string.units())
+        string.units().is_empty()
     };
     // 1. If value is oldValue, then return.
     // 2. If value is null and oldValue is the empty string, then return.
@@ -1217,20 +1221,6 @@ pub(crate) fn for_each_assigned_node(
             }
         });
     }
-}
-
-/// Runs the assign() method of `slot` with `nodes`, for the C++ elements that assign the slots of their shadow trees.
-///
-/// # Safety
-///
-/// The nodes must be live and rooted for the call, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_slot_assign(slot: &NodeCell, nodes: ak::Span<'_, NodeRef>) {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The slot is live.
-    let slot = unsafe { NodeRef::from_cell(slot, &main_thread) };
-    assign(&mut main_thread, slot, nodes.as_slice());
 }
 
 #[cfg(test)]

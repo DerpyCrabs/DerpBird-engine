@@ -167,14 +167,10 @@ fn committed_layout_answers_read(
     if any_marked_to_build_box_again {
         return false;
     }
-    // NB: A layout tree build may make the box of an element again without a mark on the element before the build: a
-    //     box that leaves or joins a list has the build make the list items after it again, and so does one that moves
-    //     a counter or the quote depth for the boxes that show them. So no read goes by the committed boxes while a
-    //     build is pending.
-    if host.read_marks(super::tree_update_marks::LayoutTreeUpdateMarks::need_build) {
-        return false;
-    }
-    host.ask(read, |state| holds(state.arena_mut()))
+    host.ask(read, |state| {
+        let arena = state.arena_mut();
+        super::tree_builder::pending_build_keeps_boxes_of(arena, inherited_from) && holds(arena)
+    })
 }
 
 /// The document-side steps of a layout update. Each callback receives the registered
@@ -1019,7 +1015,9 @@ impl LayoutRoundJob {
         has_stale_list_item_counters: bool,
     ) -> BuildEnd {
         let replaced_viewport = state.arena().layout_root();
-        let built = build.run(state, work);
+        let (built, fresh_dom_roots) = build.run(state, work);
+        // NB: The build may itself leave the counters of a list stale, where a box it builds after them shows one.
+        let has_stale_list_item_counters = has_stale_list_item_counters || built.leaves_list_item_counters_stale();
         // A build of the whole tree resolves every counter again, so no counter it shows is stale, and the document
         // is the root it rebuilt.
         if has_stale_list_item_counters {
@@ -1029,7 +1027,7 @@ impl LayoutRoundJob {
                     is_document: true,
                 }]
             } else {
-                state.arena().pending_rebuilt_dom_roots()
+                fresh_dom_roots
             };
         }
         let end = if built.outcome.needs_another_build_pass {

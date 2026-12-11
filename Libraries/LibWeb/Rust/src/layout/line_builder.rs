@@ -46,6 +46,9 @@ struct LineRelativeAlignedSubtree {
     block_start: CssPixels,
     block_end: CssPixels,
     shift: CssPixels,
+    /// Whether a box that counts toward the line box is in the subtree, rather than only boxes that a block overflow
+    /// ellipsis displaced, which the subtree places but which don't size the line box.
+    sizes_line_box: bool,
 }
 
 /// Extends the aligned subtree whose root and alignment `subtree` names to hold `start..end`, or the line box
@@ -62,6 +65,36 @@ fn extend_aligned_subtree_or_line_box(
         return;
     };
     match aligned_subtrees.iter_mut().find(|subtree| subtree.root == root) {
+        Some(subtree) if subtree.sizes_line_box => {
+            subtree.block_start = subtree.block_start.min(start);
+            subtree.block_end = subtree.block_end.max(end);
+        }
+        Some(subtree) => {
+            subtree.block_start = start;
+            subtree.block_end = end;
+            subtree.sizes_line_box = true;
+        }
+        None => aligned_subtrees.push(LineRelativeAlignedSubtree {
+            root,
+            alignment,
+            block_start: start,
+            block_end: end,
+            shift: CssPixels::default(),
+            sizes_line_box: true,
+        }),
+    }
+}
+
+/// Places a box that a block overflow ellipsis displaced with the aligned subtree whose root and alignment `subtree`
+/// names, without letting the box size that subtree or the line box: It moves with the boxes of the subtree that do,
+/// or on its own where there are none.
+fn place_displaced_box_in_aligned_subtree(
+    aligned_subtrees: &mut Vec<LineRelativeAlignedSubtree>,
+    (root, alignment): (Node, u8),
+    (start, end): (CssPixels, CssPixels),
+) {
+    match aligned_subtrees.iter_mut().find(|subtree| subtree.root == root) {
+        Some(subtree) if subtree.sizes_line_box => {}
         Some(subtree) => {
             subtree.block_start = subtree.block_start.min(start);
             subtree.block_end = subtree.block_end.max(end);
@@ -72,6 +105,7 @@ fn extend_aligned_subtree_or_line_box(
             block_start: start,
             block_end: end,
             shift: CssPixels::default(),
+            sizes_line_box: false,
         }),
     }
 }
@@ -1399,7 +1433,7 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
         };
         let fragment_count = self.line(line_index).fragments.len();
         for fragment_index in 0..fragment_count {
-            if !self.line(line_index).fragments[fragment_index].takes_part_in_line_alignment() {
+            if !self.line(line_index).fragments[fragment_index].is_placed_by_line_alignment() {
                 continue;
             }
             // NB: An ellipsis is text in the block's style, whichever node it stands at.
@@ -1429,6 +1463,9 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
                     )
                 };
             self.line_mut(line_index).fragments[fragment_index].baseline = fragment_baseline;
+            if !self.line(line_index).fragments[fragment_index].takes_part_in_line_alignment() {
+                continue;
+            }
             if has_line_relative_aligned_subtree
                 && let Some((root, _)) = self.line_relative_aligned_subtree_root(style_source)
             {
@@ -1665,7 +1702,7 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
     /// Shows a hyphen at the end of a line that breaks after a soft hyphen. The hyphen joins the soft hyphen's own
     /// fragment, in its place, so that it takes the soft hyphen's style.
     fn hyphenate_end_of_line(&mut self, line_index: usize) {
-        let (fragment_index, hyphen, font, text_type, is_upright, soft_hyphen_offset) = {
+        let (fragment_index, hyphen, font, language, text_type, is_upright, soft_hyphen_offset) = {
             let line = self.line(line_index);
             // NB: Only the empty edges of inline boxes that end after the soft hyphen can follow its fragment. An atomic
             //     inline after it means the line broke after that instead.
@@ -1699,11 +1736,13 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
                 text_type,
                 style.letter_spacing().to_double() as f32,
                 style.word_spacing().to_double() as f32,
+                glyphs.language,
             );
             (
                 fragment_index,
                 hyphen,
                 glyphs.font.clone(),
+                glyphs.language,
                 text_type,
                 glyphs.is_upright,
                 fragment.length_in_code_units - 1,
@@ -1724,6 +1763,7 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
             &line_box_fragment::ItemGlyphRun {
                 glyphs: std::borrow::Cow::Borrowed(&hyphen.glyphs),
                 font: &font,
+                language,
                 text_type,
                 width: hyphen.width,
                 is_upright,
@@ -1887,22 +1927,24 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
         } = self.align_fragments_of_line(line_index, inline_offset, block_offset);
         let fragment_count = self.line(line_index).fragments.len();
         let current_block_offset = self.current_block_offset;
+        let (text_box_trim_start, text_box_trim_end) =
+            self.text_box_trim_of_line(line_index, earliest, latest, line_box_baseline);
 
         let refitted = self.float_fit_height() > CssPixels::default();
         let normal_subtree_shift = if has_line_relative_aligned_subtree || refitted {
             self.current_block_offset - earliest
         } else {
             CssPixels::default()
-        };
+        } - text_box_trim_start;
         for subtree in &mut aligned_subtrees {
             subtree.shift = if subtree.alignment == vertical_align::TOP {
                 self.current_block_offset - subtree.block_start
             } else {
                 self.current_block_offset + latest - earliest - subtree.block_end
-            };
+            } - text_box_trim_start;
         }
 
-        if has_line_relative_aligned_subtree || refitted {
+        if has_line_relative_aligned_subtree || refitted || text_box_trim_start != CssPixels::default() {
             for fragment_index in 0..fragment_count {
                 let style_source = self.line(line_index).fragments[fragment_index].style_source;
                 let shift = self.subtree_shift_for_box(style_source, &aligned_subtrees, normal_subtree_shift);
@@ -1981,7 +2023,7 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
         }
         {
             let mut line = self.line_mut(line_index);
-            line.block_length = latest - earliest;
+            line.block_length = latest - earliest - text_box_trim_start;
             line.block_start = current_block_offset;
             line.block_end = current_block_offset + line.block_length;
             // Retain the advance used by begin_new_line, so a reused prefix resumes at the same position.
@@ -1991,7 +2033,38 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
             line.baseline =
                 first_unshifted_text_baseline.unwrap_or(line_box_baseline + block_offset) + normal_subtree_shift;
         }
+        if let Some(trim) = text_box_trim_end {
+            self.context().set_text_box_trim_end_of_formatted_line(line_index, trim);
+        }
         self.should_advance_to_last_line_box_block_end = true;
+    }
+
+    // https://drafts.csswg.org/css-inline-3/#text-box-trim
+    /// How far text-box-trim moves the block-start edge of the line at `line_index` down, if it's the first formatted
+    /// line, and how far it moves its block-end edge up, if it's the last.
+    fn text_box_trim_of_line(
+        &self,
+        line_index: usize,
+        earliest: CssPixels,
+        latest: CssPixels,
+        line_box_baseline: CssPixels,
+    ) -> (CssPixels, Option<CssPixels>) {
+        let sides = self.context().text_box_trim_sides();
+        if (!sides.start && !sides.end) || !self.line(line_index).counts_toward_widows_and_orphans() {
+            return (CssPixels::default(), None);
+        }
+        // "trim the block-start side of the first formatted line to the specified metric of its root inline box"
+        // FIXME: Floats among the trimmed lines should move with them, too.
+        let (over, under) = text_box_edge_metrics(self.containing_style());
+        let baseline = self.current_block_offset + line_box_baseline;
+        let is_first_formatted_line = !self.is_continuation && self.lines_known_to_hold_no_content.is_some();
+        let start = if sides.start && is_first_formatted_line {
+            baseline - over - earliest
+        } else {
+            CssPixels::default()
+        };
+        let end = sides.end.then(|| latest - (baseline + under));
+        (start, end)
     }
 
     /// Aligns the fragments of the line at `line_index` within its line box, and finds the extent of that line box.
@@ -2085,7 +2158,7 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
         let strut_baseline = Self::baseline_for_style(containing_style, containing_style.line_height());
         let fragment_count = self.line(line_index).fragments.len();
         let has_line_relative_aligned_subtree = self.line(line_index).fragments.iter().any(|fragment| {
-            fragment.takes_part_in_line_alignment()
+            fragment.is_placed_by_line_alignment()
                 && self.line_relative_aligned_subtree_root(fragment.style_source).is_some()
         });
         let text = self.line_text_facts(line_index, strut_fragment_start);
@@ -2118,9 +2191,11 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
         let mut inline_box_alignments: Vec<InlineBoxAlignment> = Vec::new();
 
         for fragment_index in 0..fragment_count {
-            if !self.line(line_index).fragments[fragment_index].takes_part_in_line_alignment() {
+            if !self.line(line_index).fragments[fragment_index].is_placed_by_line_alignment() {
                 continue;
             }
+            let takes_part_in_line_alignment =
+                self.line(line_index).fragments[fragment_index].takes_part_in_line_alignment();
             inline_box_alignments.clear();
             let mut snapshot = {
                 let fragment = &self.line(line_index).fragments[fragment_index];
@@ -2217,7 +2292,7 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
             // NB: The inline boxes around the root of an aligned subtree are aligned like any other, and hold their own
             //     layout bounds around their baselines. The walk above stops at that root, or skips them altogether
             //     for a root that isn't atomic, and a box it already recorded isn't recorded again.
-            if let Some((root, _)) = aligned_subtree {
+            if takes_part_in_line_alignment && let Some((root, _)) = aligned_subtree {
                 let enclosing_shifts = self.vertical_shifts_of_enclosing_inline_boxes(root);
                 let mut ancestor_shift = enclosing_shifts
                     .iter()
@@ -2266,6 +2341,18 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
                     snapshot.block_offset + snapshot.baseline + bounds.descent,
                 )
             };
+            // NB: A fragment that doesn't take part in line alignment extends neither the line box nor the inline
+            //     boxes around it, but an aligned subtree still places it.
+            if !takes_part_in_line_alignment {
+                if let Some(subtree) = aligned_subtree {
+                    place_displaced_box_in_aligned_subtree(
+                        &mut aligned_subtrees,
+                        subtree,
+                        (inline_box_start, inline_box_end),
+                    );
+                }
+                continue;
+            }
             if self.fragment_extends_line_box(line_index, &text, fragment_index) {
                 extend_aligned_subtree_or_line_box(
                     &mut aligned_subtrees,
@@ -2362,7 +2449,7 @@ impl<'builder, 'context> LineBuilder<'builder, 'context> {
         let maximum_block_size = |alignment| {
             aligned_subtrees
                 .iter()
-                .filter(|subtree| subtree.alignment == alignment)
+                .filter(|subtree| subtree.alignment == alignment && subtree.sizes_line_box)
                 .map(|subtree| subtree.block_end - subtree.block_start)
                 .max()
                 .unwrap_or_default()
@@ -2563,6 +2650,28 @@ impl TextLayoutBounds {
 
 pub(crate) fn font_metric_in_whole_pixels(metric: f32) -> CssPixels {
     CssPixels::from_integer(metric.round_ties_even() as i64)
+}
+
+// https://drafts.csswg.org/css-inline-3/#text-box-edge
+/// How far above and below its baseline the metrics that the text-box-edge of a box's style names reach.
+fn text_box_edge_metrics(style: StyleValues) -> (CssPixels, CssPixels) {
+    use crate::css::css_enums::{text_box_edge_over, text_box_edge_under};
+
+    let metrics = style.font().first_available_font_metrics();
+    // "the auto keyword uses the value of line-fit-edge, interpreting leading (the initial value) as text."
+    // FIXME: Use the ideographic baselines for ideographic and ideographic-ink, rather than the text ones.
+    let over = match style.text_box_edge_over() {
+        text_box_edge_over::CAP => CssPixels::nearest_value_for_f32(metrics.cap_height),
+        text_box_edge_over::EX => CssPixels::nearest_value_for_f32(metrics.x_height),
+        _ => font_metric_in_whole_pixels(style.font_ascent()),
+    };
+    let under = match style.text_box_edge_under() {
+        text_box_edge_under::ALPHABETIC => {
+            -CssPixels::nearest_value_for_f32(style.first_available_font().facts().alphabetic_baseline)
+        }
+        _ => font_metric_in_whole_pixels(style.font_descent()),
+    };
+    (over, under)
 }
 
 /// The block size of the content area of an inline box: its font's ascent plus descent. Unlike a normal line-height,

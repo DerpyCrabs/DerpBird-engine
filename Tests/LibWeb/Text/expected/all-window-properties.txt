@@ -51,6 +51,7 @@ CSSFontFaceDescriptors
 CSSFontFaceRule
 CSSFontFeatureValuesMap
 CSSFontFeatureValuesRule
+CSSFontPaletteValuesRule
 CSSFunctionDeclarations
 CSSFunctionDescriptors
 CSSFunctionRule
@@ -91,6 +92,7 @@ CSSScopeRule
 CSSSkew
 CSSSkewX
 CSSSkewY
+CSSStartingStyleRule
 CSSStyleDeclaration
 CSSStyleProperties
 CSSStyleRule
@@ -358,6 +360,7 @@ NavigationCurrentEntryChangeEvent
 NavigationDestination
 NavigationHistoryEntry
 NavigationPrecommitController
+NavigationPreloadManager
 NavigationTransition
 Navigator
 Node

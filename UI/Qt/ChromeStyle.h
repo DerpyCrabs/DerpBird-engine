@@ -14,15 +14,20 @@
 
 class QAbstractButton;
 class QFont;
+class QMargins;
+class QMenu;
 class QPainter;
 class QPointF;
 class QPalette;
+class QRect;
 class QRectF;
+class QStyleOptionMenuItem;
 class QWidget;
 
 namespace Ladybird::ChromeStyle {
 
 constexpr inline int LOCATION_EDIT_CORNER_RADIUS = 7;
+constexpr inline int UPDATE_BUTTON_HEIGHT = 28;
 // One turn of the loading ring.
 constexpr inline int LOADING_RING_PERIOD_MS = 900;
 // Before the site responds, the ring turns more slowly, at half opacity.
@@ -77,7 +82,7 @@ QColor chrome_accent();
 QColor chrome_muted_text(QPalette const&);
 // The amber dot that tells of waiting crash reports.
 QColor crash_reports_dot_color(QPalette const&);
-QFont chrome_title_font(QFont);
+QFont chrome_title_font();
 
 QString style_sheet_color(QColor const&);
 
@@ -92,6 +97,9 @@ QColor opaque_panel_edge();
 bool shows_opaque_pixels_only(QWidget const&);
 
 QString menu_zoom_row_style_sheet();
+QMenu* create_width_limited_menu(QString const& title, QWidget& parent);
+// Where the application style draws a menu item's text: its label from the left, and its shortcut at the right.
+QRect menu_item_text_rect(QStyleOptionMenuItem const&);
 QString toolbar_container_style_sheet(QPalette const&);
 QString menu_bar_style_sheet(QPalette const&);
 QString location_edit_style_sheet(QPalette const&);
@@ -122,6 +130,7 @@ QString primary_button_style_sheet();
 // Installs the application style, which keeps the platform's look but follows the design's timing.
 void install_application_style();
 QString page_card_style_sheet();
+QString update_button_style_sheet(QMargins const&, int top_trailing_radius);
 QString screenshot_selection_style_sheet(QPalette const&);
 QString screenshot_viewer_style_sheet();
 

@@ -8,13 +8,9 @@
 
 #include <AK/TypeCasts.h>
 #include <LibGC/Heap.h>
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/Array.h>
-#include <LibJS/Runtime/Realm.h>
 #include <LibWeb/Bindings/Event.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
-#include <LibWeb/DOM/BindingsGlue.h>
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/DOM/Node.h>
 #include <LibWeb/DOM/ShadowRoot.h>
@@ -55,6 +51,7 @@ static_assert(offsetof(RustFFI::EventCore, composed) == 19);
 static_assert(offsetof(RustFFI::EventCore, initialized) == 20);
 static_assert(offsetof(RustFFI::EventCore, dispatch) == 21);
 static_assert(offsetof(RustFFI::EventCore, is_trusted) == 22);
+static_assert(offsetof(RustFFI::EventCore, is_for_one_world) == 23);
 static_assert(offsetof(RustFFI::EventCore, path) == 24);
 static_assert(Event::Phase::None == RustFFI::EVENT_PHASE_NONE);
 static_assert(Event::Phase::CapturingPhase == RustFFI::EVENT_PHASE_CAPTURING);
@@ -62,9 +59,9 @@ static_assert(Event::Phase::AtTarget == RustFFI::EVENT_PHASE_AT_TARGET);
 static_assert(Event::Phase::BubblingPhase == RustFFI::EVENT_PHASE_BUBBLING);
 
 // https://dom.spec.whatwg.org/#concept-event-create
-GC::Ref<Event> Event::create(JS::Object const& relevant_global_object, Utf16FlyString const& event_name, EventInit const& event_init)
+GC::Ref<Event> Event::create(HTML::EnvironmentSettingsObject const& relevant_settings_object, Utf16FlyString const& event_name, EventInit const& event_init)
 {
-    return create(event_name, event_init, HighResolutionTime::current_high_resolution_time(relevant_global_object));
+    return create(event_name, event_init, HighResolutionTime::current_high_resolution_time(relevant_settings_object));
 }
 
 // https://dom.spec.whatwg.org/#concept-event-create
@@ -105,6 +102,11 @@ Event::Event(Utf16FlyString const& type, HighResolutionTime::DOMHighResTimeStamp
 {
     // NB: libweb_rust finds the core of an event at this offset into the event's cell.
     static_assert(offsetof(Event, m_event_core) == RustFFI::EVENT_CORE_OFFSET);
+    static_assert(offsetof(Event, m_type) == RustFFI::EVENT_TYPE_OFFSET);
+    static_assert(offsetof(Event, m_time_stamp) == RustFFI::EVENT_TIME_STAMP_OFFSET);
+    static_assert(offsetof(Event, m_touch_target_list) == RustFFI::EVENT_TOUCH_TARGET_LIST_OFFSET);
+    // NB: That size leaves the list no inline capacity, and the layout of its size, capacity and buffer.
+    static_assert(sizeof(TouchTargetList) == 3 * sizeof(void*));
 
     // NB: The fields libweb_rust reads start after all of the base class, where every C++ ABI places them, and not in
     //     its tail padding, where only the Itanium ABI could.
@@ -183,147 +185,34 @@ void Event::init_event(Utf16FlyString const& type, bool bubbles, bool cancelable
     initialize_event(type, bubbles, cancelable);
 }
 
-// https://dom.spec.whatwg.org/#dom-event-composedpath
-Vector<GC::Root<EventTarget>> Event::composed_path() const
-{
-    Vector<GC::Root<EventTarget>> composed_path;
-    RustFFI::rust_dom_event_composed_path(this, &composed_path, [](void* composed_path, EventTarget* target, RustFFI::ComposedPathPosition position) {
-        auto& path = *static_cast<Vector<GC::Root<EventTarget>>*>(composed_path);
-        if (position == RustFFI::ComposedPathPosition::Prepend)
-            path.prepend(target);
-        else
-            path.append(target);
-    });
-    return composed_path;
-}
-
-}
-
-namespace Web::Bindings {
-
-DOM::Event* event_from_value(JS::Value value)
-{
-    if (!value.is_object())
-        return nullptr;
-    return Bindings::impl_from<DOM::Event>(&value.as_object());
-}
-
-DOM::Event* event_from_callback_argument(JS::VM& vm)
-{
-    return event_from_value(vm.argument(0));
-}
-
-JS::Value event(JS::Realm& realm, GC::Ref<DOM::Event> event)
-{
-    return wrap(host_defined_wrapper_world(realm), realm, event);
-}
-
-GC::Ptr<JS::Object> current_target_wrapper(JS::Realm& realm, DOM::Event const& event)
-{
-    auto current_target = event.current_target();
-    if (auto* window = as_if<HTML::Window>(current_target.ptr())) {
-        if (auto browsing_context = window->browsing_context())
-            return browsing_context->window_proxy_for(Bindings::host_defined_wrapper_world(realm), realm)->object();
-        return window->window()->object();
-    }
-    return wrap(host_defined_wrapper_world(realm), realm, current_target);
-}
-
-static JS::Value current_target_value(JS::Realm& realm, DOM::Event const& event)
-{
-    if (auto current_target = current_target_wrapper(realm, event))
-        return current_target;
-    return JS::js_null();
-}
-
 }
 
 // NB: The exports for the Rust bindings of Event, declared on the Rust side in
 //     Libraries/LibWeb/Bindings/Rust/src/dom/event.rs.
 namespace Web::DOM {
 
-enum class EventSteps : u8 {
-    StopPropagation,
-    StopImmediatePropagation,
-    PreventDefault,
-    SetCancelBubble,
-    SetReturnValue,
-};
-
-enum class EventValue : u8 {
-    Target,
+enum class EventWindowValue : u8 {
+    TargetOrComposedPath,
     CurrentTarget,
-    ComposedPath,
 };
 
 extern "C" {
-FlatPtr web_dom_event_type(Event*);
-double web_dom_event_time_stamp(Event*);
-void web_dom_event_steps(Event*, EventSteps, bool value);
-JSValue web_dom_event_value(Event*, JS::Realm*, EventValue);
+HTML::WindowProxy* web_dom_event_window_proxy(EventTarget&, EventWindowValue);
 void web_dom_event_init_event(Event*, FlatPtr type, bool bubbles, bool cancelable);
 }
 
-// NB: An EventTarget as the bindings convert it to a JS value: a Window as its WindowProxy.
-static JS::Value event_target_value(JS::Realm& realm, GC::Ptr<EventTarget> target)
+// NB: The WindowProxy that the bindings convert a Window to for an event, which they map into the world of the realm of
+//     the call: that of its browsing context. A Window without one is its own wrapper as the target or in the composed
+//     path, and its WindowProxy as the currentTarget.
+HTML::WindowProxy* web_dom_event_window_proxy(EventTarget& target, EventWindowValue which)
 {
-    if (!target)
-        return JS::js_null();
-    if (auto* window = as_if<HTML::Window>(target.ptr())) {
-        if (auto browsing_context = window->browsing_context())
-            return &browsing_context->window_proxy_for(Bindings::host_defined_wrapper_world(realm), realm)->object();
-    }
-    return Bindings::wrap(Bindings::host_defined_wrapper_world(realm), realm, GC::Ref { *target }).ptr();
-}
-
-FlatPtr web_dom_event_type(Event* event)
-{
-    return event->type().to_raw_leaked();
-}
-
-double web_dom_event_time_stamp(Event* event)
-{
-    return event->time_stamp();
-}
-
-void web_dom_event_steps(Event* event, EventSteps which, bool value)
-{
-    switch (which) {
-    case EventSteps::StopPropagation:
-        event->stop_propagation();
-        return;
-    case EventSteps::StopImmediatePropagation:
-        event->stop_immediate_propagation();
-        return;
-    case EventSteps::PreventDefault:
-        event->prevent_default();
-        return;
-    case EventSteps::SetCancelBubble:
-        event->set_cancel_bubble(value);
-        return;
-    case EventSteps::SetReturnValue:
-        event->set_return_value(value);
-        return;
-    }
-    VERIFY_NOT_REACHED();
-}
-
-JSValue web_dom_event_value(Event* event, JS::Realm* realm, EventValue which)
-{
-    switch (which) {
-    case EventValue::Target:
-        return JS::HostABI::value_to_abi(event_target_value(*realm, event->target()));
-    case EventValue::CurrentTarget:
-        return JS::HostABI::value_to_abi(Bindings::current_target_value(*realm, *event));
-    case EventValue::ComposedPath: {
-        auto composed_path = event->composed_path();
-        auto array = MUST(JS::Array::create(*realm, composed_path.size()));
-        for (size_t index = 0; index < composed_path.size(); ++index)
-            MUST(array->create_data_property(index, event_target_value(*realm, composed_path[index].ptr())));
-        return JS::HostABI::value_to_abi(array);
-    }
-    }
-    VERIFY_NOT_REACHED();
+    auto& window = as<HTML::Window>(target);
+    if (auto browsing_context = window.browsing_context())
+        return browsing_context->window_proxy();
+    if (which == EventWindowValue::CurrentTarget)
+        return window.window().ptr();
+    // NB: The Rust bindings wrap the Window.
+    return nullptr;
 }
 
 void web_dom_event_init_event(Event* event, FlatPtr type, bool bubbles, bool cancelable)
@@ -338,12 +227,11 @@ namespace Web::DOM {
 extern "C" {
 
 // Called by the Rust bindings of Event, see Bindings/Rust/src/dom/event.rs, which lend the type.
-WEB_API Event* web_dom_event_create_for_constructor(JS::Realm*, FlatPtr type, bool bubbles, bool cancelable, bool composed);
+WEB_API Event* web_dom_event_create_for_constructor(FlatPtr type, bool bubbles, bool cancelable, bool composed, HighResolutionTime::DOMHighResTimeStamp time_stamp);
 
-Event* web_dom_event_create_for_constructor(JS::Realm* realm, FlatPtr type, bool bubbles, bool cancelable, bool composed)
+Event* web_dom_event_create_for_constructor(FlatPtr type, bool bubbles, bool cancelable, bool composed, HighResolutionTime::DOMHighResTimeStamp time_stamp)
 {
     auto type_string = Utf16String::from_raw(type);
-    auto time_stamp = HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(realm->global_object()));
     auto event = Event::create_for_constructor(Utf16FlyString::from_utf16(type_string.utf16_view()), EventInit { bubbles, cancelable, composed }, time_stamp);
     // https://dom.spec.whatwg.org/#dom-event-istrusted
     // When an event is created the attribute must be initialized to false.

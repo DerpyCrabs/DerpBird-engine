@@ -13,6 +13,7 @@
 #include <AK/Optional.h>
 #include <AK/RefPtr.h>
 #include <AK/Utf16FlyString.h>
+#include <AK/Utf16String.h>
 #include <AK/Vector.h>
 #include <LibGC/Cell.h>
 #include <LibGC/Ptr.h>
@@ -78,7 +79,7 @@ public:
     void add_rules_from_cache(StyleRuleCache const&);
 
     bool has_functions() const;
-    bool has_size_container_queries() const;
+    bool has_starting_style_rules() const;
 
     StyleEngineFFI::StyleRuleCache const* handle() const { return m_cache; }
 
@@ -124,6 +125,28 @@ public:
     void publish_animation_keyframes();
     void publish_position_try_rules();
     void invalidate_user_style_sheet();
+
+    // Style sheets that are added to a document from outside of it, such as by a WebExtension. They take part in the
+    // cascade with their origin, but are not in any StyleSheetList and no script of the document can reach them. Those
+    // of the user origin follow the user style sheet, and apply in shadow trees as it does. Those of the author origin
+    // follow every author style sheet of the document, the adopted ones included, and apply to the document tree only.
+    // Only a document's scope holds them.
+    struct InjectedStyleSheet {
+        u64 handle { 0 };
+        CascadeOrigin origin { CascadeOrigin::Author };
+        Utf16String text;
+        NonnullRefPtr<StyleSheetState> sheet;
+    };
+    // Parses and adds a sheet, and returns the handle that removes it, which no other sheet of the process has.
+    u64 add_injected_style_sheet(Utf16String text, CascadeOrigin);
+    // Removes the sheet with the handle, and returns whether there was one.
+    bool remove_injected_style_sheet(u64 handle);
+    // Removes every sheet added with the text and origin, and returns whether there was one.
+    bool remove_injected_style_sheets(Utf16View text, CascadeOrigin);
+    void for_each_injected_style_sheet(CascadeOrigin, Function<void(StyleSheetState&)> const&) const;
+    [[nodiscard]] StyleSheetState* first_injected_author_style_sheet() const;
+    // Changes whenever the injected sheets of the user origin do.
+    [[nodiscard]] u64 injected_user_style_sheets_version() const { return m_injected_user_style_sheets_version; }
 
     // The rows a shadow root's scope published to the style engine, taken from the scope as the root leaves its
     // document, to be given up before the next style update.
@@ -184,6 +207,7 @@ public:
     bool m_needs_counter_style_cache_update : 1 { true };
     bool m_is_doing_counter_style_cache_update : 1 { false };
     bool m_sheets_define_counter_styles : 1 { false };
+    bool m_has_built_counter_style_cache : 1 { false };
     bool m_has_published_named_layer_order[4] {};
     // Whether the style engine holds this scope's layer order and keyframes as the rule cache resolved them.
     bool m_has_published_rule_cache : 1 { false };
@@ -199,6 +223,7 @@ public:
 
 private:
     void build_rule_cache();
+    [[nodiscard]] bool has_active_author_sheets() const;
     void add_rules_to_rule_cache(CascadeOrigin);
 
     Optional<StyleRuleCache> m_rule_cache;
@@ -207,12 +232,16 @@ private:
     [[nodiscard]] CounterStyleLookupChain counter_style_lookup_chain(Layout::BegunRead const& read) const;
     void publish_counter_styles_if_changed() const;
 
+    void injected_user_style_sheets_did_change();
+
     void add_sheet(StyleSheetState&, StyleEngineUpdate);
     void remove_sheet(StyleSheetState&, StyleEngineUpdate);
     void insert_sheet_in_tree_order(StyleSheetState&);
     StyleSheetState* following_sheet(StyleSheetState&);
 
     Vector<NonnullRefPtr<StyleSheetState>> m_style_sheets;
+    Vector<InjectedStyleSheet> m_injected_style_sheets;
+    u64 m_injected_user_style_sheets_version { 0 };
     // https://www.w3.org/TR/cssom/#preferred-css-style-sheet-set-name
     Utf16String m_preferred_css_style_sheet_set_name;
     // https://www.w3.org/TR/cssom/#last-css-style-sheet-set-name

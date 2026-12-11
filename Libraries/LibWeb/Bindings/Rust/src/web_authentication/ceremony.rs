@@ -22,7 +22,6 @@ use liburl_rust::url::HostKind;
 
 use super::authenticator_assertion_response::AuthenticatorAssertionResponse;
 use super::authenticator_attestation_response::AuthenticatorAttestationResponse;
-use super::authenticator_response::array_buffer_from_bytes;
 use super::public_key_credential::{
     AnyAuthenticatorResponse, AuthenticationExtensionsClientOutputs, CredentialPropertiesOutput, PublicKeyCredential,
     PublicKeyCredentialCreationOptions, PublicKeyCredentialDescriptor, PublicKeyCredentialRequestOptions,
@@ -30,14 +29,14 @@ use super::public_key_credential::{
 use crate::bindings::conversions::BufferSource;
 use crate::bindings::global_object::CppWindow;
 use crate::bindings::interface::{Ref, allocate, with_temporary_execution_context, wrap};
-use crate::bindings::promise::{
-    TaskSource, WebIdlPromise, promise_realm, queue_a_global_task, reject_promise, reject_promise_with_exception,
-    resolve_promise,
-};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::promise::{TaskSource, queue_a_global_task};
+use crate::bindings::world::StoredPromise;
+use crate::bindings::world::with_call_context;
+use crate::bindings::{Exception, WebIdlResult};
 use crate::credential_management::credential::CredentialMediationRequirement;
 use crate::dom::abort_signal::{AbortAlgorithm, AbortSignal};
 use crate::dom::document::{CppDocument, is_a_registrable_domain_suffix_of_or_is_equal_to};
+use crate::webidl::world_bytes::WorldBytes;
 
 /// What LibWeb/WebAuthentication/Ceremony.cpp takes for a registration ceremony.
 #[repr(C)]
@@ -103,14 +102,14 @@ unsafe extern "C" {
         window: *mut c_void,
         request: &MakeCredentialRequestAbi<'_>,
         cell: *mut c_void,
-        steps: unsafe extern "C" fn(*mut c_void, *mut c_void, Option<&MakeCredentialResponseAbi<'_>>, u8),
+        steps: unsafe extern "C" fn(*mut c_void, Option<&MakeCredentialResponseAbi<'_>>, u8),
     ) -> u64;
     fn web_authentication_cancel_ceremony(window: *mut c_void, request_id: u64);
     fn web_authentication_get_assertion(
         window: *mut c_void,
         request: &GetAssertionRequestAbi<'_>,
         cell: *mut c_void,
-        steps: unsafe extern "C" fn(*mut c_void, *mut c_void, Option<&GetAssertionResponseAbi<'_>>, u8),
+        steps: unsafe extern "C" fn(*mut c_void, Option<&GetAssertionResponseAbi<'_>>, u8),
     ) -> u64;
 }
 
@@ -130,7 +129,7 @@ pub(crate) fn is_user_verifying_platform_authenticator_available(window: &CppWin
 /// The promise of a ceremony that the browser process runs, and what its result needs.
 #[derive(Trace)]
 struct PendingCeremony {
-    promise: WebIdlPromise,
+    promise: StoredPromise,
     // The signal that can abort the ceremony, and its algorithm that does so, which is there until the ceremony ends.
     signal: Option<Ref<AbortSignal>>,
     #[gc(untraced)]
@@ -251,22 +250,22 @@ fn cancel_when_aborted(
     vm: &Vm,
     window: &CppWindow,
     request_id: u64,
-    promise: WebIdlPromise,
+    promise: StoredPromise,
     signal: Option<Ref<AbortSignal>>,
 ) -> Option<u64> {
     let signal = signal?;
     let algorithm = NativeFunction::create(
         vm,
         (promise, signal, window.clone(), request_id),
-        |vm, (promise, signal, window, request_id): &(WebIdlPromise, Ref<AbortSignal>, CppWindow, u64)| {
-            reject_promise(vm, *promise, signal.reason());
+        |vm, (promise, signal, window, request_id): &(StoredPromise, Ref<AbortSignal>, CppWindow, u64)| {
+            promise.reject(vm, signal.reason());
             // SAFETY: The Window is live.
             unsafe { web_authentication_cancel_ceremony(window.as_ptr(), *request_id) };
             Ok(Value::UNDEFINED)
         },
         0,
         &PropertyKey::from_utf8(""),
-        Some(promise_realm(promise)),
+        Some(promise.realm()),
         None,
         None,
     );
@@ -277,12 +276,12 @@ fn cancel_when_aborted(
 ///
 /// # Safety
 ///
-/// The pointers are the VM and the cell that the ceremony gave to LibWeb, which kept the cell alive.
-unsafe fn pending_ceremony<'a>(vm: *mut c_void, cell: *mut c_void) -> (&'a Vm, WebIdlPromise, bool) {
-    // SAFETY: The caller passes the VM and a live PendingCeremony.
+/// The pointer is the cell that the ceremony gave to LibWeb, which kept it alive.
+unsafe fn pending_ceremony<'a>(cell: *mut c_void) -> (&'a Vm, StoredPromise, bool) {
+    // SAFETY: The caller passes a live PendingCeremony.
     let (vm, ceremony) = unsafe {
         (
-            &*vm.cast::<Vm>(),
+            crate::bindings::cpp_cell::vm_of_cell(cell),
             PENDING_CEREMONY_CLASS
                 .downcast(NonNull::new(cell).expect("LibWeb passes the cell"))
                 .expect("LibWeb passes a PendingCeremony"),
@@ -296,8 +295,8 @@ unsafe fn pending_ceremony<'a>(vm: *mut c_void, cell: *mut c_void) -> (&'a Vm, W
 }
 
 /// Settles the promise of a ceremony that the browser process failed.
-fn reject_with_authenticator_error(vm: &Vm, promise: WebIdlPromise, error: u8) {
-    let realm = promise_realm(promise);
+fn reject_with_authenticator_error(vm: &Vm, promise: StoredPromise, error: u8) {
+    let realm = promise.realm();
     // Queue a task on global's DOM manipulation task source to run the following substeps:
     queue_a_global_task(
         vm,
@@ -306,16 +305,16 @@ fn reject_with_authenticator_error(vm: &Vm, promise: WebIdlPromise, error: u8) {
         (promise, error),
         |vm, (promise, error)| {
             // 1. Reject p with e.
-            with_temporary_execution_context(promise_realm(promise), || {
-                reject_promise_with_exception(vm, promise, exception_from_authenticator_error(error));
+            with_temporary_execution_context(promise.realm(), || {
+                promise.reject_with_exception(vm, exception_from_authenticator_error(error));
             });
         },
     );
 }
 
 /// Settles the promise of a ceremony with the credential that it made.
-fn resolve_with_credential(vm: &Vm, promise: WebIdlPromise, credential: Ref<PublicKeyCredential>) {
-    let realm = promise_realm(promise);
+fn resolve_with_credential(vm: &Vm, promise: StoredPromise, credential: Ref<PublicKeyCredential>) {
+    let realm = promise.realm();
     // Queue a task on global's DOM manipulation task source to run the following substeps:
     queue_a_global_task(
         vm,
@@ -324,29 +323,26 @@ fn resolve_with_credential(vm: &Vm, promise: WebIdlPromise, credential: Ref<Publ
         (promise, credential),
         |vm, (promise, credential)| {
             // 1. Resolve p with the result of promise-calling r given global.
-            let realm = promise_realm(promise);
+            let realm = promise.realm();
             with_temporary_execution_context(realm, || {
-                let wrapper = wrap(&CallContext::new(vm, realm), credential);
-                resolve_promise(vm, promise, Value::from_object(wrapper));
+                let wrapper = with_call_context(vm, realm, |cx| wrap(cx, credential));
+                promise.resolve(vm, Value::from_object(wrapper));
             });
         },
     );
 }
 
 unsafe extern "C" fn make_credential_completed(
-    vm: *mut c_void,
     cell: *mut c_void,
     response: Option<&MakeCredentialResponseAbi<'_>>,
     error: u8,
 ) {
-    // SAFETY: LibWeb passes the VM and the cell of create(), which it kept alive.
-    let (vm, promise, wants_credential_properties) = unsafe { pending_ceremony(vm, cell) };
+    // SAFETY: LibWeb passes the cell of create(), which it kept alive.
+    let (vm, promise, wants_credential_properties) = unsafe { pending_ceremony(cell) };
     let Some(response) = response else {
         reject_with_authenticator_error(vm, promise, error);
         return;
     };
-    let realm = promise_realm(promise);
-
     // If any authenticator indicates success,
     // 3. Let credentialCreationData be a struct whose items are:
     //    attestationObjectResult: whose value is the bytes returned from the successful authenticatorMakeCredential
@@ -380,10 +376,12 @@ unsafe extern "C" fn make_credential_completed(
         .collect();
     transports.sort();
     transports.dedup();
+    let client_data_json = WorldBytes::create(vm, response.client_data_json.as_slice());
+    let attestation_object = WorldBytes::create(vm, response.attestation_object.as_slice());
     let attestation_response = allocate(vm, |_| {
         AuthenticatorAttestationResponse::new(
-            array_buffer_from_bytes(vm, realm, response.client_data_json.as_slice()),
-            array_buffer_from_bytes(vm, realm, response.attestation_object.as_slice()),
+            client_data_json,
+            attestation_object,
             transports
                 .iter()
                 .map(|transport| Utf16String::from_utf8(transport))
@@ -403,7 +401,7 @@ unsafe extern "C" fn make_credential_completed(
             rk: Some(response.is_resident_key),
         }),
     };
-    let raw_id = array_buffer_from_bytes(vm, realm, response.credential_id.as_slice());
+    let raw_id = WorldBytes::create(vm, response.credential_id.as_slice());
     let credential = allocate(vm, |_| {
         PublicKeyCredential::new(
             raw_id,
@@ -416,19 +414,16 @@ unsafe extern "C" fn make_credential_completed(
 }
 
 unsafe extern "C" fn get_assertion_completed(
-    vm: *mut c_void,
     cell: *mut c_void,
     response: Option<&GetAssertionResponseAbi<'_>>,
     error: u8,
 ) {
-    // SAFETY: LibWeb passes the VM and the cell of get(), which it kept alive.
-    let (vm, promise, _) = unsafe { pending_ceremony(vm, cell) };
+    // SAFETY: LibWeb passes the cell of get(), which it kept alive.
+    let (vm, promise, _) = unsafe { pending_ceremony(cell) };
     let Some(response) = response else {
         reject_with_authenticator_error(vm, promise, error);
         return;
     };
-    let realm = promise_realm(promise);
-
     // If any authenticator indicates success,
     // 3. Let constructAssertionAlg be an algorithm that takes a global object global, and whose steps are:
     //    1. Let pubKeyCred be a new PublicKeyCredential object associated with global whose fields are:
@@ -441,17 +436,16 @@ unsafe extern "C" fn get_assertion_completed(
     //       [[clientExtensionsResults]]: A new ArrayBuffer, created using global's %ArrayBuffer%, containing the
     //           bytes of assertionCreationData.clientExtensionResults.
     //    2. Return pubKeyCred.
+    let client_data_json = WorldBytes::create(vm, response.client_data_json.as_slice());
+    let authenticator_data = WorldBytes::create(vm, response.authenticator_data.as_slice());
+    let signature = WorldBytes::create(vm, response.signature.as_slice());
+    let user_handle = response
+        .has_user_handle
+        .then(|| WorldBytes::create(vm, response.user_handle.as_slice()));
     let assertion_response = allocate(vm, |_| {
-        AuthenticatorAssertionResponse::new(
-            array_buffer_from_bytes(vm, realm, response.client_data_json.as_slice()),
-            array_buffer_from_bytes(vm, realm, response.authenticator_data.as_slice()),
-            array_buffer_from_bytes(vm, realm, response.signature.as_slice()),
-            response
-                .has_user_handle
-                .then(|| array_buffer_from_bytes(vm, realm, response.user_handle.as_slice())),
-        )
+        AuthenticatorAssertionResponse::new(client_data_json, authenticator_data, signature, user_handle)
     });
-    let raw_id = array_buffer_from_bytes(vm, realm, response.credential_id.as_slice());
+    let raw_id = WorldBytes::create(vm, response.credential_id.as_slice());
     let credential = allocate(vm, |_| {
         PublicKeyCredential::new(
             raw_id,
@@ -481,7 +475,7 @@ pub(crate) struct Caller<'a> {
 pub(crate) fn create(
     vm: &Vm,
     caller: &Caller<'_>,
-    promise: WebIdlPromise,
+    promise: StoredPromise,
     pk_options: &PublicKeyCredentialCreationOptions<'_>,
     mediation: CredentialMediationRequirement,
     signal: Option<Ref<AbortSignal>>,
@@ -624,7 +618,7 @@ pub(crate) fn create(
     if let Some(signal) = &signal
         && signal.aborted()
     {
-        reject_promise(vm, promise, signal.reason());
+        promise.reject(vm, signal.reason());
         return Ok(());
     }
 
@@ -702,7 +696,7 @@ pub(crate) fn create(
 pub(crate) fn discover_from_external_source(
     vm: &Vm,
     caller: &Caller<'_>,
-    promise: WebIdlPromise,
+    promise: StoredPromise,
     pk_options: &PublicKeyCredentialRequestOptions<'_>,
     mediation: CredentialMediationRequirement,
     signal: Option<Ref<AbortSignal>>,
@@ -774,7 +768,7 @@ pub(crate) fn discover_from_external_source(
     if let Some(signal) = &signal
         && signal.aborted()
     {
-        reject_promise(vm, promise, signal.reason());
+        promise.reject(vm, signal.reason());
         return Ok(());
     }
 

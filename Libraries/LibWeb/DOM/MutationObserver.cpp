@@ -7,8 +7,6 @@
 
 #include <AK/QuickSort.h>
 #include <LibGC/Heap.h>
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/DOM/MutationObserver.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
@@ -23,15 +21,16 @@ namespace Web::DOM {
 extern "C" {
 // Defined in Bindings/Rust/src/dom/mutation_observer.rs.
 u64 web_mutation_observer_creation_index(MutationObserver*);
-void web_mutation_observer_notify(JSVM*, MutationObserver*);
+void web_mutation_observer_notify(MutationObserver*);
 
 // Called by Bindings/Rust/src/dom/mutation_observer.rs.
-u64 web_mutation_observer_take_creation_index(JS::Object* global_object);
+u64 web_mutation_observer_take_creation_index();
 }
 
-u64 web_mutation_observer_take_creation_index(JS::Object* global_object)
+u64 web_mutation_observer_take_creation_index()
 {
-    auto& relevant_agent = HTML::relevant_similar_origin_window_agent(*global_object);
+    // NB: MutationObserver is exposed only in windows, whose relevant agent is the agent of the main thread.
+    auto& relevant_agent = Bindings::main_thread_similar_origin_window_agent();
     return relevant_agent.mutation_observer_counter++;
 }
 
@@ -71,14 +70,14 @@ void queue_mutation_observer_microtask(HTML::SimilarOriginWindowAgent& surroundi
         // 6. For each mo of notifyList:
         for (auto& mutation_observer : notify_list) {
             // NB: Steps 6.1 to 6.4 run in Rust.
-            web_mutation_observer_notify(JS::HostABI::vm_to_abi(JS::VM::the()), mutation_observer.ptr());
+            web_mutation_observer_notify(mutation_observer.ptr());
         }
 
         // 7. For each slot of signalSet, fire an event named slotchange, with its bubbles attribute set to true, at slot.
         for (auto& slot : signal_set) {
             EventInit event_init;
             event_init.bubbles = true;
-            slot->dispatch_event(Event::create(HTML::EventNames::slotchange, event_init, HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(*slot))));
+            slot->dispatch_event(Event::create(HTML::EventNames::slotchange, event_init, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*slot))));
         }
     }));
 }

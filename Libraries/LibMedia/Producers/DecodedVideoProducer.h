@@ -108,8 +108,6 @@ private:
         void release_decoder();
         void exit();
 
-        FrameQueue& queue();
-
         VideoProducerOutput peek();
         VideoProducerOutput peek_while_locked();
         void consume();
@@ -180,6 +178,7 @@ private:
         NonnullRefPtr<Demuxer> m_demuxer;
         Track m_track;
         CodecID m_decoder_codec_id { CodecID::Unknown };
+        bool m_decoder_was_created_for_alpha_coded_beside_pictures { false };
         // As described by the latest frame received that carries a codec configuration.
         ParsedCodec m_codec { CodecID::Unknown };
         VideoDecoderSelection m_decoder_selection;

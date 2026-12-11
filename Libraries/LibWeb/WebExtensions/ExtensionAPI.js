@@ -1,0 +1,437 @@
+// The API surface script of WebExtensions. It runs in each extension page before any script of the extension, and
+// builds the `browser` and `chrome` objects. See ExtensionAPI.h for the native functions that it gets, which it keeps
+// to itself.
+//
+// It runs in the same realm as the extension's own scripts, which can therefore change what it builds. That breaks
+// only the extension itself, as the Hub checks everything that the page sends it. It keeps the built-in functions that
+// it uses from before they can change, so that an extension that changes them for its own reasons still works. For the
+// same reason, it uses no iterators, spread or destructuring of arrays, and no regular expressions.
+// It gets the global object itself, as globalThis can be the WindowProxy of the document before this one while the
+// document is created.
+(function (send, reply, setHandler, bootstrapJSON, globalObject) {
+    "use strict";
+
+    const ArrayIsArray = Array.isArray;
+    const ErrorConstructor = Error;
+    const JSONParse = JSON.parse;
+    const JSONStringify = JSON.stringify;
+    const MapConstructor = Map;
+    const MapPrototypeDelete = Map.prototype.delete;
+    const MapPrototypeForEach = Map.prototype.forEach;
+    const MapPrototypeGet = Map.prototype.get;
+    const MapPrototypeGetSize = Object.getOwnPropertyDescriptor(Map.prototype, "size").get;
+    const MapPrototypeHas = Map.prototype.has;
+    const MapPrototypeSet = Map.prototype.set;
+    const ObjectCreate = Object.create;
+    const ObjectDefineProperty = Object.defineProperty;
+    const ObjectEntries = Object.entries;
+    const ObjectFreeze = Object.freeze;
+    const ObjectKeys = Object.keys;
+    const PromiseConstructor = Promise;
+    const PromisePrototypeThen = Promise.prototype.then;
+    const ReflectApply = Reflect.apply;
+    const StringConstructor = String;
+    const StringPrototypeSlice = String.prototype.slice;
+    const StringPrototypeStartsWith = String.prototype.startsWith;
+    const StringPrototypeToLowerCase = String.prototype.toLowerCase;
+    const TypeErrorConstructor = TypeError;
+    const URLConstructor = URL;
+    const consoleError = console.error;
+    const reportError = globalObject.reportError;
+
+    function call(func, thisValue, ...args) {
+        return ReflectApply(func, thisValue, args);
+    }
+
+    function report(error) {
+        try {
+            call(reportError, globalObject, error);
+        } catch {}
+    }
+
+    const bootstrap = JSONParse(bootstrapJSON);
+    const manifestJSON = JSONStringify(bootstrap.manifest);
+    const messages = new MapConstructor(ObjectEntries(bootstrap.messages));
+
+    // Values cross to the Hub as JSON. A value that JSON cannot carry faithfully, such as a function, makes the
+    // whole request fail, rather than arriving as something else. As in JSON, a property that is undefined is left
+    // out, and an undefined item of an array becomes null.
+    function serialize(value) {
+        const json = JSONStringify(value, (key, item) => {
+            const type = typeof item;
+            if (type === "function" || type === "symbol") throw new TypeErrorConstructor(`A ${type} cannot be sent`);
+            return item;
+        });
+        return json === undefined ? "null" : json;
+    }
+
+    // Requests that wait for their response, by ID.
+    const pendingRequests = new MapConstructor();
+
+    function request(namespaceName, functionName, args) {
+        return new PromiseConstructor((resolve, reject) => {
+            const requestId = send(namespaceName, functionName, serialize(args));
+            call(MapPrototypeSet, pendingRequests, requestId, { resolve, reject });
+        });
+    }
+
+    function settleRequest(requestId, error, resultJSON) {
+        const pendingRequest = call(MapPrototypeGet, pendingRequests, requestId);
+        if (pendingRequest === undefined) return;
+        call(MapPrototypeDelete, pendingRequests, requestId);
+        if (error !== null) pendingRequest.reject(new ErrorConstructor(error));
+        else pendingRequest.resolve(resultJSON === null ? undefined : JSONParse(resultJSON));
+    }
+
+    // An event of the API, whose listeners run in the order they were added.
+    // NB: The listeners are the keys of a Map, as arrays use built-ins that the page can change, such as their iterator.
+    function makeEvent() {
+        const listeners = new MapConstructor();
+        return {
+            // The listeners as they are now, in their order, which listeners that are added or removed later keep.
+            snapshot() {
+                const snapshot = new MapConstructor();
+                call(MapPrototypeForEach, listeners, (value, listener) =>
+                    call(MapPrototypeSet, snapshot, listener, true)
+                );
+                return snapshot;
+            },
+            event: {
+                addListener(listener) {
+                    if (typeof listener !== "function")
+                        throw new TypeErrorConstructor("The listener must be a function");
+                    call(MapPrototypeSet, listeners, listener, true);
+                },
+                removeListener(listener) {
+                    call(MapPrototypeDelete, listeners, listener);
+                },
+                hasListener(listener) {
+                    return call(MapPrototypeHas, listeners, listener);
+                },
+                hasListeners() {
+                    return call(MapPrototypeGetSize, listeners) > 0;
+                },
+            },
+        };
+    }
+
+    const onMessage = makeEvent();
+    const onStorageChanged = makeEvent();
+    const storageAreaNames = ["local", "sync", "session"];
+    const onStorageAreaChanged = new MapConstructor();
+    for (let i = 0; i < storageAreaNames.length; ++i)
+        call(MapPrototypeSet, onStorageAreaChanged, storageAreaNames[i], makeEvent());
+
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/storage/onChanged
+    function dispatchStorageChange(changes, areaName) {
+        const areaEvent = call(MapPrototypeGet, onStorageAreaChanged, areaName);
+        // NB: The listeners are those that there are as the dispatch starts.
+        const listeners = onStorageChanged.snapshot();
+        const areaListeners = areaEvent === undefined ? new MapConstructor() : areaEvent.snapshot();
+        const run = (listener, args) => {
+            try {
+                ReflectApply(listener, undefined, args);
+            } catch (exception) {
+                report(exception);
+            }
+        };
+        call(MapPrototypeForEach, listeners, (value, listener) => run(listener, [changes, areaName]));
+        call(MapPrototypeForEach, areaListeners, (value, listener) => run(listener, [changes]));
+    }
+
+    // NB: The error may come from the page, whose getters can throw.
+    function errorMessage(error) {
+        try {
+            if (error !== null && typeof error === "object") {
+                const message = error.message;
+                if (typeof message === "string") return message;
+            }
+        } catch {}
+        return "An unexpected error occurred";
+    }
+
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime/onMessage
+    // The first listener that answers decides the answer: with sendResponse(), with a promise that it returns, or with
+    // a later sendResponse() after it returned true.
+    function dispatchMessage(token, message, sender) {
+        const listeners = onMessage.snapshot();
+        let isAnswered = false;
+        const answer = (responseJSON, error) => {
+            if (isAnswered) return;
+            isAnswered = true;
+            try {
+                reply(token, true, true, responseJSON, error);
+            } catch (exception) {
+                // NB: The native function refuses a response that is too long, which the sender learns as an error.
+                reply(token, true, true, null, errorMessage(exception));
+            }
+        };
+        const sendResponse = response => {
+            let responseJSON;
+            try {
+                responseJSON = response === undefined ? null : serialize(response);
+            } catch (error) {
+                answer(null, errorMessage(error));
+                return;
+            }
+            answer(responseJSON, null);
+        };
+        let willAnswer = false;
+        call(MapPrototypeForEach, listeners, (value, listener) => {
+            let result;
+            let then;
+            try {
+                result = call(listener, undefined, message, sender, sendResponse);
+                if (result !== null && typeof result === "object") then = result.then;
+            } catch (exception) {
+                report(exception);
+                return;
+            }
+            if (result === true) {
+                willAnswer = true;
+            } else if (typeof then === "function") {
+                willAnswer = true;
+                // NB: Resolving with the result reads its "then" in a job, where a getter that throws rejects.
+                const promise = new PromiseConstructor(resolve => resolve(result));
+                call(PromisePrototypeThen, promise, sendResponse, error => answer(null, errorMessage(error)));
+            }
+        });
+        if (!willAnswer && !isAnswered) {
+            isAnswered = true;
+            reply(token, call(MapPrototypeGetSize, listeners) > 0, false, null, null);
+        }
+    }
+
+    setHandler((kind, id, text, json) => {
+        if (kind === "response") {
+            settleRequest(id, text, json);
+            return;
+        }
+        if (kind !== "event") return;
+        if (text === "storage.onChanged") {
+            const changesAndAreaName = JSONParse(json);
+            dispatchStorageChange(changesAndAreaName[0], changesAndAreaName[1]);
+            return;
+        }
+        if (text !== "runtime.onMessage") {
+            reply(id, false, false, null, null);
+            return;
+        }
+        const messageAndSender = JSONParse(json);
+        dispatchMessage(id, messageAndSender[0], messageAndSender[1]);
+    });
+
+    // runtime.lastError is set while a callback of the chrome namespace runs for a call that failed.
+    let lastError = null;
+    let lastErrorWasChecked = false;
+
+    function callWithLastError(callback, error, args) {
+        lastError = error === null ? null : ObjectFreeze({ message: error.message });
+        lastErrorWasChecked = false;
+        try {
+            ReflectApply(callback, undefined, args);
+        } catch (exception) {
+            report(exception);
+        } finally {
+            if (lastError !== null && !lastErrorWasChecked)
+                call(consoleError, console, `Unchecked runtime.lastError: ${lastError.message}`);
+            lastError = null;
+        }
+    }
+
+    // A function that the Hub runs. Functions of the chrome namespace take a callback as their last argument, and
+    // return a promise without one.
+    function asyncFunction(namespaceName, functionName, takesCallback, normalizeArguments = args => args) {
+        return function (...args) {
+            let callback = null;
+            if (takesCallback && args.length > 0 && typeof args[args.length - 1] === "function") {
+                callback = args[args.length - 1];
+                args.length -= 1;
+            }
+            const promise = request(namespaceName, functionName, normalizeArguments(args));
+            if (callback === null) return promise;
+            call(
+                PromisePrototypeThen,
+                promise,
+                result => callWithLastError(callback, null, [result]),
+                error => callWithLastError(callback, error, [])
+            );
+        };
+    }
+
+    // Whether the value can be the options of runtime.sendMessage(): null, undefined, or an object with no other
+    // properties than the options.
+    function isSendMessageOptions(value) {
+        if (value === undefined || value === null) return true;
+        if (typeof value !== "object" || ArrayIsArray(value)) return false;
+        const keys = ObjectKeys(value);
+        for (let i = 0; i < keys.length; ++i) {
+            if (keys[i] !== "includeTlsChannelId") return false;
+        }
+        return true;
+    }
+
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime/sendMessage
+    // The arguments are ([extensionId,] message [, options]).
+    // INTEROP: Of two arguments, the second is the options if it can be, and the first is then the message, as sending
+    //          a message to the extension itself is more common than sending options to another one.
+    function normalizeSendMessageArguments(args) {
+        if (args.length === 1) return [null, args[0], null];
+        if (args.length === 2) {
+            if (isSendMessageOptions(args[1])) return [null, args[0], args[1]];
+            return [args[0], args[1], null];
+        }
+        if (args.length === 3) return args;
+        throw new TypeErrorConstructor("runtime.sendMessage() takes one to three arguments");
+    }
+
+    // The keys of storage.*.get() and storage.*.getBytesInUse(): a key, a list of keys, an object of keys with their
+    // defaults, or nothing for every key.
+    function normalizeStorageKeysArguments(args) {
+        return [args.length === 0 || args[0] === undefined ? null : args[0]];
+    }
+
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/storage/StorageArea/get
+    // NB: The keys of an object of defaults go to the Hub apart from the defaults, as JSON leaves out a default that
+    //     is undefined, but its key still names an item to get.
+    function normalizeStorageGetArguments(args) {
+        const keys = normalizeStorageKeysArguments(args)[0];
+        if (keys === null || typeof keys !== "object" || ArrayIsArray(keys)) return [keys];
+        return [ObjectKeys(keys), keys];
+    }
+
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/storage/StorageArea/set
+    // NB: An item whose value is undefined is left out, as JSON leaves it out of an object.
+    function normalizeStorageSetArguments(args) {
+        const items = args[0];
+        if (items === null || typeof items !== "object" || ArrayIsArray(items))
+            throw new TypeErrorConstructor("The items must be an object");
+        const copy = ObjectCreate(null);
+        const entries = ObjectEntries(items);
+        for (let i = 0; i < entries.length; ++i) {
+            const value = entries[i][1];
+            if (value !== undefined) copy[entries[i][0]] = value;
+        }
+        return [copy];
+    }
+
+    function buildStorage(takesCallbacks) {
+        const storage = { onChanged: onStorageChanged.event };
+        for (let i = 0; i < storageAreaNames.length; ++i) {
+            const areaName = storageAreaNames[i];
+            const namespaceName = `storage.${areaName}`;
+            const area = {
+                get: asyncFunction(namespaceName, "get", takesCallbacks, normalizeStorageGetArguments),
+                getBytesInUse: asyncFunction(
+                    namespaceName,
+                    "getBytesInUse",
+                    takesCallbacks,
+                    normalizeStorageKeysArguments
+                ),
+                set: asyncFunction(namespaceName, "set", takesCallbacks, normalizeStorageSetArguments),
+                remove: asyncFunction(namespaceName, "remove", takesCallbacks, args => [args[0]]),
+                clear: asyncFunction(namespaceName, "clear", takesCallbacks, () => []),
+                onChanged: call(MapPrototypeGet, onStorageAreaChanged, areaName).event,
+            };
+            const constants = ObjectEntries(bootstrap.storage[areaName]);
+            for (let j = 0; j < constants.length; ++j) area[constants[j][0]] = constants[j][1];
+            storage[areaName] = area;
+        }
+        return storage;
+    }
+
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/i18n/getMessage
+    function getMessage(messageName, substitutions) {
+        const name = call(StringPrototypeToLowerCase, StringConstructor(messageName));
+        const message = call(MapPrototypeGet, messages, name);
+        if (message === undefined) return "";
+        let list = [];
+        if (ArrayIsArray(substitutions)) list = substitutions;
+        else if (substitutions !== undefined && substitutions !== null) list = [substitutions];
+        // NB: "$" and a number is the substitution with that number, from 1, and "$" before more of them stands for
+        //     those. The page can change the built-ins of regular expressions, so this reads the message itself.
+        let result = "";
+        let i = 0;
+        while (i < message.length) {
+            if (message[i] !== "$" || i + 1 === message.length) {
+                result += message[i++];
+                continue;
+            }
+            let end = i + 1;
+            if (message[end] === "$") {
+                while (end < message.length && message[end] === "$") result += message[end++];
+            } else if (message[end] >= "1" && message[end] <= "9") {
+                let index = 0;
+                while (end < message.length && message[end] >= "0" && message[end] <= "9")
+                    index = index * 10 + (message[end++] - 0);
+                if (index <= list.length) result += StringConstructor(list[index - 1]);
+            } else {
+                result += "$";
+            }
+            i = end;
+        }
+        return result;
+    }
+
+    function buildAPI(takesCallbacks) {
+        const runtime = {
+            id: bootstrap.id,
+            // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime/getURL
+            // INTEROP: The path goes after the base of the extension's URLs, less one leading "/". It never replaces
+            //          the base, so that even an absolute URL gives a URL of the extension.
+            getURL(path) {
+                if (typeof path !== "string") throw new TypeErrorConstructor("The path is not a string");
+                if (call(StringPrototypeStartsWith, path, "/")) path = call(StringPrototypeSlice, path, 1);
+                return new URLConstructor(bootstrap.baseURL + path).href;
+            },
+            getManifest() {
+                return JSONParse(manifestJSON);
+            },
+            getPlatformInfo: asyncFunction("runtime", "getPlatformInfo", takesCallbacks),
+            sendMessage: asyncFunction("runtime", "sendMessage", takesCallbacks, normalizeSendMessageArguments),
+            onMessage: onMessage.event,
+        };
+        ObjectDefineProperty(runtime, "lastError", {
+            get() {
+                lastErrorWasChecked = true;
+                return lastError === null ? undefined : lastError;
+            },
+            enumerable: true,
+            configurable: true,
+        });
+        // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime/getBrowserInfo
+        // NB: Only the browser namespace has it, as in the browsers that have it at all.
+        if (!takesCallbacks) {
+            runtime.getBrowserInfo = () => {
+                const info = bootstrap.browserInfo;
+                return new PromiseConstructor(resolve =>
+                    resolve({ name: info.name, vendor: info.vendor, version: info.version })
+                );
+            };
+        }
+        const i18n = {
+            getMessage,
+            getUILanguage() {
+                return bootstrap.uiLanguage;
+            },
+        };
+        const api = { runtime, i18n };
+        // NB: Only an extension with the storage permission has the storage API.
+        if (bootstrap.storage !== null) api.storage = buildStorage(takesCallbacks);
+        return api;
+    }
+
+    const namespaces = [
+        ["browser", false],
+        ["chrome", true],
+    ];
+    for (let i = 0; i < namespaces.length; ++i) {
+        const name = namespaces[i][0];
+        const takesCallbacks = namespaces[i][1];
+        ObjectDefineProperty(globalObject, name, {
+            value: buildAPI(takesCallbacks),
+            writable: true,
+            configurable: true,
+        });
+    }
+});

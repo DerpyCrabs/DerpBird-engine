@@ -12,7 +12,6 @@ use ak::Utf16StringUnits;
 use super::microsyntaxes::Dimension;
 use super::microsyntaxes::code_units;
 use super::microsyntaxes::is_ascii_digit;
-use super::microsyntaxes::is_ascii_whitespace;
 use super::microsyntaxes::parse_dimension_value;
 use super::microsyntaxes::parse_integer;
 use super::microsyntaxes::parse_legacy_color_value;
@@ -47,6 +46,7 @@ use crate::dom::element_steps::PresentationalHints;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::strings::StringField;
 use crate::dom::strings::units_equal_ascii;
+use libwebcommon_rust::infra::character_types::is_ascii_whitespace;
 
 /// The attributes of `element`, each as its qualified name and its value.
 pub(crate) fn attributes(
@@ -288,6 +288,14 @@ fn font_presentational_hints(element: Element<'_>, hints: &mut PresentationalHin
             }
         }
     }
+}
+
+/// The value that the first presentational hint of the font element `element` for the property `property_id` sets it
+/// to, if it has one.
+pub(crate) fn font_element_presentational_hint(element: Element<'_>, property_id: u16) -> Option<StyleValueArc> {
+    let mut hints = PresentationalHints::default();
+    font_presentational_hints(element, &mut hints);
+    hints.value_of(property_id).cloned()
 }
 
 /// https://html.spec.whatwg.org/multipage/rendering.html#rules-for-parsing-a-legacy-font-size

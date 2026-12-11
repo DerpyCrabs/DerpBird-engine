@@ -25,7 +25,7 @@ use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_descriptor::PropertyDescriptor;
 use crate::runtime::realm::Realm;
 use crate::runtime::shape::Shape;
-use crate::utf16::Utf16View;
+use crate::utf16::{Utf16View, to_utf16_fly_string};
 
 /// The internal methods of FunctionObject, which declares [[Call]] and leaves it to the classes extending it.
 pub static FUNCTION_OBJECT_METHODS: ObjectMethods = ObjectMethods {
@@ -117,6 +117,18 @@ impl FunctionObject {
         name_arg: &ClassElementName,
         prefix: Option<&str>,
     ) -> Gc<PrimitiveString> {
+        // OPTIMIZATION: Most functions are named by a string key and get no prefix. Their name is the string of the
+        //               key, which the functions of that name share where the VM still has it at hand.
+        if prefix.is_none()
+            && let ClassElementName::PropertyKey(property_key) = name_arg
+            && property_key.is_string()
+        {
+            if let Some(native_function) = self.as_native_function() {
+                native_function.set_initial_name(property_key.as_string().clone());
+            }
+            return PrimitiveString::create_from_fly_string(vm, property_key.as_string());
+        }
+
         let mut name: Utf16String = match name_arg {
             // 2. If Type(name) is Symbol, then
             ClassElementName::PropertyKey(property_key) if property_key.is_symbol() => {
@@ -148,7 +160,7 @@ impl FunctionObject {
 
         if let Some(native_function) = native_function {
             // a. Set F.[[InitialName]] to name.
-            native_function.set_initial_name(Utf16View::of_string(&name).to_utf16_fly_string());
+            native_function.set_initial_name(to_utf16_fly_string(&name));
         }
 
         // 5. If prefix is present, then
@@ -162,7 +174,7 @@ impl FunctionObject {
             // b. If F has an [[InitialName]] internal slot, then
             if let Some(native_function) = native_function {
                 // i. Optionally, set F.[[InitialName]] to name.
-                native_function.set_initial_name(Utf16View::of_string(&name).to_utf16_fly_string());
+                native_function.set_initial_name(to_utf16_fly_string(&name));
             }
         }
 

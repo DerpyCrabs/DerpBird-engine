@@ -1,0 +1,139 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#pragma once
+
+#include <AK/Badge.h>
+#include <AK/ByteBuffer.h>
+#include <AK/ByteString.h>
+#include <AK/Function.h>
+#include <AK/NonnullRefPtr.h>
+#include <AK/Optional.h>
+#include <AK/OwnPtr.h>
+#include <AK/RefCounted.h>
+#include <AK/String.h>
+#include <AK/Vector.h>
+#include <LibHTTP/Header.h>
+#include <LibURL/URL.h>
+#include <LibWebView/Export.h>
+#include <LibWebView/Forward.h>
+
+namespace WebView::FFI {
+
+struct FfiExtension;
+
+}
+
+namespace WebView {
+
+// Which files of an extension a request may load.
+enum class ExtensionResourceAccess : u8 {
+    // Every file: for the extension's own pages, and for what the user asks for.
+    All,
+    // Only the files that web_accessible_resources names: for anyone else.
+    WebAccessibleOnly,
+};
+
+// A file of an extension, with the headers of the response that serves it.
+struct ExtensionResource {
+    ByteBuffer data;
+    Vector<HTTP::Header> response_headers;
+};
+
+// What the Hub does for a request of an extension page.
+struct ExtensionAPIAnswer {
+    enum class Kind : u8 {
+        // The call resolves with the JSON.
+        Result,
+        // The call rejects with the message.
+        Error,
+        // The message, as JSON, goes to the other pages of the extension, whose answer the call resolves with.
+        SendMessage,
+        // The call resolves with nothing. If the value is not empty, items of the extension's storage changed, and
+        // storage.onChanged fires in its pages with the value as the JSON of its arguments.
+        StorageChanged,
+    };
+    Kind kind;
+    String value;
+};
+
+// A WebExtension, loaded from an unpacked directory. The Hub owns it, and only the Hub decides what it may do.
+class WEBVIEW_API Extension final : public RefCounted<Extension> {
+public:
+    // Takes the extension over.
+    static NonnullRefPtr<Extension> create(Badge<ExtensionRegistry>, FFI::FfiExtension*);
+    ~Extension();
+
+    // The ID of the manifest's browser_specific_settings, or one made from the path of the directory.
+    String const& id() const { return m_id; }
+    // The host of the extension's URLs, which the extension has in this profile.
+    String const& uuid() const { return m_uuid; }
+    // The URL that the URLs of the extension's files are relative to, as <scheme>://<UUID>/, where the scheme is that
+    // of the extension's flavor.
+    URL::URL const& base_url() const { return m_base_url; }
+    String const& name() const { return m_name; }
+    String const& version() const { return m_version; }
+    ByteString const& root_path() const { return m_root_path; }
+
+    // The Content Security Policy of the extension's pages: the manifest's, or the default one.
+    String const& content_security_policy() const { return m_content_security_policy; }
+
+    // The path of the extension URL of the background page, if the extension has one.
+    Optional<String> const& background_page_url_path() const { return m_background_page_url_path; }
+    bool background_is_persistent() const { return m_background_is_persistent; }
+    // The URL of the background page, if the extension has one.
+    Optional<URL::URL> const& background_page_url() const { return m_background_page_url; }
+    // The page that runs the background scripts, while the extension is loaded.
+    ExtensionBackgroundPage* background_page() { return m_background_page.ptr(); }
+    void set_background_page(OwnPtr<ExtensionBackgroundPage>);
+
+    // Whether the extension has a button in the toolbar, as browser_action in its manifest asks for.
+    bool has_browser_action() const { return m_has_browser_action; }
+    // The URL of the page that the extension's toolbar button opens in a popup, if the manifest names a file of the
+    // extension for it, or why it has none.
+    ErrorOr<URL::URL, String> popup_url() const;
+
+    // The longest file of an extension that the browser reads.
+    static constexpr size_t maximum_resource_size = 64 * MiB;
+
+    // Reads the file that the path of an extension URL names, if the access allows it, off the main thread, and calls
+    // back on this thread later. A file that the access does not allow is missing, as one that does not exist is.
+    void read_resource_in_background(StringView url_path, ExtensionResourceAccess, Function<void(Optional<ExtensionResource>)> on_complete) const;
+
+    // What the pages of the extension need from their start, as JSON, from which their renderer builds their API.
+    String const& api_bootstrap_json() const { return m_api_bootstrap_json; }
+    // The error of a request that the Hub refuses before it reads its arguments, if it does.
+    static Optional<String> check_api_request(StringView namespace_name, StringView function_name, size_t arguments_length);
+    // Runs the function of the namespace that a page of the extension called, with its arguments as a JSON array.
+    ExtensionAPIAnswer handle_api_request(StringView namespace_name, StringView function_name, StringView arguments_json) const;
+    // Why the text is not JSON that a page may answer a message with, if it is not.
+    static Optional<String> message_response_error(StringView json);
+    // The error of a message that nothing receives. NB: api.rs has the same.
+    static constexpr StringView no_message_receiver_error = "Could not establish connection. Receiving end does not exist."sv;
+
+    bool is_loaded() const { return m_extension; }
+    void did_unload(Badge<ExtensionRegistry>);
+
+private:
+    explicit Extension(FFI::FfiExtension*);
+
+    FFI::FfiExtension* m_extension { nullptr };
+    String m_id;
+    String m_uuid;
+    URL::URL m_base_url;
+    String m_name;
+    String m_version;
+    ByteString m_root_path;
+    String m_content_security_policy;
+    Optional<String> m_background_page_url_path;
+    bool m_background_is_persistent { false };
+    Optional<URL::URL> m_background_page_url;
+    bool m_has_browser_action { false };
+    OwnPtr<ExtensionBackgroundPage> m_background_page;
+    String m_api_bootstrap_json;
+};
+
+}

@@ -7,13 +7,16 @@
 use core::ffi::c_void;
 
 use ak::Utf16String;
-use libjs_rust::api::{Gc, RawNativeFunctionResult, Realm, Trace, Value};
+use libjs_rust::api::{Gc, Realm, Trace, Value, Vm};
 use libwebcommon_rust::mime_sniff::mime_type::MimeType;
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
+use crate::bindings::environment_settings_object::settings_object_of_realm;
+use crate::fetch::body_init::{XMLHttpRequestBodyInit, safely_extract_body};
 use crate::fetch::infrastructure::http::bodies::CppBody;
 use crate::fetch::infrastructure::http::header_list::CppHeaderList;
+use crate::infra::json::serialize_a_javascript_value_to_json_bytes;
 
 unsafe extern "C" {
     fn web_fetch_response_create_for_init(
@@ -28,12 +31,8 @@ unsafe extern "C" {
     fn web_fetch_response_type(response: *mut c_void) -> u8;
     fn web_fetch_response_redirected(response: *mut c_void) -> bool;
     fn web_fetch_response_body(response: *mut c_void) -> *mut c_void;
-    fn web_fetch_response_clone(realm: *mut c_void, response: *mut c_void) -> *mut c_void;
-    fn web_fetch_extract_json_body(
-        realm: *mut c_void,
-        data: Value,
-        out_body: *mut *mut c_void,
-    ) -> RawNativeFunctionResult;
+    fn web_fetch_response_unsafe_body(response: *mut c_void) -> *mut c_void;
+    fn web_fetch_response_clone(settings_object: *mut c_void, response: *mut c_void) -> *mut c_void;
     fn web_fetch_response_is_network_error(response: *mut c_void) -> bool;
     fn web_fetch_response_aborted(response: *mut c_void) -> bool;
     fn web_fetch_response_status(response: *mut c_void) -> u16;
@@ -176,10 +175,20 @@ impl CppResponseView {
         (!body.is_null()).then(|| unsafe { CppBody::from_raw(body) })
     }
 
+    /// The body of the response's unsafe response,
+    /// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#unsafe-response
+    pub(crate) fn unsafe_body(&self) -> Option<CppBody> {
+        // SAFETY: The response is live, and LibWeb returns null or its live body.
+        let body = unsafe { web_fetch_response_unsafe_body(self.as_ptr()) };
+        // SAFETY: A body that LibWeb returns is live.
+        (!body.is_null()).then(|| unsafe { CppBody::from_raw(body) })
+    }
+
     /// A copy of the response, https://fetch.spec.whatwg.org/#concept-response-clone
     pub(crate) fn clone_response(&self, realm: Gc<Realm>) -> Self {
-        // SAFETY: The realm and the response are live, and LibWeb returns a live clone.
-        unsafe { Self::from_raw(web_fetch_response_clone(realm.as_ptr().cast(), self.as_ptr())) }
+        let settings_object = settings_object_of_realm(Vm::of_this_thread(), realm);
+        // SAFETY: The settings object and the response are live, and LibWeb returns a live clone.
+        unsafe { Self::from_raw(web_fetch_response_clone(settings_object.as_ptr(), self.as_ptr())) }
     }
 
     /// https://fetch.spec.whatwg.org/#concept-network-error
@@ -270,10 +279,11 @@ impl CppResponseView {
 
 /// The body that steps 1 and 2 of https://fetch.spec.whatwg.org/#dom-response-json extract from the JSON serialization
 /// of the data, or what serializing it throws.
-pub(crate) fn extract_json_body(realm: Gc<Realm>, data: Value) -> WebIdlResult<CppBody> {
-    let mut body = core::ptr::null_mut();
-    // SAFETY: The realm and the data are live, and LibWeb returns a live body when it does not throw.
-    unsafe { web_fetch_extract_json_body(realm.as_ptr().cast(), data, &raw mut body) }.into_completion()?;
-    // SAFETY: LibWeb returned a live body.
-    Ok(unsafe { CppBody::from_raw(body) })
+pub(crate) fn extract_json_body(vm: &Vm, realm: Gc<Realm>, data: Value) -> WebIdlResult<CppBody> {
+    // 1. Let bytes the result of running serialize a JavaScript value to JSON bytes on data.
+    let bytes = serialize_a_javascript_value_to_json_bytes(vm, realm, data)?;
+
+    // 2. Let body be the result of extracting bytes.
+    // NB: Extracting a byte sequence cannot throw.
+    Ok(safely_extract_body(realm, &XMLHttpRequestBodyInit::Bytes(bytes)).body)
 }

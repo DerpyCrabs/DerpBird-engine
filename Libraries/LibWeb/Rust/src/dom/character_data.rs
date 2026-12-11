@@ -15,8 +15,9 @@ use core::ptr::NonNull;
 
 use super::hooks;
 use super::hooks::CHARACTER_DATA_DATA_CHANGED;
-use super::hooks::CHARACTER_DATA_NOTIFY_EDITING_HISTORY;
 use super::hooks::CHARACTER_DATA_RUN_CHILDREN_CHANGED_STEPS;
+use super::hooks::CHARACTER_DATA_SPELLING_MARKERS_CHANGED;
+use super::hooks::CHARACTER_DATA_WRITING_SUGGESTION_SELECTION_CHECK;
 use super::insert::insert;
 use super::mutation_observers::MutationRecordFacts;
 use super::mutation_observers::MutationRecordType;
@@ -38,6 +39,7 @@ use super::strings::BorrowedString;
 use super::strings::StringField;
 use super::strings::raw_strings_equal;
 use crate::css::style::dom_inputs;
+use crate::editing::history;
 use crate::stage::MainThread;
 use ak::Utf16StringUnits;
 
@@ -51,10 +53,15 @@ pub(crate) fn replaced_data(
     replacement: &Utf16StringUnits<'_>,
 ) -> ak::Utf16String {
     use Utf16StringUnits::*;
-    if let (Ascii(data) | Latin1(data), Ascii(replacement) | Latin1(replacement)) = (data, replacement) {
-        let pieces = [&data[..offset], *replacement, &data[offset + count..]];
+    if let (Ascii(data_bytes) | Latin1(data_bytes), Ascii(replacement_bytes) | Latin1(replacement_bytes)) =
+        (data, replacement)
+    {
+        let pieces = [&data_bytes[..offset], *replacement_bytes, &data_bytes[offset + count..]];
         let length = pieces.iter().map(|piece| piece.len()).sum();
-        let is_ascii = pieces.iter().all(|piece| piece.is_ascii());
+        // OPTIMIZATION: Every piece of data that is known to be ASCII is ASCII, which spares a pass over a piece that
+        //               can be much longer than the replacement.
+        let data_is_ascii = matches!(data, Ascii(_)) || (pieces[0].is_ascii() && pieces[2].is_ascii());
+        let is_ascii = data_is_ascii && (matches!(replacement, Ascii(_)) || pieces[1].is_ascii());
         return ak::Utf16String::from_latin1_concatenation(length, is_ascii, pieces);
     }
     fn push(code_units: &mut Vec<u16>, units: &Utf16StringUnits<'_>, range: core::ops::Range<usize>) {
@@ -63,21 +70,13 @@ pub(crate) fn replaced_data(
             Utf16(units) => code_units.extend_from_slice(&units[range]),
         }
     }
-    let data_length = units_length(data);
-    let replacement_length = units_length(replacement);
+    let data_length = data.len();
+    let replacement_length = replacement.len();
     let mut code_units = Vec::with_capacity(data_length - count + replacement_length);
     push(&mut code_units, data, 0..offset);
     push(&mut code_units, replacement, 0..replacement_length);
     push(&mut code_units, data, offset + count..data_length);
     ak::Utf16String::from_utf16(&code_units)
-}
-
-#[inline(always)]
-fn units_length(units: &Utf16StringUnits<'_>) -> usize {
-    match units {
-        Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => units.len(),
-        Utf16StringUnits::Utf16(units) => units.len(),
-    }
 }
 
 /// https://dom.spec.whatwg.org/#concept-cd-replace
@@ -96,7 +95,7 @@ pub(crate) fn replace_data(
     let old_units = unsafe { (*field).units() };
 
     // 1. Let length be node's length.
-    let length = units_length(&old_units);
+    let length = old_units.len();
 
     // 2. If offset is greater than length, then throw an "IndexSizeError" DOMException.
     if offset > length {
@@ -113,7 +112,7 @@ pub(crate) fn replace_data(
     // 5. Insert data into node's data after offset code units.
     // 6. Let deleteOffset be offset + data's length.
     // 7. Starting from deleteOffset code units, remove count code units from node's data.
-    let data_length = units_length(&data);
+    let data_length = data.len();
     let new_data = match data_string {
         Some(data_string) if offset == 0 && count == length => data_string.to_utf16_string(),
         _ => replaced_data(&old_units, offset, count, &data),
@@ -130,7 +129,7 @@ pub(crate) fn replace_data(
     let range_to_skip = match !data_changed
         && document_flags & DOCUMENT_PRESERVES_SELECTION_OFFSETS_DURING_IDENTICAL_REPLACEMENT != 0
     {
-        true => hooks::selection_range(main_thread, node.document()),
+        true => crate::selection::core::selection_range_of(node.document()),
         false => None,
     };
 
@@ -171,22 +170,31 @@ pub(crate) fn replace_data(
 
     // NB: Mutations during a recorded editing command must go through the Editing proxy functions.
     if document_flags & DOCUMENT_HAS_EDITING_HISTORY != 0 {
-        steps |= CHARACTER_DATA_NOTIFY_EDITING_HISTORY;
+        history::notify_dom_mutation(node.document());
     }
     // OPTIMIZATION: Data replaced with the same data leaves the rest as it is.
     if data_changed {
         steps |= CHARACTER_DATA_DATA_CHANGED;
+        // A spelling marker covers the text it was flagged on: Data replaced around it moves it, and data replaced
+        // inside it ends it.
+        // NB: The markers move before the children changed steps run, which C++ tells of the change after them.
+        if node.has_spelling_markers()
+            && crate::editing::spelling::did_replace_data(node.document(), node, offset, count, data_length)
+        {
+            steps |= CHARACTER_DATA_SPELLING_MARKERS_CHANGED;
+        }
+        // NB: Only a document whose writing suggestion follows the caret has one showing.
+        if node
+            .document()
+            .document_core()
+            .has_style_flag(super::node_core::DOCUMENT_STYLE_EDITING_FOLLOWS_CARET)
+            && crate::editing::writing_suggestions::did_change_text(node.document(), node)
+        {
+            steps |= CHARACTER_DATA_WRITING_SUGGESTION_SELECTION_CHECK;
+        }
     }
     if steps != 0 {
-        hooks::character_data_replaced(
-            main_thread,
-            node,
-            old_data.raw_identity(),
-            offset,
-            count,
-            data_length,
-            steps,
-        );
+        hooks::character_data_replaced(main_thread, node, old_data.raw_identity(), steps);
     }
     // NB: The style engine hears of the new data of a text node once the steps above have run, which leaves it at the
     //     point of the change it heard of it at when C++ told it, after the children changed steps.
@@ -275,7 +283,7 @@ pub(super) fn substring_data(
     let units = data.units();
 
     // 1. Let length be node's length.
-    let length = units_length(&units);
+    let length = units.len();
 
     // 2. If offset is greater than length, then throw an "IndexSizeError" DOMException.
     if offset > length {
@@ -287,9 +295,9 @@ pub(super) fn substring_data(
 
 /// Steps 3 and 4 of "substring data" of the data `data` with `offset`, which is at most its length, and `count`.
 /// https://dom.spec.whatwg.org/#concept-cd-substring
-pub(super) fn substring_of_data(data: &StringField, offset: usize, count: usize) -> ak::Utf16String {
+pub(crate) fn substring_of_data(data: &StringField, offset: usize, count: usize) -> ak::Utf16String {
     let units = data.units();
-    let length = units_length(&units);
+    let length = units.len();
     // 3. If offset + count is greater than length, return a string whose value is the code units from the offsetth
     //    code unit to the end of node's data, and then return.
     // 4. Return a string whose value is the code units from the offsetth code unit to the offset+countth code unit in
@@ -326,14 +334,14 @@ pub unsafe extern "C" fn rust_dom_split_text(node: &NodeCell, offset: usize) -> 
 /// Steps 3 to 9 of splitting the Text node `node` at `offset`, which the caller checked against its length, see
 /// rust_dom_split_text(). Answers none where step 8 throws an IndexSizeError.
 /// https://dom.spec.whatwg.org/#concept-text-split
-pub(super) fn split_text_after_checking_offset(
+pub(crate) fn split_text_after_checking_offset(
     main_thread: &mut MainThread<'_>,
     node: NodeRef,
     offset: usize,
 ) -> Option<NodeRef> {
     // 3. Let count be length minus offset.
     let data = node.read(main_thread).data();
-    let count = units_length(&data.units()) - offset;
+    let count = data.units().len() - offset;
 
     // 4. Let new data be the result of substringing data with node node, offset offset, and count count.
     let new_data = substring_of_data(data, offset, count);
@@ -406,7 +414,7 @@ fn contiguous_exclusive_text_nodes_excluding_itself(node: NodeRef) -> impl Itera
 /// https://dom.spec.whatwg.org/#concept-node-length
 #[inline(always)]
 fn length_of(main_thread: &MainThread<'_>, node: NodeRef) -> usize {
-    units_length(&node.read(main_thread).data().units())
+    node.read(main_thread).data().units().len()
 }
 
 /// https://dom.spec.whatwg.org/#dom-node-normalize

@@ -9,6 +9,7 @@
 #include <LibHTTP/HeaderList.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
+#include <LibWeb/Streams/ReadableStream.h>
 
 namespace Web::Fetch::Infrastructure {
 
@@ -38,12 +39,12 @@ GC::Ref<ResponseView> ResponseView::create(NonnullRefPtr<Response const> record,
     return GC::Heap::the().allocate<ResponseView>(move(record), body_view);
 }
 
-GC::Ref<ResponseView> ResponseView::create(JS::Realm& realm, NonnullRefPtr<Response const> record)
+GC::Ref<ResponseView> ResponseView::create(HTML::EnvironmentSettingsObject& settings_object, NonnullRefPtr<Response const> record)
 {
     auto body = record->unsafe_response()->body();
     if (!body.has_value())
         return create(record, nullptr);
-    return create(record, Body::create_over_bytes(realm, body->bytes().get<Core::ImmutableBytes>()));
+    return create(record, Body::create_over_bytes(Streams::ReadableStream::create(settings_object), body->bytes().get<Core::ImmutableBytes>()));
 }
 
 GC::Ref<ResponseView> ResponseView::network_error(String message)
@@ -95,9 +96,9 @@ GC::Ref<ResponseView> ResponseView::unsafe_response()
 }
 
 // https://fetch.spec.whatwg.org/#concept-response-clone
-GC::Ref<ResponseView> ResponseView::clone(JS::Realm& realm) const
+GC::Ref<ResponseView> ResponseView::clone(HTML::EnvironmentSettingsObject& settings_object) const
 {
-    auto body_view = m_body_view ? m_body_view->clone(realm) : GC::Ptr<Body> {};
+    auto body_view = m_body_view ? m_body_view->clone(settings_object) : GC::Ptr<Body> {};
     return create(m_record->clone(), body_view);
 }
 

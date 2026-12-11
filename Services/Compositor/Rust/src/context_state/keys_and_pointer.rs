@@ -216,10 +216,9 @@ impl ContextState {
         self.smooth_scroll_animations.push(ActiveSmoothScrollAnimation {
             stable_node_id,
             operation_id,
-            animation: SmoothScrollAnimation::new(
+            animation: self.user_scroll_animation(
                 current_offset.unwrap(),
                 destination,
-                self.async_scroll_tree.device_pixels_per_css_pixel(),
                 ScrollAnimationKind::SmoothScroll,
             ),
             started_at: now,
@@ -302,7 +301,11 @@ impl ContextState {
     /// Where the pointer is in this context's device pixels, as the mouse event the context takes or hands on says, or
     /// nowhere, as the pointer leaves it.
     pub fn note_pointer_position(&mut self, position: Option<FloatPoint>) {
+        if self.pointer_position == position {
+            return;
+        }
         self.pointer_position = position;
+        self.wait_for_pointer_to_rest();
     }
 
     // A frame that shows how the scrollbars grow, which it finds in the content hashes of their records.

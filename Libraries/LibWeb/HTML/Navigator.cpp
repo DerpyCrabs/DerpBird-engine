@@ -10,7 +10,6 @@
 #include <LibCore/System.h>
 #include <LibFetch/Loader/LoaderConfig.h>
 #include <LibGC/Heap.h>
-#include <LibJS/HostClassBuilder.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Clipboard/Clipboard.h>
 #include <LibWeb/CredentialManagement/CredentialsContainer.h>
@@ -57,13 +56,15 @@ enum class NavigatorBoolean : u8 {
     Webdriver,
 };
 
+// Defined in Bindings/Rust/src/webidl/promise.rs.
+void web_webidl_react_to_promise_with_callbacks(WebIDL::Promise&, WebIDL::CallbackType& on_fulfilled, WebIDL::CallbackType& on_rejected);
+
 // Called by Bindings/Rust/src/html/navigator.rs.
-Window* web_html_navigator_window(JSObject* navigator_wrapper);
-Window* web_html_navigator_window_and_current_window(JSObject* navigator_wrapper, Window** current_window);
-void* web_html_navigator_object(JSObject* navigator_wrapper, NavigatorObject);
-bool web_html_navigator_boolean(JSObject* navigator_wrapper, NavigatorBoolean);
-void web_html_navigator_set_battery_promise(JSObject* navigator_wrapper, WebIDL::Promise*);
-bool web_html_navigator_send_beacon(DOM::RustFFI::HookException*, JSObject* navigator_wrapper, FlatPtr url, Fetch::BodyInitABI const* data, bool* result);
+Window* web_html_navigator_window(Navigator&);
+Window* web_html_navigator_window_and_current_window(Navigator&, Window** current_window);
+void* web_html_navigator_object(Navigator&, NavigatorObject);
+bool web_html_navigator_boolean(Navigator&, NavigatorBoolean);
+void web_html_navigator_set_battery_promise(Navigator&, WebIDL::Promise*);
 
 // Called by Bindings/Rust/src/html/navigator_mixins.rs.
 void web_html_environment_default_user_agent_value(EnvironmentSettingsObject*, void* context, void (*on_value)(void*, ReadonlyBytes));
@@ -143,7 +144,7 @@ GC::Ref<PluginArray> Navigator::plugins()
 GC::Ref<Clipboard::Clipboard> Navigator::clipboard()
 {
     if (!m_clipboard)
-        m_clipboard = Clipboard::Clipboard::create(relevant_realm(*m_window));
+        m_clipboard = Clipboard::Clipboard::create(m_window->relevant_settings_object());
     return *m_clipboard;
 }
 
@@ -168,17 +169,10 @@ GC::Ref<CredentialManagement::CredentialsContainer> Navigator::credentials()
     return *m_credentials;
 }
 
-// https://w3c.github.io/pointerevents/#dom-navigator-maxtouchpoints
-WebIDL::Long Navigator::max_touch_points()
-{
-    // FIXME: Implement this for touch-capable devices.
-    return 0;
-}
-
 GC::Ref<ServiceWorker::ServiceWorkerContainer> Navigator::service_worker()
 {
     if (!m_service_worker_container)
-        m_service_worker_container = ServiceWorker::ServiceWorkerContainer::create(relevant_settings_object(*m_window));
+        m_service_worker_container = ServiceWorker::ServiceWorkerContainer::of_service_worker_client(relevant_settings_object(*m_window));
     return *m_service_worker_container;
 }
 
@@ -214,24 +208,15 @@ void Navigator::webkit_get_user_media(MediaCapture::MediaStreamConstraints const
 
     // 4. Run the steps specified by the getUserMedia() algorithm with constraints as the argument, and let p be the
     //    resulting promise.
-    auto promise = WebIDL::create_promise(relevant_realm(*m_window));
+    auto promise = WebIDL::create_promise_for(*m_window);
     media_devices()->get_user_media(constraints, promise);
 
     // 5. Upon fulfillment of p with value stream, run the following step:
-    auto on_fulfilled = GC::create_function<WebIDL::ExceptionOr<JS::Value>(JS::Value)>(GC::Heap::the(), GC::captures(success_callback), [](WebIDL::CallbackType& success_callback, JS::Value stream) -> WebIDL::ExceptionOr<JS::Value> {
-        // 1. Invoke successCallback with stream as the argument.
-        WebIDL::web_webidl_invoke_callback_and_report(success_callback.vm(), success_callback, JS::js_special_empty_value(), &stream, 1);
-        return JS::js_undefined();
-    });
-
+    //     1. Invoke successCallback with stream as the argument.
     // 6. Upon rejection of p with reason r, run the following step:
-    auto on_rejected = GC::create_function<WebIDL::ExceptionOr<JS::Value>(JS::Value)>(GC::Heap::the(), GC::captures(error_callback), [](WebIDL::CallbackType& error_callback, JS::Value reason) -> WebIDL::ExceptionOr<JS::Value> {
-        // 1. Invoke errorCallback with r as the argument.
-        WebIDL::web_webidl_invoke_callback_and_report(error_callback.vm(), error_callback, JS::js_special_empty_value(), &reason, 1);
-        return JS::js_undefined();
-    });
-
-    WebIDL::react_to_promise(promise, on_fulfilled, on_rejected);
+    //     1. Invoke errorCallback with r as the argument.
+    // NB: The Rust bindings react to the promise, and invoke the callbacks with "report".
+    web_webidl_react_to_promise_with_callbacks(*promise, *success_callback, *error_callback);
 }
 
 GC::Ref<PermissionsAPI::Permissions> Navigator::permissions()
@@ -241,25 +226,19 @@ GC::Ref<PermissionsAPI::Permissions> Navigator::permissions()
     return *m_permissions;
 }
 
-static Navigator& navigator_of(JSObject* navigator_wrapper)
+Window* web_html_navigator_window(Navigator& navigator)
 {
-    return *Bindings::impl_from<Navigator>(JS::HostABI::object_from_abi(navigator_wrapper));
+    return &navigator.window();
 }
 
-Window* web_html_navigator_window(JSObject* navigator_wrapper)
-{
-    return &navigator_of(navigator_wrapper).window();
-}
-
-Window* web_html_navigator_window_and_current_window(JSObject* navigator_wrapper, Window** current_window)
+Window* web_html_navigator_window_and_current_window(Navigator& navigator, Window** current_window)
 {
     *current_window = &HTML::current_window();
-    return &navigator_of(navigator_wrapper).window();
+    return &navigator.window();
 }
 
-void* web_html_navigator_object(JSObject* navigator_wrapper, NavigatorObject which)
+void* web_html_navigator_object(Navigator& navigator, NavigatorObject which)
 {
-    auto& navigator = navigator_of(navigator_wrapper);
     switch (which) {
     case NavigatorObject::Clipboard:
         return navigator.clipboard().ptr();
@@ -290,14 +269,13 @@ void* web_html_navigator_object(JSObject* navigator_wrapper, NavigatorObject whi
     VERIFY_NOT_REACHED();
 }
 
-void web_html_navigator_set_battery_promise(JSObject* navigator_wrapper, WebIDL::Promise* promise)
+void web_html_navigator_set_battery_promise(Navigator& navigator, WebIDL::Promise* promise)
 {
-    navigator_of(navigator_wrapper).set_battery_promise(*promise);
+    navigator.set_battery_promise(*promise);
 }
 
-bool web_html_navigator_boolean(JSObject* navigator_wrapper, NavigatorBoolean which)
+bool web_html_navigator_boolean(Navigator& navigator, NavigatorBoolean which)
 {
-    auto& navigator = navigator_of(navigator_wrapper);
     switch (which) {
     case NavigatorBoolean::PdfViewerEnabled:
         return navigator.pdf_viewer_enabled();
@@ -305,16 +283,6 @@ bool web_html_navigator_boolean(JSObject* navigator_wrapper, NavigatorBoolean wh
         return navigator.webdriver();
     }
     VERIFY_NOT_REACHED();
-}
-
-bool web_html_navigator_send_beacon(DOM::RustFFI::HookException* exception, JSObject* navigator_wrapper, FlatPtr url, Fetch::BodyInitABI const* data, bool* result)
-{
-    *result = false;
-    auto sent = navigator_of(navigator_wrapper).send_beacon(Utf16String::from_raw(url), data);
-    if (!DOM::completed_normally(*exception, sent))
-        return false;
-    *result = sent.release_value();
-    return true;
 }
 
 void web_html_environment_default_user_agent_value(EnvironmentSettingsObject* settings, void* context, void (*on_value)(void*, ReadonlyBytes))

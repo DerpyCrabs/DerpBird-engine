@@ -9,7 +9,6 @@
 #include <AK/NeverDestroyed.h>
 #include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibGC/Heap.h>
-#include <LibJS/HostClassBuilder.h>
 #include <LibURL/Origin.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Event.h>
@@ -322,7 +321,6 @@ void NavigableContainer::destroy_the_child_navigable()
 
     if (navigable->has_been_destroyed())
         return;
-    navigable->set_has_been_destroyed();
 
     // 3. Set container's content navigable to null.
     m_content_navigable = nullptr;
@@ -343,8 +341,19 @@ void NavigableContainer::destroy_the_child_navigable()
         local_navigable->set_delaying_load_events(false);
 
         // 4. Inform the navigation API about child navigable destruction given navigable.
+        // INTEROP: Step 3 leaves navigable without a container, so its document is no longer fully active and the
+        //          listeners of the navigate event's abort signal, and of navigateerror, are skipped. Other engines run
+        //          them, so navigable is only marked destroyed, which is what makes its document not fully active
+        //          here, after this.
         local_navigable->inform_the_navigation_api_about_child_navigable_destruction();
 
+        // NB: The abort ran script, which may have destroyed the navigable already.
+        if (navigable->has_been_destroyed())
+            return;
+    }
+    navigable->set_has_been_destroyed();
+
+    if (auto* local_navigable = as_if<LocalNavigable>(*navigable)) {
         // AD-HOC: The spec assumes the active document is non-null in step 5, but during an ancestor
         //         unload the child documents are unloaded (and destroyed) before the ancestor's
         //         pagehide fires. If that pagehide handler then removes a subtree containing this
@@ -451,6 +460,7 @@ void NavigableContainer::swap_content_navigable_to_remote(Badge<Page>, Replicate
         window_proxy->set_window(remote_navigable->active_window());
     }
     m_content_navigable = remote_navigable;
+    remote_navigable->give_natural_size_to_container();
     publish_dom_paint_facts();
     set_needs_repaint();
 
@@ -488,7 +498,7 @@ void NavigableContainer::content_navigable_completely_finished_loading()
     // 5. Otherwise, if container is non-null, then queue an element task on the DOM manipulation task source given container to fire an event named load at container.
     else {
         queue_an_element_task(Task::Source::DOMManipulation, GC::create_function(heap(), GC::captures(*this), [](NavigableContainer& self) {
-            self.dispatch_event(DOM::Event::create(EventNames::load, HighResolutionTime::current_high_resolution_time(relevant_global_object(self))));
+            self.dispatch_event(DOM::Event::create(EventNames::load, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(self))));
         }));
     }
 
@@ -753,7 +763,7 @@ extern "C" {
 
 WEB_API void* web_html_navigable_container_steps(DOM::Node&, NavigableContainerSteps);
 
-// Returns the document, or the object of the WindowProxy, or null.
+// Returns the document, or the WindowProxy, or null.
 void* web_html_navigable_container_steps(DOM::Node& node, NavigableContainerSteps steps)
 {
     auto& container = static_cast<NavigableContainer&>(node);
@@ -761,8 +771,7 @@ void* web_html_navigable_container_steps(DOM::Node& node, NavigableContainerStep
     case NavigableContainerSteps::ContentDocument:
         return const_cast<DOM::Document*>(container.content_document());
     case NavigableContainerSteps::ContentWindow: {
-        auto* window_proxy = container.content_window();
-        return window_proxy ? JS::HostABI::object_to_abi(&window_proxy->object()) : nullptr;
+        return container.content_window();
     }
     case NavigableContainerSteps::GetSVGDocument:
         return const_cast<DOM::Document*>(container.get_svg_document());

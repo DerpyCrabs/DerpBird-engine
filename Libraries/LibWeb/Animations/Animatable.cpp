@@ -7,7 +7,6 @@
  */
 
 #include "Animatable.h"
-#include <LibJS/HostClassBuilder.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/DOM/AbstractElement.h>
@@ -72,15 +71,17 @@ Optional<RustFFI::AnimationOwnerSlot> Animatable::owner_slot(Optional<CSS::Pseud
     return RustFFI::AnimationOwnerSlot { static_cast<u8>(to_underlying(*pseudo_element) + 1) };
 }
 
+// NB: The element's own destructor has run by now, so the lists no longer have an element to forget.
 Animatable::~Animatable()
 {
-    finalize_animations();
+    if (auto* animations = exchange(m_animations, nullptr))
+        RustFFI::animations_element_animations_destroy(animations, nullptr);
 }
 
 void Animatable::finalize_animations()
 {
     if (auto* animations = exchange(m_animations, nullptr))
-        RustFFI::animations_element_animations_destroy(animations, as_if<DOM::Element>(*this));
+        RustFFI::animations_element_animations_destroy(animations, &static_cast<DOM::Element&>(*this));
 }
 
 RustFFI::ElementAnimations& Animatable::ensure_animations()
@@ -126,7 +127,7 @@ size_t Animatable::animation_record_memory_size(bool (*first_counted)(void*, Rus
 
 void Animatable::associate_with_animation(AnimationRef const& animation)
 {
-    auto& element = as<DOM::Element>(*this);
+    auto& element = static_cast<DOM::Element&>(*this);
     if (!RustFFI::animations_element_animations_associate(&ensure_animations(), &element.document().document_animations(), &animation.record(), element.document().is_in_style_stabilization_epoch()))
         return;
     // The style engine computes no record for an element whose animations compose its style.
@@ -138,7 +139,7 @@ void Animatable::associate_with_animation(AnimationRef const& animation)
 
 void Animatable::disassociate_with_animation(AnimationRef const& animation, Optional<EffectRef> const& effect)
 {
-    auto& element = as<DOM::Element>(*this);
+    auto& element = static_cast<DOM::Element&>(*this);
     auto was_associated = RustFFI::animations_element_animations_disassociate(m_animations, &element.document().document_animations(), &animation.record(), effect.has_value() ? &effect->record() : nullptr);
     CSS::record_element_animations_changed(element);
 
@@ -157,14 +158,12 @@ void Animatable::on_document_changed(DOM::Document& old_document, DOM::Document&
 // element by its identity there, as they change.
 static Layout::RustFFI::DocumentHost const* style_engine_host_of(Animatable& animatable)
 {
-    auto* element = as_if<DOM::Element>(animatable);
-    return element ? CSS::style_engine_host_for_identified(*element) : nullptr;
+    return CSS::style_engine_host_for_identified(static_cast<DOM::Element&>(animatable));
 }
 
 static u32 style_node_of(Animatable& animatable)
 {
-    auto* element = as_if<DOM::Element>(animatable);
-    return element ? element->style_node_id().value() : 0;
+    return static_cast<DOM::Element&>(animatable).style_node_id().value();
 }
 
 void Animatable::cancel_css_animations_and_transitions()
@@ -196,7 +195,7 @@ void Animatable::play_or_pause_css_animations_as_their_play_state_asks()
     struct Context {
         GC::RootVector<AnimationRef> animations;
         GC::Ref<DOM::Element> element;
-    } context { {}, as<DOM::Element>(*this) };
+    } context { {}, static_cast<DOM::Element&>(*this) };
     RustFFI::animations_element_animations_play_or_pause_css_animations(
         m_animations,
         [](void* context, RustFFI::AnimationCell const* animation) {
@@ -224,7 +223,7 @@ bool Animatable::has_existing_transitions(Optional<CSS::PseudoElement> pseudo_el
     return m_animations && slot.has_value() && RustFFI::animations_element_animations_count(m_animations, RustFFI::ElementAnimationListKind::Transitions, *slot) != 0;
 }
 
-void Animatable::visit_edges(JS::Cell::Visitor& visitor)
+void Animatable::visit_edges(GC::Cell::Visitor& visitor)
 {
     if (!m_animations)
         return;

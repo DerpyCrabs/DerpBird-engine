@@ -10,12 +10,11 @@ use std::ffi::c_void;
 use crate::url::BasicParseOptions;
 use crate::url::BlobUrlEntry;
 use crate::url::HostKind;
-use crate::url::State;
 use crate::url::Url;
 use crate::url::UrlComponents;
 use crate::url::UrlRef;
 use crate::url::basic_parse;
-use crate::url::basic_parse_with_state_override;
+use crate::url::is_extension_scheme;
 use crate::url::{UrlInput, parse_host_into};
 
 #[repr(C)]
@@ -199,32 +198,6 @@ pub unsafe extern "C" fn rust_url_basic_parse(
 }
 
 /// # Safety
-/// `input` must borrow its declared storage, with valid UTF-8 for byte input. `url` must be a valid URL, and `encoding`
-/// must be a null or valid UTF-8 slice, borrowed for the duration of this call. `on_complete` is called exactly once,
-/// with url as modified by the parser, including when parsing fails.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_url_basic_parse_with_state_override(
-    input: RustUrlInput,
-    url: *const RustUrl,
-    state_override: State,
-    encoding: RustUrlByteSlice,
-    ctx: *mut c_void,
-    on_complete: FfiUrlResultFn,
-) -> bool {
-    abort_on_panic(|| {
-        let input = unsafe { input.borrow() };
-        let encoding = unsafe { encoding.borrow() };
-        let mut did_succeed = false;
-        unsafe {
-            modify_url(url, ctx, on_complete, |url| {
-                did_succeed = basic_parse_with_state_override(input, url, state_override, encoding);
-            })
-        };
-        did_succeed
-    })
-}
-
-/// # Safety
 /// `url` and `username` must be valid for the duration of this call. `on_complete` is called exactly once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_url_set_username(
@@ -371,6 +344,19 @@ pub unsafe extern "C" fn rust_url_set_opaque_path(
         modify_url(url, ctx, on_complete, |url| {
             url.set_opaque_path(path.borrow().unwrap_or(""))
         });
+    })
+}
+
+/// Whether the scheme is that of the URLs of WebExtensions, see url::is_extension_scheme().
+///
+/// # Safety
+/// `scheme` must point to `length` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_url_is_extension_scheme(scheme: *const u8, length: usize) -> bool {
+    abort_on_panic(|| {
+        // SAFETY: The caller lends the bytes.
+        let scheme = unsafe { ak::slice_from_raw_parts(scheme, length) };
+        std::str::from_utf8(scheme).is_ok_and(is_extension_scheme)
     })
 }
 

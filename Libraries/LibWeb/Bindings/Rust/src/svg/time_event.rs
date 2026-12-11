@@ -11,13 +11,14 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::{Gc, Object, Realm, Trace, Vm};
+use libjs_rust::api::{Trace, Vm};
 
-use crate::bindings::conversions::{CppInterface, window_proxy_from_object};
+use crate::bindings::WebIdlResult;
+use crate::bindings::conversions::{CppInterface, window_proxy_object};
 use crate::bindings::event_target::CppEvent;
 use crate::bindings::interface::{Wrappable, allocate};
 use crate::bindings::lent_string::LentUtf16FlyString;
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 
 // https://svgwg.org/specs/animations/#InterfaceTimeEvent
 #[derive(Trace)]
@@ -38,18 +39,18 @@ impl TimeEvent {
         &self.event
     }
 
-    pub(crate) fn view(&self, _: &mut CallContext) -> WebIdlResult<Option<CppInterface>> {
+    pub(crate) fn view(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<CppInterface>> {
         Ok(self.view.get())
     }
 
-    pub(crate) fn detail(&self, _: &mut CallContext) -> WebIdlResult<i32> {
+    pub(crate) fn detail(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<i32> {
         Ok(self.detail.get())
     }
 
     // https://svgwg.org/specs/animations/#__svg__TimeEvent__initTimeEvent
     pub(crate) fn init_time_event(
         &self,
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         type_arg: Utf16String,
         view_arg: Option<CppInterface>,
         detail_arg: i32,
@@ -70,18 +71,24 @@ impl TimeEvent {
     }
 }
 
-/// The Event of a new trusted TimeEvent in the realm, for the implementation to fire. The view is a WindowProxy.
+/// The Event of a new trusted TimeEvent whose time stamp is the given one, for the implementation to fire. The view
+/// is a HTML::WindowProxy, or null.
+///
+/// # Safety
+///
+/// `view` must be null or a live HTML::WindowProxy.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_rust_time_event_create(
-    vm: &Vm,
-    realm: Gc<Realm>,
+pub unsafe extern "C" fn web_rust_time_event_create(
+    time_stamp: f64,
     r#type: LentUtf16FlyString<'_>,
-    view: Option<Gc<Object>>,
+    view: *mut c_void,
     detail: i32,
 ) -> *mut c_void {
+    let vm = Vm::of_this_thread();
     let r#type: Utf16String = r#type.to_utf16_fly_string().into();
-    let view = view.map(|view| window_proxy_from_object(view).expect("the view is a WindowProxy"));
-    let event = CppEvent::create_for_owner(realm, &r#type, false, false, false);
+    // SAFETY: Guaranteed by the caller.
+    let view = unsafe { window_proxy_object(view) };
+    let event = CppEvent::create_for_owner_at(time_stamp, &r#type, false, false, false);
     let object = allocate(vm, |_| TimeEvent {
         event,
         view: Cell::new(view),

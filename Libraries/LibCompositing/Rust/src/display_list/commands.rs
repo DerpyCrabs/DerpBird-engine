@@ -67,10 +67,11 @@ pub enum DisplayListCommandType {
     Canvas2DReset,
     Canvas2DClearCanvas,
     Canvas2DPutImageFrame,
+    Canvas2DPutPixels,
 }
 ffi_enum_bytes!(DisplayListCommandType as u8);
 
-pub const DISPLAY_LIST_COMMAND_TYPE_COUNT: usize = DisplayListCommandType::Canvas2DPutImageFrame as usize + 1;
+pub const DISPLAY_LIST_COMMAND_TYPE_COUNT: usize = DisplayListCommandType::Canvas2DPutPixels as usize + 1;
 
 impl DisplayListCommandType {
     pub fn from_u8(value: u8) -> Option<Self> {
@@ -551,6 +552,7 @@ pub fn visit_command_struct<V: CommandStructVisitor>(command_type: DisplayListCo
         T::Canvas2DReset => visitor.visit::<Canvas2DReset>(),
         T::Canvas2DClearCanvas => visitor.visit::<Canvas2DClearCanvas>(),
         T::Canvas2DPutImageFrame => visitor.visit::<Canvas2DPutImageFrame>(),
+        T::Canvas2DPutPixels => visitor.visit::<Canvas2DPutPixels>(),
     }
 }
 
@@ -724,6 +726,7 @@ pub struct DrawRepeatedTile {
     pub tile: DisplayListDataSpan,
     pub scaling_mode: ScalingMode,
     pub compositing_and_blending_operator: CompositingAndBlendingOperator,
+    pub isolated_backdrop_color: OptionalColor,
     pub repeat: Repeat,
 }
 display_list_record_fields!(DrawRepeatedTile {
@@ -734,6 +737,7 @@ display_list_record_fields!(DrawRepeatedTile {
     tile,
     scaling_mode,
     compositing_and_blending_operator,
+    isolated_backdrop_color,
     repeat
 });
 
@@ -850,6 +854,7 @@ pub struct PaintLinearGradient {
     pub repeat_length: f32,
     pub interpolation_method: GradientInterpolationMethod,
     pub compositing_and_blending_operator: CompositingAndBlendingOperator,
+    pub isolated_backdrop_color: OptionalColor,
 }
 display_list_record_fields!(PaintLinearGradient {
     gradient_rect,
@@ -858,7 +863,8 @@ display_list_record_fields!(PaintLinearGradient {
     first_stop_position,
     repeat_length,
     interpolation_method,
-    compositing_and_blending_operator
+    compositing_and_blending_operator,
+    isolated_backdrop_color
 });
 
 impl DisplayListCommand for PaintLinearGradient {
@@ -1122,7 +1128,6 @@ pub struct FillPath {
     pub paint_style: DisplayListPaintStyle,
     pub winding_rule: WindingRule,
     pub should_anti_alias: ShouldAntiAlias,
-    pub compositing_and_blending_operator: CompositingAndBlendingOperator,
 }
 display_list_record_fields!(FillPath {
     path_bounding_rect,
@@ -1132,8 +1137,7 @@ display_list_record_fields!(FillPath {
     color,
     paint_style,
     winding_rule,
-    should_anti_alias,
-    compositing_and_blending_operator
+    should_anti_alias
 });
 
 impl DisplayListCommand for FillPath {
@@ -1288,6 +1292,7 @@ pub struct PaintRadialGradient {
     pub center: IntPoint,
     pub size: IntSize,
     pub compositing_and_blending_operator: CompositingAndBlendingOperator,
+    pub isolated_backdrop_color: OptionalColor,
 }
 display_list_record_fields!(PaintRadialGradient {
     rect,
@@ -1295,7 +1300,8 @@ display_list_record_fields!(PaintRadialGradient {
     interpolation_method,
     center,
     size,
-    compositing_and_blending_operator
+    compositing_and_blending_operator,
+    isolated_backdrop_color
 });
 
 impl DisplayListCommand for PaintRadialGradient {
@@ -1316,6 +1322,7 @@ pub struct PaintConicGradient {
     pub interpolation_method: GradientInterpolationMethod,
     pub position: IntPoint,
     pub compositing_and_blending_operator: CompositingAndBlendingOperator,
+    pub isolated_backdrop_color: OptionalColor,
 }
 display_list_record_fields!(PaintConicGradient {
     rect,
@@ -1325,7 +1332,8 @@ display_list_record_fields!(PaintConicGradient {
     repeat_length,
     interpolation_method,
     position,
-    compositing_and_blending_operator
+    compositing_and_blending_operator,
+    isolated_backdrop_color
 });
 
 impl DisplayListCommand for PaintConicGradient {
@@ -1349,13 +1357,15 @@ pub struct PaintVectorImage {
     // Whether a raster of the records can differ from replaying them in place: they draw content that changes under
     // them.
     pub requires_direct_replay: bool,
+    pub apply_force_dark: bool,
 }
 display_list_record_fields!(PaintVectorImage {
     vector_image_id,
     rect,
     recorded_size,
     records,
-    requires_direct_replay
+    requires_direct_replay,
+    apply_force_dark
 });
 
 impl DisplayListCommand for PaintVectorImage {
@@ -1566,13 +1576,15 @@ ffi_enum_bytes!(Canvas2DPatternRepetition as u8);
 
 /// The fill or stroke style of a 2D canvas draw. Only the fields of its kind are read: the color, the points and the
 /// radii of a gradient, which are in the coordinates the draw is transformed from, or the image of a pattern. A
-/// pattern without an image is one whose image was not available when script created it.
+/// pattern without an image is one whose image was not available when script created it. A pattern samples its image
+/// with the nearest neighbor where the context has image smoothing disabled.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[repr(C)]
 pub struct Canvas2DPaint {
     pub kind: Canvas2DPaintKind,
     pub pattern_repetition: Canvas2DPatternRepetition,
     pub pattern_has_image: bool,
+    pub pattern_smoothing_disabled: bool,
     pub color: Color,
     pub start_point: FloatPoint,
     pub end_point: FloatPoint,
@@ -1587,6 +1599,7 @@ display_list_record_fields!(Canvas2DPaint {
     kind,
     pattern_repetition,
     pattern_has_image,
+    pattern_smoothing_disabled,
     color,
     start_point,
     end_point,
@@ -1846,6 +1859,36 @@ pub struct Canvas2DPutImageFrame {
 }
 display_list_record_fields!(Canvas2DPutImageFrame { frame_id, position });
 display_list_command_drawing_no_known_rect!(Canvas2DPutImageFrame);
+
+/// The color space that the pixels of a context, and the colors of its commands, are in: the values of
+/// Web::Bindings::PredefinedColorSpace, https://html.spec.whatwg.org/multipage/canvas.html#predefinedcolorspace
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Canvas2DColorSpace {
+    #[default]
+    Srgb,
+    SrgbLinear,
+    DisplayP3,
+    DisplayP3Linear,
+}
+ffi_enum_bytes!(Canvas2DColorSpace as u8);
+
+// Canvas2DPutImageFrame, for the unpremultiplied RGBA8888 pixels the record carries rather than those of a frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+pub struct Canvas2DPutPixels {
+    pub pixels: DisplayListDataSpan,
+    pub position: IntPoint,
+    pub size: IntSize,
+    pub color_space: Canvas2DColorSpace,
+}
+display_list_record_fields!(Canvas2DPutPixels {
+    pixels,
+    position,
+    size,
+    color_space
+});
+display_list_command_drawing_no_known_rect!(Canvas2DPutPixels);
 
 /// How far from the origin the bounds of a record reach at most, so that the bounds of any two records unite into a rect
 /// whose edges fit.

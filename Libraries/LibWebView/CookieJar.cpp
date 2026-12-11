@@ -386,7 +386,7 @@ void CookieJar::set_cookie(URL::URL const& url, HTTP::Cookie::ParsedCookie const
 
     // 13. If the request-uri does not denote a "secure" connection (as defined by the user agent), and the cookie's
     //     secure-only-flag is true, then abort these steps and ignore the cookie entirely.
-    if (cookie.secure && url.scheme() != "https"sv)
+    if (cookie.secure && !HTTP::Cookie::denotes_secure_connection(url))
         return;
 
     // 14. If the cookie-attribute-list contains an attribute with an attribute-name of "HttpOnly", set the cookie's
@@ -401,7 +401,7 @@ void CookieJar::set_cookie(URL::URL const& url, HTTP::Cookie::ParsedCookie const
     // 16. If the cookie's secure-only-flag is false, and the request-uri does not denote a "secure" connection, then
     //     abort this algorithm and ignore the cookie entirely if the cookie store contains one or more cookies that
     //     meet all of the following criteria:
-    if (!cookie.secure && url.scheme() != "https"sv) {
+    if (!cookie.secure && !HTTP::Cookie::denotes_secure_connection(url)) {
         auto ignore_cookie = false;
 
         m_transient_storage.for_each_cookie([&](HTTP::Cookie::Cookie const& old_cookie) {
@@ -500,7 +500,7 @@ void CookieJar::set_cookie(URL::URL const& url, HTTP::Cookie::ParsedCookie const
             return;
 
         // 3. The cookie-attribute-list contains an attribute with an attribute-name of "Path", and the cookie's path is /.
-        if (parsed_cookie.path.has_value() && parsed_cookie.path != "/"sv)
+        if (parsed_cookie.path != "/"sv)
             return;
     }
 

@@ -13,16 +13,26 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::{Gc, Object, Realm};
+use libjs_rust::api::{ErrorDataCell, Gc, Object, Realm, Vm, wrappable_of};
 use libweb_rust::dom::strings::units_equal_ascii;
 
 use crate::bindings::WebIdlResult;
+use crate::bindings::dom_node::wrap_wrappable;
+use crate::bindings::world::with_call_context;
 use crate::html::structured_serialize::reader::StructuredSerializeReader;
 use crate::html::structured_serialize::writer::StructuredSerializeWriter;
 
 unsafe extern "C" {
-    fn web_dom_exception_name_and_message(exception: *mut c_void, name: &mut usize, message: &mut usize) -> bool;
-    fn web_dom_exception_create(realm: *mut c_void, name: usize, message: usize) -> *mut c_void;
+    /// Writes the name and the message of the wrappable if it is a DOMException, and returns whether it is one.
+    fn web_dom_exception_name_and_message(wrappable: NonNull<c_void>, name: &mut usize, message: &mut usize) -> bool;
+    fn web_dom_exception_create_for_constructor(message: usize, name: usize) -> *mut c_void;
+}
+
+/// The [[ErrorData]] of a new DOMException, which its wrappers give as theirs: the call stack of the running execution
+/// context, in a cell that the DOMException keeps alive, and whose address is that of its error data.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_dom_exception_capture_error_data() -> *mut c_void {
+    ErrorDataCell::capture(Vm::of_this_thread()).as_ptr().cast()
 }
 
 /// The name and the message of a DOMException.
@@ -40,8 +50,9 @@ impl DOMExceptionFields {
     /// The fields of the object, if it is a DOMException or an object of an interface that inherits from it.
     pub(crate) fn of_if_dom_exception(object: Gc<Object>) -> Option<Self> {
         let (mut name, mut message) = (0, 0);
-        // SAFETY: The object is live.
-        if !unsafe { web_dom_exception_name_and_message(object.as_ptr().cast(), &mut name, &mut message) } {
+        let wrappable = wrappable_of(&object)?;
+        // SAFETY: The object keeps its wrappable alive.
+        if !unsafe { web_dom_exception_name_and_message(wrappable, &mut name, &mut message) } {
             return None;
         }
         // SAFETY: LibWeb hands over the strings.
@@ -54,18 +65,14 @@ impl DOMExceptionFields {
     }
 }
 
-/// A new DOMException with the fields, created in the realm.
+/// A new DOMException with the fields, wrapped in the realm.
 pub(crate) fn create(realm: Gc<Realm>, fields: &DOMExceptionFields) -> Gc<Object> {
-    // SAFETY: The realm is live, and the call borrows the strings.
-    let exception = unsafe {
-        web_dom_exception_create(
-            realm.as_ptr().cast(),
-            fields.name.raw_identity(),
-            fields.message.raw_identity(),
-        )
-    };
-    // SAFETY: LibWeb returns a live object.
-    unsafe { Gc::from_non_null(NonNull::new(exception.cast()).expect("LibWeb creates the exception")) }
+    // SAFETY: The call borrows the strings.
+    let exception =
+        unsafe { web_dom_exception_create_for_constructor(fields.message.raw_identity(), fields.name.raw_identity()) };
+    let exception = NonNull::new(exception).expect("LibWeb creates the exception");
+    // SAFETY: LibWeb returns a live DOMException.
+    unsafe { with_call_context(Vm::of_this_thread(), realm, |cx| wrap_wrappable(cx, exception)) }
 }
 
 // https://webidl.spec.whatwg.org/#idl-DOMException
@@ -141,9 +148,10 @@ mod members {
     use libjs_rust::api::wrappable_of;
 
     use super::legacy_code;
+    use crate::bindings::WebIdlResult;
     use crate::bindings::conversions::CppInterface;
     use crate::bindings::interface::ConstructedCppCell;
-    use crate::bindings::{CallContext, WebIdlResult};
+    use crate::bindings::world::BrandedCallContext;
 
     unsafe extern "C" {
         fn web_dom_exception_name(exception: NonNull<c_void>) -> usize;
@@ -166,7 +174,7 @@ mod members {
 
     /// https://webidl.spec.whatwg.org/#dom-domexception-domexception
     pub(crate) fn construct(
-        _: &mut CallContext,
+        _: &BrandedCallContext<'_>,
         message: Utf16String,
         name: Utf16String,
     ) -> WebIdlResult<ConstructedCppCell> {
@@ -181,20 +189,20 @@ mod members {
     }
 
     /// https://webidl.spec.whatwg.org/#dom-domexception-name
-    pub(crate) fn name(this: &CppInterface, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn name(this: &CppInterface, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         // The name getter steps are to return this’s name.
         Ok(name_of(this))
     }
 
     /// https://webidl.spec.whatwg.org/#dom-domexception-message
-    pub(crate) fn message(this: &CppInterface, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn message(this: &CppInterface, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         // The message getter steps are to return this’s message.
         // SAFETY: The wrapper keeps the exception alive, and LibWeb hands over the string.
         Ok(unsafe { Utf16String::from_raw_owned(web_dom_exception_message(exception(this))) })
     }
 
     /// https://webidl.spec.whatwg.org/#dom-domexception-code
-    pub(crate) fn code(this: &CppInterface, _: &mut CallContext) -> WebIdlResult<u16> {
+    pub(crate) fn code(this: &CppInterface, _: &BrandedCallContext<'_>) -> WebIdlResult<u16> {
         // The code getter steps are to return the legacy code indicated in the error names table for this’s name, or 0
         // if no such entry exists in the table.
         Ok(legacy_code(&name_of(this)))

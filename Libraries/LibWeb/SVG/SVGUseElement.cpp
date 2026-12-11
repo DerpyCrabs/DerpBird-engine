@@ -8,6 +8,7 @@
 #include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibGC/Heap.h>
 #include <LibGC/HeapHashTable.h>
+#include <LibWeb/CSS/Parser/Parser.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentLoadEventDelayer.h>
@@ -19,6 +20,7 @@
 #include <LibWeb/Namespace.h>
 #include <LibWeb/SVG/AttributeNames.h>
 #include <LibWeb/SVG/FragmentIdentifier.h>
+#include <LibWeb/SVG/SVGForeignObjectElement.h>
 #include <LibWeb/SVG/SVGResourceDocument.h>
 #include <LibWeb/SVG/SVGSVGElement.h>
 #include <LibWeb/SVG/SVGSymbolElement.h>
@@ -58,7 +60,6 @@ void SVGUseElement::initialize_element()
 void SVGUseElement::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
-    SVGURIReferenceMixin::visit_edges(visitor);
     visitor.visit(m_document_observer);
     visitor.visit(m_resource_document);
 }
@@ -184,6 +185,11 @@ void SVGUseElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16
         // When the ‘href’ attribute is set (or, in the absence of an ‘href’ attribute, an ‘xlink:href’ attribute), the user agent must process the URL.
         process_the_url(value);
     }
+
+    if ((name == AttributeNames::width || name == AttributeNames::height) && !namespace_.has_value()) {
+        if (auto instance_root = this->instance_root())
+            override_size_of_instance_root(*instance_root, name);
+    }
 }
 
 Optional<Utf16String> SVGUseElement::href_value() const
@@ -228,7 +234,11 @@ void SVGUseElement::process_the_url(Optional<Utf16String> const& href)
 
 bool SVGUseElement::is_referenced_element_same_document() const
 {
-    return m_href->equals(document_containing_reference().base_url(), URL::ExcludeFragment::Yes);
+    auto const& document = document_containing_reference();
+    if (m_href->equals(document.base_url(), URL::ExcludeFragment::Yes))
+        return true;
+
+    return m_href->equals(document.url(), URL::ExcludeFragment::Yes);
 }
 
 void SVGUseElement::svg_element_changed(SVGElement& svg_element)
@@ -401,44 +411,72 @@ void SVGUseElement::clone_element_tree_as_our_shadow_tree(GC::Ptr<Element> to_cl
         //        properties must be made absolute as described in Generating the absolute URL, before copying the value
         //        to the element instances. The shadow tree itself uses the same document base URL as the document that
         //        includes it.
-        auto cloned_reference_node = MUST(to_clone->clone_node(&document(), true));
-        link_to_corresponding_elements(as<SVGElement>(*cloned_reference_node), as<SVGElement>(*to_clone));
-        if (is<SVGSVGElement>(cloned_reference_node.ptr()) || is<SVGSymbolElement>(cloned_reference_node.ptr())) {
-            auto& cloned_element = as<SVGElement>(*cloned_reference_node);
-
-            // The width and height properties on the ‘use’ element override the values for the corresponding
-            // properties on a referenced ‘svg’ or ‘symbol’ element when determining the used value for that property
-            // on the instance root element. However, if the computed value for the property on the ‘use’ element is
-            // auto, then the property is computed as normal for the element instance.
-            if (has_attribute(AttributeNames::width)) {
-                cloned_element.set_attribute_value(AttributeNames::width, get_attribute_value(AttributeNames::width));
-            }
-            if (has_attribute(AttributeNames::height)) {
-                cloned_element.set_attribute_value(AttributeNames::height, get_attribute_value(AttributeNames::height));
-            }
-        }
+        auto cloned_reference_node = clone_as_element_instance(*to_clone, nullptr);
+        auto& cloned_element = as<SVGElement>(*cloned_reference_node);
+        override_size_of_instance_root(cloned_element, AttributeNames::width);
+        override_size_of_instance_root(cloned_element, AttributeNames::height);
         shadow_root()->append_child(cloned_reference_node).release_value_but_fixme_should_propagate_errors();
     }
 }
 
-// https://svgwg.org/svg2-draft/struct.html#TermCorrespondingElement
-void SVGUseElement::link_to_corresponding_elements(SVGElement& instance, SVGElement& original)
+// https://svgwg.org/svg2-draft/struct.html#UseLayout
+void SVGUseElement::override_size_of_instance_root(SVGElement& instance_root, Utf16FlyString const& name) const
 {
-    instance.set_corresponding_element({}, original);
+    if (!is<SVGSVGElement>(instance_root) && !is<SVGSymbolElement>(instance_root))
+        return;
 
-    // NB: Only SVG children are paired up. Inserting a clone's HTML content can change it, for example when an option
-    //     element updates a selectedcontent element.
-    auto* instance_child = instance.first_child_of_type<SVGElement>();
-    for (auto* original_child = original.first_child_of_type<SVGElement>(); original_child && instance_child; original_child = original_child->next_sibling_of_type<SVGElement>()) {
-        link_to_corresponding_elements(*instance_child, *original_child);
-        instance_child = instance_child->next_sibling_of_type<SVGElement>();
+    // The width and height properties on the ‘use’ element override the values for the corresponding
+    // properties on a referenced ‘svg’ or ‘symbol’ element when determining the used value for that property
+    // on the instance root element. However, if the computed value for the property on the ‘use’ element is
+    // auto, then the property is computed as normal for the element instance.
+    // NB: The override follows the use element's attribute as it changes, and without one, the instance root takes
+    //     the value of its corresponding element again.
+    // NB: An attribute that isn't a valid value of the property leaves the property auto, as the keyword itself does.
+    if (auto value = get_attribute(name); value.has_value()) {
+        CSS::Parser::ParsingParams parsing_params { document(), CSS::Parser::ParsingMode::SVGPresentationAttribute };
+        auto property = name == AttributeNames::width ? CSS::PropertyID::Width : CSS::PropertyID::Height;
+        auto parsed_value = parse_css_value(parsing_params, *value, property);
+        if (parsed_value && !(parsed_value->is_keyword() && parsed_value->to_keyword() == CSS::Keyword::Auto)) {
+            instance_root.set_attribute_value(name, *value);
+            return;
+        }
     }
+    auto corresponding_element = instance_root.corresponding_element();
+    if (auto value = corresponding_element ? corresponding_element->get_attribute(name) : Optional<Utf16String> {}; value.has_value())
+        instance_root.set_attribute_value(name, *value);
+    else
+        instance_root.remove_attribute(name);
+}
+
+static bool is_allowed_in_use_element_shadow_tree(DOM::Node const& node)
+{
+    if (!node.is_element())
+        return true;
+
+    // AD-HOC: The spec lets a use element copy any element. Content that is not SVG can run script when it enters the
+    //         shadow tree, so it is left out, along with the foreignObject elements that hold it.
+    return is<SVGElement>(node) && !is<SVGForeignObjectElement>(node);
+}
+
+// https://svgwg.org/svg2-draft/struct.html#TermCorrespondingElement
+GC::Ref<DOM::Node> SVGUseElement::clone_as_element_instance(DOM::Node& original, GC::Ptr<DOM::Node> parent)
+{
+    auto instance = MUST(original.clone_node(&document(), false, parent));
+    if (auto* original_element = as_if<SVGElement>(original))
+        as<SVGElement>(*instance).set_corresponding_element({}, *original_element);
+
+    for (auto* child = original.first_child(); child; child = child->next_sibling()) {
+        if (is_allowed_in_use_element_shadow_tree(*child))
+            clone_as_element_instance(*child, instance);
+    }
+    return instance;
 }
 
 bool SVGUseElement::is_valid_reference_element(Element const& reference_element) const
 {
     // If the referenced element that results from resolving the URL is not an SVG element, then the reference is invalid and the ‘use’ element is in error.
-    if (!reference_element.is_svg_element())
+    // AD-HOC: So is a reference to a foreignObject element, whose content is not copied.
+    if (!is_allowed_in_use_element_shadow_tree(reference_element))
         return false;
 
     // https://svgwg.org/svg2-draft/struct.html#UseShadowTree

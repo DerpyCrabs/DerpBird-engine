@@ -8,6 +8,7 @@
 #include <AK/HashMap.h>
 #include <AK/JsonObject.h>
 #include <AK/JsonValue.h>
+#include <AK/LexicalPath.h>
 #include <AK/NeverDestroyed.h>
 #include <AK/ScopeGuard.h>
 #include <AK/StringBuilder.h>
@@ -19,7 +20,6 @@
 #include <LibCore/File.h>
 #include <LibCore/Process.h>
 #include <LibCore/System.h>
-#include <LibHTTP/Cache/DiskCache.h>
 #include <LibSandbox/ConnectBroker.h>
 #include <LibSandbox/Sandbox.h>
 #include <LibURL/Parser.h>
@@ -187,6 +187,8 @@ static Optional<PlatformFeatures::FeatureProcess> feature_process_for(ProcessTyp
         return PlatformFeatures::FeatureProcess::Compositor;
     case ProcessType::VideoDecoderServer:
         return PlatformFeatures::FeatureProcess::VideoDecoderServer;
+    case ProcessType::MediaServer:
+        return PlatformFeatures::FeatureProcess::MediaServer;
     default:
         return {};
     }
@@ -545,7 +547,9 @@ static ErrorOr<NonnullRefPtr<CameraServerControlClient>> launch_camera_server_pr
 
 ErrorOr<NonnullRefPtr<MediaClient::Client>> launch_media_server_process(u64 owner_child_id, IsPrivate is_private)
 {
-    return launch_server_process_for<MediaClient::Client>(owner_child_id, is_private, "ladybird-media"sv, {}, MediaServer::sandbox_policy());
+    Vector<ByteString> arguments;
+    arguments.append(ByteString::formatted("--platform-features={}", WebView::Application::the().platform_features_for(PlatformFeatures::FeatureProcess::MediaServer).to_byte_string()));
+    return launch_server_process_for<MediaClient::Client>(owner_child_id, is_private, "ladybird-media"sv, arguments, MediaServer::sandbox_policy());
 }
 
 static NeverDestroyed<Vector<WeakPtr<VideoDecoderServerControlClient>>> s_video_decoder_servers;
@@ -703,6 +707,7 @@ ErrorOr<NonnullRefPtr<Requests::RequestControlClient>> launch_request_server_pro
     arguments.append("--http-disk-cache-mode"sv);
 
     // The directory that the RequestServer keeps its disk cache in, which is the one place it writes to.
+    // NB: The names have to match the ones the disk cache gives its directories in LibHTTP's Rust crate.
     Optional<ByteString> disk_cache_directory;
     switch (http_disk_cache_mode) {
     case HTTPDiskCacheMode::Disabled:
@@ -710,11 +715,11 @@ ErrorOr<NonnullRefPtr<Requests::RequestControlClient>> launch_request_server_pro
         break;
     case HTTPDiskCacheMode::Enabled:
         arguments.append("enabled"sv);
-        disk_cache_directory = HTTP::DiskCache::directory_for(HTTP::DiskCache::Mode::Normal, LexicalPath { cache_path }).string();
+        disk_cache_directory = LexicalPath { cache_path }.append("Cache"sv).string();
         break;
     case HTTPDiskCacheMode::Testing:
         arguments.append("testing"sv);
-        disk_cache_directory = HTTP::DiskCache::directory_for(HTTP::DiskCache::Mode::Testing, LexicalPath { cache_path }).string();
+        disk_cache_directory = LexicalPath { cache_path }.append("TestCache"sv).string();
         break;
     }
 

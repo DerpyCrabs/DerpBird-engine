@@ -66,6 +66,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         ("SpatialNodeIndex", "Compositing::SpatialNodeIndex"),
         ("RawAttachment", "IPC::RawAttachment"),
         ("RawMessage", "IPC::FfiRawMessage"),
+        ("FfiReceivedMessageBytes", "IPC::FfiReceivedMessageBytes"),
         ("EncodedValue", "AK::ReadonlyBytes"),
         ("FfiRasterPainter", "Compositing::RustFFI::FfiRasterPainter"),
         ("CanvasId", "Compositing::CanvasId"),
@@ -91,6 +92,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             "WeakPresentableSurface",
             "PresentableSurfacePool",
             "NativeHandle",
+            "FfiReceivedMessageBytes",
         ]
         .map(String::from),
     );
@@ -119,9 +121,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         .map(String::from),
     );
 
-    let mut builder = cbindgen::Builder::new().with_config(config);
+    let mut sources = Vec::new();
     for source in [
         "src/ffi.rs",
+        "src/client_work_queues.rs",
         "src/host.rs",
         "src/frame_inputs.rs",
         "src/raster_host.rs",
@@ -134,10 +137,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         "src/webgl/host.rs",
     ] {
         println!("cargo:rerun-if-changed={source}");
-        builder = builder.with_src(manifest_dir.join(source));
+        sources.push(manifest_dir.join(source));
     }
-    builder
-        .generate()?
-        .write_to_file(out_dir.join("CompositorCoreRustFFI.h"));
+    ladybird_build_support::generate_ffi_header_strict(
+        config,
+        &sources,
+        &out_dir,
+        Path::new("CompositorCoreRustFFI.h"),
+    );
     Ok(())
 }

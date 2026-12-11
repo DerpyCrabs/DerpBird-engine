@@ -12,7 +12,8 @@
 
 use crate::font::{CaseLanguage, CaseMapping, FfiShapeFeature, FfiShapingFont, FontHandle};
 use crate::harfbuzz::{self, HbBuffer, HbFeature, HbFont, HbGlyphInfo, HbGlyphPosition};
-use crate::text_layout::{JoiningContext, ShapedGlyph, TextType};
+use crate::text_layout::{JoiningContext, ShapedGlyph, ShapingLanguage, TextType};
+use ak::unicode_utils::code_point_at;
 use std::ffi::{c_int, c_uint, c_void};
 
 /// HarfBuzz positions glyphs in 1/64ths of a pixel, as `Gfx::text_shaping_resolution` says.
@@ -242,6 +243,7 @@ fn shape_into_buffer(
     letter_spacing: f32,
     joining_context: JoiningContext,
     vertical_forms: bool,
+    language: ShapingLanguage,
 ) -> (ShapingBuffer, Vec<u32>) {
     // SAFETY: hb_buffer_create() gives a buffer that only this call refers to, or HarfBuzz's inert empty one, which
     //         every call below takes too.
@@ -278,6 +280,9 @@ fn shape_into_buffer(
             ShapingText::Utf16(text) => {
                 harfbuzz::hb_buffer_add_utf16(buffer.0, text.as_ptr(), text.len() as c_int, 0, -1);
             }
+        }
+        if language != ShapingLanguage::default() {
+            harfbuzz::hb_buffer_set_language(buffer.0, language.as_raw());
         }
         if let ShapingText::Ascii(_) = text {
             // Fast path for ASCII: we know it's Latin script, LTR direction.
@@ -392,46 +397,10 @@ fn is_cursive_script(code_point: u32) -> bool {
     }
 }
 
-fn is_utf16_high_surrogate(code_unit: u16) -> bool {
-    (0xD800..=0xDBFF).contains(&code_unit)
-}
-
-fn is_utf16_low_surrogate(code_unit: u16) -> bool {
-    (0xDC00..=0xDFFF).contains(&code_unit)
-}
-
-fn decode_utf16_surrogate_pair(high_surrogate: u16, low_surrogate: u16) -> u32 {
-    ((u32::from(high_surrogate) - 0xD800) << 10) + (u32::from(low_surrogate) - 0xDC00) + 0x10000
-}
-
-/// The code point at `index`, as `Utf16View::code_point_at()` gives it: a lone surrogate stands for itself.
-fn code_point_at(text: &[u16], index: usize) -> u32 {
-    let code_unit = text[index];
-    if !is_utf16_high_surrogate(code_unit) || index + 1 == text.len() {
-        return u32::from(code_unit);
-    }
-    let second = text[index + 1];
-    if !is_utf16_low_surrogate(second) {
-        return u32::from(code_unit);
-    }
-    decode_utf16_surrogate_pair(code_unit, second)
-}
-
 /// The code points of the text, as a `Utf16View` iterates them: a lone surrogate stands for itself.
 fn code_points(text: &[u16]) -> impl Iterator<Item = u32> + '_ {
-    let mut index = 0;
-    std::iter::from_fn(move || {
-        let &code_unit = text.get(index)?;
-        if is_utf16_high_surrogate(code_unit)
-            && let Some(&next_code_unit) = text.get(index + 1)
-            && is_utf16_low_surrogate(next_code_unit)
-        {
-            index += 2;
-            return Some(decode_utf16_surrogate_pair(code_unit, next_code_unit));
-        }
-        index += 1;
-        Some(u32::from(code_unit))
-    })
+    char::decode_utf16(text.iter().copied())
+        .map(|decoded| decoded.map_or_else(|error| u32::from(error.unpaired_surrogate()), u32::from))
 }
 
 // Whether letter-spacing goes after the last glyph of the cluster starting at cluster_start: Every cluster takes it but
@@ -481,6 +450,7 @@ pub(crate) struct Shape {
     pub(crate) requires_context_for_breaks: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn shape_text(
     font: &FontHandle,
     text: &[u16],
@@ -489,6 +459,7 @@ pub(crate) fn shape_text(
     word_spacing: f32,
     joining_context: JoiningContext,
     vertical_forms: bool,
+    language: ShapingLanguage,
 ) -> Shape {
     let ascent = font.facts().ascent;
     let (buffer, case_mapped_text_offsets) = shape_into_buffer(
@@ -498,6 +469,7 @@ pub(crate) fn shape_text(
         letter_spacing,
         joining_context,
         vertical_forms,
+        language,
     );
     // The clusters HarfBuzz shaped, which tell the typographic character units apart, and the glyphs with the offsets
     // of the code units they stand for as their clusters, which everything else goes by.
@@ -667,7 +639,15 @@ pub(crate) fn shape_text(
 
 /// The advance of the text shaped as a whole, without any spacing.
 fn measure_text_width(font: ShapingFont, text: ShapingText) -> f32 {
-    let (buffer, _) = shape_into_buffer(font, text, TextType::Common, 0.0, JoiningContext::default(), false);
+    let (buffer, _) = shape_into_buffer(
+        font,
+        text,
+        TextType::Common,
+        0.0,
+        JoiningContext::default(),
+        false,
+        ShapingLanguage::default(),
+    );
     // NB: The advances are added up in a double, which holds their sum exactly.
     let point_x: f64 = buffer
         .glyph_positions()

@@ -24,7 +24,6 @@
 #include <AK/WeakPtr.h>
 #include <AK/kmalloc.h>
 #include <LibGfx/Color.h>
-#include <LibJS/Heap/Cell.h>
 #include <LibURL/URL.h>
 #include <LibWeb/CSS/CalculationResolutionContext.h>
 #include <LibWeb/CSS/Keyword.h>
@@ -234,6 +233,7 @@ public:
     // A property value is computationally independent if it can be converted into a computed value using only the value
     // of the property on the element, and "global" information that cannot be changed by CSS.
     bool is_computationally_independent() const;
+    bool color_depends_on_context() const;
 
     bool contains_anchor_function() const;
 

@@ -10,12 +10,10 @@
 #include <LibWeb/DOM/EventTarget.h>
 #include <LibWeb/DOM/Range.h>
 #include <LibWeb/DOM/Text.h>
-#include <LibWeb/Editing/SpellingMarkers.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/Window.h>
-#include <LibWeb/Layout/TextNode.h>
-#include <LibWeb/Layout/Viewport.h>
+#include <LibWeb/Layout/Box.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Painting/DocumentPaintState.h>
@@ -210,7 +208,7 @@ void DocumentPaintState::recompute_selection_states(Layout::BegunRead const& rea
         if (node.is_inert())
             return true;
         auto const* layout = node.unsafe_layout_node(read);
-        return layout && layout->user_select_used_value() == CSS::UserSelect::None;
+        return layout && static_cast<CSS::UserSelect>(DOM::RustFFI::rust_layout_user_select_used_value(&layout->document(), layout->document_host(), &read, Layout::Node::slot_id(layout))) == CSS::UserSelect::None;
     };
 
     Vector<Layout::RustFFI::FfiSelectionEntry> entries;
@@ -327,22 +325,26 @@ void DocumentPaintState::reset_spelling_error_states()
     Layout::RustFFI::render_state_clear_spelling_errors(m_layout_node_arena->host());
 }
 
-void DocumentPaintState::recompute_spelling_error_states(Layout::BegunRead const& read, DOM::Document& document, Editing::SpellingMarkers& markers)
+void DocumentPaintState::recompute_spelling_error_states(Layout::BegunRead const& read, DOM::Document& document)
 {
-    Vector<Layout::RustFFI::FfiSpellingError> errors;
-    markers.for_each_marked_text([&](DOM::Text& text, ReadonlySpan<Editing::SpellingMarker> text_markers) {
-        auto* layout_node = text.unsafe_layout_node(read);
+    struct Context {
+        Layout::BegunRead const& read;
+        Vector<Layout::RustFFI::FfiSpellingError> errors;
+    } context { read, {} };
+    DOM::RustFFI::rust_editing_for_each_spelling_marked_text(&document, &context, [](void* raw_context, DOM::Node* text, Span<DOM::RustFFI::SpellingMarker const> markers) {
+        auto& context = *static_cast<Context*>(raw_context);
+        auto* layout_node = text->unsafe_layout_node(context.read);
         if (!layout_node)
             return;
-        for (auto const& marker : text_markers) {
-            errors.append({
+        for (auto const& marker : markers) {
+            context.errors.append({
                 .layout_node = Layout::Node::slot_id(layout_node),
                 .start_offset = marker.start,
                 .end_offset = marker.end,
             });
         }
     });
-    Layout::RustFFI::render_state_apply_spelling_errors(m_layout_node_arena->host(), viewport_row_slot(read, document), errors.span());
+    Layout::RustFFI::render_state_apply_spelling_errors(m_layout_node_arena->host(), viewport_row_slot(read, document), context.errors.span());
 }
 
 }

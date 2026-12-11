@@ -8,10 +8,8 @@
 //! which fires the unhandledrejection and rejectionhandled events,
 //! https://html.spec.whatwg.org/multipage/webappapis.html#unhandled-promise-rejections
 
-use core::ffi::c_void;
-
 use ak::Utf16String;
-use libjs_rust::api::{Gc, GcWeak, Object, Promise, Realm, RejectionOperation, ScriptOrModule, Vm, wrappable_of};
+use libjs_rust::api::{Gc, GcWeak, Promise, Realm, RejectionOperation, ScriptOrModule, Value, Vm, wrappable_of};
 
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, settings_object_of_realm};
@@ -22,13 +20,9 @@ use crate::bindings::realm_data::{RealmData, realm_data};
 use crate::dom::event::EventInit;
 use crate::html::environments::realm_execution_context;
 use crate::html::exception_reporting::report_exception_to_console;
+use crate::html::exception_reporting::web_html_script_has_muted_errors;
 use crate::html::microtask_queue::did_reject_promise_without_handler;
 use crate::html::promise_rejection_event::{PromiseRejectionEvent, PromiseRejectionEventInit};
-
-unsafe extern "C" {
-    /// Whether the HTML::ClassicScript's muted errors is true.
-    fn web_html_classic_script_has_muted_errors(script: *mut c_void) -> bool;
-}
 
 /// The realm of a settings object, which has the rejected promises lists of the settings object in its data.
 fn realm_of_settings_object(settings_object: &CppEnvironmentSettingsObject) -> Gc<Realm> {
@@ -48,6 +42,9 @@ fn global_event_target(realm: Gc<Realm>) -> CppEventTarget {
 
 /// The PromiseRejectionEvent with the type, whose promise attribute is the promise and whose reason attribute is the
 /// value of its [[PromiseResult]] internal slot.
+/// NB: The event is dispatched only to the listeners of the wrapper world of the realm of the promise. The global's
+///     lists have the promises of every world, as the realm of a world other than the main one has the settings object
+///     of the window's principal realm, but script of another world must not see what a promise was rejected with.
 fn create_promise_rejection_event(
     vm: &Vm,
     realm: Gc<Realm>,
@@ -55,7 +52,7 @@ fn create_promise_rejection_event(
     cancelable: bool,
     promise: Gc<Promise>,
 ) -> Ref<PromiseRejectionEvent> {
-    PromiseRejectionEvent::create(
+    let event = PromiseRejectionEvent::create(
         vm,
         realm,
         &Utf16String::from_utf8(event_name),
@@ -65,10 +62,12 @@ fn create_promise_rejection_event(
                 cancelable,
                 composed: false,
             },
-            promise: promise.upcast::<Object>(),
-            reason: Some(promise.result()),
+            promise: Value::from_object(promise).into(),
+            reason: Some(promise.result().into()),
         },
-    )
+    );
+    event.set_for_world_of(promise.shape().realm());
+    event
 }
 
 /// HostPromiseRejectionTracker(promise, operation), https://html.spec.whatwg.org/multipage/webappapis.html#the-hostpromiserejectiontracker-implementation
@@ -91,7 +90,7 @@ pub(crate) fn host_promise_rejection_tracker(vm: &Vm, promise: Gc<Promise>, oper
     if let ScriptOrModule::Script(script) = script_or_module
         && let Some(classic_script) = script.host_defined()
         // SAFETY: LibWeb puts the live HTML::ClassicScript in the [[HostDefined]] field of every script record.
-        && unsafe { web_html_classic_script_has_muted_errors(classic_script.as_ptr()) }
+        && unsafe { web_html_script_has_muted_errors(classic_script.as_ptr()) }
     {
         return;
     }
@@ -250,9 +249,9 @@ fn fire_unhandled_rejection_events(vm: &Vm, (realm, list): (Gc<Realm>, Vec<Gc<Pr
 /// that C++ runs this from for each settings object of the event loop in turn.
 #[unsafe(no_mangle)]
 pub extern "C" fn web_html_notify_about_rejected_promises_of_settings_object(
-    vm: &Vm,
     settings_object: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
 ) {
+    let vm = settings_object.vm();
     let settings_object = CppEnvironmentSettingsObject::from_lent(settings_object);
     notify_about_rejected_promises(vm, realm_of_settings_object(&settings_object));
 }

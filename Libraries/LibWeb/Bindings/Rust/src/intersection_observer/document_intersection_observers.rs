@@ -13,14 +13,13 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::{
-    EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, GcWeak, MarkedVec, Object, Trace, Vm,
-};
+use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, GcWeak, MarkedVec, Trace, Vm};
 
 use super::intersection_observer::{IntersectionObserver, ObserverView};
 use super::intersection_observer_entry::IntersectionObserverEntry;
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
+use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::interface::{InterfaceCell, Ref, Wrapped, allocate, cell_into_abi};
 use crate::bindings::promise::{TaskSource, queue_a_global_task};
 use crate::dom::document::CppDocument;
@@ -31,8 +30,8 @@ unsafe extern "C" {
     fn web_dom_document_intersection_observers(document: *mut c_void) -> *mut c_void;
     /// Makes the document hold its intersection observers, a cell of the class below.
     fn web_dom_document_set_intersection_observers(document: *mut c_void, observers: *mut c_void);
-    /// The relevant global object of the document's Window, or null if it has none.
-    fn web_intersection_observer_document_global_object(document: *mut c_void) -> *mut c_void;
+    /// The relevant settings object of the document's Window, or null if it has none.
+    fn web_intersection_observer_document_settings_object(document: *mut c_void) -> *mut c_void;
     /// Computes the root intersection rectangle of the observer, and the geometry of each of the targets, with the
     /// visual animations sampled at the time. Says false if the document of the intersection root has no paint state,
     /// which skips the observer. See IntersectionObserver/IntersectionObserver.cpp.
@@ -166,12 +165,12 @@ impl DocumentIntersectionObservers {
     // https://www.w3.org/TR/intersection-observer/#queue-an-intersection-observer-task
     fn queue_intersection_observer_task(&self, vm: &Vm, document: &CppDocument) {
         // SAFETY: The Document is live.
-        let global = unsafe { web_intersection_observer_document_global_object(document.as_ptr()) };
-        let Some(global) = NonNull::new(global.cast::<Object>()) else {
+        let settings_object = unsafe { web_intersection_observer_document_settings_object(document.as_ptr()) };
+        if settings_object.is_null() {
             return;
-        };
-        // SAFETY: The hook returns a live global object.
-        let global = unsafe { Gc::from_non_null(global) };
+        }
+        // SAFETY: The hook returns a live settings object.
+        let global = unsafe { CppEnvironmentSettingsObject::from_raw(settings_object) }.global_object();
 
         // 1. If document’s IntersectionObserverTaskQueued flag is set to true, return.
         if self.intersection_observer_task_queued.get() {
@@ -465,12 +464,12 @@ pub extern "C" fn web_rust_document_intersection_observers_has_observation_targe
 /// make no call here.
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_document_intersection_observers_run_update_steps(
-    vm: &Vm,
     document: &LentCppCell<cpp_class::Document>,
     observers: *mut c_void,
     time: f64,
     visual_animation_sample_time: *const c_void,
 ) -> bool {
+    let vm = document.vm();
     let document = CppDocument::from_lent(document);
     // SAFETY: The document lends its live intersection observers.
     unsafe { observers_from_abi(observers) }.run_the_update_intersection_observations_steps(
@@ -516,12 +515,12 @@ pub extern "C" fn web_rust_document_intersection_observers_visit(
 /// callback is the WebIDL::CallbackType.
 #[unsafe(no_mangle)]
 pub extern "C" fn web_intersection_observer_create_internal(
-    vm: &Vm,
     document: &LentCppCell<cpp_class::Document>,
     callback: *mut c_void,
     root_margin: usize,
     scroll_margin: usize,
 ) -> *mut c_void {
+    let vm = document.vm();
     let document = CppDocument::from_lent(document);
     // SAFETY: C++ passes a live WebIDL::CallbackType, and the strings, which the export takes.
     let (callback, root_margin, scroll_margin) = unsafe {
@@ -542,10 +541,10 @@ pub extern "C" fn web_intersection_observer_create_internal(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn web_intersection_observer_observe(
-    vm: &Vm,
     observer: &InterfaceCell,
     target: &LentCppCell<cpp_class::Element>,
 ) {
+    let vm = observer.vm();
     IntersectionObserver::observe_element(
         &observer.object::<IntersectionObserver>(),
         vm,

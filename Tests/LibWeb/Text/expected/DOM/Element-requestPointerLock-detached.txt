@@ -1,0 +1,5 @@
+requestPointerLock promise is iframe realm: true
+requestPointerLock promise is parent realm: false
+requestPointerLock rejection name: WrongDocumentError
+error dispatched to requesting document: true
+pointer lock element after rejection: null

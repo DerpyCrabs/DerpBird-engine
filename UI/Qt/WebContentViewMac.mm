@@ -17,6 +17,7 @@
 #include <QPointer>
 #include <QScreen>
 #include <QWindow>
+#include <qpa/qwindowsysteminterface.h>
 
 #import <AppKit/AppKit.h>
 #import <IOSurface/IOSurface.h>
@@ -58,6 +59,49 @@ static Class core_animation_layer_host_class()
         return layer_host_class;
     }();
     return layer_host_class;
+}
+
+// NB: Qt moves the cursor by posting a synthetic mouse event, which macOS drops unless the user lets the browser control
+//     the computer. A warp needs no such permission. It holds the cursor still for a moment, unless the mouse and the
+//     cursor are joined again right after.
+void WebContentView::warp_cursor(QPoint global_position)
+{
+    CGWarpMouseCursorPosition(CGPointMake(global_position.x(), global_position.y()));
+    CGAssociateMouseAndMouseCursorPosition(true);
+}
+
+// NB: The cursor is detached from the mouse, so that it stays over the view however far the pointer moves, and AppKit
+//     still reports how far the pointer moves, in points.
+void WebContentView::hold_cursor_for_pointer_lock()
+{
+    if (m_pointer_lock_event_monitor)
+        return;
+    CGAssociateMouseAndMouseCursorPosition(false);
+    QPointer<WebContentView> view = this;
+    auto mask = NSEventMaskMouseMoved | NSEventMaskLeftMouseDragged | NSEventMaskRightMouseDragged | NSEventMaskOtherMouseDragged;
+    id monitor = [NSEvent addLocalMonitorForEventsMatchingMask:mask
+                                                       handler:^NSEvent*(NSEvent* event) {
+                                                           if (event.deltaX == 0 && event.deltaY == 0)
+                                                               return event;
+                                                           // NB: The presses and releases that came before this move wait in Qt's queue, and go
+                                                           //     to the page before it.
+                                                           QWindowSystemInterface::flushWindowSystemEvents();
+                                                           if (view && view->pointer_is_locked())
+                                                               view->send_locked_pointer_move({ event.deltaX, event.deltaY });
+                                                           return event;
+                                                       }];
+    m_pointer_lock_event_monitor = [monitor retain];
+}
+
+void WebContentView::release_cursor_from_pointer_lock()
+{
+    if (!m_pointer_lock_event_monitor)
+        return;
+    id monitor = static_cast<id>(m_pointer_lock_event_monitor);
+    m_pointer_lock_event_monitor = nullptr;
+    [NSEvent removeMonitor:monitor];
+    [monitor release];
+    CGAssociateMouseAndMouseCursorPosition(true);
 }
 
 bool WebContentView::can_host_remote_layers()

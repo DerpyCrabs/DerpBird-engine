@@ -51,7 +51,6 @@ void style_engine_set_slot_assigned_nodes(DocumentHost const*, StyleNodeID slot,
 void style_engine_set_top_layer_elements(DocumentHost const*, ReadonlySpan<StyleNodeID> members);
 void style_engine_set_node_dom_paint_facts(DocumentHost const*, StyleNodeID node, u8 facts);
 void style_engine_set_element_unique_node_id(DocumentHost const*, StyleNodeID node, u64 unique_node_id);
-void style_engine_set_element_table_spans(DocumentHost const*, StyleNodeID node, u32 column_span, u32 row_span);
 void style_engine_set_shadow_root(DocumentHost const*, StyleNodeID shadow_host, StyleNodeID shadow_root);
 void style_engine_record_environment_change(DocumentHost const*, u8 changes);
 void style_engine_record_custom_property_registration_change(DocumentHost const*);
@@ -78,6 +77,7 @@ void style_engine_set_element_replaced_content_input(DocumentHost const*, StyleN
 void style_engine_set_element_heading_level(DocumentHost const*, StyleNodeID node, u8 level);
 void style_engine_record_transition_baseline(DocumentHost const*, StyleNodeID node, u8 pseudo_kind, void const* style_record);
 void style_engine_release_transition_baselines(DocumentHost const*);
+void style_engine_release_starting_style(DocumentHost const*, StyleNodeID node);
 void style_engine_begin_style_record_view_epoch(DocumentHost const*);
 void style_engine_end_style_record_view_epoch(DocumentHost const*);
 void style_engine_set_tree_scope_uses_document_sheets(DocumentHost const*, TreeScopeID tree_scope);
@@ -224,6 +224,7 @@ public:
     // Answers a record demand of an element: the record the engine derived from the document as it is now, or zero
     // where the read is C++'s.
     [[nodiscard]] StyleEngineFFI::FfiRecordDemandAnswer answer_record_demand(Layout::BegunRead const& read, StyleNodeID, RecordDemand);
+    [[nodiscard]] bool has_starting_style_rules();
     // Whether the environment `identity` names is one the engine resolved.
     [[nodiscard]] bool is_engine_custom_property_environment(Layout::BegunRead const& read, u64 identity) const { return identity && StyleEngineFFI::style_engine_custom_property_environment_is_engine_made(host(), &read, identity); }
 
@@ -344,10 +345,12 @@ public:
     // The style nodes whose style depends on the axes of the viewport moved_axes names, as DOM::StyleEnvironmentChange bits.
     [[nodiscard]] Vector<StyleNodeID> viewport_dependent_style_nodes(Layout::BegunRead const& read, u8 moved_axes);
     [[nodiscard]] bool has_recorded_input() const;
+    void defer_element_validity_states(DOM::Element&);
+    void record_deferred_validity_states();
     // Nodes that connected without taking an identity yet count as recorded input: they arrive when the input is
     // next submitted.
     void note_pending_arrivals(size_t count);
-    void forget_pending_arrivals() { m_pending_arrival_count = 0; }
+    void forget_pending_arrivals();
     // The nodes marked as waiting to arrive since the last take-in, which it takes in without walking the marks down
     // from the document where the list holds every node marked since.
     void list_arrival(DOM::Node&);
@@ -376,7 +379,7 @@ public:
     // Whether children waited in a display:none subtree as of the last take-in that looked at them, or were released
     // since.
     bool may_have_waiting_children() const { return m_may_have_waiting_children; }
-    void set_may_have_waiting_children(bool value) { m_may_have_waiting_children = value; }
+    void set_may_have_waiting_children(bool value);
     // Whether no pending arrival can affect the style of an element in the chain, given by its elements' style nodes.
     [[nodiscard]] bool pending_arrivals_cannot_affect_chain(Layout::BegunRead const&, ReadonlySpan<u32> chain_style_nodes) const;
     // A rule a style update compiled can move the keys the waiting children were looked at against, and the
@@ -466,6 +469,7 @@ private:
     void gather_computation_inputs(LentComputationInputs&);
 
     void submit_recorded_input();
+    void publish_arrival_state() const;
     void note_style_update_for_scratch_trim();
     void publish_attribute_value_texts_if_requirements_moved(Layout::BegunRead const& read);
 
@@ -473,6 +477,8 @@ private:
     u64 m_style_sheet_resource_contexts_version { 0 };
     Optional<u64> m_function_rules_checked_generation;
     bool m_document_has_function_rules { false };
+    Optional<u64> m_starting_style_rules_checked_generation;
+    bool m_document_has_starting_style_rules { false };
 
     NonnullRefPtr<Layout::RenderDocument> m_render_document;
     u64 m_published_font_environment_generation { 0 };
@@ -493,6 +499,7 @@ private:
 
     HashTable<StyleNodeID> m_parents_whose_children_changed_beside_flown_transaction;
     size_t m_pending_arrival_count { 0 };
+    HashTable<StyleNodeID> m_nodes_with_deferred_validity_states;
     // NB: The list holds the nodes weakly: a node that left the tree and was collected arrives nowhere.
     Vector<GC::Weak<DOM::Node>> m_listed_arrivals;
     bool m_arrivals_unlisted { false };

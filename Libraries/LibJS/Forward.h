@@ -126,7 +126,6 @@ enum class Strict : u8 {
     Yes,
 };
 
-class Agent;
 class BigInt;
 class Cell;
 class Completion;
@@ -147,7 +146,6 @@ class GlobalEnvironment;
 class GlobalObject;
 class HostArray;
 class HostFunction;
-class HostModule;
 class HostObject;
 class Intrinsics;
 class IteratorRecord;
@@ -174,9 +172,7 @@ class SetIterator;
 class Shape;
 class SourceCode;
 struct SourceRange;
-class SourceTextModule;
 class Symbol;
-class SyntheticModule;
 class TypedArrayBase;
 class VM;
 class Value;

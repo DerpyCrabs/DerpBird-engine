@@ -11,12 +11,13 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::{Gc, GcRefCell, Realm, Trace, Vm};
+use libjs_rust::api::{GcRefCell, Trace, Vm};
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::UsvString;
-use crate::bindings::event_target::CppEvent;
+use crate::bindings::event_target::{CppEvent, current_high_resolution_time};
 use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use crate::dom::event::EventInit;
 use crate::html::storage::Storage;
 
@@ -56,12 +57,12 @@ impl Wrappable for StorageEvent {
 impl StorageEvent {
     pub(crate) fn create(
         vm: &Vm,
-        realm: Gc<Realm>,
+        time_stamp: f64,
         event_name: &Utf16String,
         event_init: StorageEventInit,
     ) -> Ref<StorageEvent> {
-        let event = CppEvent::create_for_owner(
-            realm,
+        let event = CppEvent::create_for_owner_at(
+            time_stamp,
             event_name,
             event_init.parent.bubbles,
             event_init.parent.cancelable,
@@ -82,34 +83,39 @@ impl StorageEvent {
     }
 
     pub(crate) fn construct(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         r#type: Utf16String,
         event_init_dict: StorageEventInit,
     ) -> WebIdlResult<Ref<StorageEvent>> {
-        Ok(Self::create(cx.vm(), cx.realm(), &r#type, event_init_dict))
+        Ok(Self::create(
+            cx.vm(),
+            current_high_resolution_time(cx.realm()),
+            &r#type,
+            event_init_dict,
+        ))
     }
 
     pub(crate) fn event(&self) -> &CppEvent {
         &self.event
     }
 
-    pub(crate) fn key(&self, _: &mut CallContext) -> WebIdlResult<Option<Utf16String>> {
+    pub(crate) fn key(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<Utf16String>> {
         Ok(self.state.borrow().key.clone())
     }
 
-    pub(crate) fn old_value(&self, _: &mut CallContext) -> WebIdlResult<Option<Utf16String>> {
+    pub(crate) fn old_value(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<Utf16String>> {
         Ok(self.state.borrow().old_value.clone())
     }
 
-    pub(crate) fn new_value(&self, _: &mut CallContext) -> WebIdlResult<Option<Utf16String>> {
+    pub(crate) fn new_value(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<Utf16String>> {
         Ok(self.state.borrow().new_value.clone())
     }
 
-    pub(crate) fn url(&self, _: &mut CallContext) -> WebIdlResult<UsvString> {
+    pub(crate) fn url(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<UsvString> {
         Ok(self.state.borrow().url.clone())
     }
 
-    pub(crate) fn storage_area(&self, _: &mut CallContext) -> WebIdlResult<Option<Ref<Storage>>> {
+    pub(crate) fn storage_area(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<Ref<Storage>>> {
         Ok(self.state.borrow().storage_area)
     }
 
@@ -117,7 +123,7 @@ impl StorageEvent {
     #[allow(clippy::too_many_arguments, reason = "the operation has these arguments")]
     pub(crate) fn init_storage_event(
         &self,
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         r#type: Utf16String,
         bubbles: bool,
         cancelable: bool,

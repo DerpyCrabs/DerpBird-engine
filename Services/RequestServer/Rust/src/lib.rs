@@ -28,6 +28,7 @@ mod debug;
 mod dns;
 mod network_usage;
 mod omega_proxy;
+mod openssl;
 mod openssl_sys;
 mod pipe;
 mod request;

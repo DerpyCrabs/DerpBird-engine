@@ -63,13 +63,13 @@ use crate::html::form_controls::is_disabled_form_control;
 use crate::html::form_controls::is_submit_button;
 use crate::html::form_owner::form_owner;
 use crate::html::form_owner::is_form_associated_custom_element;
-use crate::html::microsyntaxes::is_ascii_whitespace;
 use crate::html::option;
 use crate::html::option::first_ancestor_of_class;
 use crate::html::presentational_hints::attribute;
 use crate::html::presentational_hints::equals_ignoring_case;
 use crate::html::select::for_each_option;
 use crate::stage::MainThread;
+use libwebcommon_rust::infra::character_types::is_ascii_whitespace;
 
 /// How the Rust bindings serialize an entry list, see EntryListOps::serialize.
 #[repr(u8)]
@@ -367,14 +367,9 @@ fn append_entries_of_field(
         let name_y = concatenate(&name, "y");
 
         // 5. Let (x, y) be the selected coordinate.
-        let coordinate = hooks::form_string(main_thread, field, FormString::SelectedCoordinate).unwrap_or_default();
-        let coordinate = coordinate.to_utf16();
-        let comma = coordinate
-            .iter()
-            .position(|&unit| unit == u16::from(b','))
-            .unwrap_or(coordinate.len());
-        let x = Utf16String::from_utf16(&coordinate[..comma]);
-        let y = Utf16String::from_utf16(coordinate.get(comma + 1..).unwrap_or_default());
+        let (x, y) = crate::html::input_extras::selected_coordinate(field);
+        let x = Utf16String::from_ascii(x.to_string().as_bytes());
+        let y = Utf16String::from_ascii(y.to_string().as_bytes());
 
         // 6. Create an entry with namex and x, and append it to entry list.
         entry_list.append_string(&name_x, &x);

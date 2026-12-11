@@ -286,18 +286,6 @@ pub extern "C" fn layout_row_read_of_held_node(host: &DocumentHost) -> *const Be
     host.begun_read_of_held_node(node_read())
 }
 
-/// Whether the row `id` is the one the element or text node with `style_node` is bound to, or, with no style node, the
-/// viewport row the document is bound to.
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_row_is_bound_to(host: &DocumentHost, id: NodeSlotId, style_node: u32) -> bool {
-    let identities = identities(host, node_read());
-    let bound = match StyleNodeID::from_raw(style_node) {
-        Some(style_node) => identities.bound_row(style_node),
-        None => identities.bound_viewport_row(),
-    };
-    bound == Some(id)
-}
-
 /// The layout node of the box whose content box the row is laid out against, or null.
 #[unsafe(no_mangle)]
 pub extern "C" fn layout_row_containing_block_shell_if_live(host: &DocumentHost, id: NodeSlotId) -> *mut c_void {
@@ -350,13 +338,6 @@ pub extern "C" fn layout_row_paintable_layout_node_shell(
 ) -> *mut c_void {
     let populated = rows(host, read).paintable.paintable_row_is_populated(slot);
     shell_of(host, read, populated.then_some(slot))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn layout_row_paintable_is_positioned(host: &DocumentHost, slot: NodeSlotId) -> bool {
-    read_rows(host, |rows| {
-        rows.paintable_row_is_populated(slot) && crate::painting::style_queries::is_positioned(rows, slot)
-    })
 }
 
 #[unsafe(no_mangle)]

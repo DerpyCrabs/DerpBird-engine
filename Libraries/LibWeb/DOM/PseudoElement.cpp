@@ -34,7 +34,7 @@ SyntheticPseudoElement::SyntheticPseudoElement(CSS::PseudoElement type, GC::Ref<
 }
 SyntheticPseudoElement::~SyntheticPseudoElement() = default;
 
-void SyntheticPseudoElement::visit_edges(JS::Cell::Visitor& visitor)
+void SyntheticPseudoElement::visit_edges(GC::Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
 
@@ -141,7 +141,7 @@ void SyntheticPseudoElement::clear_computed_style(RefPtr<CSS::ComputedValues con
             if (style_to_preserve_for_detachment)
                 layout_node->set_computed_values(read, style_to_preserve_for_detachment.release_nonnull());
             else
-                layout_node->pin_style_record_for_detachment();
+                layout_node->pin_style_record_for_cxx_consumers();
         }
         if (auto style_node_id = m_originating_element->style_node_id(); style_node_id != 0 && !!m_installed_style.record())
             CSS::StyleEngineFFI::style_engine_set_held_pseudo_style_record(m_originating_element->document().style_computer().style_engine().host(), style_node_id, to_underlying(type()), {}, 0, m_installed_style.record_pointer());
@@ -160,7 +160,7 @@ SyntheticPseudoElementTreeNode::SyntheticPseudoElementTreeNode(CSS::PseudoElemen
 }
 SyntheticPseudoElementTreeNode::~SyntheticPseudoElementTreeNode() = default;
 
-void SyntheticPseudoElementTreeNode::visit_edges(JS::Cell::Visitor& visitor)
+void SyntheticPseudoElementTreeNode::visit_edges(GC::Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
     TreeNode::visit_edges(visitor);
@@ -191,7 +191,7 @@ void ElementReferencePseudoElement::update_animated_properties(Badge<Web::Animat
     m_referenced_element->update_animated_properties_for_abstract_element(badge, abstract_element, effect, context);
 }
 
-void ElementReferencePseudoElement::visit_edges(JS::Cell::Visitor& visitor)
+void ElementReferencePseudoElement::visit_edges(GC::Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
     visitor.visit(m_referenced_element);

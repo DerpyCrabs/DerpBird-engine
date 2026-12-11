@@ -9,6 +9,10 @@
 
 use core::sync::atomic::Ordering;
 
+use ak::character_types::is_unicode_surrogate;
+use ak::unicode_utils::{
+    FIRST_SUPPLEMENTARY_PLANE_CODE_POINT, encode_utf16_surrogate_pair, is_utf16_high_surrogate, is_utf16_low_surrogate,
+};
 use ak::{Utf16FlyString, Utf16String, Utf16StringUnits};
 
 /// The longest string AK stores inline in its one-word representation, as ASCII.
@@ -16,6 +20,30 @@ pub const MAX_SHORT_STRING_BYTE_COUNT: usize = size_of::<usize>() - 1;
 
 /// Mirrors AK::Detail::Utf16StringData::Flag::IsFlyString.
 const IS_FLY_STRING_FLAG: u32 = 1 << 2;
+
+/// Finds the first index in `candidates` equal to `target`, processing 8 code units at a time so LLVM emits SIMD
+/// word comparisons (`pcmpeqw` / `cmeq`).
+#[inline]
+fn find_u16(candidates: &[u16], target: u16) -> Option<usize> {
+    let (chunks, remainder) = candidates.as_chunks::<8>();
+    for (chunk_index, chunk) in chunks.iter().enumerate() {
+        let mut any = false;
+        for &unit in chunk {
+            any |= unit == target;
+        }
+        if any {
+            for (lane, &unit) in chunk.iter().enumerate() {
+                if unit == target {
+                    return Some(chunk_index * 8 + lane);
+                }
+            }
+        }
+    }
+    remainder
+        .iter()
+        .position(|&unit| unit == target)
+        .map(|pos| chunks.len() * 8 + pos)
+}
 
 /// Mirrors AK::Span::index_of(): finds where `needle` first occurs in `haystack` at or after `start_offset`, comparing
 /// the whole needle only where `find_first` finds its first element. The needle must be non-empty and fit in the
@@ -27,6 +55,9 @@ fn find_subslice<T: Copy + PartialEq>(
     find_first: impl Fn(&[T], T) -> Option<usize>,
 ) -> Option<usize> {
     let (&first, rest) = needle.split_first().expect("the needle is not empty");
+    if rest.is_empty() {
+        return find_first(&haystack[start_offset..], first).map(|pos| start_offset + pos);
+    }
     let last_possible_offset = haystack.len() - needle.len();
     let mut offset = start_offset;
     while offset <= last_possible_offset {
@@ -37,6 +68,46 @@ fn find_subslice<T: Copy + PartialEq>(
         offset += 1;
     }
     None
+}
+
+/// How long a needle can be for a search in a haystack of the other width to copy it to the stack in that width. A
+/// longer needle is compared as it is (see find_mixed_width_subslice()).
+const MIXED_WIDTH_NEEDLE_STACK_CAPACITY: usize = 64;
+
+/// Finds where `needle` first occurs in `haystack` at or after `start_offset` when the two have code units of different
+/// widths, without a copy of the needle: `to_haystack_unit` gives a code unit of the needle in the width of the
+/// haystack, if it fits. The needle must be non-empty and fit in the haystack after `start_offset`.
+fn find_mixed_width_subslice<H: Copy + PartialEq, N: Copy>(
+    haystack: &[H],
+    needle: &[N],
+    start_offset: usize,
+    find_first: impl Fn(&[H], H) -> Option<usize>,
+    to_haystack_unit: impl Fn(N) -> Option<H>,
+) -> Option<usize> {
+    let (&first, rest) = needle.split_first().expect("the needle is not empty");
+    let first = to_haystack_unit(first)?;
+    let last_possible_offset = haystack.len() - needle.len();
+    let mut offset = start_offset;
+    while offset <= last_possible_offset {
+        offset += find_first(&haystack[offset..=last_possible_offset], first)?;
+        if haystack[offset + 1..offset + needle.len()]
+            .iter()
+            .zip(rest)
+            .all(|(&haystack_unit, &needle_unit)| to_haystack_unit(needle_unit) == Some(haystack_unit))
+        {
+            return Some(offset);
+        }
+        offset += 1;
+    }
+    None
+}
+
+#[inline]
+fn find_byte_subslice(haystack: &[u8], needle: &[u8], start_offset: usize) -> Option<usize> {
+    if let [byte] = *needle {
+        return memchr::memchr(byte, &haystack[start_offset..]).map(|pos| start_offset + pos);
+    }
+    memchr::memmem::find(&haystack[start_offset..], needle).map(|pos| start_offset + pos)
 }
 
 /// Mirrors AK::Utf16View: a borrowed run of UTF-16 code units, stored either as Latin-1 bytes or as UTF-16.
@@ -57,6 +128,26 @@ impl<'a> Utf16View<'a> {
             Utf16StringUnits::Ascii(units) => Self::Ascii(units),
             Utf16StringUnits::Latin1(units) => Self::Latin1(units),
             Utf16StringUnits::Utf16(units) => Self::Utf16(units),
+        }
+    }
+
+    #[inline]
+    pub fn as_units(self) -> Utf16StringUnits<'a> {
+        match self {
+            Self::Ascii(units) => Utf16StringUnits::Ascii(units),
+            Self::Latin1(units) => Utf16StringUnits::Latin1(units),
+            Self::Utf16(units) => Utf16StringUnits::Utf16(units),
+        }
+    }
+
+    #[inline]
+    pub fn contains_code_unit(self, target: u16) -> bool {
+        match self {
+            Self::Ascii(units) => {
+                u8::try_from(target).is_ok_and(|byte| byte < 0x80 && memchr::memchr(byte, units).is_some())
+            }
+            Self::Latin1(units) => u8::try_from(target).is_ok_and(|byte| memchr::memchr(byte, units).is_some()),
+            Self::Utf16(units) => find_u16(units, target).is_some(),
         }
     }
 
@@ -168,6 +259,13 @@ impl<'a> Utf16View<'a> {
         }
     }
 
+    pub fn to_utf8_if_well_formed(self) -> Option<String> {
+        match self {
+            Self::Utf16(units) => String::from_utf16(units).ok(),
+            _ => Some(self.to_utf8()),
+        }
+    }
+
     /// Appends the string to `output` as UTF-8 with each unpaired surrogate encoded as a three-byte sequence of its
     /// own (WTF-8), the bytes AK::StringBuilder produces when it appends a Utf16View.
     pub fn append_as_wtf8_to(self, output: &mut Vec<u8>) {
@@ -266,20 +364,43 @@ impl<'a> Utf16View<'a> {
             return Some(start_offset);
         }
 
-        let last_possible_offset = self.length_in_code_units() - needle_length;
+        // NB: A needle as long as the rest of the haystack can only be there, which needs no search.
+        if self.length_in_code_units() - start_offset == needle_length {
+            return (self.substring_view(start_offset, needle_length) == needle).then_some(start_offset);
+        }
+
         match (self, needle) {
             (Self::Ascii(haystack) | Self::Latin1(haystack), Utf16View::Ascii(needle) | Utf16View::Latin1(needle)) => {
-                find_subslice(haystack, needle, start_offset, |candidates, first_byte| {
-                    memchr::memchr(first_byte, candidates)
-                })
+                find_byte_subslice(haystack, needle, start_offset)
             }
             (Self::Utf16(haystack), Utf16View::Utf16(needle)) => {
-                find_subslice(haystack, needle, start_offset, |candidates, first_code_unit| {
-                    candidates.iter().position(|&code_unit| code_unit == first_code_unit)
-                })
+                find_subslice(haystack, needle, start_offset, find_u16)
             }
-            _ => (start_offset..=last_possible_offset)
-                .find(|&offset| self.substring_view(offset, needle_length) == needle),
+            (Self::Utf16(haystack), Utf16View::Ascii(bytes) | Utf16View::Latin1(bytes)) => {
+                if bytes.len() > MIXED_WIDTH_NEEDLE_STACK_CAPACITY {
+                    return find_mixed_width_subslice(haystack, bytes, start_offset, find_u16, |byte| {
+                        Some(u16::from(byte))
+                    });
+                }
+                needle.with_utf16_code_units(|wide_needle| find_subslice(haystack, wide_needle, start_offset, find_u16))
+            }
+            (Self::Ascii(haystack) | Self::Latin1(haystack), Utf16View::Utf16(needle)) => {
+                if needle.len() > MIXED_WIDTH_NEEDLE_STACK_CAPACITY {
+                    return find_mixed_width_subslice(
+                        haystack,
+                        needle,
+                        start_offset,
+                        |haystack, byte| memchr::memchr(byte, haystack),
+                        |unit| u8::try_from(unit).ok(),
+                    );
+                }
+                let mut narrowed = [0u8; MIXED_WIDTH_NEEDLE_STACK_CAPACITY];
+                for (byte, &unit) in narrowed.iter_mut().zip(needle) {
+                    // NB: A haystack of bytes has no code unit above U+00FF.
+                    *byte = u8::try_from(unit).ok()?;
+                }
+                find_byte_subslice(haystack, &narrowed[..needle.len()], start_offset)
+            }
         }
     }
 
@@ -310,6 +431,30 @@ impl<'a> Utf16View<'a> {
         }
 
         self.substring_view(substring_start, substring_end - substring_start)
+    }
+
+    /// The index an array-index string stands for, if it is one: the canonical decimal form of an integer below u32::MAX,
+    /// which a PropertyKey stores as a number.
+    pub fn as_array_index(self) -> Option<u32> {
+        let length = self.length_in_code_units();
+        if length == 0 || length > 10 {
+            return None;
+        }
+        let first_code_unit = self.code_unit_at(0);
+        let is_ascii_digit = |code_unit: u16| (u16::from(b'0')..=u16::from(b'9')).contains(&code_unit);
+        if !is_ascii_digit(first_code_unit) || (first_code_unit == u16::from(b'0') && length > 1) {
+            return None;
+        }
+        let mut index: u32 = 0;
+        for code_unit in self.code_units() {
+            if !is_ascii_digit(code_unit) {
+                return None;
+            }
+            index = index
+                .checked_mul(10)?
+                .checked_add(u32::from(code_unit - u16::from(b'0')))?;
+        }
+        (index < u32::MAX).then_some(index)
     }
 
     /// The text in lowercase, with ICU's full case mapping in the root locale, which no language tailors.
@@ -359,12 +504,6 @@ pub enum TrimMode {
     Both,
 }
 
-pub const HIGH_SURROGATE_MIN: u16 = 0xd800;
-pub const HIGH_SURROGATE_MAX: u16 = 0xdbff;
-pub const LOW_SURROGATE_MIN: u16 = 0xdc00;
-pub const LOW_SURROGATE_MAX: u16 = 0xdfff;
-pub const FIRST_SUPPLEMENTARY_PLANE_CODE_POINT: u32 = 0x10000;
-
 /// Whether a code unit is one that a JSON string cannot hold as it is: a quotation mark, a reverse solidus or a
 /// control character.
 pub fn is_json_special_code_unit(code_unit: u32) -> bool {
@@ -375,6 +514,7 @@ pub fn is_json_special_code_unit(code_unit: u32) -> bool {
 ///               unit and `lowest_bits` has the lowest bit of every lane set. Returns a word with the highest bit of
 ///               each lane set whose code unit is special, though lanes above the first such one may be set when they
 ///               are not. Code units with their highest bit set are not special.
+#[inline(always)]
 pub fn json_special_code_unit_lanes(word: u64, lowest_bits: u64) -> u64 {
     let highest_bits = lowest_bits << (u64::BITS / lowest_bits.count_ones() - 1);
     let is_zero = |lanes: u64| lanes.wrapping_sub(lowest_bits) & !lanes;
@@ -399,22 +539,111 @@ fn ascii_json_special_code_unit_position(bytes: &[u8]) -> Option<usize> {
         .map(|position| chunks.len() * 8 + position)
 }
 
-pub fn is_unicode_surrogate(code_unit: u16) -> bool {
-    (HIGH_SURROGATE_MIN..=LOW_SURROGATE_MAX).contains(&code_unit)
+/// Whether ASCII text has a code unit that a JSON string cannot hold as it is.
+///
+/// OPTIMIZATION: Most strings have none, so the lanes of their words are collected and looked at together. The last
+///               bytes of the text are read as a word that overlaps the one before, and text shorter than a word as two
+///               halves that overlap, so that no byte is looked at alone.
+#[inline]
+fn ascii_has_json_special_code_unit(bytes: &[u8]) -> bool {
+    const LOWEST_BITS: u64 = 0x0101_0101_0101_0101;
+    let length = bytes.len();
+    let word = if let Some(last_word) = bytes.last_chunk::<8>() {
+        // NB: Text that has such a code unit is not read to its end: the lanes are looked at after every four words.
+        let (blocks, rest) = bytes.as_chunks::<32>();
+        for block in blocks {
+            let (chunks, _) = block.as_chunks::<8>();
+            let mut lanes = 0;
+            for chunk in chunks {
+                lanes |= json_special_code_unit_lanes(u64::from_le_bytes(*chunk), LOWEST_BITS);
+            }
+            if lanes != 0 {
+                return true;
+            }
+        }
+        let (chunks, _) = rest.as_chunks::<8>();
+        let mut lanes = json_special_code_unit_lanes(u64::from_le_bytes(*last_word), LOWEST_BITS);
+        for chunk in chunks {
+            lanes |= json_special_code_unit_lanes(u64::from_le_bytes(*chunk), LOWEST_BITS);
+        }
+        return lanes != 0;
+    } else if let (Some(first), Some(last)) = (bytes.first_chunk::<4>(), bytes.last_chunk::<4>()) {
+        u64::from(u32::from_le_bytes(*first)) | (u64::from(u32::from_le_bytes(*last)) << 32)
+    } else if let (Some(first), Some(last)) = (bytes.first_chunk::<2>(), bytes.last_chunk::<2>()) {
+        // NB: The lanes that no byte fills hold spaces, which are not special.
+        u64::from(u16::from_le_bytes(*first)) | (u64::from(u16::from_le_bytes(*last)) << 16) | 0x2020_2020_0000_0000
+    } else if length == 1 {
+        u64::from(bytes[0]) | 0x2020_2020_2020_2000
+    } else {
+        return false;
+    };
+    json_special_code_unit_lanes(word, LOWEST_BITS) != 0
 }
 
-pub fn is_utf16_high_surrogate(code_unit: u16) -> bool {
-    (HIGH_SURROGATE_MIN..=HIGH_SURROGATE_MAX).contains(&code_unit)
+/// The position of the first code unit of UTF-16 text that needs escaping or surrogate-pair checking in a JSON string,
+/// if it has one.
+fn utf16_json_special_or_surrogate_position(units: &[u16]) -> Option<usize> {
+    let (chunks, remainder) = units.as_chunks::<4>();
+    for (index, chunk) in chunks.iter().enumerate() {
+        let word = u64::from(chunk[0])
+            | (u64::from(chunk[1]) << 16)
+            | (u64::from(chunk[2]) << 32)
+            | (u64::from(chunk[3]) << 48);
+        let special_lanes = json_special_code_unit_lanes(word, 0x0001_0001_0001_0001);
+        let surrogate_diff = (word & 0xF800_F800_F800_F800) ^ 0xD800_D800_D800_D800;
+        let surrogate_lanes =
+            surrogate_diff.wrapping_sub(0x0001_0001_0001_0001) & !surrogate_diff & 0x8000_8000_8000_8000;
+        let lanes = special_lanes | surrogate_lanes;
+        if lanes != 0 {
+            return Some(index * 4 + lanes.trailing_zeros() as usize / 16);
+        }
+    }
+    remainder
+        .iter()
+        .position(|&unit| is_json_special_code_unit(u32::from(unit)) || is_unicode_surrogate(u32::from(unit)))
+        .map(|position| chunks.len() * 4 + position)
 }
 
-pub fn is_utf16_low_surrogate(code_unit: u16) -> bool {
-    (LOW_SURROGATE_MIN..=LOW_SURROGATE_MAX).contains(&code_unit)
-}
+/// Appends `source` to `bytes`.
+///
+/// OPTIMIZATION: Most of what a builder collects is a few bytes at a time, such as numbers, property keys and short
+///               strings. Up to 16 bytes are copied as two pieces of a fixed size that overlap, which costs less than
+///               a call that copies a length it does not know.
+#[inline(always)]
+fn extend_from_short_slice(bytes: &mut Vec<u8>, source: &[u8]) {
+    /// # Safety
+    /// `source` and `destination` are valid for `length` bytes, which are at least N and at most 2 * N.
+    #[inline(always)]
+    unsafe fn copy_ends<const N: usize>(source: *const u8, destination: *mut u8, length: usize) {
+        // SAFETY: The first N and the last N bytes are within the length.
+        unsafe {
+            let head = source.cast::<[u8; N]>().read_unaligned();
+            let tail = source.add(length - N).cast::<[u8; N]>().read_unaligned();
+            destination.cast::<[u8; N]>().write_unaligned(head);
+            destination.add(length - N).cast::<[u8; N]>().write_unaligned(tail);
+        }
+    }
 
-pub fn decode_utf16_surrogate_pair(high_surrogate: u16, low_surrogate: u16) -> u32 {
-    (u32::from(high_surrogate - HIGH_SURROGATE_MIN) << 10)
-        + u32::from(low_surrogate - LOW_SURROGATE_MIN)
-        + FIRST_SUPPLEMENTARY_PLANE_CODE_POINT
+    let length = source.len();
+    if length > 16 {
+        bytes.extend_from_slice(source);
+        return;
+    }
+    bytes.reserve(length);
+    let source = source.as_ptr();
+    // SAFETY: The vector has room for `length` more bytes after its last one, which the source holds, and each arm
+    //         copies exactly those.
+    unsafe {
+        let destination = bytes.as_mut_ptr().add(bytes.len());
+        match length {
+            8..=16 => copy_ends::<8>(source, destination, length),
+            4..=7 => copy_ends::<4>(source, destination, length),
+            2..=3 => copy_ends::<2>(source, destination, length),
+            1 => destination.write(source.read()),
+            _ => {}
+        }
+        bytes.set_len(bytes.len() + length);
+    }
 }
 
 /// Mirrors AK::Utf16StringBuilder: collects code units as Latin-1 bytes until one of them is above U+00FF, and builds a
@@ -442,6 +671,12 @@ impl Utf16StringBuilder {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             storage: BuilderStorage::Latin1(Vec::with_capacity(capacity)),
+        }
+    }
+
+    pub fn with_utf16_capacity(capacity: usize) -> Self {
+        Self {
+            storage: BuilderStorage::Utf16(Vec::with_capacity(capacity)),
         }
     }
 
@@ -483,7 +718,7 @@ impl Utf16StringBuilder {
     pub fn append(&mut self, view: Utf16View<'_>) {
         match (&mut self.storage, view) {
             (BuilderStorage::Latin1(bytes), Utf16View::Ascii(units) | Utf16View::Latin1(units)) => {
-                bytes.extend_from_slice(units);
+                extend_from_short_slice(bytes, units);
             }
             (BuilderStorage::Latin1(bytes), Utf16View::Utf16(units)) if units.iter().all(|&unit| unit <= 0xff) => {
                 bytes.extend(units.iter().map(|&unit| unit as u8));
@@ -502,7 +737,7 @@ impl Utf16StringBuilder {
     pub fn append_ascii_bytes(&mut self, ascii: &[u8]) {
         debug_assert!(ascii.is_ascii());
         match &mut self.storage {
-            BuilderStorage::Latin1(bytes) => bytes.extend_from_slice(ascii),
+            BuilderStorage::Latin1(bytes) => extend_from_short_slice(bytes, ascii),
             BuilderStorage::Utf16(code_units) => code_units.extend(ascii.iter().map(|&byte| u16::from(byte))),
         }
     }
@@ -518,19 +753,27 @@ impl Utf16StringBuilder {
     /// Mirrors AK::Utf16StringBuilder::append_quoted_escaped_for_json(): the string as a JSON string literal, which
     /// QuoteJSONString specifies.
     pub fn append_quoted_escaped_for_json(&mut self, string: Utf16View<'_>) {
-        if let (BuilderStorage::Latin1(bytes), Utf16View::Ascii(units)) = (&mut self.storage, string)
-            && ascii_json_special_code_unit_position(units).is_none()
-        {
-            bytes.reserve(units.len() + 2);
-            bytes.push(b'"');
-            bytes.extend_from_slice(units);
-            bytes.push(b'"');
-            return;
-        }
-
-        // OPTIMIZATION: ASCII text has no surrogates, so the runs between the code units that need escaping are
-        //               appended as they are.
         if let Utf16View::Ascii(mut units) = string {
+            if !ascii_has_json_special_code_unit(units) {
+                match &mut self.storage {
+                    BuilderStorage::Latin1(bytes) => {
+                        bytes.reserve(units.len() + 2);
+                        bytes.push(b'"');
+                        extend_from_short_slice(bytes, units);
+                        bytes.push(b'"');
+                    }
+                    BuilderStorage::Utf16(code_units) => {
+                        code_units.reserve(units.len() + 2);
+                        code_units.push(u16::from(b'"'));
+                        code_units.extend(units.iter().map(|&byte| u16::from(byte)));
+                        code_units.push(u16::from(b'"'));
+                    }
+                }
+                return;
+            }
+
+            // OPTIMIZATION: ASCII text has no surrogates, so the runs between the code units that need escaping are
+            //               appended as they are.
             self.append_code_unit(u16::from(b'"'));
             while let Some(position) = ascii_json_special_code_unit_position(units) {
                 self.append_ascii_bytes(&units[..position]);
@@ -542,22 +785,50 @@ impl Utf16StringBuilder {
             return;
         }
 
+        if let Utf16View::Utf16(mut units) = string {
+            if let BuilderStorage::Utf16(code_units) = &mut self.storage
+                && utf16_json_special_or_surrogate_position(units).is_none()
+            {
+                code_units.reserve(units.len() + 2);
+                code_units.push(u16::from(b'"'));
+                code_units.extend_from_slice(units);
+                code_units.push(u16::from(b'"'));
+                return;
+            }
+
+            self.append_code_unit(u16::from(b'"'));
+            while !units.is_empty() {
+                let Some(position) = utf16_json_special_or_surrogate_position(units) else {
+                    self.append(Utf16View::Utf16(units));
+                    break;
+                };
+                if position > 0 {
+                    self.append(Utf16View::Utf16(&units[..position]));
+                }
+                let code_unit = units[position];
+                if is_utf16_high_surrogate(code_unit)
+                    && let Some(&low_surrogate) = units.get(position + 1)
+                    && is_utf16_low_surrogate(low_surrogate)
+                {
+                    let code_units = self.utf16_code_units(2);
+                    code_units.push(code_unit);
+                    code_units.push(low_surrogate);
+                    units = &units[position + 2..];
+                } else {
+                    self.append_json_escape(code_unit);
+                    units = &units[position + 1..];
+                }
+            }
+            self.append_code_unit(u16::from(b'"'));
+            return;
+        }
+
         self.append_code_unit(u16::from(b'"'));
         let length = string.length_in_code_units();
         let mut index = 0;
         while index < length {
             let code_unit = string.code_unit_at(index);
-            if is_utf16_high_surrogate(code_unit)
-                && index + 1 < length
-                && is_utf16_low_surrogate(string.code_unit_at(index + 1))
-            {
-                let code_units = self.utf16_code_units(2);
-                code_units.push(code_unit);
-                code_units.push(string.code_unit_at(index + 1));
-                index += 2;
-                continue;
-            }
-            if is_json_special_code_unit(u32::from(code_unit)) || is_unicode_surrogate(code_unit) {
+            if is_json_special_code_unit(u32::from(code_unit)) {
                 self.append_json_escape(code_unit);
             } else {
                 self.append_code_unit(code_unit);
@@ -620,10 +891,10 @@ impl Utf16StringBuilder {
             self.append_code_unit(code_point as u16);
             return;
         }
-        let code_point = code_point - FIRST_SUPPLEMENTARY_PLANE_CODE_POINT;
+        let (high_surrogate, low_surrogate) = encode_utf16_surrogate_pair(code_point);
         let code_units = self.utf16_code_units(2);
-        code_units.push(HIGH_SURROGATE_MIN | (code_point >> 10) as u16);
-        code_units.push(LOW_SURROGATE_MIN | (code_point & 0x3ff) as u16);
+        code_units.push(high_surrogate);
+        code_units.push(low_surrogate);
     }
 
     pub fn append_repeated(&mut self, view: Utf16View<'_>, count: usize) {
@@ -726,8 +997,9 @@ impl PartialEq for Utf16View<'_> {
         match (self, other) {
             (Self::Ascii(left) | Self::Latin1(left), Self::Ascii(right) | Self::Latin1(right)) => left == right,
             (Self::Utf16(left), Self::Utf16(right)) => left == right,
-            _ => {
-                self.length_in_code_units() == other.length_in_code_units() && self.code_units().eq(other.code_units())
+            (Self::Ascii(bytes) | Self::Latin1(bytes), Self::Utf16(units))
+            | (Self::Utf16(units), Self::Ascii(bytes) | Self::Latin1(bytes)) => {
+                bytes.len() == units.len() && bytes.iter().zip(*units).all(|(&byte, &unit)| u16::from(byte) == unit)
             }
         }
     }
@@ -875,24 +1147,9 @@ pub fn to_utf16_fly_string(string: &Utf16String) -> Utf16FlyString {
     Utf16FlyString::from_utf16_string(string)
 }
 
-/// Concatenates views into a new string, with one byte per code unit when every view has it.
+/// Concatenates views into a new string, with one byte per code unit when every code unit fits in one.
 pub fn concatenate(views: &[Utf16View<'_>]) -> Utf16String {
-    let length = views.iter().map(|view| view.length_in_code_units()).sum();
-    if views.iter().all(|view| !matches!(view, Utf16View::Utf16(_))) {
-        return Utf16String::from_latin1_concatenation(
-            length,
-            views.iter().all(|view| view.is_ascii()),
-            views.iter().map(|view| match view {
-                Utf16View::Ascii(units) | Utf16View::Latin1(units) => *units,
-                Utf16View::Utf16(_) => unreachable!("every view has one byte per code unit"),
-            }),
-        );
-    }
-    let mut code_units = Vec::with_capacity(length);
-    for view in views {
-        view.append_to(&mut code_units);
-    }
-    Utf16String::from_utf16(&code_units)
+    Utf16String::from_units_concatenation(views.iter().map(|view| view.as_units()))
 }
 
 /// Decodes UTF-8 into UTF-16 code units the way AK's Utf16String::from_utf8() accepts it: a lone surrogate encoded as

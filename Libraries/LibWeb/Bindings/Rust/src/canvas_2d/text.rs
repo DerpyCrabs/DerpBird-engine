@@ -7,12 +7,13 @@
 //! The text of a 2D context: shaping it across the fonts of the cascade of the font of the context, laying it out
 //! as the text preparation algorithm does, and its outlines.
 
+use ak::unicode_utils;
 use libgfx_rust::font::{
     EmojiPresentation, FontHandle, FrozenFontList, code_point_ends_emoji_zwj_element,
     code_point_extends_emoji_sequence, emoji_presentation_for_code_point,
 };
 use libgfx_rust::path::{GlyphRun, Path};
-use libgfx_rust::text_layout::{GlyphBuffer, TextType, shape_text as shape_text_in_font};
+use libgfx_rust::text_layout::{GlyphBuffer, ShapingLanguage, TextType, shape_text as shape_text_in_font};
 use libgfx_rust::{AffineTransform, FloatPoint};
 
 use super::context::multiply_transforms;
@@ -26,18 +27,10 @@ pub(crate) struct ShapedRun {
     pub(crate) width: f32,
 }
 
-/// The code point at the index of the code units and how many code units it takes, as AK::Utf16View iterates them: a
-/// surrogate that is not part of a pair is a code point of its own.
+/// The code point at `index` and its length in code units, a lone surrogate standing for itself.
 fn code_point_at(text: &[u16], index: usize) -> (u32, usize) {
-    let code_unit = text[index];
-    if (0xD800..0xDC00).contains(&code_unit)
-        && let Some(&next_code_unit) = text.get(index + 1)
-        && (0xDC00..0xE000).contains(&next_code_unit)
-    {
-        let code_point = 0x10000 + ((u32::from(code_unit) - 0xD800) << 10) + (u32::from(next_code_unit) - 0xDC00);
-        return (code_point, 2);
-    }
-    (u32::from(code_unit), 1)
+    let code_point = unicode_utils::code_point_at(text, index);
+    (code_point, unicode_utils::code_unit_length_for_code_point(code_point))
 }
 
 /// The text shaped from the baseline start, with a run for each part of it that one font of the cascade draws, as
@@ -72,7 +65,15 @@ pub(crate) fn shape_text(
 
     let mut last_position = baseline_start;
     let mut add_run = |text: &[u16], font: &FontHandle| {
-        let shaped = shape_text_in_font(font, text, TextType::Common, 0.0, letter_spacing, word_spacing);
+        let shaped = shape_text_in_font(
+            font,
+            text,
+            TextType::Common,
+            0.0,
+            letter_spacing,
+            word_spacing,
+            ShapingLanguage::default(),
+        );
         let width = shaped.width();
         let mut glyphs = shaped.into_glyphs();
         if last_position.x != 0.0 || last_position.y != 0.0 {

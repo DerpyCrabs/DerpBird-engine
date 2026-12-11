@@ -14,7 +14,6 @@ use libgfx_rust::{
     scale_matrix, translation_matrix,
 };
 use std::cell::RefCell;
-use std::rc::Rc;
 use std::sync::Arc;
 
 /// A spatial node whose subtree a table maps into the node's own coordinates times `raster_scale`, under the root's
@@ -35,13 +34,14 @@ pub const MINIMUM_PROJECTION_W: f32 = 0.0001;
 /// `draw_space` redirects the marker to the parent's entry. A table filled without a root parent matrix is in the
 /// layout viewport's space, and the queries below add the visual viewport transform where asked.
 ///
-/// Scroll, sticky and anchor scroll shift translations under no transform but identities round to whole device pixels
-/// of the layout viewport, so scrolled content never lands on subpixel positions. Under a transform they stay exact.
+/// Scroll, sticky and anchor scroll shift translations under no transform but translations by whole device pixels
+/// round to whole device pixels of the layout viewport, so scrolled content never lands on subpixel positions. Under
+/// any other transform they stay exact.
 pub struct WorldTransforms {
     entry_by_spatial_index: Vec<EntryOfSpatialNode>,
 }
 
-/// The translation by `offset` of a scroll, sticky or anchor scroll shift node under no transform, on whole device
+/// The translation by `offset` of a scroll, sticky or anchor scroll shift node whose translations snap, on whole device
 /// pixels. A sticky offset carries the fraction of the box's own position, which replay rounds the box by already, so
 /// for a sticky box recorded at `sticky_box_origin` where the box lands is rounded, not the offset, or a box at a half
 /// pixel would round twice.
@@ -125,10 +125,10 @@ fn entry_of_spatial_node(
         local.matrix = scale;
         local.flattens_inherited_transform = false;
     }
-    let has_non_identity_transform = raster_root_here.is_some()
-        || (local.is_transform_or_perspective() && local.matrix != FloatMatrix4x4::identity());
+    let keeps_content_on_whole_device_pixels =
+        raster_root_here.is_none() && local.keeps_content_on_whole_device_pixels();
     let translations_snap_to_device_pixels =
-        is_visual_viewport_node || (parent.translations_snap_to_device_pixels && !has_non_identity_transform);
+        is_visual_viewport_node || (parent.translations_snap_to_device_pixels && keeps_content_on_whole_device_pixels);
     if let LocalTransformKind::Translation(offset) = local.kind
         && translations_snap_to_device_pixels
     {
@@ -313,10 +313,6 @@ pub trait SpatialNodeTransforms {
         self.entry_of(entry.draw_space).to_root
     }
 
-    fn draw_matrix_if_known(&self, space: SpatialNodeIndex) -> Option<FloatMatrix4x4> {
-        ((space.0 as usize) < self.spatial_node_count()).then(|| self.draw_matrix(space))
-    }
-
     /// Where content drawn within `rect` in `space` lands in the root's space.
     fn map_rect_to_root(&self, space: SpatialNodeIndex, rect: FloatRect) -> FloatRect {
         map_rect_through(self.draw_matrix(space), rect)
@@ -427,7 +423,7 @@ impl From<Arc<VisualContextTree>> for TreeRead<'_> {
 
 pub enum ScrollOffsetsRead<'a> {
     Borrowed(&'a [FloatPoint]),
-    Shared(Rc<[FloatPoint]>),
+    Shared(Arc<[FloatPoint]>),
 }
 
 impl<'a> From<&'a [FloatPoint]> for ScrollOffsetsRead<'a> {
@@ -436,8 +432,8 @@ impl<'a> From<&'a [FloatPoint]> for ScrollOffsetsRead<'a> {
     }
 }
 
-impl From<Rc<[FloatPoint]>> for ScrollOffsetsRead<'_> {
-    fn from(scroll_offsets: Rc<[FloatPoint]>) -> Self {
+impl From<Arc<[FloatPoint]>> for ScrollOffsetsRead<'_> {
+    fn from(scroll_offsets: Arc<[FloatPoint]>) -> Self {
         Self::Shared(scroll_offsets)
     }
 }
@@ -480,6 +476,10 @@ impl<'a> WorldTransformsWorkedOutAsRead<'a> {
             raster_root,
             worked_out: RefCell::new(storage),
         }
+    }
+
+    pub(crate) fn raster_inputs(&self) -> (Option<FloatMatrix4x4>, Option<RasterRoot>) {
+        (self.root_parent_matrix, self.raster_root)
     }
 
     pub fn into_storage(self) -> EntriesWorkedOutAsRead {

@@ -22,7 +22,7 @@
 #include <LibWeb/Layout/Node.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/SVG/AttributeParsing.h>
-#include <LibWeb/SVG/SVGAnimatedLength.h>
+#include <LibWeb/SVG/ParserRustFFI.h>
 #include <LibWeb/SVG/SVGClipPathElement.h>
 #include <LibWeb/SVG/SVGDescElement.h>
 #include <LibWeb/SVG/SVGElement.h>
@@ -30,6 +30,7 @@
 #include <LibWeb/SVG/SVGForeignObjectElement.h>
 #include <LibWeb/SVG/SVGGradientElement.h>
 #include <LibWeb/SVG/SVGGraphicsElement.h>
+#include <LibWeb/SVG/SVGMaskElement.h>
 #include <LibWeb/SVG/SVGPatternElement.h>
 #include <LibWeb/SVG/SVGSVGElement.h>
 #include <LibWeb/SVG/SVGSymbolElement.h>
@@ -318,17 +319,21 @@ static RefPtr<CSS::StyleValue const> parse_presentation_attribute_uncached(DOM::
     //     grammar and re-express the resulting matrix as a single-function transform
     //     list, the shape the CSS parser produces for the transform property.
     if (property_id == CSS::PropertyID::Transform) {
-        auto transform_list = parse_transform(Utf16String::from_utf16(value));
-        if (!transform_list.has_value())
+        RustFFI::FfiSvgTransformMatrix matrix;
+        RustFFI::FfiUtf16View input {
+            .latin1 = value.has_latin1_storage() ? value.latin1_span().data() : nullptr,
+            .utf16 = value.has_latin1_storage() ? nullptr : reinterpret_cast<u16 const*>(value.utf16_span().data()),
+            .length = value.length_in_code_units(),
+        };
+        if (!RustFFI::rust_parse_svg_transform_matrix(input, &matrix))
             return {};
-        auto matrix = transform_from_transform_list(*transform_list);
         CSS::StyleValueVector matrix_parameters {
-            CSS::NumberStyleValue::create(matrix.a()),
-            CSS::NumberStyleValue::create(matrix.b()),
-            CSS::NumberStyleValue::create(matrix.c()),
-            CSS::NumberStyleValue::create(matrix.d()),
-            CSS::NumberStyleValue::create(matrix.e()),
-            CSS::NumberStyleValue::create(matrix.f()),
+            CSS::NumberStyleValue::create(matrix.a),
+            CSS::NumberStyleValue::create(matrix.b),
+            CSS::NumberStyleValue::create(matrix.c),
+            CSS::NumberStyleValue::create(matrix.d),
+            CSS::NumberStyleValue::create(matrix.e),
+            CSS::NumberStyleValue::create(matrix.f),
         };
         return CSS::StyleValueList::create(
             CSS::StyleValueVector { CSS::TransformationStyleValue::create(CSS::PropertyID::Transform, CSS::TransformFunction::Matrix, move(matrix_parameters)) },
@@ -451,9 +456,6 @@ Optional<ARIA::Role> SVGElement::default_role() const
 void SVGElement::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
-    visitor.visit(m_class_name_animated_string);
-    visitor.visit(m_reflected_attribute_cache);
-    visitor.visit(m_reflected_enumeration_cache);
 }
 
 void SVGElement::attribute_changed(Utf16FlyString const& local_name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_)
@@ -463,15 +465,17 @@ void SVGElement::attribute_changed(Utf16FlyString const& local_name, Optional<Ut
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-attributes:concept-element-attributes-change-ext
     // 1. If namespace is not null, or localName is not the name of an event handler content attribute on element, then return.
-    if (!namespace_.has_value() && local_name.view().starts_with(u"on"sv)) {
-#undef __ENUMERATE
-#define __ENUMERATE(attribute_name, event_name)                     \
-    if (local_name == HTML::AttributeNames::attribute_name) {       \
-        element_event_handler_attribute_changed(local_name, value); \
-    }
-        ENUMERATE_GLOBAL_EVENT_HANDLERS(__ENUMERATE)
-#undef __ENUMERATE
-    }
+    if (!namespace_.has_value() && local_name.view().starts_with(u"on"sv))
+        element_event_handler_attribute_changed(local_name, value);
+
+    // NB: The elements that fit their content into a viewport lay it out by their viewBox and preserveAspectRatio.
+    if (local_name.is_one_of(AttributeNames::viewBox, AttributeNames::preserveAspectRatio) && !namespace_.has_value())
+        set_needs_layout_update(DOM::SetNeedsLayoutReason::SVGViewBoxChange);
+
+    // NB: The boxes that reference a <mask> or <clipPath> are laid out by its area and coordinate systems.
+    if ((is<SVGMaskElement>(*this) && local_name.is_one_of(AttributeNames::maskUnits, AttributeNames::maskContentUnits, AttributeNames::x, AttributeNames::y, AttributeNames::width, AttributeNames::height))
+        || (is<SVGClipPathElement>(*this) && local_name == AttributeNames::clipPathUnits))
+        mark_resource_box_referencing_elements_for_layout_update();
 
     if (old_value != value) {
         update_presentation_attribute_style(local_name, value, namespace_);
@@ -701,16 +705,6 @@ void SVGElement::remove_from_use_element_that_reference_this()
     }
 }
 
-// https://svgwg.org/svg2-draft/types.html#__svg__SVGElement__classNames
-GC::Ref<SVGAnimatedString> SVGElement::class_name()
-{
-    // The className IDL attribute reflects the ‘class’ attribute.
-    if (!m_class_name_animated_string)
-        m_class_name_animated_string = SVGAnimatedString::create(*this, AttributeNames::class_);
-
-    return *m_class_name_animated_string;
-}
-
 void SVGElement::publish_svg_attribute_facts()
 {
     // An element that has not been named by the style tree yet publishes when it is: its style node is what the
@@ -801,23 +795,6 @@ Gfx::Size<double> SVGElement::viewport_size_for_percentage_resolution(Layout::Be
     if (auto view_box = viewport_element->active_view_box(); view_box.has_value() && view_box->width > 0 && view_box->height > 0)
         return { view_box->width, view_box->height };
     return {};
-}
-
-GC::Ref<SVGAnimatedLength> SVGElement::svg_animated_length_for_attribute(Utf16FlyString const& attribute_name, SVGLength::Directionality directionality, SVGLengthValue default_value)
-{
-    if (auto cached = m_reflected_attribute_cache.get(attribute_name); cached.has_value())
-        return as<SVGAnimatedLength>(*cached.value());
-
-    auto animated_length = SVGAnimatedLength::create(*this, attribute_name, directionality, default_value);
-    m_reflected_attribute_cache.set(attribute_name, animated_length);
-    return animated_length;
-}
-
-GC::Ref<SVGAnimatedEnumeration> SVGElement::svg_animated_enumeration_for_attribute(Utf16FlyString const& attribute_name, ReadonlySpan<SVGAnimatedEnumeration::Keyword> keywords, u16 initial_value)
-{
-    return m_reflected_enumeration_cache.ensure(attribute_name, [&] {
-        return SVGAnimatedEnumeration::create(*this, attribute_name, keywords, initial_value);
-    });
 }
 
 }

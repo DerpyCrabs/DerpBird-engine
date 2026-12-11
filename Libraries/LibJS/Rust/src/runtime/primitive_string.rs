@@ -205,7 +205,60 @@ impl PrimitiveString {
     }
 
     pub fn create_from_utf16_view(vm: &Vm, string: Utf16View<'_>) -> Gc<PrimitiveString> {
+        if let Utf16View::Ascii(characters) = string {
+            return Self::create_from_ascii(vm, characters);
+        }
         Self::create(vm, string.to_utf16_string())
+    }
+
+    /// Creates a string directly from concatenated views without intermediate `Utf16StringBuilder` allocations,
+    /// using inline ASCII storage whenever the concatenated result is short ASCII.
+    pub fn create_from_views(vm: &Vm, views: &[Utf16View<'_>]) -> Gc<PrimitiveString> {
+        let mut total_length = 0usize;
+        let mut all_ascii = true;
+        for view in views {
+            total_length += view.length_in_code_units();
+            if !matches!(view, Utf16View::Ascii(_)) {
+                all_ascii = false;
+            }
+        }
+        if total_length == 0 {
+            return vm.empty_string();
+        }
+        if all_ascii && total_length <= INLINE_STRING_CAPACITY {
+            if total_length == 1 {
+                let byte = views
+                    .iter()
+                    .find_map(|view| match view {
+                        Utf16View::Ascii([byte, ..]) => Some(*byte),
+                        _ => None,
+                    })
+                    .expect("total_length is 1");
+                return vm.single_ascii_character_string(byte);
+            }
+            let mut inline_characters = [0u8; INLINE_STRING_CAPACITY];
+            let mut offset = 0usize;
+            for view in views {
+                let Utf16View::Ascii(bytes) = view else {
+                    unreachable!("all_ascii was checked");
+                };
+                inline_characters[offset..offset + bytes.len()].copy_from_slice(bytes);
+                offset += bytes.len();
+            }
+            return Self::create_from_inline_characters(vm, inline_characters, total_length);
+        }
+        if all_ascii {
+            let string = Utf16String::from_latin1_concatenation(
+                total_length,
+                true,
+                views.iter().map(|view| match view {
+                    Utf16View::Ascii(bytes) => *bytes,
+                    _ => unreachable!("all_ascii was checked"),
+                }),
+            );
+            return vm.heap().allocate(|_| Self::new(string));
+        }
+        Self::create(vm, concatenate(views))
     }
 
     pub fn create_from_utf8(vm: &Vm, string: &str) -> Gc<PrimitiveString> {
@@ -851,12 +904,14 @@ impl RopeString {
 
     fn concatenate_pieces(&self) -> Utf16String {
         // OPTIMIZATION: Most ropes have a few pieces, which are gathered without allocating.
+        // OPTIMIZATION: The pieces are gathered from the last one to the first. Programs build strings like a + b + c,
+        //               whose ropes have ropes as their left halves, and these are then taken apart one at a time
+        //               rather than all waiting on the stack for their right halves to be gathered.
         const INLINE_PIECES: usize = 8;
         let mut pieces = [self.lhs(); INLINE_PIECES];
         let mut piece_count = 0;
         let mut stack = [self.lhs(); INLINE_PIECES];
-        stack[0] = self.rhs();
-        stack[1] = self.lhs();
+        stack[1] = self.rhs();
         let mut stack_depth = 2;
         while stack_depth > 0 {
             stack_depth -= 1;
@@ -866,20 +921,20 @@ impl RopeString {
                     return self.concatenate_many_pieces();
                 }
                 let current_rope_string = current.as_rope_string();
-                stack[stack_depth] = current_rope_string.rhs();
-                stack[stack_depth + 1] = current_rope_string.lhs();
+                stack[stack_depth] = current_rope_string.lhs();
+                stack[stack_depth + 1] = current_rope_string.rhs();
                 stack_depth += 2;
                 continue;
             }
             if piece_count == INLINE_PIECES {
                 return self.concatenate_many_pieces();
             }
-            pieces[piece_count] = current;
             piece_count += 1;
+            pieces[INLINE_PIECES - piece_count] = current;
         }
 
         let mut views = [Utf16View::Ascii(&[]); INLINE_PIECES];
-        for (view, piece) in views.iter_mut().zip(&pieces[..piece_count]) {
+        for (view, piece) in views.iter_mut().zip(&pieces[INLINE_PIECES - piece_count..]) {
             *view = piece.utf16_string_view();
         }
         concatenate(&views[..piece_count])
@@ -899,19 +954,20 @@ impl RopeString {
 
         // NOTE: We traverse the rope tree without using recursion, since we'd run out of
         //       stack space quickly when handling a long sequence of unresolved concatenations.
-        let mut stack = vec![self.rhs(), self.lhs()];
+        // NB: The pieces are gathered from the last one to the first, see concatenate_pieces().
+        let mut stack = vec![self.lhs(), self.rhs()];
         while let Some(current) = stack.pop() {
             if current.deferred_kind() == DeferredKind::Rope {
                 let current_rope_string = current.as_rope_string();
-                stack.push(current_rope_string.rhs());
                 stack.push(current_rope_string.lhs());
+                stack.push(current_rope_string.rhs());
                 continue;
             }
 
             pieces.push(current);
         }
 
-        let views: Vec<Utf16View<'_>> = pieces.iter().map(|piece| piece.utf16_string_view()).collect();
+        let views: Vec<Utf16View<'_>> = pieces.iter().rev().map(|piece| piece.utf16_string_view()).collect();
         concatenate(&views)
     }
 }

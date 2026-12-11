@@ -38,6 +38,10 @@ struct Element::RareData
     Optional<CSS::PseudoElement> associated_shadow_host_pseudo_element;
     Vector<Utf16FlyString> parts;
 
+    // The presentational hints the element last published to its style engine, which only elements whose attributes
+    // map to hints have.
+    Vector<CSS::PresentationalHint> published_presentational_hint_properties;
+
     // https://drafts.csswg.org/css-anchor-position-1/#implicit-anchor-element
     GC::Weak<Element> implicit_anchor_element;
     GC::WeakHashSet<Element> implicit_anchor_dependents;
@@ -80,6 +84,9 @@ struct Element::RareData
 
     // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#cryptographicnonce
     Utf16String cryptographic_nonce;
+
+    // The stamp Element::animation_style_generation() gives, or 0 while nothing has read one, see Element.cpp.
+    u64 animation_style_generation { 0 };
 
     Optional<Utf16FlyString> name;
     Optional<Dir> dir;

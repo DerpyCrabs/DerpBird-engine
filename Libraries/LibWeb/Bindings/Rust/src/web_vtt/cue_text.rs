@@ -11,10 +11,10 @@ use libweb_html_tokenizer::tokenizer::{CharacterReferenceContext, decode_charact
 use libwebcommon_rust::infra::character_types::is_ascii_whitespace;
 
 use super::parser::collect_a_webvtt_timestamp;
-use crate::bindings::CallContext;
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::global_object::window_from_global_object;
+use crate::bindings::world::BrandedCallContext;
 use crate::css::css_rule::wrap_cpp_cell;
 
 // Each node names its parent by index, with index zero reserved for the fragment.
@@ -78,7 +78,7 @@ fn normalized_annotation(input: &[u16]) -> Utf16String {
     // browser engines keep "&notit;" literal in voice annotations, so decode annotations in the attribute context.
     let decoded = decode_character_references(input, CharacterReferenceContext::Attribute);
     let words: Vec<_> = decoded
-        .split(|unit| is_ascii_whitespace((*unit).into()))
+        .split(|unit| is_ascii_whitespace(*unit))
         .filter(|word| !word.is_empty())
         .collect();
     Utf16String::from_utf16(&words.join(&u16::from(b' ')))
@@ -265,7 +265,7 @@ fn parse(mut input: &[u16]) -> Vec<Node> {
     result
 }
 
-pub(super) fn create_fragment(cx: &CallContext, text: &Utf16String) -> CppInterface {
+pub(super) fn create_fragment(cx: &BrandedCallContext<'_>, text: &Utf16String) -> CppInterface {
     let nodes = parse(&text.to_utf16());
     let dom: Vec<_> = nodes
         .iter()

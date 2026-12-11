@@ -159,6 +159,9 @@ pub struct DocumentHost {
     lanes_taken_in: Cell<Option<u64>>,
     /// Whether the last plan the host sealed was one, which the lanes may still follow: with none, they do nothing.
     lanes_planned: Cell<bool>,
+    /// How large the recording the document took in last draws the images that the host decodes at the size their
+    /// draws need.
+    image_draw_scales_of_landed_recording: RefCell<Arc<[crate::painting::record::image_draw_scales::ImageDrawScale]>>,
 }
 
 /// Writes the host streamed to the render state, with what the state is made from where they are the first.
@@ -249,7 +252,32 @@ impl DocumentHost {
             lane_move: Cell::default(),
             lanes_taken_in: Cell::default(),
             lanes_planned: Cell::default(),
+            image_draw_scales_of_landed_recording: RefCell::default(),
         }
+    }
+
+    /// Takes in the output of a recording that the host published or that presented itself: queues it for the render
+    /// state, and keeps how large it draws images for the host.
+    pub(crate) fn take_in_recording(
+        &self,
+        output: Arc<crate::painting::record::RecordingOutput>,
+        publishes_recording: bool,
+    ) {
+        *self.image_draw_scales_of_landed_recording.borrow_mut() = Arc::clone(&output.image_draw_scales);
+        self.queue_change(ArenaChange::Paint(
+            crate::painting::paint_changes::PaintChange::TakeInRecording {
+                output,
+                publishes_recording,
+            },
+        ));
+    }
+
+    /// How large the recording the document took in last draws the images that the host decodes at the size their
+    /// draws need.
+    pub(crate) fn image_draw_scales_of_landed_recording(
+        &self,
+    ) -> Arc<[crate::painting::record::image_draw_scales::ImageDrawScale]> {
+        Arc::clone(&self.image_draw_scales_of_landed_recording.borrow())
     }
 
     /// A host with a render state, for a unit test.
@@ -460,7 +488,30 @@ impl DocumentHost {
 
     /// Writes `write` to the document's style sheets in its style engine, behind the writes queued before it.
     pub(crate) fn write_rules(&self, write: RuleWrite) {
-        self.queue_change(ArenaChange::Rule(write));
+        let may_move_selectors = !self.knows_selectors_ask_the_same_after(&write);
+        self.queue_change(ArenaChange::Rule {
+            write,
+            may_move_selectors,
+        });
+    }
+
+    /// Whether the host knows what the engine's selectors ask of it, and that they ask the same once the engine has
+    /// applied `write`.
+    ///
+    /// OPTIMIZATION: Only the selector lists the engine publishes add to what its selectors ask, by what each asks. The
+    ///               sheets of a component often ask nothing new, so the host that publishes them as the first instance
+    ///               arrives still knows which attributes nothing reads for the instances that follow.
+    fn knows_selectors_ask_the_same_after(&self, write: &RuleWrite) -> bool {
+        let Some(facts) = self.facts_where(|moves| !moves.selectors) else {
+            return false;
+        };
+        !write.may_ask_more_of_selectors_than(&crate::css::style::selector_analysis::KnownSelectorAsks {
+            tested_attribute_names: &self.selector_tested_attribute_names.borrow(),
+            attribute_value_text_names: &self.selector_value_text_names.borrow(),
+            test_local_link: facts.selectors_test_local_link,
+            test_validity: facts.selectors_test_validity,
+            relational_arrival_keys: &self.relational_arrival_keys.borrow(),
+        })
     }
 
     /// Takes the writes the host queued, for a frame that flies with them to the render owner. The style writes queued
@@ -802,6 +853,14 @@ impl DocumentHost {
         self.facts_where(|moves| !moves.engine_facts).map(|facts| facts.engine)
     }
 
+    /// The facts of the style engine as the host's last job or frame left it, ignoring unpublished writes in
+    /// `engine_memo` (which the caller inspects separately).
+    pub(crate) fn known_engine_facts_ignoring_unpublished_writes(&self) -> Option<EngineFacts> {
+        let facts = self.facts.get()?;
+        let moves = self.changes.moves();
+        (!self.in_job.get() && !moves.engine_facts).then_some(facts.engine)
+    }
+
     /// The facts of the arena, where the host knows them: it wrote nothing that may move them since its last job or
     /// frame left them, and none runs.
     pub(crate) fn known_arena_facts(&self) -> Option<ArenaFacts> {
@@ -821,14 +880,14 @@ impl DocumentHost {
     }
 
     /// Where the engine's selectors' requirements of attribute value text are, where the host knows: none runs, and it
-    /// queued no rule since its last job or frame, which is all that compiles a selector.
+    /// queued no rule since its last job or frame whose selectors may ask more than those before it.
     pub(crate) fn known_selector_attribute_value_text_requirements_version(&self) -> Option<u64> {
         self.facts_where(|moves| !moves.selectors)
             .map(|facts| facts.selector_attribute_value_text_requirements_version)
     }
 
     /// What an arrival has to carry to reach a `:has()` anchor, with where it is, where the host knows: none runs, and it
-    /// queued no rule since its last job or frame, which is all that compiles a selector.
+    /// queued no rule since its last job or frame whose selectors may ask more than those before it.
     pub(crate) fn known_relational_arrival_keys(
         &self,
     ) -> Option<(u64, std::sync::Arc<crate::css::style::RelationalArrivalKeys>)> {
@@ -1115,6 +1174,12 @@ impl DocumentHost {
         &self.begun_read
     }
 
+    /// The read the host began, which a script call that needs a current answer spends as C++'s scope of a forced read
+    /// does, for the entries it calls about its document.
+    pub(crate) fn begun_read_of_script_call(&self, _: super::ScriptForcedRead) -> &BegunRead {
+        &self.begun_read
+    }
+
     /// A fresh identity for an element-sourced declaration block's contents.
     pub(crate) fn next_declaration_block_version(&self) -> u32 {
         crate::css::style::next_declaration_block_version(&self.shared.declaration_block_versions)
@@ -1189,6 +1254,12 @@ impl DocumentHost {
         self.take_frame_in(wait);
         self.publish_element_writes();
         self.take_back_streams();
+        // A write of what a row is, or of the row a node is bound to, leaves no read of the rows the host holds, so the
+        // host lets go of them before the job applies it, which then writes the chunks in place rather than copying
+        // them for rows nobody reads again.
+        if self.changes.moves().rows == RowWrite::Identities {
+            self.let_go_of_rows();
+        }
         let job = Waited(job);
         let (answer, marks) = self.changes.drain(|changes| {
             let (document, seed, marks) = (self.document, self.seed.take(), self.lend_marks());
@@ -1404,13 +1475,26 @@ impl DocumentHost {
     /// and otherwise those the render state answers, spending `wait`, which are the ones the host has where they still
     /// read as the arena once the owner has applied the host's writes.
     fn rows_as_of_writes(&self, wait: impl RenderWait, overflow_to_measure: MeasuredOverflow) -> Rc<RowSnapshot> {
-        let held = self
-            .rows
-            .borrow()
-            .clone()
+        // NB: The host lets go of the rows it holds before it applies a write of what a row is, see `run`, and the
+        //     rows are published again after that write.
+        let held = (self.changes.moves().rows != RowWrite::Identities)
+            .then(|| self.rows.borrow().clone())
+            .flatten()
             .filter(|rows| rows.measured_overflow() >= overflow_to_measure);
         if let Some(rows) = held.as_ref().filter(|rows| self.knows_rows_read_as_arena(rows)) {
             return Rc::clone(rows);
+        }
+        // Where the owner publishes rows anew for certain, the host lets go of the ones it has first, so that the
+        // owner writes the chunks nothing else holds in place rather than copying them. Rows an outer call still
+        // reads stay with it.
+        let held = held.filter(|rows| {
+            !self
+                .facts
+                .get()
+                .is_some_and(|facts| facts.rows_version.is_past(rows.version()))
+        });
+        if held.is_none() {
+            self.let_go_of_rows();
         }
         let held_version = held.as_ref().map(|rows| rows.version());
         let published = self.ask(wait, |state| {
@@ -1423,7 +1507,11 @@ impl DocumentHost {
                 *self.rows.borrow_mut() = Some(Rc::clone(&rows));
                 rows
             }
-            None => held.expect("the owner keeps only rows the host holds"),
+            None => {
+                let rows = held.expect("the owner keeps only rows the host holds");
+                *self.rows.borrow_mut() = Some(Rc::clone(&rows));
+                rows
+            }
         }
     }
 

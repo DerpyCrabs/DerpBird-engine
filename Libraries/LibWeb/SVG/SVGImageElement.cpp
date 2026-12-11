@@ -17,6 +17,7 @@
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/SharedResourceRequest.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
+#include <LibWeb/Layout/LayoutRustFFI.h>
 #include <LibWeb/Namespace.h>
 #include <LibWeb/PaintTiming/PaintTiming.h>
 #include <LibWeb/Painting/PaintFacts.h>
@@ -40,17 +41,7 @@ void SVGImageElement::finalize()
 void SVGImageElement::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
-    SVGURIReferenceMixin::visit_edges(visitor);
     visitor.visit(m_resource_request);
-    visitor.visit(m_preserve_aspect_ratio);
-}
-
-// https://svgwg.org/svg2-draft/embedded.html#__svg__SVGImageElement__preserveAspectRatio
-GC::Ref<SVGAnimatedPreserveAspectRatio> SVGImageElement::preserve_aspect_ratio_for_bindings()
-{
-    if (!m_preserve_aspect_ratio)
-        m_preserve_aspect_ratio = SVGAnimatedPreserveAspectRatio::create(*this);
-    return *m_preserve_aspect_ratio;
 }
 
 void SVGImageElement::adopted_from(DOM::Document& old_document)
@@ -101,10 +92,10 @@ void SVGImageElement::attribute_changed(Utf16FlyString const& name, Optional<Utf
 SVG::PreserveAspectRatio SVGImageElement::preserve_aspect_ratio() const
 {
     // An unparseable value is the initial value, xMidYMid meet.
-    auto value = get_attribute(SVG::AttributeNames::preserveAspectRatio);
-    if (!value.has_value())
-        return {};
-    return parse_preserve_aspect_ratio(*value).value_or({});
+    u8 align = 0;
+    u8 meet_or_slice = 0;
+    Layout::RustFFI::rust_svg_preserve_aspect_ratio(this, &align, &meet_or_slice);
+    return { static_cast<PreserveAspectRatio::Align>(align), static_cast<PreserveAspectRatio::MeetOrSlice>(meet_or_slice) };
 }
 
 // https://www.w3.org/TR/SVG2/linking.html#processingURL
@@ -212,7 +203,7 @@ void SVGImageElement::fire_event_for_fetch(u64 fetch_id, Utf16FlyString const& e
         if (fetch_id != self.m_current_fetch_id)
             return;
         self.m_load_event_delayer.clear();
-        self.dispatch_event(DOM::Event::create(event_name, HighResolutionTime::current_high_resolution_time(HTML::relevant_global_object(self))));
+        self.dispatch_event(DOM::Event::create(event_name, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(self))));
     }));
 }
 
@@ -221,13 +212,6 @@ GC::Ptr<HTML::DecodedImageData> SVGImageElement::decoded_image_data() const
     if (!m_resource_request)
         return nullptr;
     return m_resource_request->image_data();
-}
-
-void SVGImageElement::decoded_image_data_did_update()
-{
-    // An SVG image works out its natural size again after it redraws itself or changes color scheme.
-    CSS::record_element_replaced_content_input(*this);
-    Painting::push_replaced_image_paint_facts(*this, *this);
 }
 
 }

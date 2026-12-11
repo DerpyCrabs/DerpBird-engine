@@ -95,6 +95,12 @@ WEB_API void publish_withheld_element_features(StyleEngine&, StyleComputer&, Lay
 
 // Called while the subtree is still linked, so its old relations are still readable.
 WEB_API void record_subtree_disconnecting(DOM::Node&);
+// The same, given the subtree's shadow-including inclusive descendants in shadow-including tree order.
+WEB_API void record_subtree_disconnecting(DOM::Node&, ReadonlySpan<GC::Ref<DOM::Node>>);
+// The same for the first children of the node, which leave together in tree order while each is still linked to the
+// node and to its siblings, given the shadow-including inclusive descendants of those children in shadow-including tree
+// order.
+WEB_API void record_first_children_disconnecting(DOM::Node&, ReadonlySpan<GC::Ref<DOM::Node>>);
 
 // Report that an element moved without leaving the tree. `moveBefore()` keeps the element's state
 // and its identity, so nothing disconnects and nothing connects, and only its relations move.
@@ -174,6 +180,7 @@ WEB_API bool can_record_element_state_change(DOM::Element&);
 // Whether nothing reads the validity of the element, which notes it as withheld from the engine.
 WEB_API bool element_validity_is_withheld(DOM::Element&);
 WEB_API void record_element_state_changed(DOM::Element&, PseudoClass, bool new_value);
+WEB_API void defer_validity_states(DOM::Element&);
 
 // Called before each style flush. The user-agent and user origins have no sheet list to announce
 // themselves from, so the engine is told about them from here.

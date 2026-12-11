@@ -448,7 +448,6 @@ pub struct FfiVideoPaintFacts {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
-#[expect(dead_code, reason = "C++ constructs the variants")]
 pub enum FfiSvgGradientSpreadMethod {
     #[default]
     Pad,
@@ -458,7 +457,6 @@ pub enum FfiSvgGradientSpreadMethod {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
-#[expect(dead_code, reason = "C++ constructs the variants")]
 pub enum FfiSvgGradientKind {
     #[default]
     Linear,
@@ -536,9 +534,8 @@ pub struct FfiVectorImageRenderRequest {
     pub css_height: crate::css::css_pixels::CssPixels,
     pub raster_scale: f32,
     pub color_scheme: u8,
-    pub force_dark_enabled: bool,
-    pub force_dark_foreground_threshold: i32,
-    pub force_dark_background_threshold: i32,
+    /// Whether a force-dark page draws the image, which the host then classifies for force dark.
+    pub classifies_for_force_dark: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -627,15 +624,6 @@ pub struct FfiSnapDestination<'a> {
     pub evaluated_y: bool,
     pub snapped_areas_x: ak::Span<'a, FfiSnapAreaIdentity>,
     pub snapped_areas_y: ak::Span<'a, FfiSnapAreaIdentity>,
-}
-
-#[repr(C)]
-pub struct FfiSnapAreaDomRelations {
-    pub context: *mut c_void,
-    pub area_contains_focused_node: unsafe extern "C" fn(*mut c_void, FfiSnapAreaIdentity) -> bool,
-    pub area_contains_targeted_element: unsafe extern "C" fn(*mut c_void, FfiSnapAreaIdentity) -> bool,
-    pub element_of_area_is_ancestor_of_element_of:
-        unsafe extern "C" fn(*mut c_void, FfiSnapAreaIdentity, FfiSnapAreaIdentity) -> bool,
 }
 
 /// How a recording that is published has the host render its SVG images. The fields are private: the callback is

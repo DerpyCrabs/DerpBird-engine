@@ -60,12 +60,13 @@ impl PaintScope {
 
     /// Whether every box the scope paints has the owner on its containing block chain, so that what the owner
     /// gathers along that chain covers the whole scope. A walk below the owner only meets boxes laid out against it
-    /// when the owner forms the containing block of its children: an inline box or a table row does not.
+    /// when the owner forms the containing block of its children: an inline box or a table row does not. An owner
+    /// that cannot have children, as a canvas or an image, has no box below it to paint.
     pub(crate) fn paints_only_what_its_owner_contains(self, arena: &impl PaintRead) -> bool {
         let Some(row) = arena.node(self.owner) else {
             return false;
         };
-        if row.kind() == NodeKind::Viewport {
+        if row.kind() == NodeKind::Viewport || !node_facts::node_can_have_children(&row) {
             return true;
         }
         if !node_facts::node_forms_containing_block_for_children(&row, row.style()) {
@@ -216,6 +217,21 @@ fn enclosing_stacking_context(
     context
 }
 
+/// Whether `paintable` is a child of an SVG box. SVG content paints in tree order, so the walk of that content paints
+/// a child that establishes a stacking context between its siblings, and the stacking context around the SVG content
+/// does not paint it after its own in-flow content.
+/// https://svgwg.org/svg2-draft/render.html#RenderingOrder
+/// "A stacking context is atomic from the point of view of its parent stacking context; elements in ancestor stacking
+/// contexts may not come between any of its elements."
+/// "[...] the back to front stacking order for a stacking context created by an SVG element is:
+///  - the background and borders of the element forming the stacking context, if any
+///  - descendants, in tree order"
+pub(crate) fn is_painted_at_its_place_in_svg_content(arena: &impl PaintRead, paintable: NodeSlotId) -> bool {
+    paint_order::paint_parent(arena, paintable)
+        .and_then(|parent| arena.node_kind_if_live(parent))
+        .is_some_and(|kind| kind == NodeKind::SVGSVGBox || node_facts::kind_is_svg_box(kind))
+}
+
 /// A producer of the scope's owner in paint order. A box phase is up to three producers of the
 /// recorder; an SVG root paints its background, border and content in the foreground pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -314,7 +330,7 @@ enum PaintOrderFlag {
     Box,
     SvgRoot,
     CollapsedBorders,
-    HiddenColumns,
+    HiddenFromDisplay,
     HasZIndex,
     AtomicInlineContent,
     FormsContainingBlockForChildren,
@@ -364,12 +380,12 @@ impl PaintOrderInputs {
         let display = style_queries::display(arena, row);
         let kind = arena.node_kind_if_live(row);
         let z_index = style_queries::z_index(arena, row);
-        let (collapsed_borders, hidden_columns, committed_containing_block) =
+        let (collapsed_borders, hidden_from_display, committed_containing_block) =
             arena.with_committed_fragment_link(row, |link| {
                 link.map_or((false, false, NodeSlotId::INVALID), |link| {
                     (
                         link.fragment.collapsed_table_borders().is_some(),
-                        link.placement.hidden_by_collapsed_columns(),
+                        link.placement.hidden_by_collapsed_columns() || link.placement.hidden_by_position_visibility(),
                         link.placement.containing_block,
                     )
                 })
@@ -407,7 +423,7 @@ impl PaintOrderInputs {
             (Box, kind == Some(NodeKind::Box)),
             (SvgRoot, kind == Some(NodeKind::SVGSVGBox)),
             (CollapsedBorders, collapsed_borders),
-            (HiddenColumns, hidden_columns),
+            (HiddenFromDisplay, hidden_from_display),
             (HasZIndex, z_index.is_some()),
             (AtomicInlineContent, atomic_inline_content),
             (
@@ -650,6 +666,12 @@ impl<R: PaintRead, LeavesOut: PlanLeavesOut> PaintOrderBuilder<'_, R, LeavesOut>
         self.append_child_scope(PaintScope::stacking_context(owner));
     }
 
+    fn append_hoisted_stacking_context(&mut self, owner: NodeSlotId) {
+        if !is_painted_at_its_place_in_svg_content(self.layout_arena, owner) {
+            self.append_stacking_context(owner);
+        }
+    }
+
     fn append_child_scope(&mut self, scope: PaintScope) {
         let owner_inputs = self.inputs(scope.owner);
         if self.leaves_out.leaves_out_child_scope(scope, owner_inputs) {
@@ -697,23 +719,6 @@ impl<R: PaintRead, LeavesOut: PlanLeavesOut> PaintOrderBuilder<'_, R, LeavesOut>
             self.append_box_phase(PaintPhase::Background);
             self.append_box_phase(PaintPhase::Border);
             self.append_svg_box_foreground();
-            // An `<svg>` that establishes a stacking context still has descendants that establish
-            // one of their own - a `<foreignObject>` always does - and those are painted by their
-            // own context rather than by the SVG walk.
-            if let Some(entries) = &entries {
-                for entry in entries.negative_z_index_child_contexts() {
-                    self.append_stacking_context(entry.slot);
-                }
-                for &descendant in &entries.stack_level_zero_boxes {
-                    if self.layout_arena.paintable_row_is_populated(descendant) && self.has_stacking_context(descendant)
-                    {
-                        self.append_stacking_context(descendant);
-                    }
-                }
-                for entry in entries.positive_z_index_child_contexts() {
-                    self.append_stacking_context(entry.slot);
-                }
-            }
             self.append_box_phase(PaintPhase::Outline);
             if self.paint_overlay {
                 self.append_box_phase(PaintPhase::Overlay);
@@ -733,7 +738,7 @@ impl<R: PaintRead, LeavesOut: PlanLeavesOut> PaintOrderBuilder<'_, R, LeavesOut>
         // https://github.com/w3c/csswg-drafts/issues/2717
         if let Some(entries) = &entries {
             for entry in entries.negative_z_index_child_contexts() {
-                self.append_stacking_context(entry.slot);
+                self.append_hoisted_stacking_context(entry.slot);
             }
         }
 
@@ -776,7 +781,7 @@ impl<R: PaintRead, LeavesOut: PlanLeavesOut> PaintOrderBuilder<'_, R, LeavesOut>
             for &descendant in &entries.stack_level_zero_boxes {
                 debug_assert!(self.layout_arena.paintable_row_is_populated(descendant));
                 if self.layout_arena.paintable_row_is_populated(descendant) {
-                    self.append_stacking_context(descendant);
+                    self.append_hoisted_stacking_context(descendant);
                 }
                 self.append_overlays_after(position, &mut overlays);
                 position += 1;
@@ -790,7 +795,7 @@ impl<R: PaintRead, LeavesOut: PlanLeavesOut> PaintOrderBuilder<'_, R, LeavesOut>
         // https://github.com/w3c/csswg-drafts/issues/2717
         if let Some(entries) = &entries {
             for entry in entries.positive_z_index_child_contexts() {
-                self.append_stacking_context(entry.slot);
+                self.append_hoisted_stacking_context(entry.slot);
                 self.append_overlays_after(position, &mut overlays);
                 position += 1;
             }

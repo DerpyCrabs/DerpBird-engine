@@ -169,7 +169,7 @@ public:
     MediaTrackCapabilities get_capabilities() const { return {}; }
     MediaTrackConstraints const& get_constraints() const;
     MediaTrackSettings const& get_settings() const;
-    GC::Ref<WebIDL::Promise> apply_constraints(JS::Object const& relevant_global_object, Optional<MediaTrackConstraints> constraints);
+    void apply_constraints(Optional<MediaTrackConstraints> constraints, GC::Ref<WebIDL::Promise>);
     void set_settings(MediaTrackSettings settings);
     // The size of the latest picture from a source that gives pictures, which it does whether or not it is enabled.
     Optional<Gfx::IntSize> video_picture_size() const
@@ -182,8 +182,6 @@ public:
     Optional<Utf16String> device_id() const;
     u32 sample_rate_hz() const;
     u32 channel_count() const;
-
-    u64 provider_id() const { return m_provider_id; }
 
     void add_audio_sink(NonnullRefPtr<AudioFrameSink>);
     void remove_audio_sink(AudioFrameSink const&);
@@ -225,8 +223,6 @@ private:
     void audio_source_ended();
     void update_audio_silence_state() { m_audio_fanout->set_silenced(!m_enabled || m_muted || m_state == MediaStreamTrackState::Ended); }
 
-    static Atomic<u64> s_next_provider_id;
-
     MediaStreamTrackKind m_kind { MediaStreamTrackKind::Audio };
     Utf16String m_id;
     Utf16String m_label;
@@ -238,7 +234,6 @@ private:
     MediaTrackSettings m_settings;
     Optional<Utf16String> m_platform_device_id;
 
-    u64 m_provider_id { 0 };
     GC::Weak<MediaDevices> m_media_devices;
 
     EndedCallbackId m_next_ended_callback_id { 1 };

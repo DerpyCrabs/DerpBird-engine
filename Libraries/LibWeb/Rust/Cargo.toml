@@ -24,6 +24,7 @@ libcompress_rust = { path = "../../LibCompress/Rust" }
 libgc_api = { path = "../../LibGC/RustAPI" }
 libgfx_rust = { path = "../../LibGfx/Rust", default-features = false }
 libipc_rust = { path = "../../LibIPC/Rust" }
+libtextcodec_rust = { path = "../../LibTextCodec/Rust" }
 liburl_rust = { path = "../../LibURL/Rust", default-features = false }
 libxml_rust = { path = "../../LibXML/Rust" }
 libweb_html_tokenizer = { path = "../HTML/Parser/Rust" }
@@ -35,6 +36,7 @@ smallvec = { version = "1.16.5", features = ["const_generics", "union"] }
 
 [build-dependencies]
 cbindgen = "0.29"
+ladybird_build_support = { path = "../../../Meta/RustBuildSupport" }
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 
 [dev-dependencies]

@@ -19,7 +19,7 @@ class WEB_API DedicatedWorkerGlobalScope
 public:
     virtual ~DedicatedWorkerGlobalScope() override;
 
-    WebIDL::ExceptionOr<void> post_message(JS::Realm&, JS::Value message, GC::RootVector<GC::Ref<JS::Object>> const& transfer);
+    GC::Ref<MessagePort> internal_port() const { return *m_internal_port; }
 
     void close();
 
@@ -32,8 +32,6 @@ public:
     // Requests a near-term "update the rendering of that dedicated worker" pass:
     // run pending animation frame callbacks and commit OffscreenCanvas frames.
     void schedule_rendering_update();
-
-    void set_onmessage(WebIDL::CallbackType* callback);
 
     virtual void finalize() override;
 

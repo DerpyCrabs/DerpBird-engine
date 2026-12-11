@@ -34,6 +34,8 @@
 #include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/CanonicalWindow.h>
 #include <LibWebView/CookieJar.h>
+#include <LibWebView/ExtensionPopup.h>
+#include <LibWebView/ExtensionRegistry.h>
 #include <LibWebView/FileSystemStore.h>
 #include <LibWebView/GamepadManager.h>
 #include <LibWebView/HSTSStore.h>
@@ -45,6 +47,7 @@
 #include <LibWebView/PictureInPictureManager.h>
 #include <LibWebView/RecordingNotificationBackend.h>
 #include <LibWebView/RequestServerManager.h>
+#include <LibWebView/ServiceWorkerRegistry.h>
 #include <LibWebView/ViewImplementation.h>
 #include <LibWebView/WebContentClient.h>
 #include <LibWebView/WebContentTestClient.h>
@@ -86,6 +89,59 @@ void WebContentClient::did_remove_blob_url_entries(Web::PageId page_id, Web::HTM
     // NB: A closed page's environments went with it, so its process can only revoke the entries it added itself.
     if (may_act_for_page(page_id))
         m_session->blob_url_store->remove_entries_added_by(urls, WeakPtr<WebContentClient> { *this });
+}
+
+// The process lets go of a lookup once it has a result, so it gets one even when the page that asked has closed.
+void WebContentClient::did_request_service_worker_registration(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, u64 request_id, URL::URL client_url)
+{
+    if (auto* open_page = page(page_id)) {
+        open_page->did_request_service_worker_registration(move(environment_id), request_id, move(client_url));
+        return;
+    }
+    async_service_worker_registration_lookup_finished(request_id, {});
+}
+
+void WebContentClient::did_request_service_worker_registrations(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, u64 request_id)
+{
+    if (auto* open_page = page(page_id)) {
+        open_page->did_request_service_worker_registrations(move(environment_id), request_id);
+        return;
+    }
+    async_service_worker_registration_lookup_finished(request_id, {});
+}
+
+void WebContentClient::did_request_navigation_preload(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, u64 request_id, u64 registration_id, Web::ServiceWorker::ServiceWorkerNavigationPreloadOperation operation, ByteString header_value)
+{
+    if (auto* open_page = page(page_id)) {
+        open_page->did_request_navigation_preload(move(environment_id), request_id, registration_id, operation, move(header_value));
+        return;
+    }
+    async_navigation_preload_settled(request_id, {});
+}
+
+// The process waits for the result, so it gets one even when the page that asked has closed.
+void WebContentClient::did_request_cache_storage_operation(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, u64 request_id, Web::ServiceWorker::CacheStorageRequest request)
+{
+    if (auto* open_page = page(page_id)) {
+        open_page->did_request_cache_storage_operation(move(environment_id), request_id, move(request));
+        return;
+    }
+    async_cache_storage_operation_finished(request_id, Web::ServiceWorker::CacheStorageError::InvalidStateError);
+}
+
+// The registry waits for every process it asked, so this reaches it even when the page that answers has closed.
+void WebContentClient::did_provide_service_worker_client_snapshots(Web::PageId, u64 gather_id, Vector<Web::ServiceWorker::ServiceWorkerClientSnapshot> snapshots)
+{
+    // A process describes only the clients that it hosts.
+    snapshots.remove_all_matching([&](auto const& snapshot) { return !hosted_environment(snapshot.id).has_value(); });
+    session().service_worker_registry->client_did_provide_service_worker_client_snapshots(gather_id, ServiceWorkerClientConnection { *this }, move(snapshots));
+}
+
+void WebContentClient::did_navigate_service_worker_client(Web::PageId, u64 navigation_id, Optional<Web::ServiceWorker::ServiceWorkerJobError> error, Optional<Web::ServiceWorker::ServiceWorkerClientSnapshot> window_client, Optional<Utf16String> started_navigation_id)
+{
+    if (window_client.has_value() && !hosted_environment(window_client->id).has_value())
+        window_client = {};
+    session().service_worker_registry->client_did_navigate_service_worker_client(navigation_id, ServiceWorkerClientConnection { *this }, error, move(window_client), move(started_navigation_id));
 }
 
 void WebContentClient::close_worker_agent(Web::PageId page_id, Web::HTML::WorkerAgentId agent_id, Web::HTML::WorkerAgentOwnerToken owner_token)
@@ -270,6 +326,44 @@ Optional<WebContentClient&> WebContentClient::client_for_compositor_context_id(W
         return IterationDecision::Break;
     });
     return client;
+}
+
+void WebContentClient::set_hosted_extension_uuid(String uuid)
+{
+    // NB: A process acts for one extension at most, for as long as it lives, and never for one it hosts a page of
+    //     later.
+    if (m_hosted_extension_uuid.has_value()) {
+        if (m_hosted_extension_uuid != uuid)
+            dbgln("WebContent process acting for extension {} also hosts a page of extension {}", *m_hosted_extension_uuid, uuid);
+        return;
+    }
+    m_hosted_extension_uuid = move(uuid);
+    // NB: The process builds the API of the extension's pages from this, which it gets before any of them is created.
+    //     Extensions load as the browser starts and stay until it ends, so an extension that is not found now is never
+    //     found, and the bootstrap never changes. Unloading or reloading an extension must end the processes that act
+    //     for it.
+    if (auto extension = hosted_extension())
+        async_set_hosted_extension(*m_hosted_extension_uuid, extension->api_bootstrap_json());
+}
+
+RefPtr<Extension> WebContentClient::hosted_extension() const
+{
+    if (!m_hosted_extension_uuid.has_value())
+        return nullptr;
+    return Application::extension_registry().find_by_uuid(*m_hosted_extension_uuid);
+}
+
+RefPtr<WebContentClient> WebContentClient::process_hosting_extension(StringView extension_uuid, IsPrivate is_private)
+{
+    RefPtr<WebContentClient> process;
+    for_each_client([&](WebContentClient& client) {
+        if (client.is_open() && !client.has_requested_close() && client.is_private() == is_private && client.hosted_extension_uuid() == extension_uuid) {
+            process = client;
+            return IterationDecision::Break;
+        }
+        return IterationDecision::Continue;
+    });
+    return process;
 }
 
 void WebContentClient::gamepad_play_effect(Web::Gamepad::GamepadHandle handle, Web::Gamepad::GamepadEffect effect)
@@ -593,7 +687,7 @@ void WebContentClient::close_page_of_closed_tab(Web::PageId page_id)
             page->set_detached_close_pending(false);
         // NB: The process can stay alive for other pages or for a shared worker, and the document must not go on in it.
         //     Its close steps run through the traversable that is going away, so it cannot close by itself.
-        if (!page->detached_close_pending() || WorkerAgentManager::the().hosts_shared_worker(*this))
+        if (!page->detached_close_pending() || WorkerAgentManager::the().hosts_shared_worker(*this) || WorkerAgentManager::the().hosts_service_worker(*this))
             page->async_discard_embedded_page();
         PictureInPictureManager::the().close_window_and_its_page(*page);
         // NB: Other tabs can keep the process alive, so its page has to go as well.
@@ -604,12 +698,6 @@ void WebContentClient::close_page_of_closed_tab(Web::PageId page_id)
     forget_compositor_context(Web::compositor_context_id_for_page(page_id));
     release_unneeded_representing_pages();
     close_server_if_unused();
-}
-
-void WebContentClient::fail_renderer_owned_downloads()
-{
-    for (auto& page : m_pages)
-        page.value->fail_renderer_owned_downloads();
 }
 
 void WebContentClient::register_embedded_page(Web::PageId page_id, CanonicalTraversable& traversable)
@@ -737,7 +825,7 @@ void WebContentClient::close_server_if_unused()
         any_detached_close_pending |= page.value->detached_close_pending();
     }
 
-    if (WorkerAgentManager::the().hosts_shared_worker(*this))
+    if (WorkerAgentManager::the().hosts_shared_worker(*this) || WorkerAgentManager::the().hosts_service_worker(*this))
         return;
 
     if (!any_detached_close_pending) {
@@ -842,7 +930,9 @@ void WebContentClient::did_lose_process()
         if (page.displays_tab()) {
             auto const& view = page.view();
             lost.view_id = view.view_id();
-            lost.shows_crash_screen = !view.owner_view_id().has_value();
+            // NB: The background page of a WebExtension has no tab to show a crash screen in, and its extension
+            //     starts it again.
+            lost.shows_crash_screen = !view.owner_view_id().has_value() && !view.is_extension_background_page();
         }
         lost_pages.append(move(lost));
         return IterationDecision::Continue;
@@ -860,7 +950,6 @@ void WebContentClient::did_lose_process()
         lost.page->traversable().remove_page(*lost.page);
 
     cancel_navigation_transactions();
-    fail_renderer_owned_downloads();
     remove_blob_url_entries();
     StorageAreaRegistry::the().remove_listener(*this);
 
@@ -893,6 +982,8 @@ void WebContentClient::did_lose_process()
 // Deferred like the loss itself, so the view reads this after it has taken on its crash state. A crash makes one report,
 // so one of the views it took down is offered it. Offering it to several would let each send it, uploading it more than
 // once and removing it from under the others.
+// FIXME: A crash that takes down only the background page of an extension offers its report to no view, as that page
+//        has no tab. The page that manages extensions should offer it, once the browser has one.
 void WebContentClient::did_save_crash_report(ByteString const& report_name)
 {
     Core::deferred_invoke([view_ids = m_crashed_view_ids, report_name] {
@@ -989,6 +1080,40 @@ Messages::WebContentClient::DidRequestNotificationsStateForTestingResponse WebCo
     if (auto* recording_backend = NotificationManager::the().backend().as_recording_backend())
         return recording_backend->state_json(page_id, NotificationManager::the().ids_without_a_page_for_testing(page_id));
     return "{}"_string;
+}
+
+Messages::WebContentClient::DidRequestOpenExtensionPopupForTestingResponse WebContentClient::did_request_open_extension_popup_for_testing(Web::PageId page_id, String extension_id)
+{
+    // NB: Only the user opens the popup of an extension, with a click on its toolbar button.
+    if (Application::web_content_options().is_test_mode != IsTestMode::Yes) {
+        did_misbehave("did_request_open_extension_popup_for_testing"sv, "not a test"sv);
+        return String {};
+    }
+    auto* page = this->page(page_id);
+    auto* view = page ? page->view_if_exists() : nullptr;
+    if (!view)
+        return "The page has no view"_string;
+    if (auto url = Application::the().extension_popup_url(*view, extension_id); url.is_error())
+        return url.release_error();
+    // NB: The popup's page may go to the process that waits for this answer, so it opens after the answer.
+    Core::deferred_invoke([view_id = view->view_id(), extension_id = move(extension_id)] {
+        auto view = ViewImplementation::find_view_by_id(view_id);
+        if (!view.has_value())
+            return;
+        if (auto result = Application::the().open_extension_popup(*view, extension_id); result.is_error())
+            warnln("Unable to open the popup of the extension {}: {}", extension_id, result.error());
+    });
+    return String {};
+}
+
+Messages::WebContentClient::DidRequestExtensionPopupStateForTestingResponse WebContentClient::did_request_extension_popup_state_for_testing(Web::PageId page_id)
+{
+    auto* page = this->page(page_id);
+    auto* view = page ? page->view_if_exists() : nullptr;
+    auto* popup = view ? Application::the().extension_popup_of_tab(view->view_id()) : nullptr;
+    if (Application::web_content_options().is_test_mode != IsTestMode::Yes || !popup)
+        return "null"_string;
+    return popup->state_for_testing(*view);
 }
 
 Messages::WebContentClient::DidRequestIsUserVerifyingPlatformAuthenticatorAvailableResponse WebContentClient::did_request_is_user_verifying_platform_authenticator_available(Web::PageId page_id)
@@ -1191,14 +1316,6 @@ Messages::WebContentClient::SetPointerLockResponse WebContentClient::set_pointer
     if (auto* page = this->page(page_id))
         return page->set_pointer_lock(enabled, raw);
     return { false };
-}
-
-Messages::WebContentClient::DidStartDownloadWithoutRequestResponse WebContentClient::did_start_download_without_request(Web::PageId page_id, URL::URL url, ByteString suggested_filename, Optional<u64> total_size)
-{
-    if (auto* page = this->page(page_id))
-        return page->did_start_download_without_request(move(url), move(suggested_filename), total_size);
-
-    return Optional<u64> {};
 }
 
 Messages::WebContentClient::DidRequestNewWebViewResponse WebContentClient::did_request_new_web_view(Web::PageId page_id, Web::HTML::ActivateTab activate_tab, Web::HTML::WebViewHints hints, Web::HTML::CrossProcessId current_navigable_id, Utf16String name, bool no_opener, Optional<URL::URL> current_document_base_url)
@@ -1422,20 +1539,27 @@ Messages::WebContentClient::DidLoseRequestServerConnectionResponse WebContentCli
     return move(connection.value().handle);
 }
 
-Messages::WebContentClient::RequestMediaServerConnectionResponse WebContentClient::request_media_server_connection()
+void WebContentClient::request_media_server_connection()
 {
-    auto connection = connect_new_media_server_client(m_media_server_client, child_id(), is_private(), [weak_self = make_weak_ptr<WebContentClient>()]() -> ErrorOr<IPC::TransportHandle> {
+    // A MediaServer cannot take in new platform features once it is running, so it is not launched without them.
+    Application::the().when_platform_features_are_current([weak_self = make_weak_ptr<WebContentClient>()] {
         auto self = weak_self.strong_ref();
-        if (!self)
-            return Error::from_string_literal("The WebContent process is gone");
-        return self->connect_audio_server_client();
+        if (!self || !self->is_open())
+            return;
+        auto connection = connect_new_media_server_client(self->m_media_server_client, self->child_id(), self->is_private(), [weak_self]() -> ErrorOr<IPC::TransportHandle> {
+            auto self = weak_self.strong_ref();
+            if (!self)
+                return Error::from_string_literal("The WebContent process is gone");
+            return self->connect_audio_server_client();
+        });
+        if (connection.is_error()) {
+            warnln("Unable to connect a MediaServer client: {}", connection.error());
+            self->async_media_server_connection_ready(OptionalNone {});
+            return;
+        }
+        self->m_media_server_client_id = connection.value().client_id;
+        self->async_media_server_connection_ready(move(connection.value().handle));
     });
-    if (connection.is_error()) {
-        warnln("Unable to connect a MediaServer client: {}", connection.error());
-        return OptionalNone {};
-    }
-    m_media_server_client_id = connection.value().client_id;
-    return move(connection.value().handle);
 }
 
 void WebContentClient::request_video_presentation_channel()

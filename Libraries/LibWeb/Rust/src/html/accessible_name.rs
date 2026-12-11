@@ -34,6 +34,8 @@ use crate::html::aria_role::role_from_raw;
 use crate::html::input_state::type_state;
 use crate::html::presentational_hints::attribute;
 use crate::stage::MainThread;
+use libwebcommon_rust::infra::character_types;
+use libwebcommon_rust::infra::strings::strip_and_collapse_ascii_whitespace;
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
@@ -70,17 +72,12 @@ fn to_vec(string: &ak::Utf16String) -> Vec<u16> {
     text
 }
 
-/// AK's is_ascii_space(), which Utf16View::is_ascii_whitespace() asks of each code unit.
-fn is_ascii_space(unit: u16) -> bool {
-    matches!(unit, 0x09..=0x0D | 0x20)
-}
-
 fn is_ascii_whitespace(units: Utf16StringUnits<'_>) -> bool {
     match units {
         Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => {
-            units.iter().all(|&unit| is_ascii_space(u16::from(unit)))
+            units.iter().all(|&unit| character_types::is_ascii_whitespace(unit))
         }
-        Utf16StringUnits::Utf16(units) => units.iter().all(|&unit| is_ascii_space(unit)),
+        Utf16StringUnits::Utf16(units) => units.iter().all(|&unit| character_types::is_ascii_whitespace(unit)),
     }
 }
 
@@ -303,7 +300,9 @@ impl Computation<'_, '_> {
                     // falls back to aria-label” subtest at https://wpt.fyi/results/accname/name/comp_labelledby.html won’t pass
                     // unless we do this check.
                     // https://github.com/w3c/aria/issues/2388
-                    if total_accumulated_text.iter().all(|&unit| is_ascii_space(unit))
+                    if total_accumulated_text
+                        .iter()
+                        .all(|&unit| character_types::is_ascii_whitespace(unit))
                         && let Some(label) = self.non_blank_aria_label(element)
                     {
                         return Some(to_vec(&label));
@@ -694,27 +693,7 @@ impl Computation<'_, '_> {
 /// AD-HOC: The definition doesn't strip the ends, but Gecko/WebKit/Blink all trim before they collapse: Gecko
 /// LocalAccessible::DirectName, WebKit AccessibilityNodeObject::textUnderElement, Blink AXObject::SimplifyName.
 fn to_flat_string(text: &[u16]) -> ak::Utf16String {
-    // https://infra.spec.whatwg.org/#strip-and-collapse-ascii-whitespace
-    let is_whitespace = |unit: u16| matches!(unit, 0x09 | 0x0A | 0x0C | 0x0D | 0x20);
-    // Replace any sequence of one or more consecutive code points that are ASCII whitespace in the string with a
-    // single U+0020 SPACE code point,
-    let mut flat = Vec::with_capacity(text.len());
-    for &unit in text {
-        if is_whitespace(unit) {
-            if flat.last() != Some(&u16::from(b' ')) {
-                flat.push(u16::from(b' '));
-            }
-            continue;
-        }
-        flat.push(unit);
-    }
-    // ...and then remove any leading and trailing ASCII whitespace from that string.
-    let start = flat.iter().position(|&unit| !is_whitespace(unit)).unwrap_or(flat.len());
-    let end = flat
-        .iter()
-        .rposition(|&unit| !is_whitespace(unit))
-        .map_or(start, |end| end + 1);
-    ak::Utf16String::from_utf16(&flat[start..end])
+    ak::Utf16String::from_utf16(&strip_and_collapse_ascii_whitespace(text))
 }
 
 /// The accessible name of the node, as the raw word of a reference to a string that passes to the caller. C++ passes

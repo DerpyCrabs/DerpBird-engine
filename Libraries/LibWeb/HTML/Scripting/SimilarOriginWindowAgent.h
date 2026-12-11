@@ -9,9 +9,6 @@
 
 #include <AK/OwnPtr.h>
 #include <AK/Vector.h>
-#include <LibGC/RootHashMap.h>
-#include <LibJS/Forward.h>
-#include <LibJS/Runtime/Agent.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/HTML/CustomElements/CustomElementReactionsStack.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
@@ -48,19 +45,15 @@ struct SimilarOriginWindowAgent : public Agent {
 
     // https://html.spec.whatwg.org/multipage/custom-elements.html#current-element-queue
     // A similar-origin window agent's current element queue is the element queue at the top of its custom element reactions stack.
-    auto& current_element_queue() { return custom_element_reactions_stack.element_queue_stack.last(); }
-    auto const& current_element_queue() const { return custom_element_reactions_stack.element_queue_stack.last(); }
+    // NB: See CustomElementReactionsStack::add_to_current_element_queue().
 
-    // https://html.spec.whatwg.org/multipage/custom-elements.html#active-custom-element-constructor-map
-    // Each similar-origin window agent has an associated active custom element constructor map, which is a map of
-    // constructors to CustomElementRegistry objects.
-    GC::RootHashMap<GC::Ref<JS::FunctionObject>, GC::Ptr<CustomElementRegistry>> active_custom_element_constructor_map;
+    // NB: The active custom element constructor map lives in the Rust bindings, see
+    //     Bindings/Rust/src/html/custom_element_algorithms.rs.
 
 private:
     SimilarOriginWindowAgent(CanBlock);
 };
 
-WEB_API SimilarOriginWindowAgent& relevant_similar_origin_window_agent(JS::Object const&);
 WEB_API SimilarOriginWindowAgent& relevant_similar_origin_window_agent(DOM::Node const&);
 WEB_API SimilarOriginWindowAgent& relevant_similar_origin_window_agent(Window const&);
 

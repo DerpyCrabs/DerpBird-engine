@@ -9,19 +9,25 @@
 //! https://dom.spec.whatwg.org/#concept-create-element: the steps that run the custom element constructor. The
 //! elements stay in C++, which runs the steps that only change their state through the exports it declares here.
 
+use core::cell::OnceCell;
 use core::ffi::c_void;
+use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
 
-use libjs_rust::api::{Gc, Realm, Throw, ThrowCompletionOr, Value, Vm, same_value};
+use libjs_rust::api::{Gc, GcRefCell, Object, Realm, Root, Throw, ThrowCompletionOr, Trace, Value, Vm, same_value};
 use libweb_rust::dom::bindings as dom_bindings;
 use libweb_rust::dom::node_class::NodeClassId;
 
+use crate::bindings::Exception;
+use crate::bindings::callback::CallbackFunction;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::dom_node::{DomNode, wrap_wrappable};
+use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::interface::report_an_exception_to_global_object;
 use crate::bindings::lent_string::LentUtf16FlyString;
 use crate::bindings::promise::exception_value;
-use crate::bindings::{CallContext, Exception};
+use crate::bindings::world;
+use crate::bindings::world::with_call_context;
 use crate::html::custom_element_registry::{CustomElementDefinition, definition_from_abi};
 
 unsafe extern "C" {
@@ -31,22 +37,11 @@ unsafe extern "C" {
     /// The custom element registry of the element.
     fn web_html_element_custom_element_registry(element: *mut c_void) -> *mut c_void;
 
-    /// Sets the active custom element constructor map of the surrounding agent of the node's relevant global object for
-    /// the constructor, a function object, to the registry, which can be null. Returns the agent.
-    fn web_html_set_active_custom_element_constructor(
-        node: *mut c_void,
-        constructor: *mut c_void,
-        registry: *mut c_void,
-    ) -> *mut c_void;
-
-    /// Removes the constructor, a function object, from the active custom element constructor map of the agent.
-    fn web_html_remove_active_custom_element_constructor(agent: *mut c_void, constructor: *mut c_void);
-
     /// Sets the custom element state of the element to "precustomized".
     fn web_html_set_custom_element_state_precustomized(element: *mut c_void);
 
-    /// The realm of the relevant settings object of the document.
-    fn web_html_document_relevant_realm(document: *mut c_void) -> *mut c_void;
+    /// The relevant settings object of the document.
+    fn web_html_document_relevant_settings_object(document: *mut c_void) -> *mut c_void;
 
     /// The node document of the node.
     fn web_html_node_document(node: *mut c_void) -> *mut c_void;
@@ -69,23 +64,106 @@ unsafe extern "C" {
     ) -> u8;
 }
 
+/// An entry of the active custom element constructor map: a constructor and its CustomElementRegistry, if any.
+#[derive(Trace)]
+struct ActiveCustomElementConstructor {
+    constructor: CallbackFunction,
+    registry: Option<CppCell>,
+}
+
+thread_local! {
+    // https://html.spec.whatwg.org/multipage/custom-elements.html#active-custom-element-constructor-map
+    // Each similar-origin window agent has an associated active custom element constructor map, which is a map of
+    // constructors to CustomElementRegistry objects.
+    // NB: A thread runs the script of one similar-origin window agent, the one of its VM. The root lives as long as the
+    //     VM, which keeps its roots until it goes away.
+    static ACTIVE_CUSTOM_ELEMENT_CONSTRUCTOR_MAP: OnceCell<ManuallyDrop<Root<'static, GcRefCell<Vec<ActiveCustomElementConstructor>>>>> =
+        const { OnceCell::new() };
+}
+
+fn with_active_custom_element_constructor_map<R>(
+    vm: &'static Vm,
+    steps: impl FnOnce(&GcRefCell<Vec<ActiveCustomElementConstructor>>) -> R,
+) -> R {
+    ACTIVE_CUSTOM_ELEMENT_CONSTRUCTOR_MAP.with(|map| {
+        let root = map.get_or_init(|| ManuallyDrop::new(Root::new(vm, GcRefCell::new(Vec::new()))));
+        steps(root.get())
+    })
+}
+
+/// Sets the active custom element constructor map of the surrounding agent for the constructor to the registry, a
+/// HTML::CustomElementRegistry, which can be null.
+fn set_active_custom_element_constructor(constructor: &CallbackFunction, registry: *mut c_void) {
+    let vm = Vm::of_this_thread();
+    // SAFETY: The caller passes a live registry or null.
+    let registry = NonNull::new(registry).map(|registry| unsafe { CppCell::from_raw(registry.as_ptr()) });
+    with_active_custom_element_constructor_map(vm, |map| {
+        let mut map = map.borrow_mut(vm);
+        let object = constructor.callback_object();
+        if let Some(entry) = map
+            .iter_mut()
+            .find(|entry| entry.constructor.callback_object() == object)
+        {
+            entry.registry = registry;
+        } else {
+            map.push(ActiveCustomElementConstructor {
+                constructor: constructor.clone(),
+                registry,
+            });
+        }
+    });
+}
+
+/// Removes the constructor from the active custom element constructor map of the surrounding agent.
+fn remove_active_custom_element_constructor(constructor: &CallbackFunction) {
+    let vm = Vm::of_this_thread();
+    let object = constructor.callback_object();
+    with_active_custom_element_constructor_map(vm, |map| {
+        map.borrow_mut(vm)
+            .retain(|entry| entry.constructor.callback_object() != object);
+    });
+}
+
+/// Steps 3.1 and 3.2 of the HTMLConstructor steps, https://html.spec.whatwg.org/multipage/dom.html#htmlconstructor:
+/// the registry that the active custom element constructor map of the surrounding agent has for NewTarget, a function
+/// object, which this removes from it, or None if it has none, or has a null registry for it, which it keeps.
+pub(crate) fn take_active_custom_element_constructor_registry(new_target: Gc<Object>) -> Option<CppCell> {
+    let vm = Vm::of_this_thread();
+    with_active_custom_element_constructor_map(vm, |map| {
+        let mut map = map.borrow_mut(vm);
+        let index = map
+            .iter()
+            .position(|entry| entry.constructor.callback_object() == new_target && entry.registry.is_some())?;
+        map.remove(index).registry
+    })
+}
+
 fn cell_ptr<Class>(cell: &LentCppCell<Class>) -> *mut c_void {
     NonNull::from(cell).as_ptr().cast()
 }
 
 /// The realm of the relevant settings object of the document.
-fn document_relevant_realm(document: *mut c_void) -> Gc<Realm> {
-    // SAFETY: The caller passes a live document, whose relevant settings object has a live realm.
-    unsafe {
-        Gc::from_non_null(
-            NonNull::new(web_html_document_relevant_realm(document).cast()).expect("a settings object has a realm"),
-        )
-    }
+pub(crate) fn document_relevant_realm(document: *mut c_void) -> Gc<Realm> {
+    // SAFETY: The caller passes a live document, whose relevant settings object is live.
+    unsafe { CppEnvironmentSettingsObject::from_raw(web_html_document_relevant_settings_object(document)) }.realm()
 }
 
 /// A "NotSupportedError" DOMException with the message, created in the realm.
 fn not_supported_error(vm: &Vm, realm: Gc<Realm>, message: &str) -> Throw {
-    Exception::Dom("NotSupportedError", ak::Utf16String::from_utf8(message)).throw(&CallContext::new(vm, realm))
+    with_call_context(vm, realm, |cx| {
+        Exception::Dom("NotSupportedError", ak::Utf16String::from_utf8(message)).throw(cx)
+    })
+}
+
+/// The result of constructing the constructor of a custom element definition with no arguments, as script of the
+/// world of the constructor sees it, https://webidl.spec.whatwg.org/#construct-a-callback-function
+fn construct_with_no_arguments(vm: &Vm, constructor: &CallbackFunction) -> ThrowCompletionOr<Value> {
+    with_call_context(vm, constructor.callback_realm(), |cx| {
+        constructor
+            .construct(cx, ())
+            .map(world::Value::raw)
+            .map_err(|exception| exception.throw(cx))
+    })
 }
 
 // https://html.spec.whatwg.org/multipage/custom-elements.html#concept-upgrade-an-element
@@ -115,17 +193,11 @@ fn upgrade_an_element(
 
     // 7. Let C be definition's constructor.
     let constructor = definition.constructor();
-    let constructor_object = constructor.callback_object();
 
     // 8. Set the surrounding agent's active custom element constructor map[C] to element's custom element registry.
-    // SAFETY: The element and the constructor are live, and the registry is the element's.
-    let surrounding_agent = unsafe {
-        web_html_set_active_custom_element_constructor(
-            element_ptr,
-            constructor_object.as_ptr().cast(),
-            web_html_element_custom_element_registry(element_ptr),
-        )
-    };
+    // SAFETY: The element is live.
+    let registry = unsafe { web_html_element_custom_element_registry(element_ptr) };
+    set_active_custom_element_constructor(constructor, registry);
 
     // 9. Run the following steps while catching any exceptions:
     let result = (|| {
@@ -150,11 +222,14 @@ fn upgrade_an_element(
 
         let constructor_realm = constructor.callback_realm();
         // SAFETY: An element is a live wrappable.
-        let element_wrapper =
-            unsafe { wrap_wrappable(&CallContext::new(vm, constructor_realm), NonNull::from(element).cast()) };
+        let element_wrapper = unsafe {
+            with_call_context(vm, constructor_realm, |cx| {
+                wrap_wrappable(cx, NonNull::from(element).cast())
+            })
+        };
 
         // 3. Let constructResult be the result of constructing C, with no arguments.
-        let construct_result = constructor.construct(vm, &[])?;
+        let construct_result = construct_with_no_arguments(vm, constructor)?;
 
         // 4. If SameValue(constructResult, element) is false, then throw a TypeError.
         if !same_value(construct_result, Value::from_object(element_wrapper)) {
@@ -171,8 +246,7 @@ fn upgrade_an_element(
 
     // Then, perform the following steps, regardless of whether the above steps threw an exception or not:
     // 1. Remove the surrounding agent's active custom element constructor map[C].
-    // SAFETY: The agent and the constructor are live.
-    unsafe { web_html_remove_active_custom_element_constructor(surrounding_agent, constructor_object.as_ptr().cast()) };
+    remove_active_custom_element_constructor(constructor);
 
     // 2. Remove the last entry from the end of definition's construction stack.
     definition.pop_construction_stack(vm);
@@ -245,19 +319,15 @@ pub unsafe extern "C" fn web_html_construct_autonomous_custom_element_and_report
 
     // 1. Let C be definition’s constructor.
     let constructor = definition.constructor();
-    let constructor_object = constructor.callback_object();
 
     // 2. Set the surrounding agent’s active custom element constructor map[C] to registry.
-    // SAFETY: The document and the constructor are live, and the caller passes a live registry or null.
-    let surrounding_agent = unsafe {
-        web_html_set_active_custom_element_constructor(document_ptr, constructor_object.as_ptr().cast(), registry)
-    };
+    set_active_custom_element_constructor(constructor, registry);
 
     // 3. Run these steps while catching any exceptions:
     let result = (|| -> ThrowCompletionOr<*mut c_void> {
         // 1. Set result to the result of constructing C, with no arguments.
         // NB: IDL does not currently convert the object for us, so we will have to do it here.
-        let constructed_element = constructor.construct(vm, &[])?;
+        let constructed_element = construct_with_no_arguments(vm, constructor)?;
         let Some(result) = constructed_element
             .is_object()
             .then(|| DomNode::of_wrapper(&constructed_element.as_object(), NodeClassId::HTMLElement))
@@ -307,8 +377,7 @@ pub unsafe extern "C" fn web_html_construct_autonomous_custom_element_and_report
     })();
 
     // 4. Remove the surrounding agent’s active custom element constructor map[C].
-    // SAFETY: The agent and the constructor are live.
-    unsafe { web_html_remove_active_custom_element_constructor(surrounding_agent, constructor_object.as_ptr().cast()) };
+    remove_active_custom_element_constructor(constructor);
 
     match result {
         Ok(result) => result,

@@ -298,7 +298,7 @@ void FileDownloader::follow_download_redirect(u64 download_id, HTTP::HeaderList 
     start_download_request(download_id, redirect_url.release_value());
 }
 
-u64 FileDownloader::adopt_download(IsPrivate is_private, URL::URL const& url, LexicalPath destination, Optional<u64> total_size, HTTP::Cookie::SameSiteContext same_site_context, int request_server_client_id, u64 request_server_request_id, int owner_client_id, ResponseFinished on_response_finished, Optional<u64> source_view_id)
+u64 FileDownloader::adopt_download(IsPrivate is_private, URL::URL const& url, LexicalPath destination, Optional<u64> total_size, HTTP::Cookie::SameSiteContext same_site_context, int request_server_client_id, u64 request_server_request_id, int owner_client_id, MayIssueOwnRequests may_issue_own_requests, ResponseFinished on_response_finished, Optional<u64> source_view_id)
 {
     ScopeGuard report_failure = [&] {
         if (on_response_finished)
@@ -311,7 +311,7 @@ u64 FileDownloader::adopt_download(IsPrivate is_private, URL::URL const& url, Le
         return download_id;
 
     active->effective_url = url;
-    active->can_issue_own_requests = true;
+    active->can_issue_own_requests = may_issue_own_requests == MayIssueOwnRequests::Yes;
     active->same_site_context = same_site_context;
 
     // The response lives in the RequestServer of its owner.
@@ -410,7 +410,7 @@ void FileDownloader::handle_segment_headers(u64 download_id, size_t segment_inde
             return;
         }
 
-        if (response_is_rate_limited(response_code)) {
+        if (active->can_issue_own_requests && response_is_rate_limited(response_code)) {
             handle_rate_limited_segment(download_id, segment_index, response_headers);
             return;
         }
@@ -1573,7 +1573,7 @@ bool FileDownloader::restore_persisted_download(DownloadRecord& record)
     LexicalPath temporary_destination { record.temporary_destination };
 
     auto size = FileSystem::size_from_stat(temporary_destination.string());
-    if (size.is_error() || static_cast<u64>(size.value()) < highest_next_offset)
+    if (size.is_error() || size.value() < highest_next_offset)
         return false;
 
     m_downloads.append(Download {

@@ -18,9 +18,13 @@
 use core::cell::OnceCell;
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
+use std::sync::LazyLock;
 
 use libgc_api::Trace;
 
+use super::dispatch;
+use super::dispatch::EVENT_INIT_BUBBLES;
+use super::dispatch::EVENT_INIT_COMPOSED;
 use super::element_core::ELEMENT_EXTRA_FULLSCREEN;
 use super::element_core::ELEMENT_EXTRA_FULLSCREEN_WEBKIT_REQUEST;
 use super::hooks;
@@ -48,6 +52,18 @@ pub enum FullscreenRequestType {
     /// Through the prefixed API, whose events are the prefixed ones.
     WebKit,
 }
+
+/// The names of the fullscreen events, which are too long to be short strings: fullscreenchange, fullscreenerror,
+/// webkitfullscreenchange and webkitfullscreenerror. Only the main thread reads them.
+static FULLSCREEN_EVENT_TYPES: LazyLock<[ak::Utf16FlyString; 4]> = LazyLock::new(|| {
+    [
+        "fullscreenchange",
+        "fullscreenerror",
+        "webkitfullscreenchange",
+        "webkitfullscreenerror",
+    ]
+    .map(ak::Utf16FlyString::from_utf8)
+});
 
 /// The type of a pending fullscreen event.
 #[repr(u8)]
@@ -114,7 +130,7 @@ fn set_flag(element: NodeRef, flag: u8, value: bool) {
 /// Whether the fullscreen flag of `element` is set.
 /// https://fullscreen.spec.whatwg.org/#fullscreen-flag
 #[inline(always)]
-fn fullscreen_flag(element: NodeRef) -> bool {
+pub(crate) fn fullscreen_flag(element: NodeRef) -> bool {
     has_flag(element, ELEMENT_EXTRA_FULLSCREEN)
 }
 
@@ -204,14 +220,27 @@ fn unfullscreen_a_document(main_thread: &mut MainThread<'_>, document: NodeRef) 
 
 /// https://fullscreen.spec.whatwg.org/#fullscreen-an-element
 fn fullscreen_an_element(main_thread: &mut MainThread<'_>, element: NodeRef, request_type: FullscreenRequestType) {
-    // FIXME: Spec issue:  Finding topmost popover ancestor algorithm takes different parameters than those described
-    //        by the fullscreen spec. Since the new algorithm takes 4 parameters, with the new "popover list", we must
-    //        also account for the auto popover list.
+    // FIXME: Spec issue: HTML replaced hide all popovers until with hide popovers until, which takes the document and
+    //        an endpoint that may be null. This runs that, as the show() and showModal() methods of dialog elements do.
     //        See: https://github.com/whatwg/fullscreen/issues/245
     // 1. Let hideUntil be the result of running topmost popover ancestor given element, null, and false.
     // 2. If hideUntil is null, then set hideUntil to element’s node document.
     // 3. Run hide all popovers until given hideUntil, false, and true.
-    popover::hide_all_popovers_until_topmost_popover_ancestor(main_thread, element);
+    popover::hide_popovers_until_topmost_popover_ancestor(main_thread, element);
+
+    // NB: Hiding those popovers fires events, whose listeners can show element as a popover. A fullscreen element
+    //     can't be hidden as a popover, so it is hidden now, before it becomes one.
+    if popover::is_showing(element) {
+        let _ = popover::hide_popover(
+            main_thread,
+            element,
+            popover::FocusPreviousElement::No,
+            popover::FireEvents::No,
+            popover::ThrowExceptions::No,
+            popover::IgnoreDomState::No,
+            None,
+        );
+    }
 
     // 4. Set element’s fullscreen flag.
     set_fullscreen_flag(main_thread, element, true);
@@ -288,11 +317,18 @@ fn run_the_fullscreen_steps(main_thread: &mut MainThread<'_>, document: NodeRef)
                 };
 
                 // 2. Fire an event named type, with its bubbles and composed attributes set to true, at target.
-                let step = match event_type {
-                    PendingFullscreenEventType::Change => FullscreenStep::FireChangeEvent,
-                    PendingFullscreenEventType::Error => FullscreenStep::FireErrorEvent,
-                };
-                hooks::fullscreen_step(main_thread, target, step, request_type == FullscreenRequestType::WebKit);
+                let event_type = &FULLSCREEN_EVENT_TYPES[match (event_type, request_type) {
+                    (PendingFullscreenEventType::Change, FullscreenRequestType::Standard) => 0,
+                    (PendingFullscreenEventType::Error, FullscreenRequestType::Standard) => 1,
+                    (PendingFullscreenEventType::Change, FullscreenRequestType::WebKit) => 2,
+                    (PendingFullscreenEventType::Error, FullscreenRequestType::WebKit) => 3,
+                }];
+                dispatch::fire_an_event(
+                    main_thread,
+                    target,
+                    event_type.raw_identity(),
+                    EVENT_INIT_BUBBLES | EVENT_INIT_COMPOSED,
+                );
             }
         });
     }

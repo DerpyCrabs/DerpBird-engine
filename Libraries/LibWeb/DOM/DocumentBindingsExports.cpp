@@ -5,11 +5,6 @@
  */
 
 #include <AK/Utf16String.h>
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/Realm.h>
-#include <LibWeb/Bindings/RustSerialization.h>
-#include <LibWeb/Bindings/Wrappable.h>
-#include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/CSS/FontFaceSet.h>
 #include <LibWeb/DOM/BindingsGlue.h>
 #include <LibWeb/DOM/DOMImplementation.h>
@@ -18,7 +13,6 @@
 #include <LibWeb/DOM/FragmentDirective.h>
 #include <LibWeb/DOM/NodeList.h>
 #include <LibWeb/DOM/Range.h>
-#include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/CustomElements/CustomElementRegistry.h>
 #include <LibWeb/HTML/HTMLAllCollection.h>
 #include <LibWeb/HTML/HTMLHeadElement.h>
@@ -82,40 +76,8 @@ enum class DocumentObject : u8 {
 
 // The steps of a document without arguments that web_dom_document_run() runs.
 enum class DocumentSteps : u8 {
-    ExitPointerLock,
     WebkitExitFullscreen,
 };
-
-// The queries of the editing commands that web_dom_document_query_command() runs.
-enum class QueryCommand : u8 {
-    Enabled,
-    Indeterm,
-    State,
-    Supported,
-    Value,
-};
-
-static JSCompletion completion_of(JS::VM& vm, WebIDL::ExceptionOr<JS::Value> result)
-{
-    return Bindings::completion_to_abi(*vm.current_realm(), move(result));
-}
-
-// NB: A WindowProxy as the bindings convert it to a JS value, in the wrapper world of the realm of the this value.
-static JS::Value window_proxy_value(JS::Realm& realm, GC::Ptr<HTML::WindowProxy> window_proxy)
-{
-    if (!window_proxy)
-        return JS::js_null();
-    if (auto browsing_context = window_proxy->associated_browsing_context())
-        return &browsing_context->window_proxy_for(Bindings::host_defined_wrapper_world(realm), realm)->object();
-    return &window_proxy->object();
-}
-
-static TrustedTypes::TrustedHTMLOrString trusted_html_or_string(TrustedTypes::TrustedHTML* trusted_html, FlatPtr string)
-{
-    if (trusted_html)
-        return GC::Ref { *trusted_html };
-    return Utf16String::from_raw(string);
-}
 
 extern "C" {
 
@@ -127,19 +89,16 @@ bool web_dom_document_boolean(Document*, DocumentBoolean);
 u8 web_dom_document_ready_state(Document*);
 Element* web_dom_document_element(Document*, DocumentElement);
 void* web_dom_document_object(Document*, DocumentObject);
-JSValue web_dom_document_default_view(Document*, JS::Realm*);
+HTML::WindowProxy* web_dom_document_default_view(Document*);
 bool web_dom_document_create_element(RustFFI::HookException*, Document*, bool is_namespaced, bool has_namespace, FlatPtr namespace_, FlatPtr name, bool options_is_string, bool has_is, FlatPtr is, bool has_registry, HTML::CustomElementRegistry* registry, Element** result);
 bool web_dom_document_import_node(RustFFI::HookException*, Document*, Node*, bool self_only, HTML::CustomElementRegistry* registry, Node** result);
-bool web_dom_document_create_event(RustFFI::HookException*, Document*, FlatPtr interface, Event** result);
 bool web_dom_document_open(RustFFI::HookException*, Document*);
-JSCompletion web_dom_document_open_window(Document*, JS::Realm*, FlatPtr url, FlatPtr name, FlatPtr features);
+bool web_dom_document_open_window(RustFFI::HookException*, Document*, FlatPtr url, FlatPtr name, FlatPtr features, HTML::WindowProxy** result);
 bool web_dom_document_close(RustFFI::HookException*, Document*);
 bool web_dom_document_write(RustFFI::HookException*, Document*, bool is_writeln, TrustedTypes::TrustedHTML* const* trusted_html, FlatPtr const* strings, size_t count);
-bool web_dom_document_exec_command(RustFFI::HookException*, Document*, FlatPtr command, bool show_ui, TrustedTypes::TrustedHTML* trusted_html, FlatPtr value, bool* result);
-bool web_dom_document_query_command(RustFFI::HookException*, Document*, QueryCommand, FlatPtr command, bool* boolean_result, FlatPtr* string_result);
 void web_dom_document_run(Document*, DocumentSteps);
 void web_dom_document_exit_fullscreen(Document*, WebIDL::Promise*);
-WebIDL::Promise* web_dom_document_exit_picture_in_picture(Document*);
+void web_dom_document_exit_picture_in_picture(Document*, WebIDL::Promise*);
 
 FlatPtr web_dom_document_string(Document* document, DocumentString which)
 {
@@ -246,9 +205,10 @@ void* web_dom_document_object(Document* document, DocumentObject which)
     VERIFY_NOT_REACHED();
 }
 
-JSValue web_dom_document_default_view(Document* document, JS::Realm* realm)
+// NB: The bindings convert the WindowProxy to the object that scripts of the realm of the call see for it.
+HTML::WindowProxy* web_dom_document_default_view(Document* document)
 {
-    return JS::HostABI::value_to_abi(window_proxy_value(*realm, document->default_view()));
+    return document->default_view().ptr();
 }
 
 bool web_dom_document_create_element(RustFFI::HookException* exception, Document* document, bool is_namespaced, bool has_namespace, FlatPtr namespace_, FlatPtr name, bool options_is_string, bool has_is, FlatPtr is, bool has_registry, HTML::CustomElementRegistry* registry, Element** result)
@@ -292,28 +252,20 @@ bool web_dom_document_import_node(RustFFI::HookException* exception, Document* d
     return true;
 }
 
-bool web_dom_document_create_event(RustFFI::HookException* exception, Document* document, FlatPtr interface, Event** result)
-{
-    *result = nullptr;
-    auto event = document->create_event(Utf16FlyString { Utf16String::from_raw(interface) });
-    if (!completed_normally(*exception, event))
-        return false;
-    *result = event.release_value().ptr();
-    return true;
-}
-
 bool web_dom_document_open(RustFFI::HookException* exception, Document* document)
 {
     auto result = document->open();
     return completed_normally(*exception, result);
 }
 
-JSCompletion web_dom_document_open_window(Document* document, JS::Realm* realm, FlatPtr url, FlatPtr name, FlatPtr features)
+bool web_dom_document_open_window(RustFFI::HookException* exception, Document* document, FlatPtr url, FlatPtr name, FlatPtr features, HTML::WindowProxy** result)
 {
-    auto result = document->open(Utf16String::from_raw(url), Utf16String::from_raw(name), Utf16String::from_raw(features));
-    if (result.is_exception())
-        return completion_of(document->vm(), result.release_error());
-    return completion_of(document->vm(), window_proxy_value(*realm, result.release_value()));
+    *result = nullptr;
+    auto window_proxy = document->open(Utf16String::from_raw(url), Utf16String::from_raw(name), Utf16String::from_raw(features));
+    if (!completed_normally(*exception, window_proxy))
+        return false;
+    *result = window_proxy.release_value().ptr();
+    return true;
 }
 
 bool web_dom_document_close(RustFFI::HookException* exception, Document* document)
@@ -334,54 +286,9 @@ bool web_dom_document_write(RustFFI::HookException* exception, Document* documen
     return completed_normally(*exception, result);
 }
 
-bool web_dom_document_exec_command(RustFFI::HookException* exception, Document* document, FlatPtr command, bool show_ui, TrustedTypes::TrustedHTML* trusted_html, FlatPtr value, bool* result)
-{
-    *result = false;
-    auto executed = document->exec_command(Utf16FlyString { Utf16String::from_raw(command) }, show_ui, trusted_html_or_string(trusted_html, value));
-    if (!completed_normally(*exception, executed))
-        return false;
-    *result = executed.release_value();
-    return true;
-}
-
-bool web_dom_document_query_command(RustFFI::HookException* exception, Document* document, QueryCommand which, FlatPtr raw_command, bool* boolean_result, FlatPtr* string_result)
-{
-    *boolean_result = false;
-    *string_result = 0;
-    auto command = Utf16FlyString { Utf16String::from_raw(raw_command) };
-    if (which == QueryCommand::Value) {
-        auto value = document->query_command_value(command);
-        if (!completed_normally(*exception, value))
-            return false;
-        *string_result = value.release_value().to_raw_leaked();
-        return true;
-    }
-    auto answer = [&] {
-        switch (which) {
-        case QueryCommand::Enabled:
-            return document->query_command_enabled(command);
-        case QueryCommand::Indeterm:
-            return document->query_command_indeterm(command);
-        case QueryCommand::State:
-            return document->query_command_state(command);
-        case QueryCommand::Supported:
-            return document->query_command_supported(command);
-        case QueryCommand::Value:
-            break;
-        }
-        VERIFY_NOT_REACHED();
-    }();
-    if (!completed_normally(*exception, answer))
-        return false;
-    *boolean_result = answer.release_value();
-    return true;
-}
-
 void web_dom_document_run(Document* document, DocumentSteps steps)
 {
     switch (steps) {
-    case DocumentSteps::ExitPointerLock:
-        return document->exit_pointer_lock();
     case DocumentSteps::WebkitExitFullscreen:
         return document->webkit_exit_fullscreen();
     }
@@ -393,9 +300,9 @@ void web_dom_document_exit_fullscreen(Document* document, WebIDL::Promise* promi
     document->exit_fullscreen(promise);
 }
 
-WebIDL::Promise* web_dom_document_exit_picture_in_picture(Document* document)
+void web_dom_document_exit_picture_in_picture(Document* document, WebIDL::Promise* promise)
 {
-    return document->exit_picture_in_picture().ptr();
+    document->exit_picture_in_picture(*promise);
 }
 }
 

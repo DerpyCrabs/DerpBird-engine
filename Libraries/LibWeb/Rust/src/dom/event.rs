@@ -25,6 +25,14 @@ use crate::stage::MainThread;
 
 /// Where DOM::Event embeds its core, in bytes from the start of the event's cell, which Event.cpp asserts.
 pub const EVENT_CORE_OFFSET: usize = 32;
+/// Where DOM::Event keeps the AK::Utf16FlyString of its type attribute value, in bytes from the start of the event's cell,
+/// which Event.cpp asserts.
+pub const EVENT_TYPE_OFFSET: usize = 24;
+/// Where DOM::Event keeps its touch target list, an AK::Vector<GC::Ptr<DOM::EventTarget>> with no inline capacity, in
+/// bytes from the start of the event's cell, which Event.cpp asserts.
+pub const EVENT_TOUCH_TARGET_LIST_OFFSET: usize = 88;
+/// Where DOM::Event keeps its time stamp, an f64, in bytes from the start of the event's cell, which Event.cpp asserts.
+pub const EVENT_TIME_STAMP_OFFSET: usize = 112;
 /// Where DOM::Event keeps the GC::Member that names its target, in bytes from the start of the event's cell.
 pub const EVENT_TARGET_MEMBER_OFFSET: usize = EVENT_CORE_OFFSET + offset_of!(EventCore, target);
 
@@ -336,6 +344,9 @@ pub struct EventCore {
     dispatch: Cell<bool>,
     /// https://dom.spec.whatwg.org/#dom-event-istrusted
     is_trusted: Cell<bool>,
+    /// Whether the event is dispatched only to the listeners of one wrapper world, which the object of the interface
+    /// that owns the event knows. C++ reads and sets it.
+    is_for_one_world: Cell<bool>,
     /// https://dom.spec.whatwg.org/#event-path
     path: EventPath,
 }
@@ -429,6 +440,11 @@ impl EventCore {
     }
 
     #[inline(always)]
+    pub(super) fn is_for_one_world(&self) -> bool {
+        self.is_for_one_world.get()
+    }
+
+    #[inline(always)]
     pub(super) fn set_is_trusted(&self, is_trusted: bool) {
         self.is_trusted.set(is_trusted);
     }
@@ -439,6 +455,11 @@ impl EventCore {
     }
 
     #[inline(always)]
+    pub(super) fn set_initialized(&self, initialized: bool) {
+        self.initialized.set(initialized);
+    }
+
+    #[inline(always)]
     pub(super) fn dispatch(&self) -> bool {
         self.dispatch.get()
     }
@@ -446,6 +467,42 @@ impl EventCore {
     #[inline(always)]
     pub(super) fn set_dispatch(&self, dispatch: bool) {
         self.dispatch.set(dispatch);
+    }
+
+    /// https://dom.spec.whatwg.org/#set-the-canceled-flag
+    #[inline(always)]
+    pub(super) fn set_the_canceled_flag(&self) {
+        // To set the canceled flag, given an event event, if event's cancelable attribute value is true and event's in
+        // passive listener flag is unset, then set event's canceled flag, and do nothing otherwise.
+        if self.cancelable.get() && !self.in_passive_listener.get() {
+            self.canceled.set(true);
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn set_canceled(&self) {
+        self.canceled.set(true);
+    }
+
+    #[inline(always)]
+    pub(super) fn set_stop_propagation(&self) {
+        self.stop_propagation.set(true);
+    }
+
+    #[inline(always)]
+    pub(super) fn set_stop_immediate_propagation(&self) {
+        self.stop_immediate_propagation.set(true);
+    }
+
+    #[inline(always)]
+    pub(super) fn set_for_one_world(&self) {
+        self.is_for_one_world.set(true);
+    }
+
+    /// https://dom.spec.whatwg.org/#in-passive-listener-flag
+    #[inline(always)]
+    pub(super) fn set_in_passive_listener(&self, in_passive_listener: bool) {
+        self.in_passive_listener.set(in_passive_listener);
     }
 
     #[inline(always)]
@@ -500,6 +557,59 @@ impl EventRef {
         unsafe { self.core().target() }.and_then(|target| target.as_node())
     }
 
+    /// The raw word of the interned string of the event's type attribute value, which the event holds a reference to
+    /// until its type changes.
+    #[inline(always)]
+    pub(crate) fn type_raw(self) -> usize {
+        // SAFETY: Every event keeps its type EVENT_TYPE_OFFSET bytes into its cell, which Event.cpp asserts, and the
+        //         event is alive for as long as the reference is held.
+        unsafe { *self.cell.as_ptr().cast::<u8>().add(EVENT_TYPE_OFFSET).cast::<usize>() }
+    }
+
+    /// https://dom.spec.whatwg.org/#event-touch-target-list
+    ///
+    /// The view is valid until C++ changes the list, which it does only where a listener runs or a hook sets it.
+    #[inline(always)]
+    pub(crate) fn touch_target_list(self) -> *const [Option<EventTargetRef>] {
+        /// An AK::Vector with no inline capacity, as Vector.h lays it out: its size, its capacity, and its buffer.
+        #[repr(C)]
+        struct VectorWithNoInlineCapacity {
+            size: usize,
+            capacity: usize,
+            outline_buffer: *const Option<EventTargetRef>,
+        }
+        // SAFETY: Every event keeps its touch target list EVENT_TOUCH_TARGET_LIST_OFFSET bytes into its cell, which
+        //         Event.cpp asserts, and the event is alive for as long as the reference is held.
+        let list = unsafe {
+            &*self
+                .cell
+                .as_ptr()
+                .cast::<u8>()
+                .add(EVENT_TOUCH_TARGET_LIST_OFFSET)
+                .cast::<VectorWithNoInlineCapacity>()
+        };
+        if list.size == 0 {
+            return &[];
+        }
+        // NB: A GC::Ptr<DOM::EventTarget> is laid out as an Option<EventTargetRef>.
+        core::ptr::slice_from_raw_parts(list.outline_buffer, list.size)
+    }
+
+    /// https://dom.spec.whatwg.org/#dom-event-timestamp
+    #[inline(always)]
+    pub(crate) fn time_stamp(self) -> f64 {
+        // SAFETY: Every event keeps its time stamp EVENT_TIME_STAMP_OFFSET bytes into its cell, which Event.cpp asserts,
+        //         and the event is alive for as long as the reference is held.
+        unsafe {
+            *self
+                .cell
+                .as_ptr()
+                .cast::<u8>()
+                .add(EVENT_TIME_STAMP_OFFSET)
+                .cast::<f64>()
+        }
+    }
+
     /// The event's core, read for as long as the reference is borrowed, during which nothing may call into C++.
     #[inline(always)]
     pub(super) fn core(&self) -> &EventCore {
@@ -540,6 +650,7 @@ impl EventCore {
             initialized: Cell::new(true),
             dispatch: Cell::new(false),
             is_trusted: Cell::new(false),
+            is_for_one_world: Cell::new(false),
             path: EventPath {
                 items: Cell::new(core::ptr::null_mut()),
                 size: Cell::new(0),
@@ -580,4 +691,5 @@ const _: () = assert!(offset_of!(EventCore, composed) == 19);
 const _: () = assert!(offset_of!(EventCore, initialized) == 20);
 const _: () = assert!(offset_of!(EventCore, dispatch) == 21);
 const _: () = assert!(offset_of!(EventCore, is_trusted) == 22);
+const _: () = assert!(offset_of!(EventCore, is_for_one_world) == 23);
 const _: () = assert!(offset_of!(EventCore, path) == 24);

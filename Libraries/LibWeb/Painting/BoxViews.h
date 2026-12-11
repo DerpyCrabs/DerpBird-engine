@@ -42,8 +42,6 @@ WEB_API CSSPixelPoint absolute_position(Layout::Node const&);
 WEB_API CSSPixelSize content_size(Layout::Node const&);
 WEB_API CSSPixels content_width(Layout::Node const&);
 WEB_API CSSPixels content_height(Layout::Node const&);
-WEB_API CSSPixels border_box_width(Layout::Node const&);
-WEB_API CSSPixels border_box_height(Layout::Node const&);
 WEB_API BoxModelMetrics box_model(Layout::Node const&);
 WEB_API CSSPixelRect transform_reference_box(Layout::Node const&);
 WEB_API Optional<CSSPixelRect> scrollable_overflow_rect(Layout::Node const&);
@@ -53,10 +51,8 @@ WEB_API bool is_visible(Layout::Node const&);
 WEB_API bool visible_for_hit_testing(Layout::Node const&);
 WEB_API bool has_stacking_context(Layout::Node const&);
 WEB_API CSS::Display display(Layout::Node const&);
-WEB_API bool is_positioned(Layout::Node const&);
 WEB_API bool is_navigable_container_viewport_paintable(Layout::Node const&);
 WEB_API bool is_viewport_paintable(Layout::Node const&);
-WEB_API bool is_paintable_with_lines(Layout::Node const&);
 
 // What maps the CSS-pixel geometry of the document's boxes to and from its viewport: the document's visual context tree,
 // brought up to date, under its scroll offsets, as the host has them where the mapping is used. A document without a
@@ -75,14 +71,10 @@ WEB_API CSSPixelPoint mouse_event_offset(Layout::Node const&, CSSPixelPoint view
 // nothing but identity transforms lies above the box.
 WEB_API CSSPixelPoint presented_scroll_offset(Layout::Node const&, CSSPixelPoint scroll_offset);
 
-WEB_API bool has_accumulated_visual_context(Layout::Node const&);
 WEB_API Compositing::ContextRef accumulated_visual_context(Layout::Node const&);
-WEB_API Compositing::ContextRef accumulated_visual_context_for_descendants(Layout::Node const&);
 
 WEB_API Optional<Layout::RustFFI::SvgGeometry> svg_geometry(Layout::Node const&);
 WEB_API Vector<Layout::RustFFI::FfiSvgTextCharacterCell> svg_text_character_cells(Layout::Node const&);
-WEB_API Optional<Gfx::AffineTransform> svg_viewport_transform(Layout::Node const&);
-WEB_API Gfx::AffineTransform svg_element_transform(Layout::Node const&);
 WEB_API CSS::RustStyleValueHandle used_value_for_grid_template(Layout::Node const&, CSS::PropertyID);
 WEB_API Optional<String> grid_layout_json(Layout::Node const&, UniqueNodeID);
 WEB_API Optional<String> flex_layout_json(Layout::Node const&, UniqueNodeID);
@@ -117,10 +109,7 @@ WEB_API void request_document_repaint(DOM::Document const&, InvalidateDisplayLis
 
 WEB_API void repaint_after_style_change(Layout::Node const&, CSS::RequiredInvalidationAfterStyleChange const&);
 
-WEB_API Vector<CSSPixelRect> client_rects(Layout::Node const&, Layout::RustFFI::FfiViewportMapping const&);
 WEB_API CSSPixelRect bounding_client_rect(Layout::Node const&, Layout::RustFFI::FfiViewportMapping const&);
-WEB_API bool has_sticky_positioned_inclusive_ancestor(Layout::Node const&);
-WEB_API CSSPixelPoint accumulated_sticky_offset(Layout::Node const&);
 
 WEB_API CSSPixelPoint offset_to_viewport_ignoring_transforms(Layout::Node const&);
 

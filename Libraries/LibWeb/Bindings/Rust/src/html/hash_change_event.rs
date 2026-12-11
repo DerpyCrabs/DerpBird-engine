@@ -11,13 +11,14 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::{Gc, Realm, Trace, Vm};
+use libjs_rust::api::{Trace, Vm};
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::UsvString;
-use crate::bindings::event_target::CppEvent;
+use crate::bindings::event_target::{CppEvent, current_high_resolution_time};
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::lent_string::{LentUtf16FlyString, LentUtf16String};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use crate::dom::event::EventInit;
 
 /// The dictionary HashChangeEventInit of HTML/HashChangeEvent.idl.
@@ -44,12 +45,12 @@ impl Wrappable for HashChangeEvent {
 impl HashChangeEvent {
     pub(crate) fn create(
         vm: &Vm,
-        realm: Gc<Realm>,
+        time_stamp: f64,
         event_name: &Utf16String,
         event_init: HashChangeEventInit,
     ) -> Ref<HashChangeEvent> {
-        let event = CppEvent::create_for_owner(
-            realm,
+        let event = CppEvent::create_for_owner_at(
+            time_stamp,
             event_name,
             event_init.parent.bubbles,
             event_init.parent.cancelable,
@@ -65,11 +66,16 @@ impl HashChangeEvent {
     }
 
     pub(crate) fn construct(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         r#type: Utf16String,
         event_init_dict: HashChangeEventInit,
     ) -> WebIdlResult<Ref<HashChangeEvent>> {
-        Ok(Self::create(cx.vm(), cx.realm(), &r#type, event_init_dict))
+        Ok(Self::create(
+            cx.vm(),
+            current_high_resolution_time(cx.realm()),
+            &r#type,
+            event_init_dict,
+        ))
     }
 
     pub(crate) fn event(&self) -> &CppEvent {
@@ -77,25 +83,25 @@ impl HashChangeEvent {
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-hashchangeevent-oldurl
-    pub(crate) fn old_url(&self, _: &mut CallContext) -> WebIdlResult<UsvString> {
+    pub(crate) fn old_url(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<UsvString> {
         Ok(self.old_url.clone())
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-hashchangeevent-newurl
-    pub(crate) fn new_url(&self, _: &mut CallContext) -> WebIdlResult<UsvString> {
+    pub(crate) fn new_url(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<UsvString> {
         Ok(self.new_url.clone())
     }
 }
 
-/// The Event of a new trusted HashChangeEvent in the realm, for the implementation to fire.
+/// The Event of a new trusted HashChangeEvent, for the implementation to fire.
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_hash_change_event_create(
-    vm: &Vm,
-    realm: Gc<Realm>,
+    time_stamp: f64,
     r#type: LentUtf16FlyString<'_>,
     old_url: LentUtf16String<'_>,
     new_url: LentUtf16String<'_>,
 ) -> *mut c_void {
+    let vm = Vm::of_this_thread();
     let event_init = HashChangeEventInit {
         parent: EventInit {
             bubbles: false,
@@ -106,14 +112,13 @@ pub extern "C" fn web_rust_hash_change_event_create(
         new_url: UsvString::from_utf16_string(&new_url.to_utf16_string()),
     };
     let r#type: Utf16String = r#type.to_utf16_fly_string().into();
-    let event = HashChangeEvent::create(vm, realm, &r#type, event_init);
+    let event = HashChangeEvent::create(vm, time_stamp, &r#type, event_init);
     event.event().as_ptr()
 }
 
-/// The Event of a new HashChangeEvent in the realm whose type is the empty string and whose attributes are their
+/// The Event of a new HashChangeEvent whose type is the empty string and whose attributes are their
 /// defaults, for createEvent().
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_hash_change_event_create_for_create_event(vm: &Vm, realm: Gc<Realm>) -> *mut c_void {
+pub(crate) fn create_hash_change_event_for_create_event(vm: &Vm, time_stamp: f64) -> *mut c_void {
     let event_init = HashChangeEventInit {
         parent: EventInit {
             bubbles: false,
@@ -123,7 +128,7 @@ pub extern "C" fn web_rust_hash_change_event_create_for_create_event(vm: &Vm, re
         old_url: UsvString::from_ascii(b""),
         new_url: UsvString::from_ascii(b""),
     };
-    HashChangeEvent::create(vm, realm, &Utf16String::from_utf8(""), event_init)
+    HashChangeEvent::create(vm, time_stamp, &Utf16String::from_utf8(""), event_init)
         .event()
         .as_ptr()
 }

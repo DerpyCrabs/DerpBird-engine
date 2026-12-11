@@ -76,6 +76,10 @@ public:
 
     CanonicalNavigable* parent() { return m_parent; }
     CanonicalNavigable const* parent() const { return m_parent; }
+
+    // 0 if the navigable never was focused.
+    u64 last_focus_order() const { return m_last_focus_order; }
+    void did_gain_focus();
     Vector<NonnullOwnPtr<CanonicalNavigable>> const& children() const { return m_children; }
 
     CanonicalTraversable& top_level_traversable();
@@ -119,8 +123,11 @@ public:
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
     void navigate(URL::URL, Web::HTML::DocumentResource = {}, Web::Bindings::NavigationHistoryBehavior = Web::Bindings::NavigationHistoryBehavior::Auto);
     Web::HTML::PreparedNavigationDescriptor prepare_navigation(URL::URL, Web::HTML::DocumentResource = {}, Web::Bindings::NavigationHistoryBehavior = Web::Bindings::NavigationHistoryBehavior::Auto);
-    void begin_navigation(Web::HTML::PreparedNavigationDescriptor, RefPtr<WebContentPage> source_page = {});
-    void admit_navigation(Web::HTML::NavigationStartRequest, Optional<WebContentPage::SourceOfNavigation>, WebContentPage& worker);
+    // NB: A held source is the one the UI process found for the navigation before the browser's UI held on to it.
+    // The popup of a WebExtension shows pages of its extension only.
+    bool is_navigation_refused_by_extension_popup(URL::URL const&) const;
+    void begin_navigation(Web::HTML::PreparedNavigationDescriptor, RefPtr<WebContentPage> source_page = {}, Optional<WebContentPage::SourceOfNavigation> held_source = {}, StartedInBrowserUI = StartedInBrowserUI::No);
+    void admit_navigation(Web::HTML::NavigationStartRequest, Optional<WebContentPage::SourceOfNavigation>, WebContentPage& worker, StartedInBrowserUI);
 
     CanonicalBrowsingContext::BrowsingContextAndDocument obtain_a_browsing_context_to_use_for_a_navigation_response(NavigationParams const&);
 
@@ -276,6 +283,7 @@ private:
 
     Web::HTML::CrossProcessId m_id;
     CanonicalNavigable* m_parent { nullptr };
+    u64 m_last_focus_order { 0 };
     RefPtr<CanonicalDocument> m_container_document;
     Vector<NonnullOwnPtr<CanonicalNavigable>> m_children;
 
@@ -288,12 +296,16 @@ private:
     void notify_view_of_ongoing_navigation() const;
     void end_navigation(CanonicalNavigation&);
     void cancel_uncommitted_navigation(CanonicalNavigation&);
+    bool has_document_to_activate_in_another_page() const;
+    void continue_navigation_waiting_for_worker();
     OngoingNavigation m_ongoing_navigation;
     Vector<NonnullRefPtr<CanonicalNavigation>> m_navigations;
 
     struct WaitingNavigation {
         Web::HTML::PreparedNavigationDescriptor navigation;
         RefPtr<WebContentPage> source_page;
+        Optional<WebContentPage::SourceOfNavigation> held_source;
+        StartedInBrowserUI started_in_browser_ui { StartedInBrowserUI::No };
     };
     struct Handoff {
         Web::HTML::CrossProcessId operation_id;

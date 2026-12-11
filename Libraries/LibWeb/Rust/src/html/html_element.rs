@@ -17,6 +17,7 @@ use ak::Utf16StringUnits;
 
 use crate::dom::attributes::remove_an_attribute_by_name;
 use crate::dom::attributes::set_an_attribute_value;
+use crate::dom::editability;
 use crate::dom::element::Element;
 use crate::dom::element_core::INPUT_TYPE_STATE_EMAIL;
 use crate::dom::element_core::INPUT_TYPE_STATE_PASSWORD;
@@ -297,7 +298,7 @@ pub(crate) fn set_hidden(main_thread: &mut MainThread<'_>, this: NodeRef, given_
 }
 
 /// https://html.spec.whatwg.org/multipage/dnd.html#dom-draggable
-fn draggable(main_thread: &MainThread<'_>, this: NodeRef) -> bool {
+pub(crate) fn draggable(main_thread: &MainThread<'_>, this: NodeRef) -> bool {
     let draggable = attribute_units(main_thread, this, "draggable");
 
     // If an element's draggable content attribute has the state True, the draggable IDL attribute must return true.
@@ -377,7 +378,7 @@ pub(crate) fn spellcheck(main_thread: &mut MainThread<'_>, this: NodeRef) -> boo
 
         // or if the element's spellcheck content attribute is in the Default state and the element's default behavior
         // is true-by-default,
-        if hooks::is_editable_or_editing_host(main_thread, current)
+        if editability::is_editable_or_editing_host(main_thread, current)
             || current.class_id().is_a(NodeClassId::HTMLInputElement)
             || current.class_id().is_a(NodeClassId::HTMLTextAreaElement)
         {
@@ -625,7 +626,7 @@ pub(crate) fn content_editable(this: NodeRef) -> &'static str {
     // the True state, "plaintext-only" if the content attribute is set to the Plaintext-Only state, "false" if the
     // content attribute is set to the False state, and "inherit" otherwise.
     let prefix = this.html_element_prefix().expect("the node is an HTML element");
-    match prefix.content_editable_state.get() {
+    match prefix.content_editable_state() {
         CONTENT_EDITABLE_STATE_TRUE => "true",
         CONTENT_EDITABLE_STATE_PLAINTEXT_ONLY => "plaintext-only",
         CONTENT_EDITABLE_STATE_FALSE => "false",
@@ -704,7 +705,7 @@ pub(crate) fn set_content_editable(
 pub(crate) fn is_content_editable(main_thread: &mut MainThread<'_>, this: NodeRef) -> bool {
     // The isContentEditable IDL attribute, on getting, must return true if the element is either an editing host or
     // editable, and false otherwise.
-    hooks::is_editable_or_editing_host(main_thread, this)
+    editability::is_editable_or_editing_host(main_thread, this)
 }
 
 /// Whether `units` are more than one code point long, as AK's length_in_code_points() counts them.
@@ -777,12 +778,12 @@ pub(crate) fn click(main_thread: &mut MainThread<'_>, this: NodeRef) {
 
     // 2. If this element's click in progress flag is set, then return.
     let prefix = this.html_element_prefix().expect("the node is an HTML element");
-    if prefix.click_in_progress.get() {
+    if prefix.click_in_progress() {
         return;
     }
 
     // 3. Set this element's click in progress flag.
-    prefix.click_in_progress.set(true);
+    prefix.set_click_in_progress(true);
 
     // 4. Fire a synthetic pointer event named click at this element, with the not trusted flag set.
     hooks::fire_an_untrusted_synthetic_click_event(main_thread, this);
@@ -790,8 +791,7 @@ pub(crate) fn click(main_thread: &mut MainThread<'_>, this: NodeRef) {
     // 5. Unset this element's click in progress flag.
     this.html_element_prefix()
         .expect("the node is an HTML element")
-        .click_in_progress
-        .set(false);
+        .set_click_in_progress(false);
 }
 
 /// https://html.spec.whatwg.org/multipage/sections.html#get-an-element's-computed-heading-level
@@ -912,21 +912,6 @@ pub unsafe extern "C" fn rust_html_translation_mode(element: &NodeCell) -> Trans
     translation_mode(&main_thread, element)
 }
 
-/// Whether the draggable IDL attribute of `element`, an HTML element, would return true.
-/// https://html.spec.whatwg.org/multipage/dnd.html#dom-draggable
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_draggable(element: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
-    draggable(&main_thread, element)
-}
-
 /// Whether the spellcheck IDL attribute of `element`, an HTML element, would return true.
 /// https://html.spec.whatwg.org/multipage/interaction.html#dom-spellcheck
 ///
@@ -940,21 +925,6 @@ pub unsafe extern "C" fn rust_html_spellcheck(element: &NodeCell) -> bool {
     // SAFETY: The element is live.
     let element = unsafe { NodeRef::from_cell(element, &main_thread) };
     spellcheck(&mut main_thread, element)
-}
-
-/// Whether the computed writing suggestions value of `element`, an HTML element, is "false".
-/// https://html.spec.whatwg.org/multipage/interaction.html#dom-writingsuggestions
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_writing_suggestions_are_false(element: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
-    writing_suggestions(&main_thread, element) == "false"
 }
 
 /// The used autocorrection state of `element`, an HTML element.

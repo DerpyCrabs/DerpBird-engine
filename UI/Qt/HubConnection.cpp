@@ -285,13 +285,13 @@ void HubConnection::view_open_new_view(u64 view_id, u64 new_view_id, Hub::ViewSt
         async_destroy_view(new_view_id);
 }
 
-void HubConnection::view_favicon_change(u64 view_id, Optional<Gfx::ShareableBitmap> favicon)
+void HubConnection::view_favicon_change(u64 view_id, Optional<Gfx::ShareableBitmap> favicon, Optional<URL::URL> icon_url, Vector<URL::URL> redirect_sources)
 {
     auto* view = RemoteView::find(view_id);
     if (!view)
         return;
     if (favicon.has_value() && favicon->is_valid())
-        view->did_change_favicon(*favicon->bitmap());
+        view->did_change_favicon(*favicon->bitmap(), icon_url, redirect_sources);
     else
         view->did_change_favicon({});
     if (!view->on_favicon_change)
@@ -495,10 +495,10 @@ void HubConnection::app_display_openssl_mismatch(String curl_openssl_version, St
     Application::the().display_openssl_mismatch(curl_openssl_version, linked_openssl_version);
 }
 
-void HubConnection::app_display_update_check_result([[maybe_unused]] WebView::UpdateCheckResult::Kind kind, [[maybe_unused]] Optional<String> version, [[maybe_unused]] WebView::InstallMethod install_method, [[maybe_unused]] WebView::UpdateCheckTrigger trigger)
+void HubConnection::app_display_update_check_result([[maybe_unused]] WebView::UpdateCheckResult::Kind kind, [[maybe_unused]] Optional<String> version, [[maybe_unused]] Optional<URL::URL> release_notes, [[maybe_unused]] WebView::InstallMethod install_method, [[maybe_unused]] WebView::UpdateCheckTrigger trigger)
 {
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
-    Application::the().display_update_check_result(kind, version, install_method, trigger);
+    Application::the().display_update_check_result(kind, version, release_notes, install_method, trigger);
 #endif
 }
 
@@ -555,6 +555,23 @@ void HubConnection::pip_set_video_size(u64 view_id, Gfx::IntSize video_size)
 void HubConnection::pip_close(u64 view_id)
 {
     Application::the().close_picture_in_picture_window(view_id);
+}
+
+// FIXME: Show the toolbar buttons of extensions, and their popups.
+void HubConnection::extension_actions_changed(Vector<Hub::ExtensionAction>)
+{
+}
+
+void HubConnection::extension_popup_open(u64, u64, String, Gfx::IntSize)
+{
+}
+
+void HubConnection::extension_popup_resize(u64, Gfx::IntSize)
+{
+}
+
+void HubConnection::extension_popup_close(u64)
+{
 }
 
 void HubConnection::media_session_update(Optional<Web::MediaSession::MediaSessionState> state)
@@ -1281,6 +1298,12 @@ void HubConnection::view_exit_fullscreen_window(u64 view_id)
         view->on_exit_fullscreen_window();
 }
 
+void HubConnection::view_pointer_lock_change(u64 view_id, bool locked, String host)
+{
+    if (auto* view = RemoteView::find(view_id); view && view->on_pointer_lock_change)
+        view->on_pointer_lock_change(locked, host);
+}
+
 void HubConnection::view_request_color_picker(u64 view_id, Color current_color)
 {
     if (auto* view = RemoteView::find(view_id); view && view->on_request_color_picker)
@@ -1330,10 +1353,16 @@ void HubConnection::view_show_validation_message(u64 view_id, Gfx::IntPoint posi
         view->on_show_validation_message(position, message);
 }
 
-void HubConnection::view_request_select_dropdown(u64 view_id, Gfx::IntPoint content_position, i32 minimum_width, Vector<Web::HTML::SelectItem> items)
+void HubConnection::view_close_select_dropdown(u64 view_id)
+{
+    if (auto* view = RemoteView::find(view_id); view && view->on_close_select_dropdown)
+        view->on_close_select_dropdown();
+}
+
+void HubConnection::view_request_select_dropdown(u64 view_id, u64 request_id, Gfx::IntPoint content_position, i32 minimum_width, Vector<Web::HTML::SelectItem> items)
 {
     if (auto* view = RemoteView::find(view_id); view && view->on_request_select_dropdown)
-        view->on_request_select_dropdown(move(content_position), move(minimum_width), move(items));
+        view->on_request_select_dropdown(request_id, move(content_position), move(minimum_width), move(items));
 }
 
 void HubConnection::view_picture_in_picture_control_activated(u64 view_id, Compositing::PictureInPictureControl control)

@@ -82,13 +82,6 @@ fn trim_http_whitespace(bytes: &[u8]) -> &[u8] {
     normalize_header_value(bytes)
 }
 
-/// Whether `haystack` has `needle` in it, whatever the ASCII case of either.
-fn contains_ignoring_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack
-        .windows(needle.len())
-        .any(|window| window.eq_ignore_ascii_case(needle))
-}
-
 // https://httpwg.org/specs/rfc9111.html#delta-seconds
 fn parse_delta_seconds(value: &[u8]) -> Option<Duration> {
     // delta-seconds = 1*DIGIT
@@ -372,7 +365,7 @@ pub fn is_cacheable_request(method: &[u8], request_headers: &(impl HeaderListVie
     // response to it.
     if request_headers
         .get(b"Cache-Control")
-        .is_some_and(|cache_control| contains_ignoring_ascii_case(&cache_control, b"no-store"))
+        .is_some_and(|cache_control| contains_cache_control_directive(&cache_control, b"no-store"))
     {
         return false;
     }
@@ -820,7 +813,7 @@ pub fn cache_lifetime_status(
         // https://httpwg.org/specs/rfc9111.html#cache-request-directive.no-cache
         // The no-cache request directive indicates that the client prefers a stored response not be used to satisfy the
         // request without successful validation on the origin server.
-        if contains_ignoring_ascii_case(request_cache_control, b"no-cache") {
+        if contains_cache_control_directive(request_cache_control, b"no-cache") {
             return revalidation_status(CacheLifetimeStatus::MustRevalidate);
         }
 
@@ -902,7 +895,12 @@ pub fn cache_lifetime_status(
         return revalidation_status(CacheLifetimeStatus::StaleWhileRevalidate);
     }
 
-    CacheLifetimeStatus::Expired
+    // https://httpwg.org/specs/rfc9111.html#validation.model
+    // When a cache has one or more stored responses for a requested URI, but cannot serve any of them (e.g., because
+    // they are not fresh, or one cannot be chosen), it can use the conditional request mechanism in the forwarded
+    // request to give the next inbound server an opportunity to choose a valid stored response to use, updating the
+    // stored metadata in the process, or to replace the stored response(s) with a new response.
+    revalidation_status(CacheLifetimeStatus::MustRevalidate)
 }
 
 // https://httpwg.org/specs/rfc9111.html#validation.sent
@@ -1347,6 +1345,10 @@ mod tests {
         assert!(!is_cacheable_request(b"POST", &list(&[])));
         assert!(!is_cacheable_request(b"get", &list(&[])));
         assert!(!is_cacheable_request(b"GET", &list(&[("Cache-Control", "No-Store")])));
+        assert!(is_cacheable_request(
+            b"GET",
+            &list(&[("Cache-Control", "example=\"no-store\"")])
+        ));
         assert!(!is_cacheable_request(b"GET", &list(&[("Range", "bytes=0-1")])));
         assert!(has_preconditions(&list(&[("if-none-match", "\"a\"")])));
         assert!(!has_preconditions(&list(&[("If", "\"a\"")])));
@@ -1562,6 +1564,10 @@ mod tests {
 
         assert_eq!(status(&[], &[max_age], 60, 10), CacheLifetimeStatus::Fresh);
         assert_eq!(status(&[], &[max_age], 60, 60), CacheLifetimeStatus::Expired);
+        assert_eq!(
+            status(&[], &[max_age, validator], 60, 60),
+            CacheLifetimeStatus::MustRevalidate
+        );
         assert_eq!(status(&[], &[], 0, 10), CacheLifetimeStatus::Expired);
         assert_eq!(status(&[], &[validator], 0, 10), CacheLifetimeStatus::MustRevalidate);
 
@@ -1626,7 +1632,7 @@ mod tests {
         );
         assert_eq!(
             status(&[], &[stale_while_revalidate, validator], 60, 90),
-            CacheLifetimeStatus::Expired
+            CacheLifetimeStatus::MustRevalidate
         );
         assert_eq!(
             status(

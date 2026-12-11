@@ -12,12 +12,13 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::{Gc, Realm, Trace, Vm};
+use libjs_rust::api::{Trace, Vm};
 
+use crate::bindings::WebIdlResult;
 use crate::bindings::event_target::CppEvent;
 use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate};
 use crate::bindings::lent_string::LentUtf16FlyString;
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use crate::dom::event::EventInit;
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#beforeunloadevent
@@ -35,9 +36,9 @@ impl Wrappable for BeforeUnloadEvent {
 }
 
 impl BeforeUnloadEvent {
-    fn create(vm: &Vm, realm: Gc<Realm>, event_name: &Utf16String, event_init: &EventInit) -> Ref<BeforeUnloadEvent> {
-        let event = CppEvent::create_for_owner(
-            realm,
+    fn create(vm: &Vm, time_stamp: f64, event_name: &Utf16String, event_init: &EventInit) -> Ref<BeforeUnloadEvent> {
+        let event = CppEvent::create_for_owner_at(
+            time_stamp,
             event_name,
             event_init.bubbles,
             event_init.cancelable,
@@ -56,7 +57,7 @@ impl BeforeUnloadEvent {
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-beforeunloadevent-returnvalue
-    pub(crate) fn return_value(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn return_value(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         Ok(self.return_value.borrow().clone())
     }
 
@@ -71,41 +72,40 @@ impl BeforeUnloadEvent {
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-beforeunloadevent-returnvalue
-    pub(crate) fn set_return_value(&self, _: &mut CallContext, return_value: Utf16String) -> WebIdlResult<()> {
+    pub(crate) fn set_return_value(&self, _: &BrandedCallContext<'_>, return_value: Utf16String) -> WebIdlResult<()> {
         *self.return_value.borrow_mut() = return_value;
         Ok(())
     }
 }
 
-/// The Event of a new trusted BeforeUnloadEvent in the realm, for the implementation to fire.
+/// The Event of a new trusted BeforeUnloadEvent, for the implementation to fire.
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_before_unload_event_create(
-    vm: &Vm,
-    realm: Gc<Realm>,
+    time_stamp: f64,
     r#type: LentUtf16FlyString<'_>,
     bubbles: bool,
     cancelable: bool,
     composed: bool,
 ) -> *mut c_void {
+    let vm = Vm::of_this_thread();
     let event_init = EventInit {
         bubbles,
         cancelable,
         composed,
     };
     let r#type: Utf16String = r#type.to_utf16_fly_string().into();
-    let event = BeforeUnloadEvent::create(vm, realm, &r#type, &event_init);
+    let event = BeforeUnloadEvent::create(vm, time_stamp, &r#type, &event_init);
     event.event().as_ptr()
 }
 
-/// The Event of a new BeforeUnloadEvent in the realm whose type is the empty string, for createEvent().
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_before_unload_event_create_for_create_event(vm: &Vm, realm: Gc<Realm>) -> *mut c_void {
+/// The Event of a new BeforeUnloadEvent whose type is the empty string, for createEvent().
+pub(crate) fn create_before_unload_event_for_create_event(vm: &Vm, time_stamp: f64) -> *mut c_void {
     let event_init = EventInit {
         bubbles: false,
         cancelable: false,
         composed: false,
     };
-    BeforeUnloadEvent::create(vm, realm, &Utf16String::from_utf8(""), &event_init)
+    BeforeUnloadEvent::create(vm, time_stamp, &Utf16String::from_utf8(""), &event_init)
         .event()
         .as_ptr()
 }

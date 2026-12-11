@@ -7,6 +7,7 @@
 #include <AK/CharacterTypes.h>
 #include <AK/Hex.h>
 #include <AK/StringBuilder.h>
+#include <LibCore/BrowserVersion.h>
 #include <LibCore/CrashReportData.h>
 #include <LibCore/StandardPaths.h>
 #include <LibCore/System.h>
@@ -318,7 +319,7 @@ ErrorOr<void> CrashReport::save(int exit_status, ByteString const& path, Optiona
         crashed_time = UnixDateTime::now();
 
     StringBuilder builder;
-    builder.appendff("Ladybird crash report, format 1\nProcess: {}\n", process_name_from_type(m_process_type));
+    builder.appendff("{} crash report, format 1\nProcess: {}\n", BROWSER_NAME, process_name_from_type(m_process_type));
     if (auto time = crashed_time.to_string("%Y-%m-%dT%H:%M:%SZ"sv, UnixDateTime::LocalTime::No); !time.is_error())
         builder.appendff("Crashed at: {}\n", time.value());
     if (m_process_type == ProcessType::Browser) {
@@ -344,8 +345,8 @@ ErrorOr<void> CrashReport::save(int exit_status, ByteString const& path, Optiona
     if (has_header) {
         append_captured_reason(builder, header);
         auto const& assertion = header.assertion;
-        if (assertion.kind >= 1 && assertion.kind <= 4 && assertion.length <= assertion.message.size()) {
-            static constexpr StringView prefixes[] = { "Verification failed: "sv, "Assertion failed: "sv, "Rust panic: "sv, "Sandbox violation: "sv };
+        if (assertion.kind >= 1 && assertion.kind <= 5 && assertion.length <= assertion.message.size()) {
+            static constexpr StringView prefixes[] = { "Verification failed: "sv, "Assertion failed: "sv, "Rust panic: "sv, "Sandbox violation: "sv, "Main returned error: "sv };
             builder.append(prefixes[assertion.kind - 1]);
             for (u32 i = 0; i < assertion.length; ++i) {
                 auto ch = assertion.message[i];

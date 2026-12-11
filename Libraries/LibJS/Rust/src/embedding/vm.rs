@@ -102,19 +102,6 @@ pub unsafe extern "C" fn js_vm_heap(vm: *mut JSVM) -> *mut GCHeap {
     unsafe { vm_from_abi(vm) }.heap().raw()
 }
 
-/// VM::finish_execution_generation(): ends the synchronous run of code during which WeakRef targets that were
-/// dereferenced stay alive, as an embedder does at the end of each microtask checkpoint. Only the VM's thread may call
-/// this.
-///
-/// # Safety
-///
-/// `vm` must be a live VM.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_vm_finish_execution_generation(vm: *mut JSVM) {
-    // SAFETY: The caller passes a live VM.
-    unsafe { vm_from_abi(vm) }.head.finish_execution_generation();
-}
-
 /// VM::did_reach_stack_space_limit(): whether so little of the thread's native stack is left that running more
 /// JavaScript could overflow it, which code that recurses on behalf of JavaScript, such as structured serialization,
 /// checks before it goes deeper. Only the VM's thread may call this.
@@ -126,20 +113,6 @@ pub unsafe extern "C" fn js_vm_finish_execution_generation(vm: *mut JSVM) {
 pub unsafe extern "C" fn js_vm_did_reach_stack_space_limit(vm: *mut JSVM) -> bool {
     // SAFETY: The caller passes a live VM.
     unsafe { vm_from_abi(vm) }.did_reach_stack_space_limit()
-}
-
-/// VM::set_keeps_long_stack_traces(): whether errors keep at least 200 frames, even when Error.stackTraceLimit is not a
-/// number, for an embedder whose debugger lists the frames of an error. What script can observe stays the same: stack
-/// strings show as many frames as Error.stackTraceLimit says, and js_error_data_script_visible_traceback_length() counts
-/// the frames the error would keep without this. Only the VM's thread may call this.
-///
-/// # Safety
-///
-/// `vm` must be a live VM.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_vm_set_keeps_long_stack_traces(vm: *mut JSVM, keeps_long_stack_traces: bool) {
-    // SAFETY: The caller passes a live VM.
-    unsafe { vm_from_abi(vm) }.set_keeps_long_stack_traces(keeps_long_stack_traces);
 }
 
 /// VM::innermost_source_range(): the source range of the innermost frame on the stack that has one, or none. Only the
@@ -182,13 +155,6 @@ pub unsafe extern "C" fn js_vm_stack_trace(vm: *mut JSVM, sink: *const JSStackTr
         //         call, while the trace's contexts and their executables are alive.
         unsafe { append(sink.context, &raw const element) };
     }
-}
-
-/// Forgets the system time zone that Date and Temporal cached, so that they pick up a change of the host's time zone.
-/// It is the cache of the process rather than of a VM, and any thread may call this.
-#[unsafe(no_mangle)]
-pub extern "C" fn js_vm_clear_system_time_zone_cache() {
-    crate::runtime::date::clear_system_time_zone_cache();
 }
 
 /// Has the VM call the embedder's `hooks`, each with `data`, in place of its own host-defined behavior from now on,

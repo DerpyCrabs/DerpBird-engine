@@ -110,6 +110,7 @@ View::View(InitialState initial_state)
             m_blocking_log_timer->start();
     };
     m_device_pixel_ratio = initial_state.device_pixel_ratio;
+    m_is_extension_popup = initial_state.is_extension_popup;
     m_maximum_frames_per_second = initial_state.maximum_frames_per_second;
     m_display_id = initial_state.display_id;
     m_app_scope = move(initial_state.app_scope);
@@ -212,9 +213,12 @@ void View::did_request_discard()
 
 void View::forward_callbacks_to_ui(bool is_tab)
 {
-    on_favicon_change = [this](Optional<Gfx::Bitmap const&> favicon) {
-        m_state_notifications.append([id = view_id(), bitmap = favicon.map([](auto const& bitmap) { return bitmap.to_shareable_bitmap(); })](ConnectionFromUI& ui) {
-            ui.async_view_favicon_change(id, bitmap);
+    on_favicon_change = [this](Optional<Gfx::Bitmap const&> favicon, Optional<URL::URL> icon_url) {
+        Vector<URL::URL> redirect_sources;
+        if (favicon.has_value())
+            redirect_sources = traversable().active_document().favicon_redirect_sources();
+        m_state_notifications.append([id = view_id(), bitmap = favicon.map([](auto const& bitmap) { return bitmap.to_shareable_bitmap(); }), icon_url = move(icon_url), redirect_sources = move(redirect_sources)](ConnectionFromUI& ui) {
+            ui.async_view_favicon_change(id, bitmap, icon_url, redirect_sources);
         });
         push_state_to_ui();
     };
@@ -629,6 +633,13 @@ void View::forward_callbacks_to_ui(bool is_tab)
         }
     };
 
+    on_pointer_lock_change = [this](bool locked, String const& host) {
+        if (auto* ui = ConnectionFromUI::the())
+            ui->async_view_pointer_lock_change(view_id(), locked, host);
+        else if (locked)
+            did_capture_pointer();
+    };
+
     on_request_color_picker = [this](auto const&... arguments) {
         if (auto* ui = ConnectionFromUI::the()) {
             flush_state_to_ui();
@@ -677,6 +688,11 @@ void View::forward_callbacks_to_ui(bool is_tab)
     on_show_validation_message = [this](auto position, auto const& message) {
         if (auto* ui = ConnectionFromUI::the())
             ui->async_view_show_validation_message(view_id(), position, message);
+    };
+
+    on_close_select_dropdown = [this] {
+        if (auto* ui = ConnectionFromUI::the())
+            ui->async_view_close_select_dropdown(view_id());
     };
 
     on_request_select_dropdown = [this](auto const&... arguments) {

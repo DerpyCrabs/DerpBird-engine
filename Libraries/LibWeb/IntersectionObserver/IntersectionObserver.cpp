@@ -6,11 +6,6 @@
  */
 
 #include <LibGC/Heap.h>
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/Array.h>
-#include <LibJS/Runtime/NativeFunction.h>
-#include <LibJS/Runtime/VM.h>
-#include <LibJS/Runtime/ValueInlines.h>
 #include <LibWeb/CSS/Length.h>
 #include <LibWeb/CSS/PercentageOr.h>
 #include <LibWeb/DOM/Document.h>
@@ -19,9 +14,9 @@
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/IntersectionObserver/IntersectionObserver.h>
+#include <LibWeb/Layout/Box.h>
 #include <LibWeb/Layout/LayoutRustFFI.h>
 #include <LibWeb/Layout/NodeArena.h>
-#include <LibWeb/Layout/Viewport.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Page/RenderingStats.h>
 #include <LibWeb/Painting/BoxViews.h>
@@ -49,18 +44,19 @@ struct TargetGeometry {
 
 extern "C" {
 // Defined in Bindings/Rust/src/intersection_observer.
-void* web_intersection_observer_create_internal(JSVM*, void* document, void* callback, size_t root_margin, size_t scroll_margin);
-void web_intersection_observer_observe(JSVM*, void* observer, void* target);
+void* web_intersection_observer_create_internal(void* document, void* callback, size_t root_margin, size_t scroll_margin);
+void web_intersection_observer_observe(void* observer, void* target);
 void web_intersection_observer_unobserve(void* observer, void* target);
 bool web_intersection_observer_target_is_intersecting(void* observer, void* target);
-DOM::Element* web_intersection_observer_entry_of_wrapper(JS::Object*, bool* is_intersecting);
+void* web_intersection_observer_create_lazy_load_callback(DOM::Document&, HTML::EnvironmentSettingsObject&);
 
 // Called by Bindings/Rust/src/intersection_observer.
+void web_dom_document_process_lazy_load_intersection_observer_entry(DOM::Document*, DOM::Element*, bool is_intersecting);
 bool web_intersection_observer_parse_a_margin(size_t margin_string, Margin* margins);
 size_t web_intersection_observer_serialize_margins(Margin const* margins);
 DOM::Document* web_intersection_observer_implicit_root_document(DOM::Document* associated_document);
 void web_intersection_observer_did_observe(DOM::Document* document, DOM::Element* target);
-JS::Object* web_intersection_observer_document_global_object(DOM::Document*);
+HTML::EnvironmentSettingsObject* web_intersection_observer_document_settings_object(DOM::Document*);
 bool web_intersection_observer_compute_geometry(ObserverView const*, MonotonicTime const* visual_animation_sample_time, TargetGeometry*, size_t target_count, ObserverRect* root_bounds);
 GC::ForeignCell* web_dom_document_intersection_observers(DOM::Document*);
 void web_dom_document_set_intersection_observers(DOM::Document*, GC::ForeignCell*);
@@ -68,20 +64,15 @@ GC::ForeignCell* web_dom_element_intersection_observer_registrations(DOM::Elemen
 void web_dom_element_set_intersection_observer_registrations(DOM::Element*, GC::ForeignCell*);
 }
 
-static JSVM* vm_to_abi()
-{
-    return JS::HostABI::vm_to_abi(JS::VM::the());
-}
-
 GC::Ref<IntersectionObserver> IntersectionObserver::create_internal(DOM::Document& document, GC::Ref<WebIDL::CallbackType> callback, Utf16String root_margin, Utf16String scroll_margin)
 {
-    auto* observer = web_intersection_observer_create_internal(vm_to_abi(), static_cast<GC::Cell*>(&document), callback.ptr(), move(root_margin).into_raw(), move(scroll_margin).into_raw());
+    auto* observer = web_intersection_observer_create_internal(static_cast<GC::Cell*>(&document), callback.ptr(), move(root_margin).into_raw(), move(scroll_margin).into_raw());
     return GC::Ref { *static_cast<IntersectionObserver*>(observer) };
 }
 
 void IntersectionObserver::observe(DOM::Element& target)
 {
-    web_intersection_observer_observe(vm_to_abi(), this, static_cast<GC::Cell*>(&target));
+    web_intersection_observer_observe(this, static_cast<GC::Cell*>(&target));
 }
 
 void IntersectionObserver::unobserve(DOM::Element& target)
@@ -96,23 +87,12 @@ bool IntersectionObserver::target_is_intersecting(DOM::Element& target) const
 
 GC::Ref<WebIDL::CallbackType> create_lazy_load_intersection_observer_callback(DOM::Document& document)
 {
-    auto& realm = document.relevant_settings_object().realm();
-    auto callback = JS::NativeFunction::create(realm, Utf16FlyString {}, GC::create_function(GC::Heap::the(), GC::captures(document), [](DOM::Document& document, JS::VM& vm) -> JS::ThrowCompletionOr<JS::Value> {
-        auto& entries = as<JS::Array>(vm.argument(0).as_object());
-        auto entries_length = MUST(MUST(entries.get(vm.names.length)).to_length(vm));
+    return *static_cast<WebIDL::CallbackType*>(web_intersection_observer_create_lazy_load_callback(document, document.relevant_settings_object()));
+}
 
-        for (size_t i = 0; i < entries_length; ++i) {
-            auto property_key = JS::PropertyKey { i };
-            auto& entry_object = entries.get_without_side_effects(property_key).as_object();
-            bool is_intersecting = false;
-            auto* target = web_intersection_observer_entry_of_wrapper(&entry_object, &is_intersecting);
-            VERIFY(target);
-            document.process_lazy_load_intersection_observer_entry(*target, is_intersecting);
-        }
-        return JS::js_undefined();
-    }));
-
-    return GC::Heap::the().allocate<WebIDL::CallbackType>(callback, realm);
+void web_dom_document_process_lazy_load_intersection_observer_entry(DOM::Document* document, DOM::Element* target, bool is_intersecting)
+{
+    document->process_lazy_load_intersection_observer_entry(*target, is_intersecting);
 }
 
 static CSS::LengthPercentage length_percentage_from_margin(Margin const& margin)
@@ -243,12 +223,12 @@ void web_intersection_observer_did_observe(DOM::Document* document, DOM::Element
     document->page().client().request_frame();
 }
 
-JS::Object* web_intersection_observer_document_global_object(DOM::Document* document)
+HTML::EnvironmentSettingsObject* web_intersection_observer_document_settings_object(DOM::Document* document)
 {
     auto window = document->window();
     if (!window)
         return nullptr;
-    return &HTML::relevant_global_object(*window);
+    return &HTML::relevant_settings_object(*window);
 }
 
 GC::Ptr<DOM::Node> intersection_root_node(ObserverView const& observer)
@@ -270,7 +250,7 @@ GC::Ptr<DOM::Node> intersection_root_node(ObserverView const& observer)
 }
 
 // https://www.w3.org/TR/intersection-observer/#intersectionobserver-root-intersection-rectangle
-CSSPixelRect root_intersection_rectangle(ObserverView const& observer, DOM::Node& intersection_root, Layout::BegunRead const& read, Optional<MonotonicTime> visual_animation_sample_time)
+Optional<CSSPixelRect> root_intersection_rectangle(ObserverView const& observer, DOM::Node& intersection_root, Layout::BegunRead const& read, Optional<MonotonicTime> visual_animation_sample_time)
 {
     // If the IntersectionObserver is an implicit root observer,
     //    it’s treated as if the root were the top-level browsing context’s document, according to the following rule for document.
@@ -394,7 +374,8 @@ bool web_intersection_observer_compute_geometry(ObserverView const* observer, Mo
     // 1. Let rootBounds be observer’s root intersection rectangle.
     if (!root_node->document().has_paint_state())
         return false;
-    auto root_bounds = root_intersection_rectangle(*observer, *root_node, root_read, visual_animation_sample_time);
+    auto maybe_root_bounds = root_intersection_rectangle(*observer, *root_node, root_read, visual_animation_sample_time);
+    auto root_bounds = maybe_root_bounds.value_or({});
     *root_bounds_out = to_observer_rect(root_bounds);
 
     // Pre-compute per-observer values to avoid repeated work in the per-target loop.
@@ -406,9 +387,9 @@ bool web_intersection_observer_compute_geometry(ObserverView const* observer, Mo
     bool is_implicit_root = !observer->root;
     bool root_is_element = root_node->is_element();
 
-    // The top-level viewport shows none of an implicit root whose rect is empty, whereas an empty rect would
-    // still count the targets edge-adjacent to it.
-    bool root_is_hidden = is_implicit_root && root_bounds.is_empty();
+    // The top-level viewport shows none of an implicit root whose embedder shows none of it. A root that its root
+    // margin collapses is not hidden, and still counts the targets edge-adjacent to it.
+    bool root_is_hidden = is_implicit_root && !maybe_root_bounds.has_value();
 
     for (size_t i = 0; i < target_count; ++i) {
         auto& geometry = targets[i];

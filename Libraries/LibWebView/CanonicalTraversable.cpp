@@ -17,6 +17,7 @@
 #include <LibWebView/CanonicalEnvironmentSettingsObject.h>
 #include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/CanonicalWindow.h>
+#include <LibWebView/ServiceWorkerRegistry.h>
 #include <LibWebView/StorageJar.h>
 #include <LibWebView/ViewImplementation.h>
 #include <LibWebView/WebContentClient.h>
@@ -81,6 +82,22 @@ void CanonicalTraversable::set_has_system_focus(bool has_system_focus, RefPtr<We
 {
     m_has_system_focus = has_system_focus;
 
+    if (has_system_focus) {
+        auto focused_navigable = m_focused_navigable_id.has_value() ? find(*m_focused_navigable_id) : Optional<CanonicalNavigable&> {};
+        if (focused_navigable.has_value())
+            focused_navigable->did_gain_focus();
+        else
+            did_gain_focus();
+    }
+
+    // https://w3c.github.io/pointerlock/#requirements
+    // Pointer lock must be exited if the pointer-lock target becomes disconnected, or the user agent, window, or tab
+    // loses focus.
+    if (!has_system_focus) {
+        if (auto view = this->view(); view.has_value())
+            view->exit_pointer_lock();
+    }
+
     // NB: Every page holding part of the tab answers for the traversable's system focus. A page asking for the change
     //     made it when it asked.
     for_each_hosting_page([&](WebContentPage& page) {
@@ -105,6 +122,8 @@ void CanonicalTraversable::set_focused_navigable(CanonicalNavigable& navigable, 
     if (m_focused_navigable_id == navigable.id())
         return;
     m_focused_navigable_id = navigable.id();
+    if (m_has_system_focus)
+        navigable.did_gain_focus();
 
     // The page that moved focus ran the focus update steps for the documents it hosts. The other pages run them for
     // theirs.
@@ -734,6 +753,10 @@ void CanonicalTraversable::reload(BypassCache bypass_cache, Optional<Utf16String
 // https://html.spec.whatwg.org/multipage/document-lifecycle.html#nav-stop
 void CanonicalTraversable::stop_loading()
 {
+    // NB: The page runs all of these steps in one task, so it hears of the stop before step 2 ends its navigation.
+    if (auto page = display_page(); page && page->is_open())
+        page->async_stop_loading();
+
     // 1. Let document be navigable's active document.
     // 2. If document's unload counter is 0, and navigable's ongoing navigation is a navigation ID, then set the ongoing
     //    navigation for navigable to null.
@@ -753,8 +776,6 @@ void CanonicalTraversable::stop_loading()
 
     // 3. Abort a document and its descendants given document.
     // NB: The page hosting document runs this step.
-    if (auto page = display_page(); page && page->is_open())
-        page->async_stop_loading();
 
     if (auto view = this->view(); view.has_value())
         view->did_stop_loading({}, stopped_navigation);
@@ -820,6 +841,7 @@ CanonicalTraversable& CanonicalTraversable::create_a_new_top_level_traversable(W
         .delays_the_load_event_of_its_container = false,
         // The process hosting the traversable reports the compositor context it paints through.
         .compositor_context_id = {},
+        .natural_size_of_active_document = {},
     });
 
     // 7. Let initialHistoryEntry be traversable's active session history entry.
@@ -1434,7 +1456,9 @@ void CanonicalTraversable::did_receive_changing_navigable_history_job_reached_po
     changing_navigable->population = ChangingNavigable::Populating { loader };
 
     // AD-HOC: The redirects reach targetEntry when its document is activated.
-    auto started = loader->attempt_to_populate_the_history_entrys_document(*changing_navigable->target_entry, navigable, source_page, source, allow_POST ? AllowPOST::Yes : AllowPOST::No, may_read_local_file,
+    // NB: A traversal loads the files of an extension only as the entry's document state held them, see
+    //     extension_navigation_access().
+    auto started = loader->attempt_to_populate_the_history_entrys_document(*changing_navigable->target_entry, navigable, source_page, source, allow_POST ? AllowPOST::Yes : AllowPOST::No, may_read_local_file, StartedInBrowserUI::No,
         [this, operation_id, navigable_id, job_page = NonnullRefPtr { source_page }](RefPtr<WebContentPage> host) {
             continue_history_navigation_population(operation_id, navigable_id, job_page, move(host));
         });
@@ -1679,6 +1703,7 @@ void CanonicalTraversable::did_activate_history_entry(HistoryOperation& operatio
         if (navigable.is_top_level_traversable())
             operation.has_unactivated_load = false;
         end_history_jobs(navigable);
+        ServiceWorkerRegistry::navigable_did_activate_document(navigable, navigation_id);
     }
 
     if (&navigable == this) {
@@ -2505,6 +2530,12 @@ void CanonicalTraversable::run_history_operation(HistoryOperation& operation)
             update_for_navigable_creation_or_destruction(operation);
         },
         [&](Web::CloseTopLevelTraversableHistoryOperationParameters const&) {
+            // AD-HOC: Script cannot close the background page of a WebExtension, which the process hosting it already
+            //         knows. The browser closes the page as it unloads the extension, without this operation.
+            if (auto view = this->view(); view.has_value() && view->is_extension_background_page() && operation.requesting_page) {
+                finish_history_operation(operation.operation_id);
+                return;
+            }
             // https://html.spec.whatwg.org/multipage/document-sequences.html#definitely-close-a-top-level-traversable
             // Step 3's session history traversal steps run at their queue position:
             // 1. Let afterAllUnloads be an algorithm step which destroys traversable.
@@ -2582,7 +2613,7 @@ void CanonicalTraversable::finalize_a_cross_document_navigation(HistoryOperation
     //    - navigable's parent is null;
     //    - historyEntry's document's browsing context is not an auxiliary browsing context whose opener browsing
     //      context is non-null; and
-    //    - historyEntry's document's origin is not navigable's active document's origin,
+    //    - historyEntry's document's origin is not same origin with navigable's active document's origin,
     //    then set historyEntry's document state's navigable target name to the empty string.
     // AD-HOC: Don't clear the name when leaving an initial about:blank in the same browsing context. A noopener popup's
     //         initial about:blank has an opaque origin, so its first navigation would always lose the name it was

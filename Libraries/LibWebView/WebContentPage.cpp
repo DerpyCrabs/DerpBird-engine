@@ -13,11 +13,14 @@
 #include <LibCore/EventLoop.h>
 #include <LibCore/StatsLog.h>
 #include <LibCore/Timer.h>
+#include <LibFetch/Fetch/Engine/WholeBodyRead.h>
+#include <LibFetch/HTML/Scripting/RemoteEnvironmentSettings.h>
 #include <LibHTTP/ContentDisposition.h>
 #include <LibHTTP/Cookie/ParsedCookie.h>
 #include <LibWakeLock/SystemSleepInhibitor.h>
 #include <LibWebCommon/Geolocation/GeolocationPositionErrorCode.h>
 #include <LibWebCommon/HTML/BrowsingContext.h>
+#include <LibWebCommon/HTML/PolicyContainers.h>
 #include <LibWebCommon/HTML/URLRewriting.h>
 #include <LibWebCommon/Loader/DownloadFilename.h>
 #include <LibWebCommon/Page/InputEvent.h>
@@ -35,6 +38,7 @@
 #include <LibWebView/CanonicalWindow.h>
 #include <LibWebView/CaptureAuthorizer.h>
 #include <LibWebView/CookieJar.h>
+#include <LibWebView/ExtensionRegistry.h>
 #include <LibWebView/FileSystemStore.h>
 #include <LibWebView/GamepadManager.h>
 #include <LibWebView/IndexedDBRegistry.h>
@@ -46,6 +50,7 @@
 #include <LibWebView/PictureInPictureManager.h>
 #include <LibWebView/RecordingNotificationBackend.h>
 #include <LibWebView/RequestServerManager.h>
+#include <LibWebView/ServiceWorkerRegistry.h>
 #include <LibWebView/StorageAreaRegistry.h>
 #include <LibWebView/StorageJar.h>
 #include <LibWebView/URL.h>
@@ -202,6 +207,94 @@ static bool is_download_in_progress(FileDownloader const& file_downloader, u64 d
 {
     auto download = file_downloader.download(download_id);
     return download.has_value() && download->status == FileDownloader::DownloadStatus::InProgress;
+}
+
+using DownloadBody = Variant<ReadonlyBytes, NavigationLoader::ResponseBodyForDownload, NonnullRefPtr<ServiceWorkerNavigationBody>>;
+
+// https://html.spec.whatwg.org/multipage/links.html#handle-as-a-download
+// Returns whether a download adopted the response body that RequestServer holds.
+static bool handle_as_a_download(IsPrivate is_private, URL::URL const& response_url, HTTP::HeaderList const& header_list, DownloadBody const& body, Optional<ByteString> const& proposed_filename, Optional<URL::Origin> const& interface_origin, FileDownloader::MayIssueOwnRequests may_issue_own_requests, FileDownloader::ResponseFinished report_download_finished, URL::URL const& page_url, u64 source_view_id, Function<void()> const& did_start = {})
+{
+    // 1. Let suggestedFilename be the result of getting the suggested filename for response.
+    auto suggested_filename = Web::suggested_download_filename(response_url, header_list, proposed_filename, interface_origin);
+
+    // 2. Let download behavior be the result of WebDriver BiDi download will begin with navigable and a new WebDriver
+    //    BiDi navigation status whose id is navigationId, status is "pending", url is response's URL, suggestedFilename
+    //    is suggestedFilename, and downloadResponse is response.
+    // 3. If download behavior is not null and download behavior's allowed is false:
+    //    1. Invoke WebDriver BiDi download end with navigable and a new WebDriver BiDi navigation status whose id is
+    //       navigationId, status is "canceled", url is response's URL, and downloadResponse is response.
+    //    2. Return.
+    // 4. If download behavior is not null, let destinationFolder be download behavior's destinationFolder.
+    // FIXME: Invoke WebDriver BiDi download will begin and download end.
+
+    // 5. Run these steps in parallel:
+    //    1. Run implementation-defined steps to save response for later use. If destinationFolder is not null, the user
+    //       agent should save the file to that path. If the user agent needs a filename, the user agent should use the
+    //       suggestedFilename.
+    auto site = download_site_for_page(is_private, page_url, response_url, interface_origin);
+    auto destination = choose_download_destination_or_report_error(response_url, suggested_filename, site.has_value() ? Optional<StringView> { site->view() } : Optional<StringView> {});
+    if (!destination.has_value()) {
+        report_download_finished(0, nullptr, "Download destination was not selected"sv);
+        return false;
+    }
+    auto& file_downloader = Application::the().file_downloader();
+    if (auto const* bytes = body.get_pointer<ReadonlyBytes>()) {
+        auto download_id = file_downloader.start_download(is_private, response_url, destination.release_value(), bytes->size(), FileDownloader::MayReplaceDestination::No, source_view_id);
+        if (!is_download_in_progress(file_downloader, download_id)) {
+            report_download_finished(0, nullptr, "Download failed"sv);
+            return false;
+        }
+        file_downloader.append_download_data(download_id, *bytes);
+        file_downloader.finish_download(download_id);
+        auto download = file_downloader.download(download_id);
+        if (!download.has_value() || download->status != FileDownloader::DownloadStatus::Completed) {
+            report_download_finished(0, nullptr, "Download failed"sv);
+            return false;
+        }
+        if (did_start)
+            did_start();
+        report_download_finished(bytes->size(), nullptr, {});
+        return false;
+    }
+    if (auto const* service_worker_body = body.get_pointer<NonnullRefPtr<ServiceWorkerNavigationBody>>()) {
+        auto download_id = file_downloader.start_download(is_private, response_url, destination.release_value(), Web::response_content_length(header_list), FileDownloader::MayReplaceDestination::No, source_view_id);
+        if (!is_download_in_progress(file_downloader, download_id)) {
+            report_download_finished(0, nullptr, "Download failed"sv);
+            return false;
+        }
+        struct DownloadedSize : public RefCounted<DownloadedSize> {
+            u64 value { 0 };
+        };
+        auto downloaded_size = make_ref_counted<DownloadedSize>();
+        auto on_bytes = [download_id, downloaded_size](ReadonlyBytes bytes) {
+            downloaded_size->value += bytes.size();
+            Application::the().file_downloader().append_download_data(download_id, bytes);
+        };
+        // NB: The body is read for as long as its steps hold it.
+        auto on_end = [service_worker_body = *service_worker_body, download_id, downloaded_size, report_download_finished = move(report_download_finished)](bool succeeded) mutable {
+            auto& file_downloader = Application::the().file_downloader();
+            if (succeeded)
+                file_downloader.finish_download(download_id);
+            else
+                file_downloader.fail_download(download_id, "The service worker's response body errored"_string);
+            auto download = file_downloader.download(download_id);
+            if (!succeeded || !download.has_value() || download->status != FileDownloader::DownloadStatus::Completed)
+                report_download_finished(0, nullptr, "Download failed"sv);
+            else
+                report_download_finished(downloaded_size->value, nullptr, {});
+        };
+        if (did_start)
+            did_start();
+        (*service_worker_body)->read_to_end(move(on_bytes), move(on_end));
+        return false;
+    }
+    auto const& lease = body.get<NavigationLoader::ResponseBodyForDownload>();
+    auto download_id = file_downloader.adopt_download(is_private, response_url, destination.release_value(), Web::response_content_length(header_list), lease.same_site_context, lease.transfer_lease.source_client_id, lease.transfer_lease.source_request_id, lease.owner_client_id, may_issue_own_requests, move(report_download_finished), source_view_id);
+    auto adopted = is_download_in_progress(file_downloader, download_id);
+    if (adopted && did_start)
+        did_start();
+    return adopted;
 }
 
 // An error page's title is about the failure, not the page it couldn't load, so it's never recorded in history.
@@ -371,6 +464,25 @@ bool WebContentPage::hosts_an_environment_with_storage_key(Web::StorageAPI::Stor
         return hosts_one ? IterationDecision::Break : IterationDecision::Continue;
     });
     return hosts_one;
+}
+
+void WebContentPage::for_each_hosted_environment(Function<IterationDecision(CanonicalEnvironmentSettingsObject const&, bool has_cross_site_ancestor)> const& callback) const
+{
+    for_each_hosted_document([&](CanonicalDocument& document) {
+        auto const& settings = document.relevant_global_object().relevant_settings_object();
+        return callback(settings, hosted_environment_has_cross_site_ancestor(settings.id()).value_or(true));
+    });
+}
+
+Optional<CanonicalNavigable const&> WebContentPage::navigable_of_hosted_environment(Web::HTML::EnvironmentId const& environment_id) const
+{
+    auto document = document_with_hosted_environment(environment_id);
+    if (!document.has_value())
+        return {};
+    auto const* navigable = CanonicalTraversable::navigable_with_active_browsing_context(document->browsing_context());
+    if (!navigable)
+        return {};
+    return *navigable;
 }
 
 Optional<CanonicalEnvironmentSettingsObject const&> WebContentPage::hosted_environment(Web::HTML::EnvironmentId const& environment_id) const
@@ -678,23 +790,21 @@ void WebContentPage::release_presented_bitmap(i32 bitmap_id)
     Application::the().notify_compositor_presented_bitmap_ready_to_paint(context_id, bitmap_id);
 }
 
-void WebContentPage::fail_renderer_owned_downloads()
-{
-    auto& file_downloader = Application::the().file_downloader();
-    for (auto download_id : exchange(m_renderer_owned_downloads, {}))
-        file_downloader.fail_download(download_id, "Download process exited"_string);
-}
-
 static void dismiss_passkey_prompt(WebContentPage&, AuthenticatorManager::CeremonyCancellation const&);
+static void forget_extension_message_receivers_of(WebContentPage&);
 
 void WebContentPage::close()
 {
+    // NB: A page whose process is gone, or that is discarded, cannot tell that its lock ended.
+    if (auto* view = view_if_exists())
+        view->release_pointer_lock({}, *this, false);
     if (m_traversable) {
         if (auto view = m_traversable->view(); view.has_value())
             Application::the().media_session_coordinator().remove({ view->view_id(), m_id, view->is_private() == IsPrivate::Yes });
     }
     PictureInPictureManager::the().close_window(*this);
     NotificationManager::the().page_did_close(*this);
+    forget_extension_message_receivers_of(*this);
     // NB: What the user is being asked for a request of this page goes away with the page.
     // NB: A prompt that goes away can end its request, which takes the request out of the map.
     Vector<NonnullRefPtr<AuthenticatorManager::CeremonyCancellation>> cancellations;
@@ -791,6 +901,11 @@ void WebContentPage::did_request_navigation_of_navigable(Web::HTML::CrossProcess
     auto target = traversable().find(navigable_id);
     if (!target.has_value())
         return;
+    // NB: As for did_request_navigation_start().
+    if (target->navigation_with_id(navigation.navigation_id)) {
+        client().did_misbehave("did_request_navigation_of_navigable"sv, "navigation ID is taken"sv);
+        return;
+    }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
     // NB: The page ran the steps up to 7 for a sourceDocument it hosts. The UI process runs those guarding navigable
@@ -1230,14 +1345,6 @@ void WebContentPage::did_accessibility_focus_change(i64 focused_node_id)
     }
 }
 
-void WebContentPage::did_get_hovered_node_id(Web::UniqueNodeID node_id)
-{
-    if (displays_tab()) {
-        if (view().on_received_hovered_node_id)
-            view().on_received_hovered_node_id(node_id);
-    }
-}
-
 void WebContentPage::did_get_node_id_at_position(u64 request_id, Web::UniqueNodeID node_id)
 {
     if (displays_tab()) {
@@ -1308,10 +1415,9 @@ void WebContentPage::did_complete_debugger_breakpoint_operation(u64 request_id, 
         view().did_complete_debugger_breakpoint_operation(request_id, move(error));
 }
 
-void WebContentPage::did_take_screenshot(Gfx::ShareableBitmap screenshot)
+void WebContentPage::did_cancel_screenshot(Compositing::ScreenshotRequestId request_id)
 {
-    if (displays_tab())
-        view().did_receive_screenshot({}, screenshot);
+    Application::the().web_content_did_cancel_screenshot(client(), request_id);
 }
 
 void WebContentPage::did_get_internal_page_info(WebView::PageInfoType type, Optional<Core::AnonymousBuffer> info)
@@ -1737,6 +1843,21 @@ void WebContentPage::did_request_exit_fullscreen()
         view().on_exit_fullscreen_window();
 }
 
+void WebContentPage::did_request_pointer_lock(Web::HTML::CrossProcessId document_id, bool has_transient_activation)
+{
+    // NB: A page that lost its view, as one that is closing, has no pointer to lock.
+    if (auto* view = view_if_exists())
+        view->request_pointer_lock({}, *this, document_id, has_transient_activation);
+    else
+        async_answer_pointer_lock_request(Web::PointerLockResponse::Denied);
+}
+
+void WebContentPage::did_release_pointer_lock(bool released_by_document)
+{
+    if (auto* view = view_if_exists())
+        view->release_pointer_lock({}, *this, released_by_document);
+}
+
 void WebContentPage::did_exit_picture_in_picture()
 {
     PictureInPictureManager::the().close_window(*this);
@@ -1766,6 +1887,257 @@ void WebContentPage::did_request_file(ByteString path, i32 request_id)
         async_handle_file_return(file.error().code(), {}, request_id);
     else
         async_handle_file_return(0, file.release_value(), request_id);
+}
+
+// A process that hosts an extension's pages may load each of its files, and any other only the web-accessible files of
+// extensions. The response does not tell a file the process may not load from one that does not exist.
+void WebContentPage::did_request_extension_resource(URL::URL url, i32 request_id)
+{
+    auto extension = Application::extension_registry().extension_for_url(url);
+    // FIXME: Let extensions run in private sessions once the user can allow them to.
+    if (!extension || client().is_private() == IsPrivate::Yes) {
+        async_handle_extension_resource_return(request_id, {}, {});
+        return;
+    }
+    auto access = client().hosted_extension() == extension ? ExtensionResourceAccess::All : ExtensionResourceAccess::WebAccessibleOnly;
+    extension->read_resource_in_background(url.serialize_path(), access, [page = NonnullRefPtr { *this }, request_id](Optional<ExtensionResource> resource) {
+        if (!page->is_open())
+            return;
+        if (!resource.has_value()) {
+            page->async_handle_extension_resource_return(request_id, {}, {});
+            return;
+        }
+        page->async_handle_extension_resource_return(request_id, move(resource->data), move(resource->response_headers));
+    });
+}
+
+// NB: Only the active documents of the extension's own origin, in the process that hosts its pages, get its API. A
+//     request that claims to come from any other document, or from one that is no longer active, gets an error, so that
+//     the promise of its call settles.
+void WebContentPage::did_send_extension_api_request(Web::HTML::CrossProcessId document_id, u64 request_id, String namespace_name, String function_name, String arguments_json)
+{
+    // NB: The Hub reads only what it has a function for, and no more of it than that function takes.
+    if (auto error = Extension::check_api_request(namespace_name, function_name, arguments_json.bytes().size()); error.has_value()) {
+        async_deliver_extension_api_response(document_id, request_id, move(error), {});
+        return;
+    }
+
+    auto extension = client().hosted_extension();
+    CanonicalNavigable const* sender = nullptr;
+    for_each_navigable_with_a_hosted_active_document([&](CanonicalNavigable const& navigable) {
+        if (navigable.active_document().id() != document_id)
+            return IterationDecision::Continue;
+        if (extension && navigable.active_document().extension_uuid() == extension->uuid())
+            sender = &navigable;
+        return IterationDecision::Break;
+    });
+    if (!sender) {
+        async_deliver_extension_api_response(document_id, request_id, "The document cannot use the API of the extension"_string, {});
+        return;
+    }
+
+    // NB: Extensions keep nothing from private sessions.
+    if (client().is_private() == IsPrivate::Yes && namespace_name.starts_with_bytes("storage."sv)) {
+        async_deliver_extension_api_response(document_id, request_id, "Storage is not available in private browsing"_string, {});
+        return;
+    }
+
+    auto answer = extension->handle_api_request(namespace_name, function_name, arguments_json);
+    switch (answer.kind) {
+    case ExtensionAPIAnswer::Kind::Result:
+        async_deliver_extension_api_response(document_id, request_id, {}, move(answer.value));
+        break;
+    case ExtensionAPIAnswer::Kind::Error:
+        async_deliver_extension_api_response(document_id, request_id, move(answer.value), {});
+        break;
+    case ExtensionAPIAnswer::Kind::SendMessage:
+        send_extension_message(*extension, document_id, sender->active_document_url(), request_id, answer.value);
+        break;
+    case ExtensionAPIAnswer::Kind::StorageChanged:
+        // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/storage/onChanged
+        // NB: The event fires in every page of the extension, the one that made the change too, before the call
+        //     resolves. Nothing answers it.
+        if (!answer.value.is_empty()) {
+            for_each_extension_document(*extension, client().is_private(), [&](WebContentPage& page, Web::HTML::CrossProcessId id) {
+                page.async_deliver_extension_event(id, 0, "storage.onChanged"_string, answer.value);
+            });
+        }
+        async_deliver_extension_api_response(document_id, request_id, {}, {});
+        break;
+    }
+}
+
+// Calls the callback for each active document of the extension's origin, in a process of the private-ness that hosts
+// the extension's pages.
+void WebContentPage::for_each_extension_document(Extension const& extension, IsPrivate is_private, Function<void(WebContentPage&, Web::HTML::CrossProcessId)> const& callback)
+{
+    WebContentClient::for_each_client([&](WebContentClient& client) {
+        if (!client.is_open() || client.is_private() != is_private || client.hosted_extension_uuid() != extension.uuid())
+            return IterationDecision::Continue;
+        client.for_each_page([&](WebContentPage& page) {
+            // NB: A page that is not open never answers.
+            if (!page.is_open())
+                return IterationDecision::Continue;
+            page.for_each_navigable_with_a_hosted_active_document([&](CanonicalNavigable const& navigable) {
+                auto const& document = navigable.active_document();
+                if (document.extension_uuid() == extension.uuid())
+                    callback(page, document.id());
+                return IterationDecision::Continue;
+            });
+            return IterationDecision::Continue;
+        });
+        return IterationDecision::Continue;
+    });
+}
+
+// A message that an extension page sent with runtime.sendMessage(), which waits for the answer of the pages it went to.
+struct PendingExtensionMessage {
+    RefPtr<WebContentPage> sender_page;
+    Web::HTML::CrossProcessId sender_document_id;
+    u64 request_id { 0 };
+    // The documents that did not answer yet, with the page of each.
+    HashMap<Web::HTML::CrossProcessId, RefPtr<WebContentPage>> awaited_documents;
+    bool has_receiver { false };
+};
+
+static HashMap<u64, PendingExtensionMessage>& pending_extension_messages()
+{
+    static NeverDestroyed<HashMap<u64, PendingExtensionMessage>> messages;
+    return *messages;
+}
+
+static void answer_extension_message(PendingExtensionMessage const& message, Optional<String> error, Optional<String> response_json)
+{
+    if (message.sender_page->is_open())
+        message.sender_page->async_deliver_extension_api_response(message.sender_document_id, message.request_id, move(error), move(response_json));
+}
+
+// NB: A document that kept a message waiting, but that another document answered, or whose sender went away, waits
+//     for nothing any more.
+static void retire_extension_message(u64 token, PendingExtensionMessage const& message)
+{
+    for (auto const& [document_id, page] : message.awaited_documents) {
+        if (page->is_open())
+            page->async_retire_extension_event(document_id, token);
+    }
+}
+
+// Forgets the messages that the page sent, which the predicate picks, as nobody waits for their answers any more.
+static void forget_extension_messages_of_sender(WebContentPage const& page, Function<bool(PendingExtensionMessage const&)> const& predicate)
+{
+    pending_extension_messages().remove_all_matching([&](u64 token, auto const& message) {
+        if (message.sender_page != &page || !predicate(message))
+            return false;
+        retire_extension_message(token, message);
+        return true;
+    });
+}
+
+// NB: The documents of a page that closes answer none of the messages they got, so they count as documents without
+//     listeners. The messages that the page sent have nobody to answer any more.
+static void forget_extension_message_receivers_of(WebContentPage& page)
+{
+    forget_extension_messages_of_sender(page, [](auto const&) { return true; });
+    Vector<u64> answered_tokens;
+    for (auto& [token, message] : pending_extension_messages()) {
+        message.awaited_documents.remove_all_matching([&](auto const&, auto const& receiver) { return receiver == &page; });
+        if (message.awaited_documents.is_empty())
+            answered_tokens.append(token);
+    }
+    for (auto token : answered_tokens) {
+        auto message = pending_extension_messages().take(token).release_value();
+        Optional<String> no_receiver_error;
+        if (!message.has_receiver)
+            no_receiver_error = MUST(String::from_utf8(Extension::no_message_receiver_error));
+        answer_extension_message(message, move(no_receiver_error), {});
+    }
+}
+
+// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime/sendMessage
+// NB: The message goes to the runtime.onMessage listeners of every other active document of the extension's origin.
+//     The first that answers decides the result.
+void WebContentPage::send_extension_message(Extension const& extension, Web::HTML::CrossProcessId sender_document_id, URL::URL const& sender_url, u64 request_id, String const& message_json)
+{
+    // NB: A listener can keep a message waiting for as long as its page is open, so a page has only so many waiting.
+    static constexpr size_t max_pending_messages_per_page = 1024;
+    auto count_pending_messages_of_page = [&] {
+        size_t count = 0;
+        for (auto const& [token, message] : pending_extension_messages()) {
+            if (message.sender_page == this)
+                ++count;
+        }
+        return count;
+    };
+    auto pending_messages_of_page = count_pending_messages_of_page();
+    if (pending_messages_of_page >= max_pending_messages_per_page) {
+        // NB: The messages of a document of the page that went away wait for nobody, so they make way first.
+        HashTable<Web::HTML::CrossProcessId> active_documents;
+        for_each_navigable_with_a_hosted_active_document([&](CanonicalNavigable const& navigable) {
+            active_documents.set(navigable.active_document().id());
+            return IterationDecision::Continue;
+        });
+        forget_extension_messages_of_sender(*this, [&](auto const& message) { return !active_documents.contains(message.sender_document_id); });
+        pending_messages_of_page = count_pending_messages_of_page();
+    }
+    if (pending_messages_of_page >= max_pending_messages_per_page) {
+        async_deliver_extension_api_response(sender_document_id, request_id, "Too many messages are waiting for an answer"_string, {});
+        return;
+    }
+
+    static u64 s_next_token = 1;
+    auto token = s_next_token++;
+
+    JsonObject sender;
+    sender.set("id"sv, extension.id());
+    sender.set("url"sv, sender_url.serialize());
+    auto arguments_json = MUST(String::formatted("[{},{}]", message_json, sender.serialized()));
+
+    PendingExtensionMessage message { this, sender_document_id, request_id, {}, false };
+    for_each_extension_document(extension, client().is_private(), [&](WebContentPage& page, Web::HTML::CrossProcessId document_id) {
+        if (document_id == sender_document_id)
+            return;
+        message.awaited_documents.set(document_id, page);
+        page.async_deliver_extension_event(document_id, token, "runtime.onMessage"_string, arguments_json);
+    });
+
+    if (message.awaited_documents.is_empty()) {
+        answer_extension_message(message, MUST(String::from_utf8(Extension::no_message_receiver_error)), {});
+        return;
+    }
+    pending_extension_messages().set(token, move(message));
+}
+
+// NB: A document answers each event that it got once, from the page that the event went to.
+void WebContentPage::did_reply_to_extension_event(Web::HTML::CrossProcessId document_id, u64 token, bool has_listeners, bool has_response, Optional<String> response_json, Optional<String> error)
+{
+    auto it = pending_extension_messages().find(token);
+    if (it == pending_extension_messages().end())
+        return;
+    auto& message = it->value;
+    auto receiver = message.awaited_documents.get(document_id);
+    if (!receiver.has_value() || *receiver != this)
+        return;
+    message.awaited_documents.remove(document_id);
+    message.has_receiver |= has_listeners;
+
+    if (has_response) {
+        if (response_json.has_value()) {
+            if (auto response_error = Extension::message_response_error(*response_json); response_error.has_value()) {
+                response_json = {};
+                error = move(response_error);
+            }
+        }
+        answer_extension_message(message, move(error), move(response_json));
+        retire_extension_message(token, message);
+    } else if (message.awaited_documents.is_empty()) {
+        Optional<String> no_receiver_error;
+        if (!message.has_receiver)
+            no_receiver_error = MUST(String::from_utf8(Extension::no_message_receiver_error));
+        answer_extension_message(message, move(no_receiver_error), {});
+    } else {
+        return;
+    }
+    pending_extension_messages().remove(it);
 }
 
 // NB: For a file input, Element Send Keys selects the files listed in its text. The page running the command may read
@@ -2691,7 +3063,7 @@ void WebContentPage::relay_finished_input_event(WebContentPage const& reporting_
     }
 }
 
-void WebContentPage::did_update_input_method_state(Optional<Web::DevicePixelRect> caret_rect, bool is_enabled, i32 cursor_position, i32 anchor_position, Utf16String text_before_cursor, Utf16String text_after_cursor)
+void WebContentPage::did_update_input_method_state(Optional<Web::DevicePixelRect> caret_rect, bool is_enabled, bool is_sensitive, i32 cursor_position, i32 anchor_position, Utf16String text_before_cursor, Utf16String text_after_cursor)
 {
 
     // The page hosting the tab's focused navigable describes its text input, in the viewport of its local root.
@@ -2701,7 +3073,7 @@ void WebContentPage::did_update_input_method_state(Optional<Web::DevicePixelRect
         return;
     if (caret_rect.has_value())
         caret_rect->translate_by(traversable.focused_navigable_host_offset());
-    view().set_input_method_state({}, { is_enabled, cursor_position, anchor_position, move(text_before_cursor), move(text_after_cursor), caret_rect });
+    view().set_input_method_state({}, { is_enabled, is_sensitive, cursor_position, anchor_position, move(text_before_cursor), move(text_after_cursor), caret_rect });
 }
 
 void WebContentPage::did_change_theme_color(Gfx::Color color)
@@ -3328,6 +3700,12 @@ void WebContentPage::did_request_navigation_start(Web::HTML::CrossProcessId navi
         async_navigation_ended(navigable_id, navigation_id);
         return;
     }
+    // NB: The steps of a navigation that this page's process takes name it by its ID, so a navigation that the process
+    //     starts must not take the ID of one that the navigable has, as one that the browser's UI started.
+    if (target_navigable->navigation_with_id(navigation_id)) {
+        client().did_misbehave("did_request_navigation_start"sv, "navigation ID is taken"sv);
+        return;
+    }
     // NB: The Hub's record of the source document says whether it allows downloading, which its process does not.
     if (source.has_value())
         start_request->source_snapshot_params.allows_downloading = source->allows_downloading;
@@ -3337,6 +3715,13 @@ void WebContentPage::did_request_navigation_start(Web::HTML::CrossProcessId navi
         return;
     }
     if (start_request.has_value() && url.scheme() == "file"sv && !may_navigate_to_a_local_file(client())) {
+        async_navigation_ended(navigable_id, navigation_id);
+        return;
+    }
+    if (target_navigable->is_navigation_refused_by_extension_popup(url)) {
+        // NB: The page's process has already reported the start of the navigation to WebDriver BiDi.
+        if (auto* webdriver_bidi = WebDriverBiDi::the())
+            webdriver_bidi->navigation_failed(*target_navigable, { .id = navigation_id, .status = WebDriverBiDi::NavigationStatusType::Canceled, .url = url });
         async_navigation_ended(navigable_id, navigation_id);
         return;
     }
@@ -3364,7 +3749,7 @@ void WebContentPage::did_request_navigation_start(Web::HTML::CrossProcessId navi
         return;
     }
 
-    target_navigable->admit_navigation(start_request.release_value(), move(source), *this);
+    target_navigable->admit_navigation(start_request.release_value(), move(source), *this, StartedInBrowserUI::No);
 }
 
 // Navigate, step 25.1: checking if unloading is canceled for navigable's active document's inclusive descendant
@@ -3404,6 +3789,7 @@ Optional<WebContentPage::SourceOfNavigation> WebContentPage::source_of_navigatio
         .page = page,
         .client_context = navigation_source_client_context(navigable, fetch_client),
         .allows_downloading = navigable.active_document().allows_downloading(),
+        .embedder_policy = navigable.active_document().embedder_policy(),
     };
 }
 
@@ -3432,16 +3818,51 @@ Optional<WebContentPage::SourceOfNavigation> WebContentPage::find_source_of_navi
     return source;
 }
 
-RefPtr<NavigationParamsCreation> WebContentPage::start_creating_navigation_params(CanonicalNavigable& navigable, Web::HTML::NavigationPopulationRequest const& request, OngoingNavigation expected_ongoing_navigation, Optional<SourceOfNavigation> const& given_source, AllowPOST allow_POST, MayReadLocalFile may_read_local_file, NavigationParamsCreation::CompletionSteps completion_steps)
-{
-    auto const& fetch_client = request.source_snapshot_params.fetch_client;
-    auto source = fetch_client.has_value() ? given_source : Optional<SourceOfNavigation> {};
+struct HeldSourceOfNavigation {
+    Web::HTML::EnvironmentId environment_id;
+    WebContentPage::SourceOfNavigation source;
+};
 
-    auto& session = client().session();
-    auto content_blocking = Application::the().content_blocking_enabled() ? NavigationNetworkLoader::ContentBlocking::Enabled : NavigationNetworkLoader::ContentBlocking::Disabled;
+static HashMap<Utf16String, HeldSourceOfNavigation>& held_sources_of_navigation()
+{
+    static auto& held_sources = *new HashMap<Utf16String, HeldSourceOfNavigation>;
+    return held_sources;
+}
+
+void WebContentPage::hold_source_of_navigation(Web::HTML::PreparedNavigationDescriptor const& navigation)
+{
+    auto const& fetch_client = navigation.source_snapshot_params.fetch_client;
+    if (!fetch_client.has_value() || !navigation.source_page_id.has_value())
+        return;
+    auto source_page = page_with_id(*navigation.source_page_id);
+    if (!source_page)
+        return;
+    auto source = find_source_of_navigation(source_page->client(), *fetch_client);
+    if (!source.has_value())
+        return;
+    // NB: The browser's UI loads the navigation, which takes its held source, or lets go of the source if it never does.
+    held_sources_of_navigation().set(navigation.navigation_id, { .environment_id = fetch_client->id, .source = source.release_value() });
+}
+
+Optional<WebContentPage::SourceOfNavigation> WebContentPage::take_held_source_of_navigation(Utf16String const& navigation_id, Web::HTML::SerializedEnvironmentSettingsObject const& fetch_client)
+{
+    auto held = held_sources_of_navigation().take(navigation_id);
+    if (!held.has_value() || held->environment_id != fetch_client.id)
+        return {};
+    return move(held->source);
+}
+
+void WebContentPage::release_held_source_of_navigation(Utf16String const& navigation_id)
+{
+    held_sources_of_navigation().remove(navigation_id);
+}
+
+NonnullRefPtr<NetworkLoader> WebContentPage::create_network_loader(MayReadLocalFile may_read_local_file)
+{
+    auto content_blocking = Application::the().content_blocking_enabled() ? NetworkLoader::ContentBlocking::Enabled : NetworkLoader::ContentBlocking::Disabled;
     auto* performance_view = view_if_exists();
     auto performance_owner = performance_view ? performance_view->owner_view_id().value_or(performance_view->view_id()) : Optional<u64> {};
-    auto network_loader = NavigationNetworkLoader::create(NavigationNetworkLoader::client_provider_for(session, performance_owner), content_blocking, may_read_local_file);
+    auto network_loader = NetworkLoader::create(NetworkLoader::client_provider_for(client().session(), performance_owner), content_blocking, may_read_local_file);
     if (Application::web_content_options().proxy_autoconfig_url.has_value())
         network_loader->set_uses_proxy_autoconfig();
     if (auto* view = view_if_exists(); view && view->disk_cache_enabled_for_navigations_for_testing())
@@ -3466,6 +3887,38 @@ RefPtr<NavigationParamsCreation> WebContentPage::start_creating_navigation_param
                 view->did_fail_proxy_request(url, error);
         };
     }
+    return network_loader;
+}
+
+// A navigation the user starts in the browser's UI may load every file of every extension, a traversal to an entry
+// whose document was an extension's page every file of that extension, and a navigation that an extension's page starts
+// every file of that extension. The others may load only web-accessible files. The process that hosts the source
+// document hosts the pages of an extension only if site isolation put them there.
+static ExtensionNavigationAccess extension_navigation_access(WebContentClient const& requesting_client, StartedInBrowserUI started_in_browser_ui, Optional<WebContentPage::SourceOfNavigation> const& source, Optional<String> const& held_extension_uuid)
+{
+    using Scope = ExtensionNavigationAccess::Scope;
+    // FIXME: Let extensions run in private sessions once the user can allow them to.
+    if (requesting_client.is_private() == IsPrivate::Yes)
+        return { Scope::None, {} };
+    if (started_in_browser_ui == StartedInBrowserUI::Yes)
+        return { Scope::EveryExtension, {} };
+    if (held_extension_uuid.has_value())
+        return { Scope::OneExtension, *held_extension_uuid };
+    if (source.has_value()) {
+        if (auto const& extension_uuid = source->page->client().hosted_extension_uuid(); extension_uuid.has_value())
+            return { Scope::OneExtension, *extension_uuid };
+    }
+    return { Scope::WebAccessibleResources, {} };
+}
+
+RefPtr<NavigationParamsCreation> WebContentPage::start_creating_navigation_params(CanonicalNavigable& navigable, Web::HTML::NavigationPopulationRequest const& request, OngoingNavigation expected_ongoing_navigation, Optional<SourceOfNavigation> const& given_source, AllowPOST allow_POST, MayReadLocalFile may_read_local_file, StartedInBrowserUI started_in_browser_ui, Optional<String> const& held_extension_uuid, NavigationParamsCreation::CompletionSteps completion_steps)
+{
+    auto const& fetch_client = request.source_snapshot_params.fetch_client;
+    auto source = fetch_client.has_value() ? given_source : Optional<SourceOfNavigation> {};
+
+    auto& session = client().session();
+    auto network_loader = create_network_loader(may_read_local_file);
+    network_loader->set_extension_access(extension_navigation_access(client(), started_in_browser_ui, source, held_extension_uuid));
     NavigationParamsCreation::OtherProcessSteps other_process_steps;
     if (source.has_value()) {
         other_process_steps.report_source_violation = [source_page = source->page, environment_id = fetch_client->id](auto directive, u64 policy_index, URL::URL const& url) {
@@ -3535,8 +3988,9 @@ void WebContentPage::did_complete_navigation_unload_check(Web::HTML::CrossProces
     };
     NonnullRefPtr loader = NavigationLoader::create(move(population_request));
     ongoing_navigation->state = CanonicalNavigation::Populating { loader };
+    auto started_in_browser_ui = ongoing_navigation->started_in_browser_ui;
     // NB: Starting the navigation refused a file: URL to a process that may not navigate to local files.
-    auto started = loader->attempt_to_populate_the_history_entrys_document(*ongoing_navigation->history_entry, *navigable, *this, source, AllowPOST::Yes, MayReadLocalFile::Yes,
+    auto started = loader->attempt_to_populate_the_history_entrys_document(*ongoing_navigation->history_entry, *navigable, *this, source, AllowPOST::Yes, MayReadLocalFile::Yes, started_in_browser_ui,
         [weak_navigable = navigable->make_weak_ptr(), navigation_id, weak_loader = loader->make_weak_ptr()](RefPtr<WebContentPage> host) {
             if (!weak_navigable)
                 return;
@@ -3757,28 +4211,131 @@ void WebContentPage::did_destroy_child_frame(Web::HTML::CrossProcessId frame_id)
     traversable().remove(*child_frame);
 }
 
-Messages::WebContentClient::DidStartDownloadWithoutRequestResponse WebContentPage::did_start_download_without_request(URL::URL url, ByteString suggested_filename, Optional<u64> total_size)
+// https://html.spec.whatwg.org/multipage/links.html#downloading-hyperlinks
+void WebContentPage::did_request_hyperlink_download(Web::HTML::SerializedEnvironmentSettingsObject fetch_client, URL::URL url, Optional<ByteString> proposed_filename, Web::ReferrerPolicy::ReferrerPolicy referrer_policy)
 {
-    auto site = download_site_for_page(client().is_private(), view().url(), url);
-    auto destination = choose_download_destination_or_report_error(url, suggested_filename, site.has_value() ? Optional<StringView> { site->view() } : Optional<StringView> {});
-    if (!destination.has_value())
-        return { Optional<u64> {} };
+    // NB: The source document may have gone away since the renderer asked.
+    auto source = find_source_of_navigation(client(), fetch_client);
+    if (!source.has_value())
+        return;
 
-    auto& file_downloader = Application::the().file_downloader();
-    auto download_id = file_downloader.start_download(client().is_private(), url, destination.release_value(), total_size, FileDownloader::MayReplaceDestination::No, view().view_id());
-    if (!is_download_in_progress(file_downloader, download_id))
-        return { Optional<u64> {} };
+    // 2. If subject's node document's active sandboxing flag set has the sandboxed downloads browsing context flag
+    //    set, then return.
+    if (!source->allows_downloading)
+        return;
 
-    m_renderer_owned_downloads.set(download_id);
+    // 8. Optionally, the user agent may return, if it believes doing so would safeguard the user from a potentially
+    //    hostile download.
 
-    file_downloader.set_cancel_callback(download_id, [page = NonnullRefPtr<WebContentPage>(*this), download_id] {
-        if (!page->is_open())
-            return;
-        page->m_renderer_owned_downloads.remove(download_id);
-        page->async_cancel_download(download_id);
-    });
+    // 9. Let request be a new request whose URL is urlString, client is entry settings object, initiator is "download",
+    //    destination is the empty string, referrer policy is referrerPolicy, and whose use-URL-credentials flag is set.
+    // AD-HOC: The entry settings object may be empty when a hyperlink is activated by the user, so the node
+    //         document's relevant settings object is used as the request client instead.
+    auto request = Web::Fetch::Infrastructure::Request::create();
+    request->set_url(move(url));
+    request->set_client(Web::HTML::RemoteEnvironmentSettings::create(fetch_client));
+    request->set_client_snapshot(source->client_context);
+    request->set_initiator(Web::Fetch::Infrastructure::Request::Initiator::Download);
+    request->set_referrer_policy(referrer_policy);
+    request->set_use_url_credentials(true);
 
-    return { download_id };
+    // NB: Populating the request from its client cannot read these from a client another process hosts.
+    auto policy_container = Web::HTML::create_a_policy_container_from_serialized_policy_container(fetch_client.policy_container);
+    // NB: The UI process holds the source document's embedder policy.
+    policy_container->embedder_policy = source->embedder_policy;
+    request->set_policy_container(move(policy_container));
+    request->set_traversable_for_user_prompts(source->page->traversable().id());
+
+    // 10. Fetch request, with processResponse set to the following steps given response response:
+    // AD-HOC: The browsing session holds the download's fetch, so nothing its document does stops it.
+    auto& session = client().session();
+    auto may_read_local_file = client().may_read_local_files() ? MayReadLocalFile::Yes : MayReadLocalFile::No;
+    static u64 s_next_pending_download_id = 0;
+    auto pending_download_id = s_next_pending_download_id++;
+    auto webdriver_bidi_context = source->page->traversable().find(*source->client_context->navigable_id).map([](auto const& navigable) { return WebDriverBiDi::navigable_id(navigable); });
+    auto fetch_controller = WebView::fetch(session, request, create_network_loader(may_read_local_file), FetchController::ResponseBody::LeftInRequestServer, FetchController::ManualRedirects::NotProcessed,
+        {
+            .process_response = [weak_session = session.make_weak_ptr(), pending_download_id, request, page_url = view().url(), source_view_id = view().view_id(), proposed_filename = move(proposed_filename), interface_origin = source->client_context->origin, webdriver_bidi_context = move(webdriver_bidi_context)](NonnullRefPtr<Web::Fetch::Infrastructure::Response const> response, Web::Fetch::Engine::LocalBodyPresentation body) {
+                auto session = weak_session.strong_ref();
+                if (!session)
+                    return;
+                auto fetch_controller = session->pending_download_fetches.take(pending_download_id);
+                if (!fetch_controller.has_value() || response->is_network_error())
+                    return;
+
+                // 1. Handle as a download response with subject's node navigable and null.
+                auto internal_response = response->unsafe_response();
+                auto is_private = session->is_private();
+                auto response_url = internal_response->url().value_or(request->url());
+                auto header_list = internal_response->header_list();
+                auto* bidi = WebDriverBiDi::the();
+                auto webdriver_bidi_network_response = (*fetch_controller)->webdriver_bidi_network_response(*internal_response);
+                // FIXME: Report the response's end to DevTools.
+                FileDownloader::ResponseFinished report_download_finished = [weak_bidi = bidi ? bidi->make_weak_ptr() : WeakPtr<WebDriverBiDi> {}, webdriver_bidi_context, webdriver_bidi_network_response = move(webdriver_bidi_network_response)](u64 decoded_size, Requests::RequestTimingInfo const* timing, Optional<StringView> error) {
+                    if (weak_bidi && webdriver_bidi_context.has_value() && webdriver_bidi_network_response.is_object())
+                        weak_bidi->navigation_response_finished(*webdriver_bidi_context, webdriver_bidi_network_response.as_object(), decoded_size, timing, error);
+                };
+
+                // NB: Handling a response with a null body as a download downloads nothing.
+                if (body.has<Web::Fetch::Engine::NullBody>()) {
+                    if (auto const& network_transport = internal_response->network_transport(); network_transport.has_value()) {
+                        network_transport->handle->release_transfer_lease();
+                        network_transport->handle->stop();
+                    }
+                    report_download_finished(0, nullptr, {});
+                    return;
+                }
+
+                if (auto const& network_transport = internal_response->network_transport(); network_transport.has_value()) {
+                    auto const& handle = network_transport->handle;
+                    if (auto const& lease = handle->transfer_lease(); lease.has_value()) {
+                        NavigationLoader::ResponseBodyForDownload lease_body {
+                            .transfer_lease = *lease,
+                            .owner_client_id = handle->request()->request_server_client_id(),
+                            .same_site_context = request->same_site_context(),
+                        };
+                        // RequestServer ignores the stop of a request it moved, and ends one whose adoption it rejected.
+                        FileDownloader::ResponseFinished stop_source_and_report = [weak_handle = handle->make_weak_ptr<Web::Fetch::Engine::NetworkTransportHandle>(), report = move(report_download_finished)](u64 decoded_size, Requests::RequestTimingInfo const* timing, Optional<StringView> error) {
+                            if (auto source = weak_handle.strong_ref(); source && error.has_value()) {
+                                source->release_transfer_lease();
+                                source->stop();
+                            }
+                            report(decoded_size, timing, error);
+                        };
+                        if (!handle_as_a_download(is_private, response_url, *header_list, lease_body, proposed_filename, interface_origin, FileDownloader::MayIssueOwnRequests::No, move(stop_source_and_report), page_url, source_view_id)) {
+                            handle->release_transfer_lease();
+                            handle->stop();
+                        }
+                        return;
+                    }
+                }
+
+                auto const& delivered_body = body.get<Web::Fetch::Engine::Delivered<Web::Fetch::Engine::NonNullLocalBodyHandle>>();
+                if (auto const* bytes = delivered_body.handle().get_pointer<Core::ImmutableBytes>()) {
+                    handle_as_a_download(is_private, response_url, *header_list, bytes->bytes(), proposed_filename, interface_origin, FileDownloader::MayIssueOwnRequests::No, move(report_download_finished), page_url, source_view_id);
+                    return;
+                }
+                auto const& channel = delivered_body.handle().get<NonnullRefPtr<Web::Fetch::Engine::FetchByteChannel>>();
+                auto length = internal_response->body().has_value() ? internal_response->body()->length() : Optional<u64> {};
+                Web::Fetch::Engine::read_whole_body(Web::Fetch::Infrastructure::ResponseBody { channel, length }, [is_private, response_url, header_list, proposed_filename, interface_origin, page_url, source_view_id, report_download_finished = move(report_download_finished)](Web::Fetch::Engine::WholeBodyReadResult result) mutable {
+                    auto const* bytes = result.get_pointer<ByteBuffer>();
+                    if (!bytes) {
+                        report_download_finished(0, nullptr, "Response body could not be read"sv);
+                        return;
+                    }
+                    handle_as_a_download(is_private, response_url, *header_list, bytes->bytes(), proposed_filename, interface_origin, FileDownloader::MayIssueOwnRequests::No, move(report_download_finished), page_url, source_view_id);
+                }); },
+            // NB: Main fetch checks the request against its client's connect-src.
+            .on_violation = [source_page = source->page, environment_id = fetch_client.id](Web::ContentSecurityPolicy::RequestViolation violation) {
+                auto const* client = violation.reported_to.get_pointer<Web::ContentSecurityPolicy::RequestViolation::RemoteClient>();
+                if (!client || violation.effective_directive != "connect-src"sv)
+                    return;
+                if (!source_page->is_open() || !source_page->hosted_environment(environment_id).has_value())
+                    return;
+                source_page->async_report_violation_of_environment(environment_id, client->policy_index, Web::ContentSecurityPolicy::RemoteViolationDirective::ConnectSrc, violation.resource); },
+            .on_transport_activity = {},
+        });
+    session.pending_download_fetches.set(pending_download_id, move(fetch_controller));
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#attempt-to-populate-the-history-entry's-document
@@ -3787,7 +4344,7 @@ void WebContentPage::handle_navigation_response_as_a_download(NavigationLoader& 
     auto const& navigation_params = loader.result().navigation_params.get<NavigationParams>();
     auto const& response = *navigation_params.response;
     // NB: Handling a response with a null body as a download downloads nothing.
-    if (navigation_params.response_body.has<Empty>())
+    if (navigation_params.response_body.has<Empty>() && !navigation_params.service_worker_response_body)
         return;
     auto header_list = response.header_list();
 
@@ -3820,14 +4377,6 @@ void WebContentPage::handle_navigation_response_as_a_download(NavigationLoader& 
     }
 
     //          1. Handle as a download navigationParams's response with navigable and navigationId.
-    auto const& source_origin = loader.source_origin();
-    auto suggested_filename = Web::suggested_download_filename(response_url, *header_list, {}, source_origin);
-    auto site = download_site_for_page(client().is_private(), view().url(), response_url, source_origin.has_value() ? source_origin : loader.request().history_entry.document_state.initiator_origin);
-    auto destination = choose_download_destination_or_report_error(response_url, suggested_filename, site.has_value() ? Optional<StringView> { site->view() } : Optional<StringView> {});
-    if (!destination.has_value()) {
-        report_download_finished(0, nullptr, "Download destination was not selected"sv);
-        return;
-    }
     auto close_blank_popup_tab_if_needed = [&] {
         // An attachment response has no document to display in a newly opened tab.
         // The downloader now owns the transfer independently of this view.
@@ -3840,63 +4389,34 @@ void WebContentPage::handle_navigation_response_as_a_download(NavigationLoader& 
             });
         }
     };
-    auto& file_downloader = Application::the().file_downloader();
-    if (auto const* body = navigation_params.response_body.get_pointer<ByteBuffer>()) {
-        auto download_id = file_downloader.start_download(client().is_private(), response_url, destination.release_value(), body->size(), FileDownloader::MayReplaceDestination::No, view().view_id());
-        if (!is_download_in_progress(file_downloader, download_id)) {
-            report_download_finished(0, nullptr, "Navigation download failed"sv);
-            return;
-        }
-        file_downloader.append_download_data(download_id, body->bytes());
-        file_downloader.finish_download(download_id);
-        auto download = file_downloader.download(download_id);
-        if (!download.has_value() || download->status != FileDownloader::DownloadStatus::Completed) {
-            report_download_finished(0, nullptr, "Navigation download failed"sv);
-            return;
-        }
-        report_download_finished(body->size(), nullptr, {});
-        close_blank_popup_tab_if_needed();
+    if (auto const* bytes = navigation_params.response_body.get_pointer<ByteBuffer>()) {
+        handle_as_a_download(client().is_private(), response_url, *header_list, bytes->bytes(), {}, loader.source_origin(), FileDownloader::MayIssueOwnRequests::Yes, move(report_download_finished), view().url(), view().view_id(), close_blank_popup_tab_if_needed);
         return;
     }
+    if (auto body = navigation_params.service_worker_response_body) {
+        handle_as_a_download(client().is_private(), response_url, *header_list, body.release_nonnull(), {}, loader.source_origin(), FileDownloader::MayIssueOwnRequests::Yes, move(report_download_finished), view().url(), view().view_id(), close_blank_popup_tab_if_needed);
+        return;
+    }
+
     auto body = loader.response_body_for_a_download();
     if (!body.has_value()) {
         report_download_finished(0, nullptr, "Navigation response is no longer available for download"sv);
         return;
     }
-    auto download_id = file_downloader.adopt_download(client().is_private(), response_url, destination.release_value(), Web::response_content_length(*header_list), body->same_site_context, body->transfer_lease.source_client_id, body->transfer_lease.source_request_id, body->owner_client_id, move(report_download_finished), view().view_id());
+    // RequestServer ignores the stop of a request it moved, and ends one whose adoption it rejected.
+    FileDownloader::ResponseFinished stop_source_and_report = [weak_source = loader.response_body_request(), report = move(report_download_finished)](u64 decoded_size, Requests::RequestTimingInfo const* timing, Optional<StringView> error) {
+        if (auto source = weak_source.strong_ref(); source && error.has_value()) {
+            source->release_transfer_lease();
+            source->stop();
+        }
+        report(decoded_size, timing, error);
+    };
     // NB: A download that failed before adopting the response body leaves the loader to stop it.
-    if (is_download_in_progress(file_downloader, download_id)) {
+    if (handle_as_a_download(client().is_private(), response_url, *header_list, body.release_value(), {}, loader.source_origin(), FileDownloader::MayIssueOwnRequests::Yes, move(stop_source_and_report), view().url(), view().view_id(), close_blank_popup_tab_if_needed)) {
         loader.did_hand_response_body_to_a_download();
-        close_blank_popup_tab_if_needed();
     }
 
     //       6. Set saveExtraDocumentState to false.
-}
-
-void WebContentPage::did_receive_download_data(u64 download_id, ByteBuffer data)
-{
-    if (!m_renderer_owned_downloads.contains(download_id))
-        return;
-
-    Application::the().file_downloader().append_download_data(download_id, data.bytes());
-}
-
-void WebContentPage::did_finish_download(u64 download_id)
-{
-    if (!m_renderer_owned_downloads.contains(download_id))
-        return;
-
-    m_renderer_owned_downloads.remove(download_id);
-    Application::the().file_downloader().finish_download(download_id);
-}
-
-void WebContentPage::did_fail_download(u64 download_id, String error)
-{
-    if (!m_renderer_owned_downloads.contains(download_id))
-        return;
-
-    m_renderer_owned_downloads.remove(download_id);
-    Application::the().file_downloader().fail_download(download_id, move(error));
 }
 
 void WebContentPage::did_finish_loading(Web::HTML::CrossProcessId navigable_id, Web::HTML::CrossProcessId document_id)
@@ -3959,6 +4479,19 @@ void WebContentPage::did_finish_loading(Web::HTML::CrossProcessId navigable_id, 
                 listener.on_load_finish(committed_url);
         }
     }
+}
+
+void WebContentPage::did_change_preferred_size(Gfx::IntSize size)
+{
+    // NB: Only the page that shows the popup of an extension has a size to ask for, while it shows a page of the
+    //     extension.
+    auto* view = view_if_exists();
+    if (!view || !view->is_extension_popup() || &view->page() != this)
+        return;
+    if (!Application::the().extension_popup_may_show(view->view_id(), view->traversable().active_document_url()))
+        return;
+    if (view->on_preferred_size_change)
+        view->on_preferred_size_change(size);
 }
 
 void WebContentPage::did_change_title(Utf16String title)
@@ -4033,7 +4566,7 @@ void WebContentPage::did_generate_text_fragment_url(u64 request_id, Optional<URL
     view().did_generate_text_fragment_url(request_id, move(url));
 }
 
-void WebContentPage::did_request_image_context_menu(Web::HTML::CrossProcessId local_root_id, Gfx::IntPoint content_position, Web::HTML::PreparedNavigationDescriptor navigation, ByteString, unsigned, Optional<Gfx::ShareableBitmap> bitmap, Optional<Web::HTML::PreparedNavigationDescriptor> link_navigation, Optional<String> image_mime_type)
+void WebContentPage::did_request_image_context_menu(Web::HTML::CrossProcessId local_root_id, Gfx::IntPoint content_position, Web::HTML::PreparedNavigationDescriptor navigation, ByteString, unsigned, bool image_can_be_copied, Optional<Web::HTML::PreparedNavigationDescriptor> link_navigation, Optional<String> image_mime_type)
 {
     auto verified_navigation = navigation_from_page(client(), move(navigation));
     if (!verified_navigation.has_value())
@@ -4043,7 +4576,7 @@ void WebContentPage::did_request_image_context_menu(Web::HTML::CrossProcessId lo
     if (link_navigation.has_value())
         verified_link_navigation = navigation_from_page(client(), link_navigation.release_value());
     if (auto target = view_position(local_root_id, content_position); target.has_value())
-        target->view.did_request_image_context_menu({}, target->position, verified_navigation.release_value(), move(bitmap), move(verified_link_navigation), move(image_mime_type));
+        target->view.did_request_image_context_menu({}, *this, target->position, verified_navigation.release_value(), image_can_be_copied, move(verified_link_navigation), move(image_mime_type));
 }
 
 void WebContentPage::did_request_media_context_menu(Web::HTML::CrossProcessId local_root_id, Gfx::IntPoint content_position, ByteString, unsigned, Web::MediaContextMenu menu, Optional<Web::HTML::PreparedNavigationDescriptor> navigation)
@@ -4186,16 +4719,17 @@ void WebContentPage::did_request_prompt(Utf16String message, Utf16String default
         view().on_request_prompt(message, default_);
 }
 
-void WebContentPage::did_change_favicon(Gfx::ShareableBitmap favicon)
+void WebContentPage::did_change_favicon(Web::HTML::CrossProcessId document_id, Optional<URL::URL> icon_url, Gfx::ShareableBitmap favicon, Web::HTML::FaviconChangeCause cause)
 {
     if (!favicon.is_valid()) {
         dbgln("DidChangeFavicon: Received invalid favicon");
         return;
     }
 
-    if (displays_tab()) {
-        maybe_record_history_visit_for_current_load(view().url(), history_title(view().title(), view().url()), "favicon change"sv);
-        view().set_favicon({}, *favicon.bitmap());
+    if (displays_tab() && hosts_active_document_of(traversable()) && traversable().active_document().id() == document_id) {
+        if (cause == Web::HTML::FaviconChangeCause::Page)
+            maybe_record_history_visit_for_current_load(view().url(), history_title(view().title(), view().url()), "favicon change"sv);
+        view().set_favicon({}, *favicon.bitmap(), icon_url, cause);
     }
 }
 
@@ -4219,6 +4753,11 @@ Messages::WebContentClient::DidRequestNewWebViewResponse WebContentPage::did_req
     // chrome is asked for a view, so nothing is created for a traversable that never will be.
     auto current_navigable = hosted_navigable(current_navigable_id);
     if (!current_navigable.has_value())
+        return { {}, {}, {}, {}, {}, {}, {}, Web::HTML::VisibilityState::Hidden, {} };
+
+    // AD-HOC: The background page of a WebExtension has no window, and nothing would show one that it opens.
+    // FIXME: Open a tab through the browser UI instead, as tabs.create() does.
+    if (view().is_extension_background_page())
         return { {}, {}, {}, {}, {}, {}, {}, Web::HTML::VisibilityState::Hidden, {} };
 
     Optional<CanonicalNavigable&> picture_in_picture_navigable;
@@ -4301,10 +4840,16 @@ void WebContentPage::did_show_validation_message(Web::HTML::CrossProcessId local
         target->view.on_show_validation_message(target->view.to_widget_position(target->position), move(message));
 }
 
-void WebContentPage::did_request_select_dropdown(Web::HTML::CrossProcessId local_root_id, Gfx::IntPoint content_position, i32 minimum_width, Vector<Web::HTML::SelectItem> items)
+void WebContentPage::did_close_select_dropdown()
+{
+    if (auto* view = view_if_exists())
+        view->did_close_select_dropdown({}, *this);
+}
+
+void WebContentPage::did_request_select_dropdown(u64 request_id, Web::HTML::CrossProcessId local_root_id, Gfx::IntPoint content_position, i32 minimum_width, Vector<Web::HTML::SelectItem> items)
 {
     if (auto target = view_position(local_root_id, content_position); target.has_value())
-        target->view.did_request_select_dropdown({}, *this, target->position, minimum_width, move(items));
+        target->view.did_request_select_dropdown({}, *this, request_id, target->position, minimum_width, move(items));
 }
 
 void WebContentPage::did_request_primary_paste()
@@ -4472,6 +5017,14 @@ Messages::WebContentClient::DidRequestStorageUsageResponse WebContentPage::did_r
     if (auto* store = client().session().file_system_store.ptr())
         usage += store->usage(*canonical_key);
     usage += IndexedDBRegistry::the().usage(client().session(), *canonical_key);
+    if (auto settings = hosted_environment(environment_id); settings.has_value()) {
+        ServiceWorkerClientEnvironment client_environment {
+            .connection = ServiceWorkerClientConnection { client() },
+            .settings = *settings,
+            .has_cross_site_ancestor = hosted_environment_has_cross_site_ancestor(environment_id).value_or(true),
+        };
+        usage += client().session().service_worker_registry->storage_usage(client_environment);
+    }
     return usage;
 }
 
@@ -4479,6 +5032,148 @@ void WebContentPage::did_post_broadcast_channel_message(Web::HTML::PostedBroadca
 {
     if (auto settings = hosted_environment(message.environment_id); settings.has_value())
         WorkerAgentManager::the().post_broadcast_channel_message(move(message), *settings, client(), client().is_private());
+}
+
+void WebContentPage::did_schedule_service_worker_job(Web::ServiceWorker::ServiceWorkerJobRequest request)
+{
+    auto settings = hosted_environment(request.client.id);
+    if (!settings.has_value())
+        return;
+    ServiceWorkerClientEnvironment client_environment {
+        .connection = ServiceWorkerClientConnection { client() },
+        .settings = *settings,
+        .has_cross_site_ancestor = hosted_environment_has_cross_site_ancestor(request.client.id).value_or(true),
+    };
+    if (auto navigable = navigable_of_hosted_environment(request.client.id); navigable.has_value()) {
+        client_environment.navigable_id = navigable->id();
+        client_environment.top_level_traversable_id = navigable->top_level_traversable().id();
+    }
+    client().session().service_worker_registry->schedule_job(client_environment, move(request));
+}
+
+void WebContentPage::did_request_service_worker_registration(Web::HTML::EnvironmentId environment_id, u64 request_id, URL::URL client_url)
+{
+    auto settings = hosted_environment(environment_id);
+    if (!settings.has_value()) {
+        client().async_service_worker_registration_lookup_finished(request_id, {});
+        return;
+    }
+    ServiceWorkerClientEnvironment client_environment {
+        .connection = ServiceWorkerClientConnection { client() },
+        .settings = *settings,
+        .has_cross_site_ancestor = hosted_environment_has_cross_site_ancestor(environment_id).value_or(true),
+    };
+    client().session().service_worker_registry->get_registration(client_environment, request_id, move(client_url));
+}
+
+void WebContentPage::did_request_service_worker_registrations(Web::HTML::EnvironmentId environment_id, u64 request_id)
+{
+    auto settings = hosted_environment(environment_id);
+    if (!settings.has_value()) {
+        client().async_service_worker_registration_lookup_finished(request_id, {});
+        return;
+    }
+    ServiceWorkerClientEnvironment client_environment {
+        .connection = ServiceWorkerClientConnection { client() },
+        .settings = *settings,
+        .has_cross_site_ancestor = hosted_environment_has_cross_site_ancestor(environment_id).value_or(true),
+    };
+    client().session().service_worker_registry->get_registrations(client_environment, request_id);
+}
+
+void WebContentPage::did_request_service_worker_ready(Web::HTML::EnvironmentId environment_id, u64 request_id, URL::URL creation_url)
+{
+    auto settings = hosted_environment(environment_id);
+    if (!settings.has_value())
+        return;
+    ServiceWorkerClientEnvironment client_environment {
+        .connection = ServiceWorkerClientConnection { client() },
+        .settings = *settings,
+        .has_cross_site_ancestor = hosted_environment_has_cross_site_ancestor(environment_id).value_or(true),
+    };
+    client().session().service_worker_registry->get_ready_registration(client_environment, request_id, move(creation_url));
+}
+
+void WebContentPage::did_post_message_to_service_worker(Web::ServiceWorker::ServiceWorkerClientSnapshot source, u64 service_worker_id, Web::HTML::SerializedTransferRecord message)
+{
+    auto settings = hosted_environment(source.id);
+    if (!settings.has_value())
+        return;
+    if (source.type != Web::Bindings::ClientType::Window) {
+        client().did_misbehave("did_post_message_to_service_worker"sv, "a page sent a message from a client that is not a window"sv);
+        return;
+    }
+    ServiceWorkerClientEnvironment client_environment {
+        .connection = ServiceWorkerClientConnection { client() },
+        .settings = *settings,
+        .has_cross_site_ancestor = hosted_environment_has_cross_site_ancestor(source.id).value_or(true),
+    };
+    client().session().service_worker_registry->post_message_to_service_worker(client_environment, move(source), service_worker_id, move(message));
+}
+
+void WebContentPage::did_request_cache_storage_operation(Web::HTML::EnvironmentId environment_id, u64 request_id, Web::ServiceWorker::CacheStorageRequest request)
+{
+    auto settings = hosted_environment(environment_id);
+    if (!settings.has_value()) {
+        // The environment's process waits for a result, as when a document in a frame that was removed asks.
+        client().async_cache_storage_operation_finished(request_id, Web::ServiceWorker::CacheStorageError::InvalidStateError);
+        return;
+    }
+    ServiceWorkerClientEnvironment client_environment {
+        .connection = ServiceWorkerClientConnection { client() },
+        .settings = *settings,
+        .has_cross_site_ancestor = hosted_environment_has_cross_site_ancestor(environment_id).value_or(true),
+    };
+    client().session().service_worker_registry->cache_storage_operation(client_environment, request_id, request);
+}
+
+void WebContentPage::did_release_cache_objects(Web::HTML::EnvironmentId environment_id, Vector<u64> cache_ids)
+{
+    if (hosted_environment(environment_id).has_value())
+        client().session().service_worker_registry->cache_objects_were_released(environment_id, cache_ids);
+}
+
+void WebContentPage::did_request_navigation_preload(Web::HTML::EnvironmentId environment_id, u64 request_id, u64 registration_id, Web::ServiceWorker::ServiceWorkerNavigationPreloadOperation operation, ByteString header_value)
+{
+    auto settings = hosted_environment(environment_id);
+    if (!settings.has_value()) {
+        client().async_navigation_preload_settled(request_id, {});
+        return;
+    }
+    ServiceWorkerClientEnvironment client_environment {
+        .connection = ServiceWorkerClientConnection { client() },
+        .settings = *settings,
+        .has_cross_site_ancestor = hosted_environment_has_cross_site_ancestor(environment_id).value_or(true),
+    };
+    client().session().service_worker_registry->navigation_preload(client_environment, request_id, registration_id, operation, move(header_value));
+}
+
+void WebContentPage::did_request_service_worker_fetch_channel(u64 request_id, Web::HTML::EnvironmentId client_id, u64 service_worker_id)
+{
+    client().session().service_worker_registry->connect_fetch_channel(ServiceWorkerClientConnection { client() }, request_id, client_id, service_worker_id);
+}
+
+void WebContentPage::did_fetch_subresource_with_service_worker(Web::HTML::EnvironmentId client_id, u64 service_worker_id)
+{
+    client().session().service_worker_registry->client_did_fetch_subresource(ServiceWorkerClientConnection { client() }, client_id, service_worker_id);
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#make-active
+// 4. Set window's relevant settings object's execution ready flag.
+void WebContentPage::did_set_execution_ready_flag(Web::HTML::EnvironmentId environment_id)
+{
+    auto document = document_with_hosted_environment(environment_id);
+    if (!document.has_value())
+        return;
+    document->relevant_global_object().relevant_settings_object().set_execution_ready_flag(true);
+    ServiceWorkerRegistry::environment_became_execution_ready(environment_id);
+}
+
+void WebContentPage::did_dispatch_dom_content_loaded_for_service_worker_jobs(Web::HTML::EnvironmentId environment_id)
+{
+    if (!hosted_environment(environment_id).has_value())
+        return;
+    client().session().service_worker_registry->client_did_dispatch_dom_content_loaded(environment_id);
 }
 
 void WebContentPage::did_finish_test(String text)
@@ -4497,6 +5192,18 @@ void WebContentPage::did_receive_reference_test_metadata(JsonValue metadata)
 {
     if (displays_tab() && view().on_reference_test_metadata)
         view().on_reference_test_metadata(metadata);
+}
+
+void WebContentPage::did_request_service_worker_termination_for_testing(u64 service_worker_id, bool kill_process)
+{
+    VERIFY(Application::web_content_options().is_test_mode == IsTestMode::Yes);
+    client().session().service_worker_registry->terminate_service_worker_for_testing(service_worker_id, kill_process);
+}
+
+void WebContentPage::did_request_reload_of_stored_service_worker_registrations_for_testing()
+{
+    VERIFY(Application::web_content_options().is_test_mode == IsTestMode::Yes);
+    client().session().service_worker_registry->reload_stored_registrations_for_testing(view().url().origin());
 }
 
 void WebContentPage::did_simulate_worker_request_server_connection_loss()

@@ -12,6 +12,7 @@
 #include <AK/NonnullRefPtr.h>
 #include <AK/RefCounted.h>
 #include <AK/RefPtr.h>
+#include <AK/Vector.h>
 #include <AK/Weakable.h>
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
@@ -45,6 +46,9 @@ public:
     // https://html.spec.whatwg.org/multipage/webappapis.html#concept-environment-creation-url
     Optional<URL::URL> derpbird_blocked_frame_url;
     URL::URL const& creation_url() const { return m_creation_url; }
+
+    Vector<URL::URL> const& favicon_redirect_sources() const { return m_favicon_redirect_sources; }
+    void set_favicon_redirect_sources(Vector<URL::URL> sources) { m_favicon_redirect_sources = move(sources); }
 
     // https://dom.spec.whatwg.org/#concept-document-origin
     URL::Origin const& origin() const { return m_origin; }
@@ -90,6 +94,12 @@ public:
     // https://html.spec.whatwg.org/multipage/dom.html#completely-loaded
     bool is_completely_loaded() const { return m_completely_loaded; }
     void set_completely_loaded() { m_completely_loaded = true; }
+
+    // https://w3c.github.io/pointerlock/#dom-element-requestpointerlock
+    // Whether the document has previously released a successful pointer lock with exitPointerLock(), and has not
+    // locked the pointer since. It may then lock the pointer again without a transient activation.
+    bool has_released_pointer_lock() const { return m_has_released_pointer_lock; }
+    void set_has_released_pointer_lock(bool released) { m_has_released_pointer_lock = released; }
 
     // https://html.spec.whatwg.org/multipage/document-lifecycle.html#unload-counter
     // NB: Nonzero from when unload a document and its descendants starts for the document until the task that unloads
@@ -139,6 +149,10 @@ public:
             callback();
         }
     }
+    // The UUID of the WebExtension whose page this is, if its origin is that of an extension: a document created from
+    // one of its URLs, or one that inherited the origin of such a document.
+    Optional<String> const& extension_uuid() const { return m_extension_uuid; }
+
     void make_active();
 
 private:
@@ -146,11 +160,13 @@ private:
 
     Web::HTML::CrossProcessId m_id;
     URL::URL m_creation_url;
+    Vector<URL::URL> m_favicon_redirect_sources;
     URL::Origin m_origin;
     NonnullRefPtr<CanonicalBrowsingContext> m_browsing_context;
     NonnullRefPtr<CanonicalWindow> m_relevant_global_object;
     Web::HTML::SandboxingFlagSet m_active_sandboxing_flag_set {};
     IsInitialAboutBlank m_is_initial_about_blank { IsInitialAboutBlank::No };
+    bool m_has_released_pointer_lock { false };
     Web::HTML::OpenerPolicy m_opener_policy;
     Web::HTML::EmbedderPolicy m_embedder_policy;
     Web::PermissionsPolicy::PermissionsPolicy m_permissions_policy { Web::PermissionsPolicy::PermissionsPolicy::empty_permissions_policy() };
@@ -159,6 +175,7 @@ private:
     u32 m_unload_counter { 0 };
     bool m_is_local_file_content { false };
     Optional<String> m_web_ui_host;
+    Optional<String> m_extension_uuid;
     RefPtr<WebContentPage> m_host;
 };
 

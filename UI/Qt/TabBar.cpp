@@ -709,8 +709,9 @@ public:
     AK_ALLOC_WITH_KMALLOC;
 
     TabDragCancellationFilter() = default;
-    explicit TabDragCancellationFilter(Function<void()> on_cancel)
-        : m_on_cancel(move(on_cancel))
+    TabDragCancellationFilter(QObject& parent, Function<void()> on_cancel)
+        : QObject(&parent)
+        , m_on_cancel(move(on_cancel))
     {
     }
 
@@ -1207,7 +1208,7 @@ void TabBar::paintEvent(QPaintEvent*)
     // bar on every step without changing any title.
     // NB: QFont equality ignores the DPI, so the titles are also shaped again when the tab bar moves to a screen of
     //     another DPI.
-    auto title_font = ChromeStyle::chrome_title_font(font());
+    auto title_font = ChromeStyle::chrome_title_font();
     if (m_tab_title_texts_font != title_font || m_tab_title_texts_dpi != logicalDpiY()) {
         m_tab_title_texts.clear();
         m_tab_title_texts_font = title_font;
@@ -2403,8 +2404,9 @@ void TabBar::drag_tab_loose(Tab& tab, QPixmap card)
 {
     hide_drop_preview();
 
+    QPointer<TabBar> tab_bar = this;
     QPointer<Tab> dragged_tab = &tab;
-    auto* drag = new QDrag(this);
+    auto* drag = new QDrag(QApplication::instance());
     auto* mime_data = new QMimeData;
     mime_data->setData(LADYBIRD_TAB_MIME_TYPE, QByteArray {});
     drag->setMimeData(mime_data);
@@ -2438,6 +2440,17 @@ void TabBar::drag_tab_loose(Tab& tab, QPixmap card)
     auto was_canceled = cancellation_filter.was_canceled();
 
     auto drop_target = s_pending_tab_drop_target;
+
+    // The drag runs an event loop of its own, in which a page can close the window this tab bar is in.
+    if (!tab_bar) {
+        s_active_tab_drag_source = nullptr;
+        s_active_tab_dragged_tab = nullptr;
+        s_pending_tab_drop_target = nullptr;
+        s_pending_tab_drop_index = -1;
+        if (drop_target)
+            drop_target->tab_bar()->clear_drop_preview();
+        return;
+    }
 
     if (auto* source_window = qobject_cast<BrowserWindow*>(window()); source_window && dragged_tab) {
         if (auto current_index = source_window->tab_index(dragged_tab); current_index >= 0) {
@@ -2489,7 +2502,7 @@ void TabBar::start_strip_drag(int index)
 
     m_strip_drag_card->show();
     m_strip_drag_card->raise();
-    m_strip_drag_cancellation_filter = new TabDragCancellationFilter([this] {
+    m_strip_drag_cancellation_filter = new TabDragCancellationFilter(*this, [this] {
         end_strip_drag();
         clear_drop_preview();
     });
@@ -2591,7 +2604,7 @@ void TabBar::drag_tab_in_own_window(Tab& tab)
     QPixmap no_image(1, 1);
     no_image.fill(Qt::transparent);
 
-    auto* drag = new QDrag(dragged_window);
+    auto* drag = new QDrag(QApplication::instance());
     drag->setMimeData(mime_data);
     drag->setPixmap(no_image);
 
@@ -3316,6 +3329,7 @@ TabWidget::TabWidget(WebView::IsPrivate is_private, QWidget* parent)
     : QWidget(parent)
     , m_show_all_tabs_button(Application::settings().appearance().show_all_tabs_button)
     , m_show_sidebar_button(Application::settings().appearance().show_sidebar_button)
+    , m_show_home_button(Application::settings().appearance().show_home_button)
 {
     // NB: The window is marked as private before any chrome inside it is made.
     if (is_private == WebView::IsPrivate::Yes)
@@ -3338,6 +3352,7 @@ TabWidget::TabWidget(WebView::IsPrivate is_private, QWidget* parent)
 
     m_toolbar = new WindowToolbar(is_private, this);
     m_toolbar->installEventFilter(this);
+    m_toolbar->sidebar_footer().installEventFilter(this);
     m_stacked_widget = new QStackedWidget(this);
     m_page_column = new QWidget(this);
     m_page_column->installEventFilter(this);
@@ -3906,7 +3921,7 @@ void TabWidget::set_vertical_tabs_expanded(bool expanded)
     // switches at once and widens over the page.
     m_vertical_tabs_toggle_from_width = current_vertical_tabs_width();
     m_vertical_tabs_toggle_layout_width = vertical_tabs_layout_width();
-    m_vertical_tabs_toggle_to_width = expanded ? m_vertical_tabs_expanded_width : VERTICAL_TABS_COLLAPSED_WIDTH;
+    m_vertical_tabs_toggle_to_width = expanded ? vertical_tabs_expanded_width() : VERTICAL_TABS_COLLAPSED_WIDTH;
     set_vertical_tabs_hover_expanded(false);
     if (expanded)
         m_vertical_tabs_expanded = true;
@@ -4312,6 +4327,16 @@ bool TabWidget::eventFilter(QObject* watched, QEvent* event)
     if (watched == m_vertical_tab_bar_column && event->type() == QEvent::Resize)
         place_sidebar_toggle_in_corner();
 
+    // NB: The toolbar is still being made while the window gives its first events to this filter.
+    if (event->type() == QEvent::LayoutRequest && m_toolbar && watched == &m_toolbar->sidebar_footer()) {
+        auto footer_width = m_toolbar->sidebar_footer().minimumSizeHint().width() + (2 * vertical_tabs_side_margin(true));
+        if (footer_width != m_sidebar_footer_width) {
+            m_sidebar_footer_width = footer_width;
+            if (m_everything_in_sidebar)
+                update_tab_layout();
+        }
+    }
+
     if (watched == m_vertical_tab_bar_column && event->type() == QEvent::Paint) {
         paint_vertical_tabs_column();
         return true;
@@ -4380,7 +4405,7 @@ bool TabWidget::eventFilter(QObject* watched, QEvent* event)
 
             m_is_resizing_vertical_tabs = true;
             m_vertical_tabs_resize_start_global_x = mouse_event->globalPosition().toPoint().x();
-            m_vertical_tabs_resize_start_width = m_vertical_tabs_expanded_width;
+            m_vertical_tabs_resize_start_width = vertical_tabs_expanded_width();
             m_vertical_tabs_resize_handle->grabMouse();
             QApplication::setOverrideCursor(Qt::SizeHorCursor);
             set_resize_handle_property(VERTICAL_TABS_RESIZE_HANDLE_ACTIVE_PROPERTY, true);
@@ -4601,7 +4626,7 @@ int TabWidget::vertical_tabs_layout_width() const
     // NB: While the sidebar opens or closes, the page keeps its room, and resizes once at the end.
     if (m_vertical_tabs_toggling)
         return m_vertical_tabs_toggle_layout_width;
-    return m_vertical_tabs_expanded ? m_vertical_tabs_expanded_width : VERTICAL_TABS_COLLAPSED_WIDTH;
+    return m_vertical_tabs_expanded ? vertical_tabs_expanded_width() : VERTICAL_TABS_COLLAPSED_WIDTH;
 }
 
 bool TabWidget::should_show_window_controls_in_tab_toolbar() const
@@ -4894,7 +4919,8 @@ void TabWidget::update_toolbar_button_visibility()
     auto const& appearance = Application::settings().appearance();
 
     if (m_show_all_tabs_button == appearance.show_all_tabs_button
-        && m_show_sidebar_button == appearance.show_sidebar_button) {
+        && m_show_sidebar_button == appearance.show_sidebar_button
+        && m_show_home_button == appearance.show_home_button) {
         return;
     }
 
@@ -4903,6 +4929,8 @@ void TabWidget::update_toolbar_button_visibility()
 
     m_show_all_tabs_button = appearance.show_all_tabs_button;
     m_show_sidebar_button = appearance.show_sidebar_button;
+    m_show_home_button = appearance.show_home_button;
+    m_toolbar->update_home_button();
     rebuild_layout();
 
     if (m_vertical_tabs_toggling)
@@ -5444,14 +5472,24 @@ int TabWidget::vertical_tabs_toggle_collapsed_tab_width() const
     return max(0, sidebar_width - vertical_tabs_horizontal_margin_width(m_tab_bar->tab_layout()));
 }
 
+// With everything in the sidebar, the open sidebar is at least as wide as the toolbar's buttons in its footer need, which
+// the update button joins and leaves. The width that was set stays as it was, so the sidebar narrows to it again once
+// they need less.
+int TabWidget::vertical_tabs_expanded_width() const
+{
+    if (!m_everything_in_sidebar)
+        return m_vertical_tabs_expanded_width;
+    return max(m_vertical_tabs_expanded_width, m_sidebar_footer_width);
+}
+
 int TabWidget::current_vertical_tabs_width() const
 {
     if (m_vertical_tabs_toggling)
         return m_vertical_tabs_toggle_from_width + qRound((m_vertical_tabs_toggle_to_width - m_vertical_tabs_toggle_from_width) * m_vertical_tabs_toggle_progress);
     if (m_vertical_tabs_hover_expanded)
-        return VERTICAL_TABS_COLLAPSED_WIDTH + qRound((m_vertical_tabs_expanded_width - VERTICAL_TABS_COLLAPSED_WIDTH) * m_vertical_tabs_hover_expand_progress);
+        return VERTICAL_TABS_COLLAPSED_WIDTH + qRound((vertical_tabs_expanded_width() - VERTICAL_TABS_COLLAPSED_WIDTH) * m_vertical_tabs_hover_expand_progress);
 
-    return vertical_tabs_effectively_expanded() ? m_vertical_tabs_expanded_width : VERTICAL_TABS_COLLAPSED_WIDTH;
+    return vertical_tabs_effectively_expanded() ? vertical_tabs_expanded_width() : VERTICAL_TABS_COLLAPSED_WIDTH;
 }
 
 void TabWidget::apply_vertical_tabs_expanded_width(int width)

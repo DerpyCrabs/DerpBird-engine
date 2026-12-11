@@ -2448,6 +2448,7 @@ pub(crate) mod inlining {
             bound_this: value::UNDEFINED,
             bound_arguments_start: 0,
             bound_argument_count: 1,
+            native_call: None,
         };
 
         // a0.call(c0, c1), with `call` found on a prototype.
@@ -2475,6 +2476,14 @@ pub(crate) mod inlining {
         let text = dump(&optimized_graph(&snapshot), &test_layout());
         // The function `call` is called on is checked, and gets the second argument.
         assert!(text.contains("CheckValue 0xfff9000000005000 (v6)"), "{text}");
+        assert!(text.contains("Return (#10)"), "{text}");
+
+        // Calls that went to closures of that function accept any of them.
+        let calls = snapshot.executables[0].feedback.call;
+        snapshot[calls][0].flags |= crate::snapshot::call_feedback_flags::FORWARDED_CLOSURES;
+        let text = dump(&optimized_graph(&snapshot), &test_layout());
+        assert!(text.contains("CheckClosure"), "{text}");
+        assert!(!text.contains("CheckValue 0xfff9000000005000"), "{text}");
         assert!(text.contains("Return (#10)"), "{text}");
 
         // A bound function in a0 called with c1, bound to 7.

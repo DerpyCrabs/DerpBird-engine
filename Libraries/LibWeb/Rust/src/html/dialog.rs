@@ -27,7 +27,6 @@ use crate::dom::element_objects::payload_class;
 use crate::dom::hooks;
 use crate::dom::hooks::DialogStep;
 use crate::dom::hooks::IsSubtreeRoot;
-use crate::dom::hooks::PopoverStep;
 use crate::dom::hooks::ToggleTaskTracker;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
@@ -46,6 +45,9 @@ use crate::html::button;
 use crate::html::close_watcher;
 use crate::html::close_watcher::ElementCloseWatcher;
 use crate::html::focus;
+use crate::html::focus::FocusTrigger;
+use crate::html::focus::RequestedFocusVisibility;
+use crate::html::focus::ScrollIntoViewOnFocus;
 use crate::html::popover;
 use crate::html::popover::LightDismissEventType;
 use crate::html::presentational_hints::attribute;
@@ -223,12 +225,22 @@ pub(crate) fn is_modal(dialog: NodeRef) -> bool {
         != 0
 }
 
-/// Sets the is modal flag of `dialog` to `is_modal`, and tells the style engine where it changes.
-fn set_is_modal(main_thread: &mut MainThread<'_>, dialog: NodeRef, is_modal: bool) {
+/// Whether `document` is blocked by a modal dialog: whether its top layer contains a modal dialog element.
+/// https://html.spec.whatwg.org/multipage/interactive-elements.html#blocked-by-a-modal-dialog
+pub(crate) fn document_is_blocked_by_a_modal_dialog(document: NodeRef) -> bool {
+    (0..top_layer::top_layer_len(document)).rev().any(|index| {
+        let element = top_layer::top_layer_element(document, index);
+        element.class_id().is_a(NodeClassId::HTMLDialogElement) && is_modal(element)
+    })
+}
+
+/// Sets the is modal flag of `dialog` to `is_modal`, and tells the style engine where it changes. Returns whether it
+/// changed.
+fn set_is_modal(main_thread: &mut MainThread<'_>, dialog: NodeRef, is_modal: bool) -> bool {
     let core = dialog.element_core().expect("a dialog element is an element");
     let state = core.class_state();
     if (state & DIALOG_IS_MODAL != 0) == is_modal {
-        return;
+        return false;
     }
     core.set_class_state(if is_modal {
         state | DIALOG_IS_MODAL
@@ -236,6 +248,7 @@ fn set_is_modal(main_thread: &mut MainThread<'_>, dialog: NodeRef, is_modal: boo
         state & !DIALOG_IS_MODAL
     });
     hooks::dialog_step(main_thread, dialog, DialogStep::ModalStateChanged, is_modal);
+    true
 }
 
 /// An exception that the dialog algorithms throw.
@@ -316,7 +329,7 @@ fn remove_open_attribute(main_thread: &mut MainThread<'_>, dialog: NodeRef) {
 
 /// The focused area of the node document of `dialog`, or null for the viewport.
 fn focused_area(main_thread: &mut MainThread<'_>, dialog: NodeRef) -> Option<NodeRef> {
-    hooks::popover_step(main_thread, dialog.document(), PopoverStep::FocusedArea, None)
+    focus::focused_area(main_thread, dialog.document())
 }
 
 /// https://html.spec.whatwg.org/multipage/interactive-elements.html#dom-dialog-show
@@ -356,15 +369,11 @@ pub(crate) fn show(main_thread: &mut MainThread<'_>, this: NodeRef) -> Result<()
         .set(focused_element.map(NodeRef::pointer));
 
     // 8. Let document be this's node document.
-    // 9. Let hideUntil be the result of running topmost popover ancestor given this, document's showing hint popover
-    //    list, null, and false.
-    // 10. If hideUntil is null, then set hideUntil to the result of running topmost popover ancestor given this,
-    //     document's showing auto popover list, null, and false.
-    // 11. If hideUntil is null, then set hideUntil to document.
-    // 12. Run hide all popovers until given hideUntil, false, and true.
-    popover::hide_all_popovers_until_topmost_popover_ancestor(main_thread, this);
+    // 9. Let hideUntil be the result of running topmost popover ancestor given this, null, and false.
+    // 10. Run hide popovers until given document, hideUntil, false, and true.
+    popover::hide_popovers_until_topmost_popover_ancestor(main_thread, this);
 
-    // 13. Run the dialog focusing steps given this.
+    // 11. Run the dialog focusing steps given this.
     focus::run_dialog_focusing_steps(main_thread, this);
 
     Ok(())
@@ -439,9 +448,11 @@ fn show_a_modal_dialog(
     assert!(dialog_core(&subject).has_close_watcher.get());
 
     // 13. Set is modal of subject to true.
-    set_is_modal(main_thread, subject, true);
+    let modal_state_changed = set_is_modal(main_thread, subject, true);
 
-    // FIXME: 14. Set subject's node document to be blocked by the modal dialog subject.
+    // 14. Set subject's node document to be blocked by the modal dialog subject.
+    // NB: The document is blocked by the topmost modal dialog in its top layer, so the inertness that blocking gives
+    //     is updated once step 15 has added subject to it.
 
     // 15. If subject's node document's top layer does not already contain subject, then add an element to the top
     //     layer given subject.
@@ -451,19 +462,22 @@ fn show_a_modal_dialog(
     {
         top_layer::add_an_element_to_the_top_layer(main_thread, subject);
     }
+    if modal_state_changed {
+        hooks::dialog_step(main_thread, subject, DialogStep::BlockingChanged, true);
+    }
 
-    // FIXME: 16. Set subject's previously focused element to the focused element.
+    // 16. Set subject's previously focused element to the focused element.
+    let focused_element = focused_area(main_thread, subject);
+    dialog_core(&subject)
+        .previously_focused_element
+        .set(focused_element.map(NodeRef::pointer));
 
     // 17. Let document be subject's node document.
-    // 18. Let hideUntil be the result of running topmost popover ancestor given subject, document's showing hint
-    //     popover list, null, and false.
-    // 19. If hideUntil is null, then set hideUntil to the result of running topmost popover ancestor given subject,
-    //     document's showing auto popover list, null, and false.
-    // 20. If hideUntil is null, then set hideUntil to document.
-    // 21. Run hide all popovers until given hideUntil, false, and true.
-    popover::hide_all_popovers_until_topmost_popover_ancestor(main_thread, subject);
+    // 18. Let hideUntil be the result of running topmost popover ancestor given subject, null, and false.
+    // 19. Run hide popovers until given document, hideUntil, false, and true.
+    popover::hide_popovers_until_topmost_popover_ancestor(main_thread, subject);
 
-    // 22. Run the dialog focusing steps given subject.
+    // 20. Run the dialog focusing steps given subject.
     focus::run_dialog_focusing_steps(main_thread, subject);
 
     Ok(())
@@ -542,6 +556,25 @@ pub(crate) fn set_return_value(this: NodeRef, value: ak::Utf16String) {
     drop(old_value);
 }
 
+/// https://html.spec.whatwg.org/multipage/interactive-elements.html#dom-dialog-closedby
+pub(crate) fn closed_by(main_thread: &MainThread<'_>, this: NodeRef) -> ak::Utf16String {
+    // The closedBy getter steps are to return the keyword corresponding to the computed closed-by state given this.
+    let keyword = match computed_closed_by_state(main_thread, this) {
+        ClosedByState::Any => "any",
+        ClosedByState::CloseRequest => "closerequest",
+        ClosedByState::None => "none",
+    };
+    ak::Utf16String::from_ascii(keyword.as_bytes())
+}
+
+/// https://html.spec.whatwg.org/multipage/interactive-elements.html#dom-dialog-closedby
+/// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#xattr-reflectsetter
+pub(crate) fn set_closed_by(main_thread: &mut MainThread<'_>, this: NodeRef, value: ak::Utf16String) {
+    // NB: closedBy is [ReflectSetter], whose setter steps set the closedby content attribute to the given value.
+    let local_name = ak::Utf16FlyString::from_utf8("closedby");
+    set_an_attribute_value(main_thread, this, local_name.raw_identity(), value, 0, 0);
+}
+
 /// https://html.spec.whatwg.org/multipage/interactive-elements.html#close-the-dialog
 pub(crate) fn close_the_dialog(
     main_thread: &mut MainThread<'_>,
@@ -578,7 +611,10 @@ pub(crate) fn close_the_dialog(
     let was_modal = is_modal(subject);
 
     // 8. Set is modal of subject to false.
-    set_is_modal(main_thread, subject, false);
+    // NB: The document is no longer blocked by subject, which only a pending removal keeps in the top layer.
+    if set_is_modal(main_thread, subject, false) {
+        hooks::dialog_step(main_thread, subject, DialogStep::BlockingChanged, false);
+    }
 
     // 9. If result is not null, then set subject's returnValue attribute to result.
     if let Some(result) = result {
@@ -607,7 +643,14 @@ pub(crate) fn close_the_dialog(
         let is_focus_within_dialog =
             focused_element.is_some_and(|focused| is_shadow_including_inclusive_descendant_of(focused, subject));
         if is_focus_within_dialog || was_modal {
-            hooks::run_focusing_steps(main_thread, element);
+            focus::run_focusing_steps(
+                main_thread,
+                Some(element),
+                None,
+                FocusTrigger::Other,
+                ScrollIntoViewOnFocus::No,
+                RequestedFocusVisibility::Unspecified,
+            );
         }
     }
 
@@ -782,7 +825,7 @@ fn nearest_clicked_dialog(
     if target.class_id() == NodeClassId::HTMLDialogElement
         && has_open_attribute(main_thread, target)
         && is_modal(target)
-        && !hooks::bounding_client_rect_contains(main_thread, target, client_x, client_y)
+        && !crate::dom::cssom_view::bounding_client_rect_contains(main_thread, target, client_x, client_y)
     {
         return None;
     }
@@ -913,7 +956,9 @@ pub(crate) fn removing_steps(
     }
 
     // 3. Set is modal of removedNode to false.
-    set_is_modal(main_thread, removed_node, false);
+    if set_is_modal(main_thread, removed_node, false) {
+        hooks::dialog_step(main_thread, removed_node, DialogStep::BlockingChanged, false);
+    }
 }
 
 /// The attribute change steps of dialog elements.

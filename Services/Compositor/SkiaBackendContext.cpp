@@ -160,16 +160,11 @@ void SkiaBackendContext::flush_and_submit_async(Function<void()>&& callback)
     perform_post_flush_cleanup();
 }
 
-void SkiaBackendContext::perform_post_flush_cleanup()
+void SkiaBackendContext::purge_unused_resources_once_idle()
 {
-    auto* context = sk_context();
-    if (!context)
+    if (!sk_context())
         return;
 
-    static thread_local Optional<MonotonicTime> s_last_deferred_cleanup;
-    static thread_local Optional<MonotonicTime> s_last_aggressive_cleanup;
-
-    // NB: Every flush restarts both idle timers before the throttle below.
     if (!m_idle_cleanup_timer) {
         m_idle_cleanup_timer = Core::Timer::create_single_shot(skia_idle_cleanup_delay, [this] {
             auto& context = *sk_context();
@@ -184,6 +179,19 @@ void SkiaBackendContext::perform_post_flush_cleanup()
     }
     m_idle_cleanup_timer->restart();
     m_full_idle_cleanup_timer->restart();
+}
+
+void SkiaBackendContext::perform_post_flush_cleanup()
+{
+    auto* context = sk_context();
+    if (!context)
+        return;
+
+    static thread_local Optional<MonotonicTime> s_last_deferred_cleanup;
+    static thread_local Optional<MonotonicTime> s_last_aggressive_cleanup;
+
+    // NB: Every flush restarts the idle timer, before the throttle below, so that it only fires once rendering stops.
+    purge_unused_resources_once_idle();
 
     auto const now = MonotonicTime::now();
     if (s_last_deferred_cleanup.has_value() && now - *s_last_deferred_cleanup < skia_deferred_cleanup_interval)

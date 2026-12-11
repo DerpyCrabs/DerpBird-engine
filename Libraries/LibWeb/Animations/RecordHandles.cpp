@@ -5,8 +5,6 @@
  */
 
 #include <LibGC/RootVector.h>
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/Realm.h>
 #include <LibWeb/Animations/AnimationEffect.h>
 #include <LibWeb/Animations/RecordHandles.h>
 #include <LibWeb/CSS/CSSStyleProperties.h>
@@ -33,11 +31,11 @@
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
+#include <LibWeb/Layout/Box.h>
 #include <LibWeb/Layout/LayoutRustFFI.h>
 #include <LibWeb/Layout/Node.h>
 #include <LibWeb/Layout/NodeArena.h>
 #include <LibWeb/Layout/RenderDocument.h>
-#include <LibWeb/Layout/Viewport.h>
 #include <LibWeb/Namespace.h>
 #include <LibWeb/Painting/Scrolling.h>
 #include <LibWeb/SVG/SVGAnimationElement.h>
@@ -66,7 +64,7 @@ void keep_animation_alive_in(void* root_vector, RustFFI::AnimationCell const* an
 
 void in_execution_context_of_animation(void*, RustFFI::AnimationCell const* animation, void (*run)(void*), void* run_context)
 {
-    HTML::TemporaryExecutionContext execution_context { HTML::relevant_realm(relevant_global_object_of(AnimationRef { *animation })) };
+    HTML::TemporaryExecutionContext execution_context { relevant_settings_object_of(AnimationRef { *animation }) };
     run(run_context);
 }
 
@@ -131,7 +129,7 @@ static Layout::Node const* transparent_ancestor_hiding_target(DOM::Element const
 
     Layout::Node const* transparent_ancestor = nullptr;
     for (auto const* ancestor = layout_node->parent(); ancestor; ancestor = ancestor->parent()) {
-        if (ancestor->opacity() != 0.0f || ancestor->retains_compositor_animated_content())
+        if (ancestor->opacity() != 0.0f || (Layout::RustFFI::layout_row_flags(ancestor->document_host(), Layout::Node::slot_id(ancestor)) & static_cast<u32>(Layout::RustFFI::NodeFlag::HasAnimatedOpacityOrTransform)))
             continue;
         auto const* element = as_if<DOM::Element>(ancestor->dom_node());
         if (element && element->has_associated_animations())
@@ -324,8 +322,8 @@ void EffectRef::update_computed_properties(AnimationUpdateContext& context) cons
 extern "C" {
 
 // Declared in Bindings/Rust/src/animations/animation.rs.
-void* web_animation_object_realm(RustFFI::AnimationCell const*);
-void web_animation_perform_object_effect(JSVM*, RustFFI::FfiHostEffect const*);
+HTML::EnvironmentSettingsObject* web_animation_object_settings_object(RustFFI::AnimationCell const*);
+void web_animation_perform_object_effect(RustFFI::FfiHostEffect const*);
 
 // What Bindings/Rust/src/animations asks of the host.
 enum class StyleUpdateScope : u8 {
@@ -333,9 +331,8 @@ enum class StyleUpdateScope : u8 {
     Document,
 };
 void web_animation_update_style_of_element(DOM::Element*, bool has_pseudo_element, u8 pseudo_element, StyleUpdateScope);
-void* web_animation_realm_of_element(DOM::Element*);
-void* web_animation_realm_of_document(DOM::Document*);
-double web_animation_current_high_resolution_time(void* realm);
+HTML::EnvironmentSettingsObject* web_animation_settings_object_of_element(DOM::Element*);
+HTML::EnvironmentSettingsObject* web_animation_settings_object_of_document(DOM::Document*);
 void web_animation_append_pending_playback_event(DOM::Document*, RustFFI::AnimationCell const*, RustFFI::PlaybackEventType, RustFFI::OptionalTimeValue current_time, RustFFI::OptionalTimeValue timeline_time, RustFFI::OptionalNumber scheduled_event_time, double time_stamp);
 void web_animation_event_set_time_stamp(DOM::Event*, double time_stamp);
 }
@@ -352,19 +349,14 @@ void web_animation_update_style_of_element(DOM::Element* element, bool has_pseud
     element->document().update_style_for_element(owning_element, DOM::Document::StyleUpdateMode::OnlyIfNeeded);
 }
 
-void* web_animation_realm_of_element(DOM::Element* element)
+HTML::EnvironmentSettingsObject* web_animation_settings_object_of_element(DOM::Element* element)
 {
-    return &HTML::relevant_realm(element->document());
+    return &element->document().relevant_settings_object();
 }
 
-void* web_animation_realm_of_document(DOM::Document* document)
+HTML::EnvironmentSettingsObject* web_animation_settings_object_of_document(DOM::Document* document)
 {
-    return &HTML::relevant_realm(*document);
-}
-
-double web_animation_current_high_resolution_time(void* realm)
-{
-    return HighResolutionTime::current_high_resolution_time(static_cast<JS::Realm*>(realm)->global_object());
+    return &document->relevant_settings_object();
 }
 
 void web_animation_append_pending_playback_event(DOM::Document* document, RustFFI::AnimationCell const* animation, RustFFI::PlaybackEventType type, RustFFI::OptionalTimeValue current_time, RustFFI::OptionalTimeValue timeline_time, RustFFI::OptionalNumber scheduled_event_time, double time_stamp)
@@ -400,15 +392,15 @@ i32 compare_elements_in_tree_order_for_composite_order(void* first, void* second
     return first_element.document().compare_elements_in_tree_order_for_composite_order(first_element, second_element);
 }
 
-JS::Object& relevant_global_object_of(AnimationRef const& animation)
+HTML::EnvironmentSettingsObject& relevant_settings_object_of(AnimationRef const& animation)
 {
-    if (auto* realm = static_cast<JS::Realm*>(web_animation_object_realm(&animation.record())))
-        return realm->global_object();
+    if (auto* settings_object = web_animation_object_settings_object(&animation.record()))
+        return *settings_object;
     auto* element = static_cast<DOM::Element*>(RustFFI::animations_animation_owning_element(&animation.record()).element);
     if (!element)
         element = static_cast<DOM::Element*>(RustFFI::animations_smil_animation_element(&animation.record()));
     VERIFY(element);
-    return element->document().relevant_settings_object().global_object();
+    return element->document().relevant_settings_object();
 }
 
 // Whether an invalidation changes the animation as the last rendering update planned it for the render clock, rather
@@ -447,15 +439,17 @@ void web_animation_perform_host_effect(RustFFI::FfiHostEffect const* host_effect
     case Kind::ResolveFinishedPromise:
     case Kind::RejectFinishedPromise:
     case Kind::QueuePlaybackEvent:
-        web_animation_perform_object_effect(JS::HostABI::vm_to_abi(JS::VM::the()), host_effect);
+        web_animation_perform_object_effect(host_effect);
         return;
     case Kind::QueueFinishNotificationTask: {
         // NB: The task runs whether or not the animation has an object, as the finish notification steps note that the
         //     animation finished.
-        auto& global = relevant_global_object_of(animation);
-        auto& document = HTML::relevant_window(global).associated_document();
-        auto task = HTML::Task::create(HTML::Task::Source::DOMManipulation, &document, GC::create_function(GC::Heap::the(), GC::captures(animation, global), [](AnimationRef const& animation, JS::Object& global) {
-            HTML::TemporaryExecutionContext context { HTML::relevant_realm(global) };
+        auto& settings_object = relevant_settings_object_of(animation);
+        auto* window = as_if<HTML::Window>(settings_object.global_object_impl());
+        VERIFY(window);
+        auto& document = window->associated_document();
+        auto task = HTML::Task::create(HTML::Task::Source::DOMManipulation, &document, GC::create_function(GC::Heap::the(), GC::captures(animation, settings_object), [](AnimationRef const& animation, HTML::EnvironmentSettingsObject& settings_object) {
+            HTML::TemporaryExecutionContext context { settings_object };
             RustFFI::animations_animation_run_finish_notification_steps(&animation.record(), web_animation_perform_host_effect);
         }));
         RustFFI::animations_animation_set_finish_notification_task(&animation.record(), task->id().value());
@@ -527,12 +521,11 @@ RustFFI::DocumentAnimations* web_animation_document_animations(DOM::Document* do
 RustFFI::FfiDocumentClock web_animation_document_clock(DOM::Document* document)
 {
     auto& settings = document->relevant_settings_object();
-    auto& global = settings.global_object();
     return {
-        .now = HighResolutionTime::relative_high_resolution_time(HighResolutionTime::unsafe_shared_current_time(), global),
+        .now = HighResolutionTime::relative_high_resolution_time(HighResolutionTime::unsafe_shared_current_time(), settings),
         .task_generation = settings.responsible_event_loop().task_generation(),
         .timeline_start_time = document->last_animation_frame_timestamp().value_or_lazy_evaluated([&] {
-            return HighResolutionTime::relative_high_resolution_time(document->load_timing_info().navigation_start_time, global);
+            return HighResolutionTime::relative_high_resolution_time(document->load_timing_info().navigation_start_time, settings);
         }),
     };
 }
@@ -546,15 +539,65 @@ static DOM::AbstractElement anonymous_target(RustFFI::FfiScrollTimelineSource co
     return DOM::AbstractElement { *static_cast<DOM::Element*>(source.target), pseudo_element };
 }
 
+// https://drafts.csswg.org/cssom-view/#dom-document-scrollingelement
+// NB: This is Document::scrolling_element(), but without updating layout, as the source of a timeline is also found
+//     while layout is updated. It reads the box and the style that the document has.
+static GC::Ptr<DOM::Element const> scrolling_element_without_layout_update(DOM::Document const& document)
+{
+    // 1. If the Document is in quirks mode, follow these substeps:
+    if (document.in_quirks_mode()) {
+        // 1. If the body element exists, and it is not potentially scrollable, return the body element and abort
+        //    these steps. For this purpose, a value of overflow:clip on the the body element's parent element must be
+        //    treated as overflow:hidden.
+        // 2. Return null and abort these steps.
+        auto const* body = document.body();
+        if (!body)
+            return nullptr;
+
+        // https://drafts.csswg.org/cssom-view/#potentially-scrollable
+        auto is_potentially_scrollable = [&] {
+            // - body has an associated box.
+            if (!body->has_layout_box())
+                return false;
+
+            // - body's parent element's computed value of the overflow-x or overflow-y properties is neither visible
+            //   nor clip.
+            // NB: overflow:clip counts as overflow:hidden here, see above.
+            auto parent_reset_bits = body->parent_element()->style_reset_bits();
+            if (!parent_reset_bits.has_value())
+                return false;
+            if (CSS::overflow_x_from_reset_bits(*parent_reset_bits) == CSS::Overflow::Visible || CSS::overflow_y_from_reset_bits(*parent_reset_bits) == CSS::Overflow::Visible)
+                return false;
+
+            // - body's computed value of the overflow-x or overflow-y properties is neither visible nor clip.
+            auto reset_bits = body->style_reset_bits();
+            if (!reset_bits.has_value())
+                return false;
+            if (first_is_one_of(CSS::overflow_x_from_reset_bits(*reset_bits), CSS::Overflow::Visible, CSS::Overflow::Clip) || first_is_one_of(CSS::overflow_y_from_reset_bits(*reset_bits), CSS::Overflow::Visible, CSS::Overflow::Clip))
+                return false;
+
+            return true;
+        };
+        return is_potentially_scrollable() ? nullptr : body;
+    }
+
+    // 2. If there is a root element, return the root element and abort these steps.
+    // 3. Return null.
+    return document.document_element();
+}
+
 // https://drafts.csswg.org/scroll-animations-1/#dom-scrolltimeline-source
 static GC::Ptr<DOM::Element const> scroll_timeline_source(RustFFI::FfiScrollTimelineSource const& source)
 {
     if (!source.is_anonymous)
         return static_cast<DOM::Element const*>(source.element);
     auto target = anonymous_target(source);
+
+    // NB: The scroll container that functions as the viewport's is the document's scrollingElement, which is the body
+    //     element in quirks mode.
     switch (static_cast<CSS::Scroller>(source.scroller)) {
     case CSS::Scroller::Root:
-        return target.document().document_element();
+        return scrolling_element_without_layout_update(target.document());
     case CSS::Scroller::Nearest: {
         GC::Ptr<DOM::Element const> ancestor = target.flat_tree_parent_element();
 
@@ -568,6 +611,9 @@ static GC::Ptr<DOM::Element const> scroll_timeline_source(RustFFI::FfiScrollTime
             ancestor = ancestor->flat_tree_parent_element();
         }
 
+        // NB: A target that is not in the document has no ancestors, and so no nearest scroll container.
+        if (ancestor && ancestor->is_document_element())
+            return scrolling_element_without_layout_update(target.document());
         return ancestor;
     }
     case CSS::Scroller::Self:
@@ -593,9 +639,10 @@ void web_animation_find_scroll_timeline_boxes(RustFFI::FfiScrollTimelineSource c
 
     // https://drafts.csswg.org/scroll-animations-1/#scroll-notation
     // References to the root element propagate to the document viewport (which functions as its scroll container).
+    // NB: So do references to the document's scrollingElement, which is the body element in quirks mode.
     auto const element = scroll_timeline_source(*source);
     Variant<GC::Ptr<DOM::Element const>, GC::Ptr<DOM::Document>> propagated_source = element;
-    if (element && element.ptr() == element->document().document_element())
+    if (element && (element.ptr() == element->document().document_element() || element == scrolling_element_without_layout_update(element->document())))
         propagated_source = element->owner_document();
     if (propagated_source.visit([](auto const& source) { return source == nullptr; }))
         return measure(context, &boxes);
@@ -640,8 +687,9 @@ DOM::Element* web_animation_scroll_timeline_source(RustFFI::FfiScrollTimelineSou
             if (!element->has_style() || element->installed_style().display_is_none())
                 return nullptr;
         }
-    } else if (source->is_anonymous && static_cast<CSS::Scroller>(source->scroller) == CSS::Scroller::Nearest) {
-        // The nearest scroll container is the nearest one by used overflow, which layout decides.
+    } else if (source->is_anonymous && static_cast<CSS::Scroller>(source->scroller) != CSS::Scroller::Self) {
+        // The nearest scroll container is the nearest one by used overflow, which layout decides. So is whether the body
+        // element is the scrollingElement that stands for the viewport in quirks mode.
         anonymous_target(*source).document().update_layout(DOM::UpdateLayoutReason::ScrollTimelineSource);
     }
     return const_cast<DOM::Element*>(scroll_timeline_source(*source).ptr());

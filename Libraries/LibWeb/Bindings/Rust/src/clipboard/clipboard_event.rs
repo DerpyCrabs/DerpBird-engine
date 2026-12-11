@@ -11,11 +11,12 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::{Gc, Realm, Trace, Vm};
+use libjs_rust::api::{Trace, Vm};
 
-use crate::bindings::event_target::CppEvent;
+use crate::bindings::WebIdlResult;
+use crate::bindings::event_target::{CppEvent, current_high_resolution_time};
 use crate::bindings::interface::{Ref, Wrappable, allocate};
-use crate::bindings::{CallContext, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
 use crate::dom::event::EventInit;
 use crate::html::data_transfer::DataTransfer;
 
@@ -41,13 +42,13 @@ impl Wrappable for ClipboardEvent {
 impl ClipboardEvent {
     pub(crate) fn create(
         vm: &Vm,
-        realm: Gc<Realm>,
+        time_stamp: f64,
         event_name: &Utf16String,
         event_init: &EventInit,
         clipboard_data: Option<Ref<DataTransfer>>,
     ) -> Ref<ClipboardEvent> {
-        let event = CppEvent::create_for_owner(
-            realm,
+        let event = CppEvent::create_for_owner_at(
+            time_stamp,
             event_name,
             event_init.bubbles,
             event_init.cancelable,
@@ -59,13 +60,13 @@ impl ClipboardEvent {
     }
 
     pub(crate) fn construct(
-        cx: &mut CallContext,
+        cx: &BrandedCallContext<'_>,
         r#type: Utf16String,
         event_init_dict: ClipboardEventInit,
     ) -> WebIdlResult<Ref<ClipboardEvent>> {
         Ok(Self::create(
             cx.vm(),
-            cx.realm(),
+            current_high_resolution_time(cx.realm()),
             &r#type,
             &event_init_dict.parent,
             event_init_dict.clipboard_data,
@@ -76,7 +77,7 @@ impl ClipboardEvent {
         &self.event
     }
 
-    pub(crate) fn clipboard_data(&self, _: &mut CallContext) -> WebIdlResult<Option<Ref<DataTransfer>>> {
+    pub(crate) fn clipboard_data(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<Ref<DataTransfer>>> {
         Ok(self.clipboard_data)
     }
 }

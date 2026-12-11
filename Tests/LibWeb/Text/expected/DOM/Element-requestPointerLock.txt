@@ -1,5 +1,6 @@
-requestPointerLock promise is iframe realm: true
-requestPointerLock promise is parent realm: false
-requestPointerLock rejection name: InvalidStateError
-error dispatched to requesting document: true
-pointer lock element after rejection: null
+main element: promise from frame: false
+main element: rejected with NotAllowedError, from frame: false
+frame element: promise from frame: true
+frame element: rejected with WrongDocumentError, from frame: true
+frame element, unadjusted movement: promise from frame: true
+frame element, unadjusted movement: rejected with WrongDocumentError, from frame: true

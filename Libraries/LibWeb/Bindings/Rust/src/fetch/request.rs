@@ -11,23 +11,23 @@ use core::ffi::c_void;
 
 use ak::Utf16String;
 use libhttp_rust::http::{is_forbidden_method, is_method, normalize_method};
-use libjs_rust::api::{Gc, Realm, Trace, Value, Vm};
+use libjs_rust::api::{Gc, Realm, Trace, Vm};
 
 use crate::bindings::conversions::{ByteString, UsvString};
-use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_into_abi};
+use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_from_abi, cell_into_abi};
 use crate::bindings::promise::{WebIdlPromise, create_promise, reject_promise_with_exception};
-use crate::bindings::{CallContext, Exception, WebIdlResult};
+use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::StoredPromise;
+use crate::bindings::world::StoredValue;
+use crate::bindings::{Exception, WebIdlResult};
 use crate::dom::abort_signal::AbortSignal;
 use crate::fetch::body::{self, ConsumeBodyType};
 use crate::fetch::body_init::{BodyInit, extract_body};
+use crate::fetch::fetch_method;
 use crate::fetch::headers::{Guard, Headers, HeadersInit, isomorphic_encode};
 use crate::fetch::infrastructure::http::bodies::CppBody;
 use crate::fetch::infrastructure::http::requests::{CppRequest, ParseUrlError};
 use crate::streams::readable_stream::ReadableStream;
-
-unsafe extern "C" {
-    fn web_fetch_fetch(realm: *mut c_void, promise: *mut c_void, request_object: *mut c_void);
-}
 
 /// Declares an enumeration of Fetch/Request.idl, whose values cross to LibWeb as their index.
 macro_rules! request_enumeration {
@@ -147,7 +147,7 @@ pub(crate) struct RequestInit {
     pub(crate) signal: Option<Option<Ref<AbortSignal>>>,
     pub(crate) duplex: Option<RequestDuplex>,
     pub(crate) priority: Option<RequestPriority>,
-    pub(crate) window: Option<Value>,
+    pub(crate) window: Option<StoredValue>,
 }
 
 impl RequestInit {
@@ -195,6 +195,17 @@ impl Wrappable for Request {}
 impl Request {
     // https://fetch.spec.whatwg.org/#request-create
     pub(crate) fn create(vm: &Vm, request: CppRequest, guard: Guard, signal: Ref<AbortSignal>) -> Ref<Self> {
+        Self::create_with_body(vm, request, guard, signal, None)
+    }
+
+    // https://fetch.spec.whatwg.org/#request-create
+    pub(crate) fn create_with_body(
+        vm: &Vm,
+        request: CppRequest,
+        guard: Guard,
+        signal: Ref<AbortSignal>,
+        body: Option<CppBody>,
+    ) -> Ref<Self> {
         // 1. Let requestObject be a new Request object with realm.
         // 2. Set requestObject’s request to request.
         // 3. Set requestObject’s headers to a new Headers object with realm, whose headers list is request’s headers
@@ -204,7 +215,7 @@ impl Request {
         let headers = Headers::create(vm, request.header_list(), guard);
         allocate(vm, |_| Self {
             request,
-            body: None,
+            body,
             headers,
             signal,
         })
@@ -216,7 +227,7 @@ impl Request {
     }
 
     // https://fetch.spec.whatwg.org/#dom-request
-    pub(crate) fn construct(cx: &mut CallContext, input: RequestInfo, init: RequestInit) -> WebIdlResult<Self> {
+    pub(crate) fn construct(cx: &BrandedCallContext<'_>, input: RequestInfo, init: RequestInit) -> WebIdlResult<Self> {
         Self::new_object(cx.vm(), cx.realm(), &input, init)
     }
 
@@ -535,7 +546,7 @@ impl Request {
             // 2. Set finalBody to the result of creating a proxy for inputBody.
             // NB: The proxy is a new body whose stream is the proxy of inputBody's stream. It keeps inputBody's source
             //     and length, so that it can still be transmitted and recreated like inputBody.
-            final_body = Some(input_body.create_proxy(realm));
+            final_body = Some(input_body.create_proxy(vm, realm));
         }
 
         // 42. Set this’s request’s body to finalBody.
@@ -551,8 +562,13 @@ impl Request {
         })
     }
 
+    /// The signal of the Request object, https://fetch.spec.whatwg.org/#request-signal
+    pub(crate) fn abort_signal(&self) -> Ref<AbortSignal> {
+        self.signal
+    }
+
     // https://fetch.spec.whatwg.org/#concept-body-body
-    fn associated_body(&self) -> Option<&CppBody> {
+    pub(crate) fn associated_body(&self) -> Option<&CppBody> {
         // Objects including the Body interface mixin have an associated body (null or a body).
         // A Request object’s body is its request’s body.
         // NB: A body that fetching extracts again from the same source keeps this object's stream.
@@ -563,104 +579,104 @@ impl Request {
     }
 
     // https://fetch.spec.whatwg.org/#dom-request-method
-    pub(crate) fn method(&self, _: &mut CallContext) -> WebIdlResult<ByteString> {
+    pub(crate) fn method(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<ByteString> {
         // The method getter steps are to return this’s request’s method.
         Ok(ByteString::from_bytes(self.request.method()))
     }
 
     // https://fetch.spec.whatwg.org/#dom-request-url
-    pub(crate) fn url(&self, _: &mut CallContext) -> WebIdlResult<UsvString> {
+    pub(crate) fn url(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<UsvString> {
         // The url getter steps are to return this’s request’s URL, serialized.
         Ok(UsvString::from_ascii_string(self.request.url()))
     }
 
     // https://fetch.spec.whatwg.org/#dom-request-headers
-    pub(crate) fn headers(&self, _: &mut CallContext) -> WebIdlResult<Ref<Headers>> {
+    pub(crate) fn headers(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<Headers>> {
         // The headers getter steps are to return this’s headers.
         Ok(self.headers)
     }
 
     // https://fetch.spec.whatwg.org/#dom-request-destination
-    pub(crate) fn destination(&self, _: &mut CallContext) -> WebIdlResult<RequestDestination> {
+    pub(crate) fn destination(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<RequestDestination> {
         // The destination getter steps are to return this’s request’s destination.
         Ok(RequestDestination::from_index(self.request.destination()))
     }
 
     // https://fetch.spec.whatwg.org/#dom-request-referrer
-    pub(crate) fn referrer(&self, _: &mut CallContext) -> WebIdlResult<UsvString> {
+    pub(crate) fn referrer(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<UsvString> {
         Ok(UsvString::from_ascii_string(self.request.referrer()))
     }
 
     // https://fetch.spec.whatwg.org/#dom-request-referrerpolicy
-    pub(crate) fn referrer_policy(&self, _: &mut CallContext) -> WebIdlResult<ReferrerPolicy> {
+    pub(crate) fn referrer_policy(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<ReferrerPolicy> {
         // The referrerPolicy getter steps are to return this’s request’s referrer policy.
         Ok(ReferrerPolicy::from_index(self.request.referrer_policy()))
     }
 
     // https://fetch.spec.whatwg.org/#dom-request-mode
-    pub(crate) fn mode(&self, _: &mut CallContext) -> WebIdlResult<RequestMode> {
+    pub(crate) fn mode(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<RequestMode> {
         // The mode getter steps are to return this’s request’s mode.
         Ok(RequestMode::from_index(self.request.mode()))
     }
 
     // https://fetch.spec.whatwg.org/#dom-request-credentials
-    pub(crate) fn credentials(&self, _: &mut CallContext) -> WebIdlResult<RequestCredentials> {
+    pub(crate) fn credentials(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<RequestCredentials> {
         // The credentials getter steps are to return this’s request’s credentials mode.
         Ok(RequestCredentials::from_index(self.request.credentials_mode()))
     }
 
     // https://fetch.spec.whatwg.org/#dom-request-cache
-    pub(crate) fn cache(&self, _: &mut CallContext) -> WebIdlResult<RequestCache> {
+    pub(crate) fn cache(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<RequestCache> {
         // The cache getter steps are to return this’s request’s cache mode.
         Ok(RequestCache::from_index(self.request.cache_mode()))
     }
 
     // https://fetch.spec.whatwg.org/#dom-request-redirect
-    pub(crate) fn redirect(&self, _: &mut CallContext) -> WebIdlResult<RequestRedirect> {
+    pub(crate) fn redirect(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<RequestRedirect> {
         // The redirect getter steps are to return this’s request’s redirect mode.
         Ok(RequestRedirect::from_index(self.request.redirect_mode()))
     }
 
     // https://fetch.spec.whatwg.org/#dom-request-integrity
-    pub(crate) fn integrity(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+    pub(crate) fn integrity(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
         // The integrity getter steps are to return this’s request’s integrity metadata.
         Ok(self.request.integrity_metadata())
     }
 
     // https://fetch.spec.whatwg.org/#dom-request-keepalive
-    pub(crate) fn keepalive(&self, _: &mut CallContext) -> WebIdlResult<bool> {
+    pub(crate) fn keepalive(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
         // The keepalive getter steps are to return this’s request’s keepalive.
         Ok(self.request.keepalive())
     }
 
     // https://fetch.spec.whatwg.org/#dom-request-isreloadnavigation
-    pub(crate) fn is_reload_navigation(&self, _: &mut CallContext) -> WebIdlResult<bool> {
+    pub(crate) fn is_reload_navigation(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
         // The isReloadNavigation getter steps are to return true if this’s request’s reload-navigation flag is set;
         // otherwise false.
         Ok(self.request.reload_navigation())
     }
 
     // https://fetch.spec.whatwg.org/#dom-request-ishistorynavigation
-    pub(crate) fn is_history_navigation(&self, _: &mut CallContext) -> WebIdlResult<bool> {
+    pub(crate) fn is_history_navigation(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
         // The isHistoryNavigation getter steps are to return true if this’s request’s history-navigation flag is set;
         // otherwise false.
         Ok(self.request.history_navigation())
     }
 
     // https://fetch.spec.whatwg.org/#dom-request-signal
-    pub(crate) fn signal(&self, _: &mut CallContext) -> WebIdlResult<Ref<AbortSignal>> {
+    pub(crate) fn signal(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<AbortSignal>> {
         // The signal getter steps are to return this’s signal.
         Ok(self.signal)
     }
 
     // https://fetch.spec.whatwg.org/#dom-request-duplex
-    pub(crate) fn duplex(&self, _: &mut CallContext) -> WebIdlResult<RequestDuplex> {
+    pub(crate) fn duplex(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<RequestDuplex> {
         // The duplex getter steps are to return "half".
         Ok(RequestDuplex::Half)
     }
 
     // https://fetch.spec.whatwg.org/#dom-request-clone
-    pub(crate) fn clone(&self, cx: &mut CallContext) -> WebIdlResult<Ref<Self>> {
+    pub(crate) fn clone(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<Self>> {
         let vm = cx.vm();
 
         // 1. If this is unusable, then throw a TypeError.
@@ -692,52 +708,52 @@ impl Request {
     }
 
     // https://fetch.spec.whatwg.org/#dom-body-body
-    pub(crate) fn body(&self, _: &mut CallContext) -> WebIdlResult<Option<Ref<ReadableStream>>> {
+    pub(crate) fn body(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<Ref<ReadableStream>>> {
         Ok(body::body(self.associated_body()))
     }
 
     // https://fetch.spec.whatwg.org/#dom-body-bodyused
-    pub(crate) fn body_used(&self, _: &mut CallContext) -> WebIdlResult<bool> {
+    pub(crate) fn body_used(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
         Ok(body::body_used(self.associated_body()))
     }
 
-    fn consume_body(&self, vm: &Vm, promise: WebIdlPromise, r#type: ConsumeBodyType) -> WebIdlResult<()> {
+    fn consume_body(&self, vm: &Vm, promise: StoredPromise, r#type: ConsumeBodyType) -> WebIdlResult<()> {
         body::consume_body(vm, promise, self.associated_body(), r#type, Some(&self.request), None);
         Ok(())
     }
 
     // https://fetch.spec.whatwg.org/#dom-body-arraybuffer
-    pub(crate) fn array_buffer(&self, cx: &mut CallContext, promise: WebIdlPromise) -> WebIdlResult<()> {
+    pub(crate) fn array_buffer(&self, cx: &BrandedCallContext<'_>, promise: StoredPromise) -> WebIdlResult<()> {
         self.consume_body(cx.vm(), promise, ConsumeBodyType::ArrayBuffer)
     }
 
     // https://fetch.spec.whatwg.org/#dom-body-blob
-    pub(crate) fn blob(&self, cx: &mut CallContext, promise: WebIdlPromise) -> WebIdlResult<()> {
+    pub(crate) fn blob(&self, cx: &BrandedCallContext<'_>, promise: StoredPromise) -> WebIdlResult<()> {
         self.consume_body(cx.vm(), promise, ConsumeBodyType::Blob)
     }
 
     // https://fetch.spec.whatwg.org/#dom-body-bytes
-    pub(crate) fn bytes(&self, cx: &mut CallContext, promise: WebIdlPromise) -> WebIdlResult<()> {
+    pub(crate) fn bytes(&self, cx: &BrandedCallContext<'_>, promise: StoredPromise) -> WebIdlResult<()> {
         self.consume_body(cx.vm(), promise, ConsumeBodyType::Bytes)
     }
 
     // https://fetch.spec.whatwg.org/#dom-body-formdata
-    pub(crate) fn form_data(&self, cx: &mut CallContext, promise: WebIdlPromise) -> WebIdlResult<()> {
+    pub(crate) fn form_data(&self, cx: &BrandedCallContext<'_>, promise: StoredPromise) -> WebIdlResult<()> {
         self.consume_body(cx.vm(), promise, ConsumeBodyType::FormData)
     }
 
     // https://fetch.spec.whatwg.org/#dom-body-json
-    pub(crate) fn json(&self, cx: &mut CallContext, promise: WebIdlPromise) -> WebIdlResult<()> {
+    pub(crate) fn json(&self, cx: &BrandedCallContext<'_>, promise: StoredPromise) -> WebIdlResult<()> {
         self.consume_body(cx.vm(), promise, ConsumeBodyType::Json)
     }
 
     // https://fetch.spec.whatwg.org/#dom-body-text
-    pub(crate) fn text(&self, cx: &mut CallContext, promise: WebIdlPromise) -> WebIdlResult<()> {
+    pub(crate) fn text(&self, cx: &BrandedCallContext<'_>, promise: StoredPromise) -> WebIdlResult<()> {
         self.consume_body(cx.vm(), promise, ConsumeBodyType::Text)
     }
 
     // https://fetch.spec.whatwg.org/#dom-body-textstream
-    pub(crate) fn text_stream(&self, cx: &mut CallContext) -> WebIdlResult<Ref<ReadableStream>> {
+    pub(crate) fn text_stream(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<ReadableStream>> {
         body::text_stream(cx, self.associated_body())
     }
 }
@@ -763,15 +779,39 @@ pub(crate) fn fetch_steps(vm: &Vm, realm: Gc<Realm>, input: &RequestInfo, init: 
         }
     };
 
-    // SAFETY: The realm, the promise and the Request object are live.
-    unsafe {
-        web_fetch_fetch(
-            realm.as_ptr().cast(),
-            promise.as_ptr().cast(),
-            cell_into_abi(request_object),
-        );
-    }
+    fetch_method::fetch(vm, realm, promise.into(), request_object);
     promise
+}
+
+/// A new Request object for the request, with the body unless it is null.
+///
+/// # Safety
+///
+/// `request` must be a reference to a request that the caller hands over, `signal` a live AbortSignal object, and
+/// `body` a live body or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_rust_fetch_request_create(
+    request: *mut c_void,
+    guard: u8,
+    signal: *mut c_void,
+    body: *mut c_void,
+) -> *mut c_void {
+    let vm = Vm::of_this_thread();
+    // SAFETY: The caller hands over a reference to the request, and passes a live signal and a live body or null.
+    let (request, signal, body) = unsafe {
+        (
+            CppRequest::adopt(request),
+            cell_from_abi::<AbortSignal>(signal),
+            (!body.is_null()).then(|| CppBody::from_raw(body)),
+        )
+    };
+    cell_into_abi(Request::create_with_body(
+        vm,
+        request,
+        Guard::from_abi(guard),
+        signal,
+        body,
+    ))
 }
 
 /// The request of the Request object, which C++ takes a reference to.

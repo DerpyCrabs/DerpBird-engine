@@ -6,22 +6,17 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibJS/HostClassBuilder.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/Node.h>
 #include <LibWeb/DOM/Position.h>
 #include <LibWeb/DOM/Range.h>
 #include <LibWeb/DOM/Text.h>
-#include <LibWeb/Editing/ClipboardSerializer.h>
-#include <LibWeb/Editing/EditingHistory.h>
-#include <LibWeb/HTML/Focus.h>
 #include <LibWeb/HTML/FormAssociatedElement.h>
+#include <LibWeb/HTML/Window.h>
 #include <LibWeb/Layout/Box.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Selection/Selection.h>
-#include <LibWeb/Selection/SelectionModifier.h>
 
 namespace Web::Selection {
 
@@ -48,7 +43,7 @@ struct SelectionOutcome {
 extern "C" {
 
 // Defined in Bindings/Rust/src/selection/selection.rs.
-void* web_selection_create(JSVM*, void* document);
+void* web_selection_create(void* document);
 void* web_selection_range(Selection const*);
 void* web_selection_document(Selection const*);
 void* web_selection_anchor_node(Selection const*);
@@ -67,14 +62,9 @@ bool web_selection_contains_node(Selection const*, void* node, bool allow_partia
 size_t web_selection_to_string(Selection const*);
 u8 web_selection_focus_affinity(Selection const*);
 void web_selection_set_focus_affinity(Selection*, u8 affinity);
-bool web_selection_preferred_inline_coordinate(Selection const*, i32* coordinate);
-void web_selection_set_preferred_inline_coordinate(Selection*, bool has_coordinate, i32 coordinate);
 
 // Called by Bindings/Rust/src/selection/selection.rs.
-void* web_selection_create_range(void* document);
-void web_selection_range_will_change(void* old_range);
-void web_selection_range_did_change(Selection* selection, void* document, void* old_range, void* new_range);
-size_t web_selection_stringify(void* document, void* range);
+bool web_selection_stringify_text_control_or_update_layout(void* document, bool range_has_contents, size_t* text);
 void web_selection_modify(Selection* selection, bool move_selection, u8 direction, u8 granularity);
 }
 
@@ -98,21 +88,16 @@ static void* to_abi(DOM::Node& node)
     return static_cast<GC::Cell*>(&node);
 }
 
-void* web_selection_create_range(void* document)
+void RustSelectionHooks::selection_range_changed(DOM::Node* document_node, DOM::AbstractRange* old_abstract_range, DOM::AbstractRange* new_abstract_range)
 {
-    return static_cast<GC::Cell*>(DOM::Range::create(document_from_abi(document)).ptr());
-}
+    auto& document = as<DOM::Document>(*document_node);
+    GC::Ptr<DOM::Range> old_range = static_cast<DOM::Range*>(old_abstract_range);
+    GC::Ptr<DOM::Range> range = static_cast<DOM::Range*>(new_abstract_range);
+    auto selection = document.selection_object();
 
-void web_selection_range_will_change(void* old_range)
-{
-    range_from_abi(old_range)->set_associated_selection(nullptr);
-}
-
-void web_selection_range_did_change(Selection* selection, void* document_pointer, void* old_range_pointer, void* new_range_pointer)
-{
-    auto& document = document_from_abi(document_pointer);
-    auto old_range = range_from_abi(old_range_pointer);
-    auto range = range_from_abi(new_range_pointer);
+    // NB: The old range is no longer the selection's.
+    if (old_range)
+        old_range->set_associated_selection(nullptr);
 
     document.page().clear_find_in_page_active_match();
 
@@ -123,16 +108,14 @@ void web_selection_range_did_change(Selection* selection, void* document_pointer
     // Whenever the number of ranges in the selection changes to something different, and whenever a boundary point of
     // the range at a given index in the selection changes to something different, the state override and value override
     // must be unset for every command.
-    if (((old_range == nullptr) != (range == nullptr)) || (old_range && *old_range != *range)) {
-        document.reset_command_state_overrides();
-        document.reset_command_value_overrides();
-    }
+    if (document.has_command_overrides() && (((old_range == nullptr) != (range == nullptr)) || (old_range && *old_range != *range)))
+        DOM::RustFFI::rust_editing_reset_command_overrides(&document);
 
     // NB: Removing the selection ends typing coalescence in the editing history; changes to an associated range are
     //     handled in Range::update_associated_selection().
     if (!range) {
-        if (auto history = document.editing_history_if_exists())
-            history->selection_changed();
+        if (document.has_editing_history())
+            DOM::RustFFI::rust_editing_history_selection_changed(&document);
     }
 
     // https://developer.mozilla.org/en-US/docs/Web/API/Selection#behavior_of_selection_api_in_terms_of_editing_host_focus_changes
@@ -141,9 +124,25 @@ void web_selection_range_did_change(Selection* selection, void* document_pointer
         GC::Ref new_editing_host = *range->start_container()->editing_host();
         if (document.focused_area() != new_editing_host) {
             // FIXME: Determine and propagate the right focus trigger.
-            HTML::run_focusing_steps(new_editing_host, nullptr, HTML::FocusTrigger::Other);
+            DOM::RustFFI::rust_html_run_focusing_steps(new_editing_host.ptr(), nullptr, DOM::RustFFI::FocusTrigger::Other, DOM::RustFFI::ScrollIntoViewOnFocus::Yes, DOM::RustFFI::RequestedFocusVisibility::Unspecified);
         }
     }
+}
+
+void RustSelectionHooks::selection_moved_by_user(DOM::Node* document_node, bool reset_cursor_blink_cycle)
+{
+    auto& document = as<DOM::Document>(*document_node);
+    if (reset_cursor_blink_cycle)
+        document.reset_cursor_blink_cycle();
+    document.set_cursor_position_needs_repaint();
+    if (auto selection = document.selection_object())
+        selection->scroll_focus_into_view();
+}
+
+i32 RustSelectionHooks::window_inner_height(DOM::Node* document_node)
+{
+    auto window = as<DOM::Document>(*document_node).window();
+    return window ? window->inner_height() : 0;
 }
 
 static Optional<Utf16String> form_control_selected_text_for_stringifier(DOM::Document const& document)
@@ -159,19 +158,21 @@ static Optional<Utf16String> form_control_selected_text_for_stringifier(DOM::Doc
     return form_element->selected_text_for_stringifier();
 }
 
-size_t web_selection_stringify(void* document, void* range_pointer)
+bool web_selection_stringify_text_control_or_update_layout(void* document_pointer, bool range_has_contents, size_t* text)
 {
-    auto range = range_from_abi(range_pointer);
+    auto& document = document_from_abi(document_pointer);
 
     // https://w3c.github.io/selection-api/#dom-selection-stringifier
     // If the selection is within a textarea or input element, it must return the
     // selected substring in its value.
-    if (auto form_text = form_control_selected_text_for_stringifier(document_from_abi(document)); form_text.has_value())
-        return form_text.release_value().into_raw();
+    if (auto form_text = form_control_selected_text_for_stringifier(document); form_text.has_value()) {
+        *text = form_text.release_value().into_raw();
+        return true;
+    }
 
-    if (!range || range->collapsed())
-        return Utf16String {}.into_raw();
-    return Editing::serialize_selection_as_plain_text(*range).into_raw();
+    if (range_has_contents)
+        document.update_layout(DOM::UpdateLayoutReason::NavigableSelectedText);
+    return false;
 }
 
 // https://w3c.github.io/selection-api/#dom-selection-modify
@@ -183,11 +184,11 @@ void web_selection_modify(Selection* selection, bool move_selection, u8 directio
     VERIFY(focus);
 
     // 5. Let effectiveDirection be backwards.
-    auto effective_direction = SelectionDirection::Backward;
+    auto effective_direction = DOM::RustFFI::SelectionDirection::Backward;
 
     // 6. If direction is ASCII case-insensitive match with "forward", set effectiveDirection to forwards.
     if (direction == 0)
-        effective_direction = SelectionDirection::Forward;
+        effective_direction = DOM::RustFFI::SelectionDirection::Forward;
 
     // Inline base direction of this selection's focus.
     auto focus_directionality = DOM::Element::Directionality::Ltr;
@@ -200,25 +201,25 @@ void web_selection_modify(Selection* selection, bool move_selection, u8 directio
 
     // 7. If direction is ASCII case-insensitive match with "right" and inline base direction of this selection's focus is ltr, set effectiveDirection to forwards.
     if (direction == 3 && focus_directionality == DOM::Element::Directionality::Ltr)
-        effective_direction = SelectionDirection::Forward;
+        effective_direction = DOM::RustFFI::SelectionDirection::Forward;
 
     // 8. If direction is ASCII case-insensitive match with "left" and inline base direction of this selection's focus is rtl, set effectiveDirection to forwards.
     if (direction == 2 && focus_directionality == DOM::Element::Directionality::Rtl)
-        effective_direction = SelectionDirection::Forward;
+        effective_direction = DOM::RustFFI::SelectionDirection::Forward;
 
     // 9. Set this selection's direction to effectiveDirection.
     // NOTE: This is handled by calls to move_offset_to_* later on
 
     // 10. If alter is ASCII case-insensitive match with "extend", set this selection's focus to the location as if the user had requested to extend selection by granularity.
     // 11. Otherwise, set this selection's focus and anchor to the location as if the user had requested to move selection by granularity.
-    auto alteration = move_selection ? SelectionAlteration::Move : SelectionAlteration::Extend;
-    static constexpr Array granularities { SelectionGranularity::Character, SelectionGranularity::Word, SelectionGranularity::Line, SelectionGranularity::LineBoundary };
-    SelectionModifier(*selection).modify(alteration, effective_direction, granularities[granularity]);
+    auto alteration = move_selection ? DOM::RustFFI::SelectionAlteration::Move : DOM::RustFFI::SelectionAlteration::Extend;
+    static constexpr Array granularities { DOM::RustFFI::SelectionGranularity::Character, DOM::RustFFI::SelectionGranularity::Word, DOM::RustFFI::SelectionGranularity::Line, DOM::RustFFI::SelectionGranularity::LineBoundary };
+    DOM::RustFFI::rust_selection_modify(selection->document().ptr(), alteration, effective_direction, granularities[granularity]);
 }
 
 GC::Ref<Selection> Selection::create(GC::Ref<DOM::Document> document)
 {
-    auto* selection = web_selection_create(JS::HostABI::vm_to_abi(JS::VM::the()), to_abi(*document));
+    auto* selection = web_selection_create(to_abi(*document));
     return GC::Ref { *static_cast<Selection*>(selection) };
 }
 
@@ -273,19 +274,6 @@ WebIDL::ExceptionOr<void> Selection::set_base_and_extent(GC::Ref<DOM::Node> anch
     return throw_selection_exception(web_selection_set_base_and_extent(this, to_abi(*anchor_node), anchor_offset, to_abi(*focus_node), focus_offset));
 }
 
-Optional<CSSPixels> Selection::preferred_inline_coordinate() const
-{
-    i32 coordinate = 0;
-    if (!web_selection_preferred_inline_coordinate(this, &coordinate))
-        return {};
-    return CSSPixels::from_raw(coordinate);
-}
-
-void Selection::set_preferred_inline_coordinate(Optional<CSSPixels> coordinate)
-{
-    web_selection_set_preferred_inline_coordinate(this, coordinate.has_value(), coordinate.has_value() ? coordinate->raw_value() : 0);
-}
-
 Optional<Utf16String> Selection::try_form_control_selected_text_for_stringifier() const
 {
     return form_control_selected_text_for_stringifier(document());
@@ -302,32 +290,32 @@ GC::Ptr<DOM::Position> Selection::cursor_position() const
 
 void Selection::move_offset_to_next_character(bool collapse_selection)
 {
-    SelectionModifier(*this).modify(collapse_selection ? SelectionAlteration::Move : SelectionAlteration::Extend, SelectionDirection::Forward, SelectionGranularity::Character);
+    DOM::RustFFI::rust_selection_modify(document().ptr(), collapse_selection ? DOM::RustFFI::SelectionAlteration::Move : DOM::RustFFI::SelectionAlteration::Extend, DOM::RustFFI::SelectionDirection::Forward, DOM::RustFFI::SelectionGranularity::Character);
 }
 
 void Selection::move_offset_to_previous_character(bool collapse_selection)
 {
-    SelectionModifier(*this).modify(collapse_selection ? SelectionAlteration::Move : SelectionAlteration::Extend, SelectionDirection::Backward, SelectionGranularity::Character);
+    DOM::RustFFI::rust_selection_modify(document().ptr(), collapse_selection ? DOM::RustFFI::SelectionAlteration::Move : DOM::RustFFI::SelectionAlteration::Extend, DOM::RustFFI::SelectionDirection::Backward, DOM::RustFFI::SelectionGranularity::Character);
 }
 
 void Selection::move_offset_to_next_word(bool collapse_selection)
 {
-    SelectionModifier(*this).modify(collapse_selection ? SelectionAlteration::Move : SelectionAlteration::Extend, SelectionDirection::Forward, SelectionGranularity::Word);
+    DOM::RustFFI::rust_selection_modify(document().ptr(), collapse_selection ? DOM::RustFFI::SelectionAlteration::Move : DOM::RustFFI::SelectionAlteration::Extend, DOM::RustFFI::SelectionDirection::Forward, DOM::RustFFI::SelectionGranularity::Word);
 }
 
 void Selection::move_offset_to_previous_word(bool collapse_selection)
 {
-    SelectionModifier(*this).modify(collapse_selection ? SelectionAlteration::Move : SelectionAlteration::Extend, SelectionDirection::Backward, SelectionGranularity::Word);
+    DOM::RustFFI::rust_selection_modify(document().ptr(), collapse_selection ? DOM::RustFFI::SelectionAlteration::Move : DOM::RustFFI::SelectionAlteration::Extend, DOM::RustFFI::SelectionDirection::Backward, DOM::RustFFI::SelectionGranularity::Word);
 }
 
 void Selection::move_offset_to_next_line(bool collapse_selection)
 {
-    SelectionModifier(*this).modify(collapse_selection ? SelectionAlteration::Move : SelectionAlteration::Extend, SelectionDirection::Forward, SelectionGranularity::Line);
+    DOM::RustFFI::rust_selection_modify(document().ptr(), collapse_selection ? DOM::RustFFI::SelectionAlteration::Move : DOM::RustFFI::SelectionAlteration::Extend, DOM::RustFFI::SelectionDirection::Forward, DOM::RustFFI::SelectionGranularity::Line);
 }
 
 void Selection::move_offset_to_previous_line(bool collapse_selection)
 {
-    SelectionModifier(*this).modify(collapse_selection ? SelectionAlteration::Move : SelectionAlteration::Extend, SelectionDirection::Backward, SelectionGranularity::Line);
+    DOM::RustFFI::rust_selection_modify(document().ptr(), collapse_selection ? DOM::RustFFI::SelectionAlteration::Move : DOM::RustFFI::SelectionAlteration::Extend, DOM::RustFFI::SelectionDirection::Backward, DOM::RustFFI::SelectionGranularity::Line);
 }
 
 void Selection::scroll_focus_into_view()

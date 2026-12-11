@@ -1867,8 +1867,14 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             Op::Generic { opcode, executable, pc } => {
                 self.emit_generic(*opcode, *executable, *pc)?;
             }
-            Op::CallNativeAccessor { pc, part, target } => {
-                self.emit_call_native_accessor(node_id, *pc, *part, *target)?;
+            Op::CallNativeAccessor {
+                executable,
+                pc,
+                part,
+                target,
+                ..
+            } => {
+                self.emit_call_native_accessor(node_id, *executable, *pc, *part, *target)?;
             }
             Op::CallDirect { executable, pc, .. } | Op::CallNative { executable, pc, .. } => {
                 let (executable, pc) = (*executable, *pc);
@@ -1924,7 +1930,6 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                 let output = self.output(node_id);
                 let count = self.frame_field(self.runtime.offsets.execution_context_passed_argument_count);
                 self.masm.load32(output, &count);
-                self.masm.or64_imm(output, output, value::int32(0));
             }
             Op::LoadArgument { arguments_base } => self.emit_load_argument(node_id, *arguments_base)?,
             Op::Jump { target } => self.jump_to(*target),
@@ -2381,12 +2386,11 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
         self.masm.load64(output, &self.frame_field(offset));
     }
 
-    /// `LoadArgument`: the passed argument at the int32 index input 0, exiting
-    /// for other indices and those past the passed argument count.
+    /// `LoadArgument`: the passed argument at the `Repr::Int32` index input 0,
+    /// exiting for indices past the passed argument count.
     fn emit_load_argument(&mut self, node_id: NodeId, arguments_base: u32) -> Result<(), CompileFailure> {
         let exit = self.exit_site(node_id);
         let (index, output, scratch) = (self.input(node_id, 0), self.output(node_id), self.pinned.scratch);
-        self.branch_on_tag(Condition::NotEqual, index, value::INT32_TAG, scratch, exit);
         let count = self.frame_field(self.runtime.offsets.execution_context_passed_argument_count);
         self.masm.load32(scratch, &count);
         self.masm.move32(output, index);
@@ -2773,10 +2777,14 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             BranchCondition::Shape(_) => unreachable!("only refinements of shape switch cases test one shape"),
             BranchCondition::Float64(_) => unreachable!("float64 comparisons branch above"),
             BranchCondition::ArrayIterator => self.emit_branch_on_array_iterator(input, target, invert),
-            BranchCondition::GeneratorObject => {
+            BranchCondition::GeneratorObject | BranchCondition::ProxyObject => {
                 self.emit_load_class(scratch, input);
-                let class = self.runtime.layout.generator_object_class as i64;
-                self.masm.branch64_imm(when(Condition::Equal), scratch, class, target);
+                let class = match condition {
+                    BranchCondition::GeneratorObject => self.runtime.layout.generator_object_class,
+                    _ => self.runtime.layout.proxy_object_class,
+                };
+                self.masm
+                    .branch64_imm(when(Condition::Equal), scratch, class as i64, target);
             }
             BranchCondition::PlainArrayPrototypeChain => {
                 self.emit_branch_on_plain_array_prototype_chain(node, input, target, invert);
@@ -2932,6 +2940,13 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
     ) -> Result<Option<OutputSource>, CompileFailure> {
         if opcode == crate::bytecode::OpCode::Call && self.makes_dynamic_calls() {
             self.emit_generic_js_call(executable, pc)?;
+            return Ok(None);
+        }
+        if opcode == crate::bytecode::OpCode::CallWithRestArguments
+            && self.makes_dynamic_calls()
+            && self.snapshot.executables[executable as usize].rest_parameter_is_only_forwarded
+            && self.emit_rest_arguments_call(executable, pc)?
+        {
             return Ok(None);
         }
         if matches!(
