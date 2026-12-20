@@ -14,6 +14,7 @@ set(TEST_SOURCES
 list(APPEND TEST_SOURCES
     TestForceDarkImageFilter.cpp
     TestPaintingSurface.cpp
+    TestVideoSuperResolution.cpp
     TestYUVData.cpp
 )
 

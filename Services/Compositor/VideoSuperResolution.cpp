@@ -123,38 +123,37 @@ Gfx::IntSize choose_video_super_resolution_output_size(Gfx::IntSize source_size,
     int dst_w = target_physical_size.width();
     int dst_h = target_physical_size.height();
 
-    // Skip tiny thumbnails/icons and already-4K or invalid dimensions.
-    if (in_w < 256 || in_h < 144 || in_w >= 3840 || in_h >= 2160)
-        return {};
-    if (dst_w <= 0 || dst_h <= 0)
+    if (in_w <= 0 || in_h <= 0 || dst_w <= 0 || dst_h <= 0)
         return {};
 
-    double need_w = static_cast<double>(dst_w) / static_cast<double>(in_w);
-    double need_h = static_cast<double>(dst_h) / static_cast<double>(in_h);
-    double need = min(need_w, need_h);
-    if (need <= 1.05)
+    // Skip tiny thumbnails/icons and already-4K (or larger) videos (orientation-agnostic).
+    int long_side = max(in_w, in_h);
+    int short_side = min(in_w, in_h);
+    if (long_side < 256 || short_side < 144 || long_side >= 3840 || short_side >= 2160)
         return {};
 
-    // Supported NVIDIA VFX VideoSuperRes scale factors.
-    static constexpr double supported_scales[] = { 4.0 / 3.0, 1.5, 2.0, 3.0, 4.0 };
-    double chosen = 0.0;
+    // Always supersample sub-4K video using the highest supported NVIDIA VFX scale factor
+    // up to 4x within a 5K (5120x2880, orientation-agnostic) output ceiling:
+    //   360p -> 4x (1440p), 480p -> 4x (3416x1920), 720p -> 4x (5K),
+    //   1080p -> 2x (4K), 1440p -> 2x (5K), portrait 720x1280 -> 4x, 1080x1920 -> 2x.
+    // Even at 1:1 or windowed sizes, supersampling + Catmull-Rom downscaling preserves
+    // the full neural de-artifacting and edge reconstruction benefit.
+    static constexpr int k_max_long_side = 5120;
+    static constexpr int k_max_short_side = 2880;
+    static constexpr double supported_scales[] = { 4.0, 3.0, 2.0, 1.5, 4.0 / 3.0 };
+
     for (double factor : supported_scales) {
         int cand_w = (static_cast<int>(round(in_w * factor)) + 1) & ~1;
         int cand_h = (static_cast<int>(round(in_h * factor)) + 1) & ~1;
-        if (cand_w > 3840 || cand_h > 2160)
+        int cand_long = max(cand_w, cand_h);
+        int cand_short = min(cand_w, cand_h);
+        if (cand_w <= in_w || cand_h <= in_h)
             continue;
-        chosen = factor;
-        if (factor >= need)
-            break;
+        if (cand_long > k_max_long_side || cand_short > k_max_short_side)
+            continue;
+        return { cand_w, cand_h };
     }
-    if (chosen <= 1.0)
-        return {};
-
-    int out_w = (static_cast<int>(round(in_w * chosen)) + 1) & ~1;
-    int out_h = (static_cast<int>(round(in_h * chosen)) + 1) & ~1;
-    if (out_w <= in_w || out_h <= in_h || out_w > 3840 || out_h > 2160)
-        return {};
-    return { out_w, out_h };
+    return {};
 }
 
 #ifdef DERPBIRD_HAS_VULKAN_CUDA_VSR
@@ -167,12 +166,15 @@ using CUdevice = int;
 using CUcontext = void*;
 using CUstream = void*;
 using CUexternalMemory = void*;
+using CUexternalSemaphore = void*;
+using CUevent = void*;
 using CUdeviceptr = unsigned long long;
 
 static constexpr CUresult CUDA_SUCCESS_VAL = 0;
 static constexpr unsigned int CU_STREAM_NON_BLOCKING_VAL = 1;
 static constexpr int CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_VAL = 1;
 static constexpr unsigned int CUDA_EXTERNAL_MEMORY_DEDICATED_VAL = 0x1;
+static constexpr int CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_VAL = 1;
 
 struct CUuuid_compat {
     char bytes[16];
@@ -196,6 +198,57 @@ struct CUDA_EXTERNAL_MEMORY_HANDLE_DESC_compat {
 struct CUDA_EXTERNAL_MEMORY_BUFFER_DESC_compat {
     unsigned long long offset;
     unsigned long long size;
+    unsigned int flags;
+    unsigned int reserved[16];
+};
+
+struct CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC_compat {
+    int type;
+    union {
+        int fd;
+        struct {
+            void* handle;
+            void const* name;
+        } win32;
+        void const* nvSciSyncObj;
+    } handle;
+    unsigned int flags;
+    unsigned int reserved[16];
+};
+
+struct CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS_compat {
+    struct {
+        struct {
+            unsigned long long value;
+        } fence;
+        union {
+            void* fence;
+            unsigned long long reserved;
+        } nvSciSync;
+        struct {
+            unsigned long long key;
+        } keyedMutex;
+        unsigned int reserved[12];
+    } params;
+    unsigned int flags;
+    unsigned int reserved[16];
+};
+
+struct CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS_compat {
+    struct {
+        struct {
+            unsigned long long value;
+        } fence;
+        union {
+            void* fence;
+            unsigned long long reserved;
+        } nvSciSync;
+        struct {
+            unsigned long long key;
+            unsigned int timeoutMs;
+        } keyedMutex;
+        unsigned int reserved[10];
+    } params;
     unsigned int flags;
     unsigned int reserved[16];
 };
@@ -241,7 +294,26 @@ struct CudaApi {
     CUresult (*cuImportExternalMemory)(CUexternalMemory*, CUDA_EXTERNAL_MEMORY_HANDLE_DESC_compat const*) { nullptr };
     CUresult (*cuExternalMemoryGetMappedBuffer)(CUdeviceptr*, CUexternalMemory, CUDA_EXTERNAL_MEMORY_BUFFER_DESC_compat const*) { nullptr };
     CUresult (*cuDestroyExternalMemory)(CUexternalMemory) { nullptr };
+    CUresult (*cuImportExternalSemaphore)(CUexternalSemaphore*, CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC_compat const*) { nullptr };
+    CUresult (*cuDestroyExternalSemaphore)(CUexternalSemaphore) { nullptr };
+    CUresult (*cuSignalExternalSemaphoresAsync)(CUexternalSemaphore const*, CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS_compat const*, unsigned int, CUstream) { nullptr };
+    CUresult (*cuWaitExternalSemaphoresAsync)(CUexternalSemaphore const*, CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS_compat const*, unsigned int, CUstream) { nullptr };
+    CUresult (*cuEventCreate)(CUevent*, unsigned int) { nullptr };
+    CUresult (*cuEventDestroy)(CUevent) { nullptr };
+    CUresult (*cuEventRecord)(CUevent, CUstream) { nullptr };
+    CUresult (*cuEventElapsedTime)(float*, CUevent, CUevent) { nullptr };
     CUresult (*cuMemFree)(CUdeviceptr) { nullptr };
+
+    bool has_external_semaphores() const
+    {
+        return cuImportExternalSemaphore && cuDestroyExternalSemaphore
+            && cuSignalExternalSemaphoresAsync && cuWaitExternalSemaphoresAsync;
+    }
+
+    bool has_events() const
+    {
+        return cuEventCreate && cuEventDestroy && cuEventRecord && cuEventElapsedTime;
+    }
 
     bool load()
     {
@@ -271,6 +343,16 @@ struct CudaApi {
         cuImportExternalMemory = reinterpret_cast<decltype(cuImportExternalMemory)>(sym("cuImportExternalMemory"));
         cuExternalMemoryGetMappedBuffer = reinterpret_cast<decltype(cuExternalMemoryGetMappedBuffer)>(sym("cuExternalMemoryGetMappedBuffer"));
         cuDestroyExternalMemory = reinterpret_cast<decltype(cuDestroyExternalMemory)>(sym("cuDestroyExternalMemory"));
+        cuImportExternalSemaphore = reinterpret_cast<decltype(cuImportExternalSemaphore)>(sym("cuImportExternalSemaphore"));
+        cuDestroyExternalSemaphore = reinterpret_cast<decltype(cuDestroyExternalSemaphore)>(sym("cuDestroyExternalSemaphore"));
+        cuSignalExternalSemaphoresAsync = reinterpret_cast<decltype(cuSignalExternalSemaphoresAsync)>(sym("cuSignalExternalSemaphoresAsync"));
+        cuWaitExternalSemaphoresAsync = reinterpret_cast<decltype(cuWaitExternalSemaphoresAsync)>(sym("cuWaitExternalSemaphoresAsync"));
+        cuEventCreate = reinterpret_cast<decltype(cuEventCreate)>(sym("cuEventCreate"));
+        cuEventDestroy = reinterpret_cast<decltype(cuEventDestroy)>(sym("cuEventDestroy_v2"));
+        if (!cuEventDestroy)
+            cuEventDestroy = reinterpret_cast<decltype(cuEventDestroy)>(sym("cuEventDestroy"));
+        cuEventRecord = reinterpret_cast<decltype(cuEventRecord)>(sym("cuEventRecord"));
+        cuEventElapsedTime = reinterpret_cast<decltype(cuEventElapsedTime)>(sym("cuEventElapsedTime"));
         cuMemFree = reinterpret_cast<decltype(cuMemFree)>(sym("cuMemFree_v2"));
         if (!cuMemFree)
             cuMemFree = reinterpret_cast<decltype(cuMemFree)>(sym("cuMemFree"));
@@ -542,6 +624,68 @@ struct SharedVkCudaBuffer {
     }
 };
 
+struct SharedVkCudaSemaphore {
+    VkDevice device { VK_NULL_HANDLE };
+    VkSemaphore vk_sem { VK_NULL_HANDLE };
+    CUexternalSemaphore cu_sem { nullptr };
+
+    void destroy(CudaApi const& cuda)
+    {
+        if (cu_sem && cuda.cuDestroyExternalSemaphore) {
+            cuda.cuDestroyExternalSemaphore(cu_sem);
+            cu_sem = nullptr;
+        }
+        if (vk_sem != VK_NULL_HANDLE && device != VK_NULL_HANDLE) {
+            vkDestroySemaphore(device, vk_sem, nullptr);
+            vk_sem = VK_NULL_HANDLE;
+        }
+        device = VK_NULL_HANDLE;
+    }
+
+    bool create(Gfx::VulkanContext const& vk, CudaApi const& cuda)
+    {
+        destroy(cuda);
+        if (!vk.ext_procs.get_semaphore_fd || !cuda.has_external_semaphores())
+            return false;
+
+        device = vk.logical_device;
+
+        VkExportSemaphoreCreateInfo export_info {};
+        export_info.sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO;
+        export_info.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+
+        VkSemaphoreCreateInfo sem_info {};
+        sem_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+        sem_info.pNext = &export_info;
+
+        if (vkCreateSemaphore(device, &sem_info, nullptr, &vk_sem) != VK_SUCCESS) {
+            destroy(cuda);
+            return false;
+        }
+
+        VkSemaphoreGetFdInfoKHR fd_info {};
+        fd_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR;
+        fd_info.semaphore = vk_sem;
+        fd_info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+        int fd = -1;
+        if (vk.ext_procs.get_semaphore_fd(device, &fd_info, &fd) != VK_SUCCESS || fd < 0) {
+            destroy(cuda);
+            return false;
+        }
+
+        CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC_compat desc {};
+        desc.type = CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_VAL;
+        desc.handle.fd = fd;
+        if (cuda.cuImportExternalSemaphore(&cu_sem, &desc) != CUDA_SUCCESS_VAL || !cu_sem) {
+            close(fd);
+            destroy(cuda);
+            return false;
+        }
+        // CUDA takes ownership of fd on successful cuImportExternalSemaphore.
+        return true;
+    }
+};
+
 struct OwnedVkImage : public AtomicRefCounted<OwnedVkImage> {
     VkDevice device { VK_NULL_HANDLE };
     VkImage image { VK_NULL_HANDLE };
@@ -634,6 +778,13 @@ struct AdaptiveState {
         return 4;
     }
 
+    void reset_to_max()
+    {
+        quality = 4;
+        over_budget_streak = 0;
+        under_budget_streak = 0;
+    }
+
     void record_frame(double cost_ms, MonotonicTime now)
     {
         ++processed_frames;
@@ -649,20 +800,21 @@ struct AdaptiveState {
         else
             ewma_cost_ms = ewma_cost_ms * 0.8 + cost_ms * 0.2;
 
-        // Target keeping VSR under ~40% of the video frame interval (clamped 6..14ms).
-        double budget_ms = clamp(ewma_interval_ms * 0.40, 6.0, 14.0);
+        // Target keeping GPU VSR under ~65% of the video frame interval (clamped 9.5..22ms)
+        // so high-end GPUs stay locked at Q4 even for 4K/5K @ 60fps.
+        double budget_ms = clamp(ewma_interval_ms * 0.65, 9.5, 22.0);
         if (ewma_cost_ms > budget_ms) {
             ++over_budget_streak;
             under_budget_streak = 0;
-            if (over_budget_streak >= 12 && quality > 1) {
+            if (over_budget_streak >= 16 && quality > 1) {
                 --quality;
                 over_budget_streak = 0;
                 dbgln("Compositor VSR: adaptive step down -> quality={} (ewma={:.2f}ms > budget={:.2f}ms)", quality, ewma_cost_ms, budget_ms);
             }
-        } else if (ewma_cost_ms < budget_ms * 0.45) {
+        } else if (ewma_cost_ms < budget_ms * 0.55) {
             ++under_budget_streak;
             over_budget_streak = 0;
-            if (under_budget_streak >= 90 && quality < 4) {
+            if (under_budget_streak >= 60 && quality < 4) {
                 ++quality;
                 under_budget_streak = 0;
                 dbgln("Compositor VSR: adaptive step up -> quality={} (ewma={:.2f}ms < budget={:.2f}ms)", quality, ewma_cost_ms, budget_ms);
@@ -685,12 +837,25 @@ struct VideoSuperResolutionProcessor::Impl {
 
     VkDevice vk_device { VK_NULL_HANDLE };
     VkCommandPool cmd_pool { VK_NULL_HANDLE };
-    VkCommandBuffer cmd_buf { VK_NULL_HANDLE };
-    VkFence fence { VK_NULL_HANDLE };
+    VkCommandBuffer cmd_buf_in { VK_NULL_HANDLE };
+    VkCommandBuffer cmd_buf_out { VK_NULL_HANDLE };
+    VkFence frame_fence { VK_NULL_HANDLE };
+    bool frame_in_flight { false };
 
     CUdevice cu_device { 0 };
     CUcontext cu_ctx { nullptr };
     CUstream cu_stream { nullptr };
+    CUevent ev_start { nullptr };
+    CUevent ev_end { nullptr };
+    SharedVkCudaSemaphore vk_to_cuda_sem;
+    SharedVkCudaSemaphore cuda_to_vk_sem;
+    bool use_external_semaphores { false };
+
+    bool timing_pending { false };
+    u64 last_timing_sink_id { 0 };
+    VideoSuperResolutionMode last_timing_mode { VideoSuperResolutionMode::Off };
+    MonotonicTime last_timing_submit_time {};
+    double last_gpu_cost_ms { 0.0 };
 
     void* vfx_handle { nullptr };
     bool vfx_loaded { false };
@@ -772,8 +937,57 @@ struct VideoSuperResolutionProcessor::Impl {
         cleanup_gpu();
     }
 
+    void wait_frame_in_flight()
+    {
+        if (!frame_in_flight)
+            return;
+        if (vk_device != VK_NULL_HANDLE && frame_fence != VK_NULL_HANDLE)
+            vkWaitForFences(vk_device, 1, &frame_fence, VK_TRUE, UINT64_MAX);
+        frame_in_flight = false;
+    }
+
+    void collect_completed_frame_timing()
+    {
+        if (!timing_pending || !ev_start || !ev_end || !cuda.cuEventElapsedTime || !cu_ctx)
+            return;
+        timing_pending = false;
+        cuda.cuCtxPushCurrent(cu_ctx);
+        float elapsed_ms = 0.0f;
+        auto res = cuda.cuEventElapsedTime(&elapsed_ms, ev_start, ev_end);
+        CUcontext popped = nullptr;
+        cuda.cuCtxPopCurrent(&popped);
+        if (res == CUDA_SUCCESS_VAL && elapsed_ms >= 0.0f && isfinite(elapsed_ms)) {
+            last_gpu_cost_ms = static_cast<double>(elapsed_ms);
+            if (last_timing_mode == VideoSuperResolutionMode::Adaptive) {
+                if (auto it = sink_states.find(last_timing_sink_id); it != sink_states.end())
+                    it->value.record_frame(last_gpu_cost_ms, last_timing_submit_time);
+            }
+        }
+    }
+
+    void disable_external_semaphores_on_error(VkQueue queue)
+    {
+        timing_pending = false;
+        frame_in_flight = false;
+        if (queue != VK_NULL_HANDLE)
+            vkQueueWaitIdle(queue);
+        if (cu_ctx && cuda.cuCtxPushCurrent) {
+            cuda.cuCtxPushCurrent(cu_ctx);
+            if (cu_stream && cuda.cuStreamSynchronize)
+                cuda.cuStreamSynchronize(cu_stream);
+            vk_to_cuda_sem.destroy(cuda);
+            cuda_to_vk_sem.destroy(cuda);
+            CUcontext popped = nullptr;
+            cuda.cuCtxPopCurrent(&popped);
+        }
+        use_external_semaphores = false;
+        dbgln("Compositor VSR: falling back to synchronous fence sync after async error");
+    }
+
     void cleanup_vfx_and_buffers()
     {
+        wait_frame_in_flight();
+        timing_pending = false;
         if (cu_ctx && cuda.cuCtxPushCurrent) {
             cuda.cuCtxPushCurrent(cu_ctx);
             if (cu_stream && cuda.cuStreamSynchronize)
@@ -801,6 +1015,17 @@ struct VideoSuperResolutionProcessor::Impl {
         cleanup_vfx_and_buffers();
         if (cu_ctx && cuda.cuCtxPushCurrent) {
             cuda.cuCtxPushCurrent(cu_ctx);
+            vk_to_cuda_sem.destroy(cuda);
+            cuda_to_vk_sem.destroy(cuda);
+            use_external_semaphores = false;
+            if (ev_start && cuda.cuEventDestroy) {
+                cuda.cuEventDestroy(ev_start);
+                ev_start = nullptr;
+            }
+            if (ev_end && cuda.cuEventDestroy) {
+                cuda.cuEventDestroy(ev_end);
+                ev_end = nullptr;
+            }
             if (cu_stream && cuda.cuStreamDestroy) {
                 cuda.cuStreamDestroy(cu_stream);
                 cu_stream = nullptr;
@@ -811,14 +1036,15 @@ struct VideoSuperResolutionProcessor::Impl {
             cu_ctx = nullptr;
         }
         if (vk_device != VK_NULL_HANDLE) {
-            if (fence != VK_NULL_HANDLE) {
-                vkDestroyFence(vk_device, fence, nullptr);
-                fence = VK_NULL_HANDLE;
+            if (frame_fence != VK_NULL_HANDLE) {
+                vkDestroyFence(vk_device, frame_fence, nullptr);
+                frame_fence = VK_NULL_HANDLE;
             }
             if (cmd_pool != VK_NULL_HANDLE) {
                 vkDestroyCommandPool(vk_device, cmd_pool, nullptr);
                 cmd_pool = VK_NULL_HANDLE;
-                cmd_buf = VK_NULL_HANDLE;
+                cmd_buf_in = VK_NULL_HANDLE;
+                cmd_buf_out = VK_NULL_HANDLE;
             }
             vk_device = VK_NULL_HANDLE;
         }
@@ -889,6 +1115,26 @@ struct VideoSuperResolutionProcessor::Impl {
             return false;
         }
         auto stream_res = cuda.cuStreamCreate(&cu_stream, CU_STREAM_NON_BLOCKING_VAL);
+        if (stream_res == CUDA_SUCCESS_VAL && cu_stream && cuda.has_events()) {
+            if (cuda.cuEventCreate(&ev_start, 0) != CUDA_SUCCESS_VAL || cuda.cuEventCreate(&ev_end, 0) != CUDA_SUCCESS_VAL) {
+                if (ev_start) {
+                    cuda.cuEventDestroy(ev_start);
+                    ev_start = nullptr;
+                }
+                if (ev_end) {
+                    cuda.cuEventDestroy(ev_end);
+                    ev_end = nullptr;
+                }
+            }
+        }
+        bool ext_sem_ok = (stream_res == CUDA_SUCCESS_VAL && cu_stream)
+            && vk_to_cuda_sem.create(vk, cuda)
+            && cuda_to_vk_sem.create(vk, cuda);
+        if (!ext_sem_ok) {
+            vk_to_cuda_sem.destroy(cuda);
+            cuda_to_vk_sem.destroy(cuda);
+        }
+        use_external_semaphores = ext_sem_ok;
         CUcontext popped = nullptr;
         cuda.cuCtxPopCurrent(&popped);
         if (stream_res != CUDA_SUCCESS_VAL || !cu_stream) {
@@ -907,19 +1153,22 @@ struct VideoSuperResolutionProcessor::Impl {
             return false;
         }
 
+        VkCommandBuffer cbs[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
         VkCommandBufferAllocateInfo cb_info {};
         cb_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
         cb_info.commandPool = cmd_pool;
         cb_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        cb_info.commandBufferCount = 1;
-        if (vkAllocateCommandBuffers(vk_device, &cb_info, &cmd_buf) != VK_SUCCESS) {
+        cb_info.commandBufferCount = 2;
+        if (vkAllocateCommandBuffers(vk_device, &cb_info, cbs) != VK_SUCCESS) {
             cleanup_gpu();
             return false;
         }
+        cmd_buf_in = cbs[0];
+        cmd_buf_out = cbs[1];
 
         VkFenceCreateInfo fence_info {};
         fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-        if (vkCreateFence(vk_device, &fence_info, nullptr, &fence) != VK_SUCCESS) {
+        if (vkCreateFence(vk_device, &fence_info, nullptr, &frame_fence) != VK_SUCCESS) {
             cleanup_gpu();
             return false;
         }
@@ -927,7 +1176,8 @@ struct VideoSuperResolutionProcessor::Impl {
         available = true;
         status.available = true;
         emit_status(true);
-        dbgln("Compositor VSR: initialized zero-copy Vulkan-CUDA NVIDIA NGX VSR");
+        dbgln("Compositor VSR: initialized zero-copy Vulkan-CUDA NVIDIA NGX VSR (sync={})",
+            use_external_semaphores ? "async-semaphore" : "fence-fallback");
         return true;
     }
 
@@ -1078,14 +1328,27 @@ struct VideoSuperResolutionProcessor::Impl {
         return fresh;
     }
 
-    bool submit_copy_image_to_buffer(Gfx::VulkanContext const& vk, OwnedVkImage& src_image, SharedVkCudaBuffer const& dst_buf)
+    bool submit_copy_image_to_buffer(Gfx::VulkanContext const& vk, OwnedVkImage& src_image, SharedVkCudaBuffer const& dst_buf, VkSemaphore signal_sem, bool wait_fence)
     {
-        vkResetCommandBuffer(cmd_buf, 0);
+        vkResetCommandBuffer(cmd_buf_in, 0);
         VkCommandBufferBeginInfo begin {};
         begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        if (vkBeginCommandBuffer(cmd_buf, &begin) != VK_SUCCESS)
+        if (vkBeginCommandBuffer(cmd_buf_in, &begin) != VK_SUCCESS)
             return false;
+
+        // Ensure Skia's preceding render pass on graphics_queue is visible before transfer read.
+        VkImageMemoryBarrier src_ready {};
+        src_ready.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        src_ready.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        src_ready.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        src_ready.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        src_ready.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        src_ready.image = src_image.image;
+        src_ready.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+        src_ready.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        src_ready.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(cmd_buf_in, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &src_ready);
 
         VkBufferImageCopy region {};
         region.bufferOffset = 0;
@@ -1094,34 +1357,44 @@ struct VideoSuperResolutionProcessor::Impl {
         region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
         region.imageExtent = { static_cast<uint32_t>(dst_buf.width), static_cast<uint32_t>(dst_buf.height), 1 };
 
-        vkCmdCopyImageToBuffer(cmd_buf, src_image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst_buf.buffer, 1, &region);
+        vkCmdCopyImageToBuffer(cmd_buf_in, src_image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst_buf.buffer, 1, &region);
 
         VkMemoryBarrier barrier {};
         barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
         barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-        vkCmdPipelineBarrier(cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+        vkCmdPipelineBarrier(cmd_buf_in, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
 
-        if (vkEndCommandBuffer(cmd_buf) != VK_SUCCESS)
+        if (vkEndCommandBuffer(cmd_buf_in) != VK_SUCCESS)
             return false;
 
-        vkResetFences(vk_device, 1, &fence);
         VkSubmitInfo submit {};
         submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         submit.commandBufferCount = 1;
-        submit.pCommandBuffers = &cmd_buf;
-        if (vkQueueSubmit(vk.graphics_queue, 1, &submit, fence) != VK_SUCCESS)
+        submit.pCommandBuffers = &cmd_buf_in;
+        if (signal_sem != VK_NULL_HANDLE) {
+            submit.signalSemaphoreCount = 1;
+            submit.pSignalSemaphores = &signal_sem;
+        }
+        VkFence submit_fence = VK_NULL_HANDLE;
+        if (wait_fence) {
+            vkResetFences(vk_device, 1, &frame_fence);
+            submit_fence = frame_fence;
+        }
+        if (vkQueueSubmit(vk.graphics_queue, 1, &submit, submit_fence) != VK_SUCCESS)
             return false;
-        return vkWaitForFences(vk_device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS;
+        if (wait_fence)
+            return vkWaitForFences(vk_device, 1, &frame_fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS;
+        return true;
     }
 
-    bool submit_copy_buffer_to_image(Gfx::VulkanContext const& vk, SharedVkCudaBuffer const& src_buf, OwnedVkImage& dst_image)
+    bool submit_copy_buffer_to_image(Gfx::VulkanContext const& vk, SharedVkCudaBuffer const& src_buf, OwnedVkImage& dst_image, VkSemaphore wait_sem, bool wait_fence)
     {
-        vkResetCommandBuffer(cmd_buf, 0);
+        vkResetCommandBuffer(cmd_buf_out, 0);
         VkCommandBufferBeginInfo begin {};
         begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        if (vkBeginCommandBuffer(cmd_buf, &begin) != VK_SUCCESS)
+        if (vkBeginCommandBuffer(cmd_buf_out, &begin) != VK_SUCCESS)
             return false;
 
         VkImageMemoryBarrier to_dst {};
@@ -1134,7 +1407,7 @@ struct VideoSuperResolutionProcessor::Impl {
         to_dst.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
         to_dst.srcAccessMask = dst_image.current_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ? VK_ACCESS_SHADER_READ_BIT : 0;
         to_dst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        vkCmdPipelineBarrier(cmd_buf, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_dst);
+        vkCmdPipelineBarrier(cmd_buf_out, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_dst);
 
         VkBufferImageCopy region {};
         region.bufferOffset = 0;
@@ -1142,7 +1415,7 @@ struct VideoSuperResolutionProcessor::Impl {
         region.bufferImageHeight = static_cast<uint32_t>(src_buf.height);
         region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
         region.imageExtent = { static_cast<uint32_t>(src_buf.width), static_cast<uint32_t>(src_buf.height), 1 };
-        vkCmdCopyBufferToImage(cmd_buf, src_buf.buffer, dst_image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+        vkCmdCopyBufferToImage(cmd_buf_out, src_buf.buffer, dst_image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 
         VkImageMemoryBarrier to_shader {};
         to_shader.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -1154,21 +1427,32 @@ struct VideoSuperResolutionProcessor::Impl {
         to_shader.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
         to_shader.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         to_shader.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        vkCmdPipelineBarrier(cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_shader);
+        vkCmdPipelineBarrier(cmd_buf_out, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_shader);
 
-        if (vkEndCommandBuffer(cmd_buf) != VK_SUCCESS)
+        if (vkEndCommandBuffer(cmd_buf_out) != VK_SUCCESS)
             return false;
 
-        vkResetFences(vk_device, 1, &fence);
+        vkResetFences(vk_device, 1, &frame_fence);
+        VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
         VkSubmitInfo submit {};
         submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         submit.commandBufferCount = 1;
-        submit.pCommandBuffers = &cmd_buf;
-        if (vkQueueSubmit(vk.graphics_queue, 1, &submit, fence) != VK_SUCCESS)
-            return false;
-        if (vkWaitForFences(vk_device, 1, &fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
+        submit.pCommandBuffers = &cmd_buf_out;
+        if (wait_sem != VK_NULL_HANDLE) {
+            submit.waitSemaphoreCount = 1;
+            submit.pWaitSemaphores = &wait_sem;
+            submit.pWaitDstStageMask = &wait_stage;
+        }
+        if (vkQueueSubmit(vk.graphics_queue, 1, &submit, frame_fence) != VK_SUCCESS)
             return false;
         dst_image.current_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        if (wait_fence) {
+            if (vkWaitForFences(vk_device, 1, &frame_fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
+                return false;
+            frame_in_flight = false;
+        } else {
+            frame_in_flight = true;
+        }
         return true;
     }
 
@@ -1193,6 +1477,11 @@ struct VideoSuperResolutionProcessor::Impl {
         if (!ensure_initialized(vk))
             return nullptr;
 
+        // Finish any previous pipelined frame before reusing shared Vulkan-CUDA resources,
+        // and collect its exact GPU execution time without stalling mid-frame.
+        wait_frame_in_flight();
+        collect_completed_frame_timing();
+
         auto& adaptive = sink_states.ensure(sink_handle.value(), [] { return AdaptiveState {}; });
         unsigned int quality = adaptive.select_quality(mode);
         if (quality == 0)
@@ -1200,6 +1489,10 @@ struct VideoSuperResolutionProcessor::Impl {
 
         auto color_space = source_image->refColorSpace();
         if (!ensure_pipeline(*skia_backend_context, in_w, in_h, out_size.width(), out_size.height(), quality, color_space))
+            return nullptr;
+
+        auto out_vk = acquire_output_image(vk, out_size.width(), out_size.height());
+        if (!out_vk)
             return nullptr;
 
         auto* gr_context = skia_backend_context->sk_context();
@@ -1211,48 +1504,109 @@ struct VideoSuperResolutionProcessor::Impl {
         blit_paint.setBlendMode(SkBlendMode::kSrc);
         in_surface->getCanvas()->drawImageRect(source_image.get(), src_rect, dst_rect, SkSamplingOptions(SkFilterMode::kNearest), &blit_paint, SkCanvas::kStrict_SrcRectConstraint);
 
-        // Flush Skia and let Skia transition in_vk_image cleanly into TRANSFER_SRC_OPTIMAL.
+        // Flush Skia and let Skia transition in_vk_image cleanly into TRANSFER_SRC_OPTIMAL
+        // without stalling the CPU (cmd_buf_in submits to the same graphics_queue).
         auto transfer_state = skgpu::MutableTextureStates::MakeVulkan(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_QUEUE_FAMILY_IGNORED);
         gr_context->flush(in_surface.get(), GrFlushInfo {}, &transfer_state);
-        gr_context->submit(GrSyncCpu::kYes);
+        gr_context->submit(GrSyncCpu::kNo);
         in_vk_image->current_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
 
-        // 2. Copy optimal in_vk_image -> zero-copy Vulkan-CUDA shared input buffer.
-        if (!submit_copy_image_to_buffer(vk, *in_vk_image, in_shared))
-            return nullptr;
+        double reported_cost = last_gpu_cost_ms;
 
-        // 3. Run NVIDIA NGX VSR inference on Tensor Cores.
-        auto t0 = MonotonicTime::now();
-        cuda.cuCtxPushCurrent(cu_ctx);
-        int run_res = vfx.NvVFX_Run(vfx_handle, 0);
-        auto sync_res = cuda.cuStreamSynchronize(cu_stream);
-        CUcontext popped = nullptr;
-        cuda.cuCtxPopCurrent(&popped);
-        auto t1 = MonotonicTime::now();
+        if (use_external_semaphores) {
+            // 2. Copy optimal in_vk_image -> shared input buffer, signaling vk_to_cuda_sem on GPU.
+            if (!submit_copy_image_to_buffer(vk, *in_vk_image, in_shared, vk_to_cuda_sem.vk_sem, /*wait_fence=*/false))
+                return nullptr;
 
-        if (run_res != 0 || sync_res != CUDA_SUCCESS_VAL) {
-            dbgln("Compositor VSR: NvVFX_Run failed (run={}, sync={})", run_res, sync_res);
-            return nullptr;
+            // 3. Queue GPU wait -> NVIDIA NGX VSR inference -> GPU signal onto cu_stream with zero CPU stalls.
+            cuda.cuCtxPushCurrent(cu_ctx);
+            CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS_compat wait_params {};
+            auto wait_res = cuda.cuWaitExternalSemaphoresAsync(&vk_to_cuda_sem.cu_sem, &wait_params, 1, cu_stream);
+            bool record_events = (wait_res == CUDA_SUCCESS_VAL && ev_start && ev_end && cuda.cuEventRecord);
+            if (record_events)
+                (void)cuda.cuEventRecord(ev_start, cu_stream);
+            int run_res = (wait_res == CUDA_SUCCESS_VAL) ? vfx.NvVFX_Run(vfx_handle, 1) : -1;
+            if (record_events && run_res == 0)
+                (void)cuda.cuEventRecord(ev_end, cu_stream);
+            CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS_compat signal_params {};
+            auto sig_res = (wait_res == CUDA_SUCCESS_VAL && run_res == 0)
+                ? cuda.cuSignalExternalSemaphoresAsync(&cuda_to_vk_sem.cu_sem, &signal_params, 1, cu_stream)
+                : -1;
+            CUcontext popped = nullptr;
+            cuda.cuCtxPopCurrent(&popped);
+
+            if (wait_res != CUDA_SUCCESS_VAL || run_res != 0 || sig_res != CUDA_SUCCESS_VAL) {
+                dbgln("Compositor VSR: async CUDA step failed (wait={}, run={}, sig={})", wait_res, run_res, sig_res);
+                disable_external_semaphores_on_error(vk.graphics_queue);
+                return nullptr;
+            }
+
+            // 4. Queue shared output buffer -> pooled optimal Vulkan image, waiting on cuda_to_vk_sem on GPU.
+            if (!submit_copy_buffer_to_image(vk, out_shared, *out_vk, cuda_to_vk_sem.vk_sem, /*wait_fence=*/false)) {
+                disable_external_semaphores_on_error(vk.graphics_queue);
+                return nullptr;
+            }
+
+            if (record_events) {
+                timing_pending = true;
+                last_timing_sink_id = sink_handle.value();
+                last_timing_mode = mode;
+                last_timing_submit_time = MonotonicTime::now();
+            }
+            if (mode != VideoSuperResolutionMode::Adaptive)
+                ++adaptive.processed_frames;
+            reported_cost = mode == VideoSuperResolutionMode::Adaptive && adaptive.ewma_cost_ms > 0.0
+                ? adaptive.ewma_cost_ms
+                : last_gpu_cost_ms;
+        } else {
+            // Synchronous fallback when VK_KHR_external_semaphore_fd or CUDA external semaphores are unavailable.
+            if (!submit_copy_image_to_buffer(vk, *in_vk_image, in_shared, VK_NULL_HANDLE, /*wait_fence=*/true))
+                return nullptr;
+
+            auto t0 = MonotonicTime::now();
+            cuda.cuCtxPushCurrent(cu_ctx);
+            bool record_events = (ev_start && ev_end && cuda.cuEventRecord && cuda.cuEventElapsedTime);
+            if (record_events)
+                (void)cuda.cuEventRecord(ev_start, cu_stream);
+            int run_res = vfx.NvVFX_Run(vfx_handle, 1);
+            if (record_events && run_res == 0)
+                (void)cuda.cuEventRecord(ev_end, cu_stream);
+            auto sync_res = cuda.cuStreamSynchronize(cu_stream);
+            float gpu_ms = -1.0f;
+            if (record_events && run_res == 0 && sync_res == CUDA_SUCCESS_VAL)
+                (void)cuda.cuEventElapsedTime(&gpu_ms, ev_start, ev_end);
+            CUcontext popped = nullptr;
+            cuda.cuCtxPopCurrent(&popped);
+            auto t1 = MonotonicTime::now();
+
+            if (run_res != 0 || sync_res != CUDA_SUCCESS_VAL) {
+                dbgln("Compositor VSR: NvVFX_Run failed (run={}, sync={})", run_res, sync_res);
+                return nullptr;
+            }
+
+            double cost_ms = (gpu_ms >= 0.0f && isfinite(gpu_ms))
+                ? static_cast<double>(gpu_ms)
+                : static_cast<double>((t1 - t0).to_nanoseconds()) / 1e6;
+            last_gpu_cost_ms = cost_ms;
+            if (mode == VideoSuperResolutionMode::Adaptive)
+                adaptive.record_frame(cost_ms, t1);
+            else
+                ++adaptive.processed_frames;
+
+            if (!submit_copy_buffer_to_image(vk, out_shared, *out_vk, VK_NULL_HANDLE, /*wait_fence=*/true))
+                return nullptr;
+
+            reported_cost = mode == VideoSuperResolutionMode::Adaptive && adaptive.ewma_cost_ms > 0.0
+                ? adaptive.ewma_cost_ms
+                : cost_ms;
         }
 
-        double cost_ms = static_cast<double>((t1 - t0).to_nanoseconds()) / 1e6;
-        if (mode == VideoSuperResolutionMode::Adaptive)
-            adaptive.record_frame(cost_ms, t1);
-        else
-            ++adaptive.processed_frames;
-
-        if (adaptive.processed_frames == 1 || adaptive.processed_frames % 120 == 0) {
-            dbgln("Compositor VSR: sink={} {}x{}->{}x{} mode={} q={} cost={:.2f}ms frames={}",
+        if (adaptive.processed_frames == 1 || (adaptive.processed_frames > 0 && adaptive.processed_frames % 120 == 0)) {
+            dbgln("Compositor VSR: sink={} {}x{}->{}x{} mode={} q={} gpu={:.2f}ms sync={} frames={}",
                 sink_handle.value(), in_w, in_h, out_size.width(), out_size.height(),
-                video_super_resolution_mode_name(mode), quality, cost_ms, adaptive.processed_frames);
+                video_super_resolution_mode_name(mode), quality, reported_cost,
+                use_external_semaphores ? "async" : "fence", adaptive.processed_frames);
         }
-
-        // 4. Copy zero-copy CUDA output buffer -> pooled optimal Vulkan image and wrap as SkImage.
-        auto out_vk = acquire_output_image(vk, out_size.width(), out_size.height());
-        if (!out_vk)
-            return nullptr;
-        if (!submit_copy_buffer_to_image(vk, out_shared, *out_vk))
-            return nullptr;
 
         GrVkImageInfo out_info {};
         out_info.fImage = out_vk->image;
@@ -1284,9 +1638,16 @@ struct VideoSuperResolutionProcessor::Impl {
             dbgln("Compositor VSR: SkImages::BorrowTextureFrom failed for {}x{}", out_size.width(), out_size.height());
             return result;
         }
-        double reported_cost = mode == VideoSuperResolutionMode::Adaptive && adaptive.ewma_cost_ms > 0.0 ? adaptive.ewma_cost_ms : cost_ms;
         record_active_frame(static_cast<u8>(quality), in_w, in_h, out_size.width(), out_size.height(), reported_cost);
         return result;
+    }
+
+    void reset_quality_for_mode_change(VideoSuperResolutionMode mode)
+    {
+        if (mode == VideoSuperResolutionMode::Ultra || mode == VideoSuperResolutionMode::Adaptive) {
+            for (auto& [_, state] : sink_states)
+                state.reset_to_max();
+        }
     }
 
     void forget_sink(Media::VideoSinkHandle handle)
@@ -1305,6 +1666,7 @@ struct VideoSuperResolutionProcessor::Impl {
     Function<void(VideoSuperResolutionStatus const&)> status_callback;
     void mark_inactive() { }
     void emit_status(bool = false) { }
+    void reset_quality_for_mode_change(VideoSuperResolutionMode) { }
     sk_sp<SkImage> upscale(Media::VideoSinkHandle, sk_sp<SkImage> const&, Gfx::IntSize, Gfx::IntSize, RefPtr<Gfx::SkiaBackendContext> const&)
     {
         return nullptr;
@@ -1353,6 +1715,7 @@ VideoSuperResolutionStatus VideoSuperResolutionProcessor::current_status() const
 
 void VideoSuperResolutionProcessor::notify_mode_changed(VideoSuperResolutionMode mode)
 {
+    m_impl->reset_quality_for_mode_change(mode);
     if (mode == VideoSuperResolutionMode::Off)
         m_impl->mark_inactive();
     else

@@ -41,8 +41,8 @@ u64 video_super_resolution_mode_generation();
 VideoSuperResolutionMode parse_video_super_resolution_mode(StringView);
 StringView video_super_resolution_mode_name(VideoSuperResolutionMode);
 
-// Compute the NVIDIA VFX target output size for a source video and physical display rect.
-// Returns an empty size when VSR should not run (e.g. downscaling, already 4K, or tiny thumbnails).
+// Compute the NVIDIA VFX supersampled output size for a sub-4K source video.
+// Returns an empty size only for invalid/empty rects, tiny thumbnails, or already-4K+ videos.
 Gfx::IntSize choose_video_super_resolution_output_size(Gfx::IntSize source_size, Gfx::IntSize target_physical_size);
 
 struct VideoSuperResolutionStatus {

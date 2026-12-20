@@ -376,14 +376,17 @@ void SkiaPainter::draw_image(FoundImage const& found_image, RustFFI::ImageDraw c
     auto image = found_sk_image;
     auto visible_size_of_video = found_visible_size_of_video;
     auto is_video = source.kind == RustFFI::ImageSourceKind::VideoSink || source.kind == RustFFI::ImageSourceKind::HeldVideoFrame;
+    bool vsr_applied = false;
     if (source.kind == RustFFI::ImageSourceKind::VideoSink && !draw.src_rect.has_value() && m_resources.raster_cache()) {
         auto mapped_dst = surface().canvas().getTotalMatrix().mapRect(to_skia_rect(draw.dst_rect));
         Gfx::IntSize target_physical_size {
             static_cast<int>(roundf(mapped_dst.width())),
             static_cast<int>(roundf(mapped_dst.height())),
         };
-        if (auto vsr_image = m_resources.raster_cache()->super_resolved_image_for_video_sink(source.video_sink_handle, m_resources.skia_backend_context(), visible_size_of_video, target_physical_size))
+        if (auto vsr_image = m_resources.raster_cache()->super_resolved_image_for_video_sink(source.video_sink_handle, m_resources.skia_backend_context(), visible_size_of_video, target_physical_size)) {
             image = move(vsr_image);
+            vsr_applied = true;
+        }
     }
     Gfx::IntSize whole_picture_size { image->width(), image->height() };
     if (is_video)
@@ -414,7 +417,13 @@ void SkiaPainter::draw_image(FoundImage const& found_image, RustFFI::ImageDraw c
     auto dst_rect = to_skia_rect(drawn_dst_rect);
     auto& canvas = canvas_for_drawing();
     auto sampling = to_skia_sampling_options(draw.scaling_mode);
-    if (registered_frame && draw.scaling_mode == Gfx::ScalingMode::Bilinear && !draw.src_rect.has_value()) {
+    if (vsr_applied && draw.scaling_mode == Gfx::ScalingMode::Bilinear && !draw.src_rect.has_value()) {
+        auto transform = canvas.getLocalToDeviceAs3x3();
+        transform.preScale(dst_rect.width() / image->width(), dst_rect.height() / image->height());
+        auto scale = transform.getMaxScale();
+        if (scale > 0 && scale < 0.99f)
+            sampling = SkSamplingOptions(SkCubicResampler::CatmullRom());
+    } else if (registered_frame && draw.scaling_mode == Gfx::ScalingMode::Bilinear && !draw.src_rect.has_value()) {
         auto transform = canvas.getLocalToDeviceAs3x3();
         if (!transform.isTranslate()) {
             transform.preScale(dst_rect.width() / image->width(), dst_rect.height() / image->height());
