@@ -77,10 +77,17 @@ public:
     void prefetch_dns(GC::Ptr<DOM::Document>, URL::URL const&, URL::URL const& source_url);
     void preconnect(GC::Ptr<DOM::Document>, URL::URL const&, URL::URL const& source_url);
 
+    // Whether a speculative connection, lookup or prefetch may be made now, which it then counts as made.
+    static bool may_make_speculative_request();
+    static u64 speculative_requests_for_testing();
+
     static bool is_preloaded_hsts_host(String const& host);
 
     // Calls back with true when no RequestServer serves the key's requests.
     void look_up_known_hsts_host(Optional<HTTP::NetworkIsolationKey> const&, String const& host, Function<void(bool is_known)> on_answer);
+    void look_up_authentication_entry(Optional<HTTP::NetworkIsolationKey> const&, URL::URL const&, ByteString const& realm, Function<void(Optional<u64> entry_id)> on_answer);
+    Function<void()> prompt_for_credentials(Optional<HTTP::NetworkIsolationKey> const&, URL::URL const&, ByteString const& realm, u64 page_id, Function<void(Optional<u64> entry_id)> on_complete);
+    void store_url_credentials(Optional<HTTP::NetworkIsolationKey> const&, URL::URL const&, ByteString const& realm);
 
     // The engine the navigator claims to be. A process-wide setting, readable before the loader exists: the bindings
     // consult it while they build a realm's global object.
@@ -121,9 +128,10 @@ public:
     [[nodiscard]] static NonnullRefPtr<PageNetworkLoader> create(Page&);
 
     virtual bool has_userscript_request_rules() const override;
-    virtual bool content_blocking_enabled_for_url(Optional<URL::URL> const&) const override;
     virtual void report_blocked_resource(URL::URL const&, StringView, StringView) override;
     virtual bool can_load() const override;
+    virtual bool content_blocking_enabled_for_url(Optional<URL::URL> const&) const override;
+    virtual void did_block_resource(URL::URL const&, Optional<Fetch::Infrastructure::Request::Destination> const&) override;
     virtual RefPtr<Fetch::Engine::NetworkTransportHandle> load(Fetch::Engine::NetworkLoadRequest&, OnHeadersReceived, OnDataReceived, OnCachedBodyAvailable, OnComplete, Requests::RequestClient::TransferLease) override;
 
 private:

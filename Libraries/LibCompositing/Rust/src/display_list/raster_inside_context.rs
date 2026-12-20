@@ -22,6 +22,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
+/// The most device pixels that a snapshot has on a side.
+pub const MAXIMUM_SNAPSHOT_LENGTH: i32 = 8192;
+
 #[derive(Clone, Copy, Debug, PartialEq, Encode, Decode)]
 pub struct RasterInsideContext {
     pub context: ContextRef,
@@ -95,11 +98,11 @@ pub fn geometry_inside_context<'a>(
         EntriesWorkedOutAsRead::default(),
     );
     RasterSpaceGeometry::with_world_leaving_clips_to_composite(
-        tree,
         scroll_offsets,
         Rc::new(world),
         &what_every_space_of_tree_shares,
         clips_left_out.into(),
+        false,
     )
 }
 

@@ -11,16 +11,13 @@
 #include <AK/Debug.h>
 #include <AK/ScopeGuard.h>
 #include <LibCore/ImmutableBytes.h>
-#include <LibFetch/Fetch/Infrastructure/HTTP/MIME.h>
 #include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibFetch/ReferrerPolicy/AbstractOperations.h>
 #include <LibGC/Heap.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/DecodedImageFrame.h>
-#include <LibHTTP/Header.h>
 #include <LibHTTP/HeaderList.h>
 #include <LibTextCodec/Decoder.h>
-#include <LibURL/Origin.h>
 #include <LibURL/Parser.h>
 #include <LibURL/URL.h>
 #include <LibWeb/CSS/Parser/Parser.h>
@@ -28,29 +25,26 @@
 #include <LibWeb/CSS/StyleSheetState.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Event.h>
-#include <LibWeb/DOM/HTMLCollection.h>
 #include <LibWeb/DOM/ShadowRoot.h>
-#include <LibWeb/DOMURL/DOMURL.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/Fetch/Infrastructure/FetchAlgorithms.h>
 #include <LibWeb/Fetch/Infrastructure/FetchController.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
+#include <LibWeb/Fetch/RustFFI.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/DecodedImageData.h>
 #include <LibWeb/HTML/EventNames.h>
-#include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLLinkElement.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
-#include <LibWeb/HTML/PotentialCORSRequest.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HTML/Scripting/Fetching.h>
-#include <LibWeb/HTML/Window.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Platform/ImageCodecPlugin.h>
 #include <LibWeb/SVG/SVGDecodedImageData.h>
+#include <LibWeb/StyleEngineRustFFI.h>
+#include <LibWebCommon/Fetch/Infrastructure/HTTP/MIME.h>
 
 namespace Web::HTML {
 
@@ -58,15 +52,15 @@ namespace Web::HTML {
 static_assert(sizeof(HTMLLinkElement) == 312 + sizeof(RefPtr<DerpBirdInsertionAuthority>));
 #endif
 
-// https://html.spec.whatwg.org/multipage/images.html#select-an-image-source-from-a-source-set
-static double device_pixel_ratio_of(EnvironmentSettingsObject& environment)
-{
-    // 5. Let devicePixelRatio be 1.0.
-    // 6. If document is fully active, then set devicePixelRatio to the result of determining the device pixel ratio for
-    //    document.
-    if (auto const* window = as_if<HTML::Window>(environment.global_object_impl()); window && window->associated_document().is_fully_active())
-        return window->device_pixel_ratio();
-    return 1.0;
+extern "C" {
+// Defined in Bindings/Rust/src/html/html_link_element.rs.
+void web_html_link_element_default_fetch_and_process_the_linked_resource(HTMLLinkElement&);
+void web_html_link_element_fetch_and_process_the_linked_dns_prefetch_resource(HTMLLinkElement&);
+void web_html_link_element_fetch_and_process_the_linked_preconnect_resource(HTMLLinkElement&);
+void web_html_link_element_fetch_and_process_the_linked_preload_resource(HTMLLinkElement&);
+void web_html_link_element_fetch_and_process_the_linked_modulepreload_resource(HTMLLinkElement&, u8 destination);
+void web_html_link_element_fetch_and_process_the_linked_prefetch_resource(HTMLLinkElement&);
+void web_html_process_link_headers(DOM::Document&, ReadonlySpan<Fetch::FFI::FfiHeader> response_header_list, URL::FFI::RustUrl const& response_url, u8 phase);
 }
 
 static GC::Ref<DOM::Event> create_event_for_element(HTMLElement& element, Utf16FlyString const& event_name)
@@ -88,8 +82,7 @@ void HTMLLinkElement::visit_edges(Cell::Visitor& visitor)
     visitor.visit(m_fetch_controller);
     if (m_loaded_icon)
         visitor.visit(m_loaded_icon->svg_image);
-    visitor.visit(m_loaded_style_sheet);
-    visitor.visit(m_style_sheet_kept_while_disabled);
+    DOM::RustFFI::rust_html_trace_link_core(&m_link_core, reinterpret_cast<GCVisitor*>(&visitor));
 }
 
 void HTMLLinkElement::adopted_from(DOM::Document& old_document)
@@ -110,44 +103,13 @@ void HTMLLinkElement::removed_from(IsSubtreeRoot is_subtree_root, Node* old_ance
 {
     Base::removed_from(is_subtree_root, old_ancestor, old_root);
     cancel_pending_stylesheet_processing();
-    m_style_sheet_kept_while_disabled = nullptr;
-
-    if (m_loaded_style_sheet) {
-        // NB: We can't use `old_root` here. When this link element is nested
-        //     inside a shadow tree within a larger removed subtree, `old_root`
-        //     is the outer subtree's root, not the shadow root that actually
-        //     contains our stylesheet. Use the sheet's own tracked owning
-        //     root, which is the one whose style scope owns it.
-        auto const& owning_roots = m_loaded_style_sheet->owning_documents_or_shadow_roots();
-        VERIFY(owning_roots.size() == 1);
-        auto& owning_root = **owning_roots.begin();
-        auto& style_scope = [&owning_root] -> CSS::StyleScope& {
-            if (auto* shadow_root = as_if<DOM::ShadowRoot>(owning_root))
-                return shadow_root->style_scope();
-            return as<DOM::Document>(owning_root).style_scope();
-        }();
-
-        style_scope.remove_a_css_style_sheet(*m_loaded_style_sheet);
-        m_loaded_style_sheet = nullptr;
-    }
+    DOM::RustFFI::rust_dom_run_class_removing_steps(this, is_subtree_root, old_ancestor, &old_root);
 }
 
 void HTMLLinkElement::moved_from(IsSubtreeRoot is_subtree_root, GC::Ptr<Node> old_ancestor)
 {
     Base::moved_from(is_subtree_root, old_ancestor);
-
-    if (!m_loaded_style_sheet)
-        return;
-
-    auto const& owning_roots = m_loaded_style_sheet->owning_documents_or_shadow_roots();
-    VERIFY(owning_roots.size() == 1);
-    auto& owning_root = **owning_roots.begin();
-    auto& source = [&owning_root] -> CSS::StyleScope& {
-        if (auto* shadow_root = as_if<DOM::ShadowRoot>(owning_root))
-            return shadow_root->style_scope();
-        return as<DOM::Document>(owning_root).style_scope();
-    }();
-    source.move_sheet(*m_loaded_style_sheet, document_or_shadow_root_style_scope());
+    DOM::RustFFI::rust_dom_run_class_moving_steps(this, is_subtree_root, old_ancestor.ptr());
 }
 
 Utf16String HTMLLinkElement::media() const
@@ -155,16 +117,11 @@ Utf16String HTMLLinkElement::media() const
     return get_attribute_value(HTML::AttributeNames::media);
 }
 
-RefPtr<CSS::StyleSheetState> HTMLLinkElement::sheet() const
-{
-    return m_loaded_style_sheet;
-}
-
 void HTMLLinkElement::finished_loading_critical_style_subresources(AnyFailed any_failed)
 {
     // NB: The style sheet of an older fetch stays associated until a newer fetch's response is processed. That newer
     //     fetch owns the document load event delayer, so the old sheet's imports must not release it.
-    if (m_loaded_style_sheet_fetch_generation != m_link_core.current_fetch_generation)
+    if (m_link_core.loaded_style_sheet_fetch_generation != m_link_core.current_fetch_generation)
         return;
 
     m_document_load_event_delayer.clear();
@@ -239,158 +196,14 @@ bool HTMLLinkElement::is_implicitly_potentially_render_blocking() const
     return &document() == m_parser_document;
 }
 
-// https://html.spec.whatwg.org/multipage/semantics.html#create-link-options-from-element
-GC::Ref<HTMLLinkElement::LinkProcessingOptions> HTMLLinkElement::create_link_options()
-{
-    // 1. Let document be el's node document.
-    auto& document = this->document();
-    auto referrerpolicy = get_attribute(AttributeNames::referrerpolicy);
-    auto referrerpolicy_value = referrerpolicy.has_value() ? referrerpolicy->utf16_view() : u""sv;
-
-    // 2. Let options be a new link processing options with
-    auto options = GC::Heap::the().allocate<LinkProcessingOptions>(
-        // crossorigin
-        //     the state of el's crossorigin content attribute
-        cors_setting_attribute_from_keyword(get_attribute(AttributeNames::crossorigin).map([](auto const& value) { return value.utf16_view(); })),
-
-        // referrer policy
-        //     the state of el's referrerpolicy content attribute
-        ReferrerPolicy::from_string(referrerpolicy_value).value_or(ReferrerPolicy::ReferrerPolicy::EmptyString),
-
-        // source set
-        //     el's source set
-        // NB: The preload steps, which alone use it, select an image source from el's source set.
-
-        // base URL
-        //     document's document base URL
-        document.base_url(),
-
-        // origin
-        //     document's origin
-        document.origin(),
-
-        // environment
-        //     document's relevant settings object
-        document.relevant_settings_object(),
-
-        // policy container
-        //     document's policy container
-        document.policy_container(),
-
-        // document
-        //     document
-        document,
-
-        // cryptographic nonce metadata
-        //     the current value of el's [[CryptographicNonce]] internal slot
-        nonce(),
-
-        // fetch priority
-        //     the state of el's fetchpriority content attribute
-        Fetch::Infrastructure::request_priority_from_string(attribute(HTML::AttributeNames::fetchpriority).value_or({})).value_or(Fetch::Infrastructure::Request::Priority::Auto));
-
-    // 3. If el has an href attribute, then set options's href to the value of el's href attribute.
-    if (auto maybe_href = get_attribute(AttributeNames::href); maybe_href.has_value())
-        options->href = maybe_href.release_value();
-
-    // 4. If el has an integrity attribute, then set options's integrity to the value of el's integrity content attribute.
-    if (auto maybe_integrity = get_attribute_ns({}, AttributeNames::integrity); maybe_integrity.has_value())
-        options->integrity = maybe_integrity.release_value();
-
-    // 5. If el has a type attribute, then set options's type to the value of el's type attribute.
-    if (auto maybe_type = get_attribute(AttributeNames::type); maybe_type.has_value())
-        options->type = maybe_type.release_value();
-
-    // FIXME: 6. Assert: options's href is not the empty string, or options's source set is not null.
-    //           A link element with neither an href or an imagesrcset does not represent a link.
-
-    // Snapshot the native operation before any asynchronous fetch work.
-    options->derpbird_insertion_authority = derpbird_insertion_authority();
-    // 7. Return options.
-    return options;
-}
-
-// https://html.spec.whatwg.org/multipage/semantics.html#create-a-link-request
-RefPtr<Fetch::Infrastructure::Request> HTMLLinkElement::create_link_request(HTMLLinkElement::LinkProcessingOptions const& options)
-{
-    // 1. Assert: options's href is not the empty string.
-    VERIFY(!options.href.is_empty());
-
-    // FIXME: 2. If options's destination is null, then return null.
-
-    // 3. Let url be the result of encoding-parsing a URL given options's href, relative to options's base URL.
-    // FIXME: Spec issue: We should be parsing this URL relative to a document or environment settings object.
-    //        https://github.com/whatwg/html/issues/9715
-    auto url = DOMURL::parse(options.href.utf16_view(), options.base_url);
-
-    // 4. If url is failure, then return null.
-    if (!url.has_value())
-        return nullptr;
-
-    // 5. Let request be the result of creating a potential-CORS request given url, options's destination, and options's crossorigin.
-    auto request = create_potential_CORS_request(*url, options.destination, options.crossorigin);
-    request->set_derpbird_insertion_authority(options.derpbird_insertion_authority);
-
-    // 6. Set request's policy container to options's policy container.
-    // AD-HOC: A clone of it, so that the request and its redirects keep the policies its document had when the request
-    //         was created, its CSP list included, as a request whose policy container is "client" keeps its client's.
-    request->set_policy_container(options.policy_container->clone());
-
-    // 7. Set request's integrity metadata to options's integrity.
-    request->set_integrity_metadata(options.integrity);
-
-    // 8. Set request's cryptographic nonce metadata to options's cryptographic nonce metadata.
-    request->set_cryptographic_nonce_metadata(options.cryptographic_nonce_metadata);
-
-    // 9. Set request's referrer policy to options's referrer policy.
-    request->set_referrer_policy(options.referrer_policy);
-
-    // 10. Set request's client to options's environment.
-    request->set_client(options.environment->address());
-
-    // 11. Set request's priority to options's fetch priority.
-    request->set_priority(options.fetch_priority);
-
-    // 12. Return request.
-    return request;
-}
-
-bool HTMLLinkElement::rust_link_step(DOM::Node* node, DOM::RustFFI::LinkStep step, size_t argument)
+void HTMLLinkElement::rust_link_step(DOM::Node* node, DOM::RustFFI::LinkStep step, size_t argument)
 {
     using enum DOM::RustFFI::LinkStep;
     auto& link = as<HTMLLinkElement>(*node);
     switch (step) {
     case CancelPendingStyleSheetProcessing:
         link.cancel_pending_stylesheet_processing();
-        return false;
-    case RemoveStyleSheetOfDisabledLink:
-        if (!link.m_loaded_style_sheet)
-            return false;
-        link.document_or_shadow_root_style_scope().remove_a_css_style_sheet(*link.m_loaded_style_sheet);
-        // AD-HOC: The link keeps the sheet aside while it's disabled, so that enabling it again before anything
-        //         else about it changes puts the sheet back at once, rather than leaving the link without a sheet
-        //         until a new fetch completes. Only a sheet from the link's latest fetch is kept.
-        if (link.m_loaded_style_sheet_fetch_generation == link.m_link_core.current_fetch_generation)
-            link.m_style_sheet_kept_while_disabled = link.m_loaded_style_sheet;
-        link.m_loaded_style_sheet = nullptr;
-        return false;
-    case SetStyleSheetMedia:
-        if (link.m_loaded_style_sheet)
-            link.m_loaded_style_sheet->set_media(Utf16String::from_raw(argument));
-        return false;
-    case RestoreStyleSheetKeptWhileDisabled: {
-        if (!link.m_style_sheet_kept_while_disabled)
-            return false;
-        auto sheet = link.m_style_sheet_kept_while_disabled.release_nonnull();
-        if (argument == 0 || link.m_style_sheet_kept_while_disabled_fetch_generation != link.m_link_core.current_fetch_generation)
-            return false;
-        link.associate_style_sheet(sheet, sheet->is_origin_clean() ? CSS::StyleScope::OriginClean::Yes : CSS::StyleScope::OriginClean::No);
-        return true;
-    }
-    case KeepStyleSheetKeptWhileDisabledForCurrentFetch:
-        if (link.m_style_sheet_kept_while_disabled)
-            link.m_style_sheet_kept_while_disabled_fetch_generation = link.m_link_core.current_fetch_generation;
-        return false;
+        return;
     case FetchNothing:
     case RemoveAssociatedStyleSheet:
     case DefaultFetchAndProcess:
@@ -401,7 +214,7 @@ bool HTMLLinkElement::rust_link_step(DOM::Node* node, DOM::RustFFI::LinkStep ste
     case QueueErrorEventTask:
     case FetchAndProcessPrefetch:
         link.finish_fetching_and_processing_linked_resource(step, argument);
-        return false;
+        return;
     }
     VERIFY_NOT_REACHED();
 }
@@ -415,7 +228,7 @@ void HTMLLinkElement::finish_fetching_and_processing_linked_resource(DOM::RustFF
     if (m_fetch_controller) {
         m_fetch_controller->stop_fetch();
         m_fetch_controller = nullptr;
-        document().remove_from_script_blocking_style_sheet_set(*this);
+        DOM::RustFFI::rust_html_script_blocking_style_sheet_set_remove(&document(), this);
     }
 
     using enum DOM::RustFFI::LinkStep;
@@ -423,24 +236,22 @@ void HTMLLinkElement::finish_fetching_and_processing_linked_resource(DOM::RustFF
     case FetchNothing:
         break;
     case RemoveAssociatedStyleSheet:
-        remove_associated_css_style_sheet();
+        DOM::RustFFI::rust_link_remove_associated_css_style_sheet(this);
         break;
     case DefaultFetchAndProcess:
-        default_fetch_and_process_linked_resource();
+        web_html_link_element_default_fetch_and_process_the_linked_resource(*this);
         break;
     case FetchAndProcessDnsPrefetch:
-        fetch_and_process_linked_dns_prefetch_resource();
+        web_html_link_element_fetch_and_process_the_linked_dns_prefetch_resource(*this);
         break;
     case FetchAndProcessPreconnect:
-        // The fetch and process the linked resource steps for this type of linked resource, given a link element el,
-        // are to create link options from el and to preconnect given the result.
-        preconnect(create_link_options());
+        web_html_link_element_fetch_and_process_the_linked_preconnect_resource(*this);
         break;
     case FetchAndProcessPreload:
-        fetch_and_process_linked_preload_resource();
+        web_html_link_element_fetch_and_process_the_linked_preload_resource(*this);
         break;
     case FetchAndProcessModulePreload:
-        fetch_and_process_linked_modulepreload_resource(static_cast<Fetch::Infrastructure::Request::Destination>(argument));
+        web_html_link_element_fetch_and_process_the_linked_modulepreload_resource(*this, static_cast<u8>(argument));
         break;
     case QueueErrorEventTask:
         queue_an_element_task(Task::Source::Networking, GC::create_function(GC::Heap::the(), GC::captures(*this, m_link_core.current_fetch_generation), [](auto& self, auto& fetch_generation) {
@@ -451,309 +262,28 @@ void HTMLLinkElement::finish_fetching_and_processing_linked_resource(DOM::RustFF
         }));
         break;
     case FetchAndProcessPrefetch:
-        fetch_and_process_linked_prefetch_resource();
+        // NB: A prefetch is a hint, which the user agent may ignore, as it does while speculative requests are off.
+        if (ResourceLoader::may_make_speculative_request())
+            web_html_link_element_fetch_and_process_the_linked_prefetch_resource(*this);
         break;
     default:
         VERIFY_NOT_REACHED();
     }
 
-    if (document().is_render_blocking_element(*this)
+    // NB: Processing the internal resource link of an expect link that is no style sheet link blocks and unblocks
+    //     rendering on it, see Rust/src/html/link.rs.
+    auto blocks_as_expect_link = (m_link_core.flags & DOM::RustFFI::LINK_EXPECT) && !has_link_type(DOM::RustFFI::LINK_TYPE_STYLESHEET);
+    if (document().is_render_blocking_element(*this) && !blocks_as_expect_link
         && (has_link_type(DOM::RustFFI::LINK_TYPE_ICON) || !has_link_type(DOM::RustFFI::LINK_TYPE_STYLESHEET) || !m_fetch_controller || !(is_potentially_render_blocking() || holds_first_rendering())
             || !CSS::RustMediaList::parse(media()).evaluate(document())))
         unblock_rendering();
 }
 
-// https://html.spec.whatwg.org/multipage/semantics.html#default-fetch-and-process-the-linked-resource
-void HTMLLinkElement::default_fetch_and_process_linked_resource()
+// https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet:linked-resource-fetch-setup-steps
+bool HTMLLinkElement::stylesheet_linked_resource_fetch_setup_steps(bool& render_blocking)
 {
     m_derpbird_stylesheet_authority = derpbird_insertion_authority();
-    auto fetch_generation = m_link_core.current_fetch_generation;
 
-    // 1. Let options be the result of creating link options from el.
-    auto options = create_link_options();
-
-    // 2. Let request be the result of creating a link request given options.
-    auto request = create_link_request(options);
-
-    // 3. If request is null, then return.
-    if (request == nullptr) {
-        // AD-HOC: The style sheet of an earlier fetch no longer applies.
-        remove_associated_css_style_sheet();
-        return;
-    }
-
-    // 4. Run the linked resource fetch setup steps, given el and request. If the result is false, then return.
-    if (!linked_resource_fetch_setup_steps(*request))
-        return;
-
-    // 5. Set request's initiator type to "css" if el's rel attribute contains the keyword stylesheet; "link" otherwise.
-    if (has_link_type(DOM::RustFFI::LINK_TYPE_STYLESHEET)) {
-        request->set_initiator_type(Fetch::Infrastructure::Request::InitiatorType::CSS);
-    } else {
-        request->set_initiator_type(Fetch::Infrastructure::Request::InitiatorType::Link);
-    }
-
-    // 6. Fetch request with processResponseConsumeBody set to the following steps given response response and null, failure, or a byte sequence bodyBytes:
-    Fetch::Infrastructure::FetchAlgorithms::Input fetch_algorithms_input { Fetch::Engine::BodyIntent::ConsumeForCallback };
-    fetch_algorithms_input.process_response_consume_body = GC::create_function(GC::Heap::the(), GC::captures(*this, fetch_generation, request->url(), options->derpbird_insertion_authority), [](auto& self, auto& fetch_generation, auto& request_url, auto& insertion_authority, GC::Ref<Fetch::Infrastructure::ResponseView> response, Fetch::Infrastructure::FetchAlgorithms::BodyBytes body_bytes) {
-        // "if, since the resource in question was fetched, it has become appropriate to fetch it again"
-        if (fetch_generation != self.m_link_core.current_fetch_generation)
-            return;
-        self.m_fetch_controller = nullptr;
-
-        // NB: The unsafe response below is always CORS-same-origin, so determine the origin-clean flag beforehand.
-        auto origin_clean = response->is_cors_same_origin() ? CSS::StyleScope::OriginClean::Yes : CSS::StyleScope::OriginClean::No;
-
-        // FIXME: If the response is CORS cross-origin, we must use its internal response to query any of its data. See:
-        //        https://github.com/whatwg/html/issues/9355
-        response = response->unsafe_response();
-
-        // 1. Let success be true.
-        bool success = true;
-        Core::ImmutableBytes const* successful_body_bytes = nullptr;
-
-        // 2. If either of the following conditions are met:
-        // - bodyBytes is null or failure; or
-        // - response's status is not an ok status,
-        // then set success to false.
-        body_bytes.visit(
-            [&](Core::ImmutableBytes& body_bytes) {
-                if (Fetch::Infrastructure::is_ok_status(response->status()))
-                    successful_body_bytes = &body_bytes;
-                else
-                    success = false;
-            },
-            [&](auto) { success = false; });
-
-        if (insertion_authority && !insertion_authority->active()) {
-            success = false;
-            successful_body_bytes = nullptr;
-        }
-        // FIXME: 3. Otherwise, wait for the link resource's critical subresources to finish loading.
-
-        // 4. Process the linked resource given el, success, response, and bodyBytes.
-        self.process_linked_resource(success, request_url, response, origin_clean, successful_body_bytes);
-    });
-
-    m_fetch_controller = Fetch::Fetching::fetch(HTML::relevant_settings_object(*this), *request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
-
-    // AD-HOC: A stopped fetch, such as one of a document that was stopped, never processes its response. Stop blocking
-    //         scripts, rendering and the load event on it then, as if the user agent had given up on loading it.
-    m_fetch_controller->set_stop_steps(GC::create_function(GC::Heap::the(), GC::captures(GC::Weak { *this }, fetch_generation), [](auto& weak_this, auto& fetch_generation) {
-        auto link_element = weak_this.ptr();
-        if (!link_element || fetch_generation != link_element->m_link_core.current_fetch_generation)
-            return;
-        link_element->m_fetch_controller = nullptr;
-        link_element->stop_blocking_on_style_sheet();
-    }));
-}
-
-// https://html.spec.whatwg.org/multipage/links.html#link-type-dns-prefetch:fetch-and-process-the-linked-resource-2
-void HTMLLinkElement::fetch_and_process_linked_dns_prefetch_resource()
-{
-    auto href = get_attribute(AttributeNames::href);
-    if (!href.has_value())
-        return;
-
-    // 1. Let url be the result of encoding-parsing a URL given el's href attribute's value, relative to el's node document.
-    auto url = document().encoding_parse_url(*href);
-
-    // 2. If url is failure, then return.
-    if (!url.has_value())
-        return;
-
-    // FIXME: 3. Let partitionKey be the result of determining the network partition key given el's node document's relevant
-    //           settings object.
-
-    // 4. The user agent should resolve an origin given partitionKey and url's origin.
-    // FIXME: This should go through Fetch: https://fetch.spec.whatwg.org/#resolve-an-origin
-    if (!ResourceLoader::is_initialized())
-        return;
-    // AD-HOC: Until then, keep an SVG image off the network as Fetch would.
-    if (document().is_decoded_svg())
-        return;
-    ResourceLoader::the().prefetch_dns(document(), url.value(), document().fallback_base_url());
-}
-
-// https://html.spec.whatwg.org/multipage/links.html#link-type-preload:fetch-and-process-the-linked-resource-2
-void HTMLLinkElement::fetch_and_process_linked_preload_resource()
-{
-    // 1. Update the source set for el.
-    // 2. Let options be the result of creating link options from el.
-    auto options = create_link_options();
-    size_t image_source = 0;
-    double pixel_density = 0;
-    if (DOM::RustFFI::rust_html_select_an_image_source(this, device_pixel_ratio_of(options->environment), &image_source, &pixel_density))
-        options->image_source_from_source_set = Utf16String::adopt_raw(image_source);
-
-    // 3. Let destination be the result of translating the keyword representing the state of el's as attribute.
-    auto destination = translate_a_preload_destination(attribute(HTML::AttributeNames::as).value_or({}));
-
-    // 4. If destination is null, then return.
-    if (destination.has<Empty>())
-        return;
-
-    // 5. Set options's destination to destination.
-    options->destination = destination.get<Optional<Fetch::Infrastructure::Request::Destination>>();
-
-    // 6. Preload options, with the following steps given a response response:
-    // NB: The preload's fetch is not stopped when el is fetched again, since other fetches may be waiting on it as a
-    //     consumer of the preloaded resource.
-    GC::Weak weak_this { *this };
-    auto fetch_generation = m_link_core.current_fetch_generation;
-    preload(options, GC::create_function(GC::Heap::the(), GC::captures(weak_this, fetch_generation), [](auto& weak_this, auto& fetch_generation, Fetch::Infrastructure::Response& response) {
-        // 1. If response is a network error, fire an event named error at el. Otherwise, fire an event named load at el.
-        if (auto link_element = weak_this.ptr()) {
-            if (fetch_generation != link_element->m_link_core.current_fetch_generation)
-                return;
-            if (response.is_network_error())
-                link_element->dispatch_event(create_event_for_element(*link_element, HTML::EventNames::error));
-            else
-                link_element->dispatch_event(create_event_for_element(*link_element, HTML::EventNames::load));
-        }
-    }));
-}
-
-static Optional<Fetch::Infrastructure::Request::Destination> module_preload_destination_from_as_attribute(Optional<Utf16String> const& as_attribute)
-{
-    auto destination = DOM::RustFFI::rust_html_link_module_preload_destination(as_attribute.has_value() ? as_attribute->raw_identity() : 0);
-    static_assert(to_underlying(DOM::RustFFI::RequestDestination::Xslt) == to_underlying(Fetch::Infrastructure::Request::Destination::XSLT));
-    if (destination == DOM::RustFFI::RequestDestination::None)
-        return {};
-    return static_cast<Fetch::Infrastructure::Request::Destination>(destination);
-}
-
-// https://html.spec.whatwg.org/multipage/links.html#link-type-modulepreload:fetch-and-process-the-linked-resource
-void HTMLLinkElement::fetch_and_process_linked_modulepreload_resource(Fetch::Infrastructure::Request::Destination destination)
-{
-    auto href = attribute(AttributeNames::href).value_or({});
-
-    // 4. Let url be the result of encoding-parsing a URL given el's href attribute's value, relative to el's node document.
-    auto url = document().encoding_parse_url(href);
-
-    // 5. If url is failure, then return.
-    if (!url.has_value())
-        return;
-
-    // 6. Let settings object be el's node document's relevant settings object.
-    auto& settings_object = document().relevant_settings_object();
-
-    // 7. Let credentials mode be the CORS settings attribute credentials mode for el's crossorigin attribute.
-    auto credentials_mode = cors_settings_attribute_credentials_mode(cors_setting_attribute_from_keyword(attribute(AttributeNames::crossorigin).map([](auto const& value) { return value.utf16_view(); })));
-
-    // 8. Let cryptographic nonce be el.[[CryptographicNonce]].
-    auto cryptographic_nonce = nonce();
-
-    // 9. Let integrity metadata be the value of el's integrity attribute, if it is specified, or the empty string otherwise.
-    auto integrity_metadata = attribute(AttributeNames::integrity).value_or({});
-
-    // 10. If el does not have an integrity attribute, then set integrity metadata to the result of resolving a module
-    //     integrity metadata with url and settings object.
-    if (!has_attribute(AttributeNames::integrity))
-        integrity_metadata = resolve_a_module_integrity_metadata(*url, settings_object);
-
-    // 11. Let referrer policy be the current state of el's referrerpolicy attribute.
-    auto referrer_policy = ReferrerPolicy::from_string(attribute(AttributeNames::referrerpolicy).value_or({})).value_or(ReferrerPolicy::ReferrerPolicy::EmptyString);
-
-    // 12. Let fetch priority be the current state of el's fetchpriority attribute.
-    auto fetch_priority = Fetch::Infrastructure::request_priority_from_string(attribute(AttributeNames::fetchpriority).value_or({})).value_or(Fetch::Infrastructure::Request::Priority::Auto);
-
-    // 13. Let options be a script fetch options whose cryptographic nonce is cryptographic nonce, integrity metadata is
-    //     integrity metadata, parser metadata is "not-parser-inserted", credentials mode is credentials mode, referrer
-    //     policy is referrer policy, and fetch priority is fetch priority.
-    ScriptFetchOptions options {
-        .derpbird_insertion_authority = derpbird_insertion_authority(),
-        .cryptographic_nonce = move(cryptographic_nonce),
-        .integrity_metadata = move(integrity_metadata),
-        .parser_metadata = Fetch::Infrastructure::Request::ParserMetadata::NotParserInserted,
-        .credentials_mode = credentials_mode,
-        .referrer_policy = referrer_policy,
-        .fetch_priority = fetch_priority,
-    };
-
-    // 14. Fetch a modulepreload module script graph given url, destination, settings object, and options.
-    GC::Weak weak_this { *this };
-    auto fetch_generation = m_link_core.current_fetch_generation;
-    auto on_complete = GC::create_function(GC::Heap::the(), GC::captures(weak_this, fetch_generation), [](auto& weak_this, auto& fetch_generation, GC::Ptr<Script> result) {
-        auto link_element = weak_this.ptr();
-        if (!link_element || fetch_generation != link_element->m_link_core.current_fetch_generation)
-            return;
-
-        // 1. If result is null, then fire an event named error at el, and return.
-        if (!result) {
-            link_element->dispatch_event(create_event_for_element(*link_element, HTML::EventNames::error));
-            return;
-        }
-
-        // 2. Fire an event named load at el.
-        link_element->dispatch_event(create_event_for_element(*link_element, HTML::EventNames::load));
-    });
-    fetch_modulepreload_module_script_graph(*url, destination, settings_object, options, on_complete);
-}
-
-// https://html.spec.whatwg.org/multipage/links.html#link-type-prefetch:fetch-and-process-the-linked-resource-2
-void HTMLLinkElement::fetch_and_process_linked_prefetch_resource()
-{
-    // 2. Let options be the result of creating link options from el.
-    auto options = create_link_options();
-
-    // 3. Let request be the result of creating a link request given options.
-    auto request = create_link_request(options);
-
-    // 4. If request is null, then return.
-    if (!request)
-        return;
-
-    // 5. Set request's initiator to "prefetch".
-    request->set_initiator(Fetch::Infrastructure::Request::Initiator::Prefetch);
-
-    // 6. Let processPrefetchResponse be the following steps given a response response and null, failure, or a byte
-    //    sequence bytesOrNull:
-    Fetch::Infrastructure::FetchAlgorithms::Input fetch_algorithms_input { Fetch::Engine::BodyIntent::ConsumeForCallback };
-    fetch_algorithms_input.process_response_consume_body = GC::create_function(GC::Heap::the(), GC::captures(*this, m_link_core.current_fetch_generation), [](auto& self, auto& fetch_generation, GC::Ref<Fetch::Infrastructure::ResponseView> response, Fetch::Infrastructure::FetchAlgorithms::BodyBytes) {
-        if (fetch_generation != self.m_link_core.current_fetch_generation)
-            return;
-        self.m_fetch_controller = nullptr;
-
-        // 1. If response is a network error, fire an event named error at el.
-        if (response->is_network_error()) {
-            self.dispatch_event(create_event_for_element(self, HTML::EventNames::error));
-        }
-        // 2. Otherwise, fire an event named load at el.
-        else {
-            self.dispatch_event(create_event_for_element(self, HTML::EventNames::load));
-        }
-    });
-
-    // 7. The user agent should fetch request, with processResponseConsumeBody set to processPrefetchResponse. User
-    //    agents may delay the fetching of request to prioritize other requests that are necessary for the current
-    //    document.
-    m_fetch_controller = Fetch::Fetching::fetch(HTML::relevant_settings_object(*this), *request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
-}
-
-// https://html.spec.whatwg.org/multipage/semantics.html#linked-resource-fetch-setup-steps
-bool HTMLLinkElement::linked_resource_fetch_setup_steps(Fetch::Infrastructure::Request& request)
-{
-    if (has_link_type(DOM::RustFFI::LINK_TYPE_ICON))
-        return icon_linked_resource_fetch_setup_steps(request);
-    if (has_link_type(DOM::RustFFI::LINK_TYPE_STYLESHEET))
-        return stylesheet_linked_resource_fetch_setup_steps(request);
-    return true;
-}
-
-// https://html.spec.whatwg.org/multipage/links.html#rel-icon:linked-resource-fetch-setup-steps
-bool HTMLLinkElement::icon_linked_resource_fetch_setup_steps(Fetch::Infrastructure::Request& request)
-{
-    // 1. Set request's destination to "image".
-    request.set_destination(Fetch::Infrastructure::Request::Destination::Image);
-
-    // 2. Return true.
-    return true;
-}
-
-// https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet:linked-resource-fetch-setup-steps
-bool HTMLLinkElement::stylesheet_linked_resource_fetch_setup_steps(Fetch::Infrastructure::Request& request)
-{
     // NB: Rust checks the type attribute before the default fetch and process the linked resource steps.
 
     // 1. If el's disabled attribute is set, then return false.
@@ -762,7 +292,7 @@ bool HTMLLinkElement::stylesheet_linked_resource_fetch_setup_steps(Fetch::Infras
 
     // 2. If el contributes a script-blocking style sheet, append el to its node document's script-blocking style sheet set.
     if (contributes_a_script_blocking_style_sheet())
-        document().script_blocking_style_sheet_set().set(*this);
+        DOM::RustFFI::rust_html_script_blocking_style_sheet_set_append(&document(), this);
 
     // 3. If el's media attribute's value matches the environment and el is potentially render-blocking, then block rendering on el.
     auto media_matches_environment = CSS::RustMediaList::parse(media()).evaluate(document());
@@ -778,422 +308,47 @@ bool HTMLLinkElement::stylesheet_linked_resource_fetch_setup_steps(Fetch::Infras
     m_document_load_event_delayer.emplace(document(), DOM::DocumentLoadEventDelayerReason::StyleSheetRequest);
 
     // 4. If el is currently render-blocking, then set request's render-blocking to true.
-    if (document().is_render_blocking_element(*this))
-        request.set_render_blocking(true);
-
-    // FIXME: We currently don't set the destination for stylesheets, so we do it here.
-    //        File a spec issue that the destination for stylesheets is not actually set if the `as` attribute is missing.
-    request.set_destination(Fetch::Infrastructure::Request::Destination::Style);
+    // NB: Rust sets the render-blocking of the request it builds.
+    render_blocking = document().is_render_blocking_element(*this);
 
     // 5. Return true.
     return true;
 }
 
-// https://html.spec.whatwg.org/multipage/links.html#preconnect
-void HTMLLinkElement::preconnect(LinkProcessingOptions const& options)
+void web_html_link_element_set_fetch_controller(HTMLLinkElement& link, Fetch::Infrastructure::FetchController* controller)
 {
-    // 1. If options's href is an empty string, return.
-    if (options.href.is_empty())
-        return;
-
-    // 2. Let url be the result of encoding-parsing a URL given options's href, relative to options's base URL.
-    // FIXME: Spec issue: We should be parsing this URL relative to a document or environment settings object.
-    //        https://github.com/whatwg/html/issues/9715
-    auto url = DOMURL::parse(options.href.utf16_view(), options.base_url);
-
-    // 3. If url is failure, then return.
-    if (!url.has_value())
-        return;
-
-    // 4. If url's scheme is not an HTTP(S) scheme, then return.
-    if (!url->scheme().is_one_of("http"sv, "https"sv))
-        return;
-
-    // FIXME: 5. Let partitionKey be the result of determining the network partition key given options's environment.
-    // FIXME: 6. Let useCredentials be true.
-    // FIXME: 7. If options's crossorigin is Anonymous and options's origin does not have the same origin as url's origin,
-    //           then set useCredentials to false.
-
-    // 8. The user agent should obtain a connection given partitionKey, url, and useCredentials.
-    // FIXME: This should go through Fetch: https://fetch.spec.whatwg.org/#concept-connection-obtain
-    if (!ResourceLoader::is_initialized())
-        return;
-    // AD-HOC: Until then, keep an SVG image off the network as Fetch would.
-    if (options.document && options.document->is_decoded_svg())
-        return;
-
-    auto source_url = options.document ? options.document->fallback_base_url() : options.environment->api_base_url();
-    ResourceLoader::the().preconnect(options.document, *url, source_url);
+    link.m_fetch_controller = controller;
 }
 
-// https://html.spec.whatwg.org/multipage/links.html#preload
-void HTMLLinkElement::preload(LinkProcessingOptions& options, GC::Ptr<GC::Function<void(Fetch::Infrastructure::Response&)>> process_response)
+bool web_html_link_element_stylesheet_linked_resource_fetch_setup_steps(HTMLLinkElement& link, bool* render_blocking)
 {
-    // 1. If options's type doesn't match options's destination, then return.
-    auto destination = options.destination.has_value() ? static_cast<DOM::RustFFI::RequestDestination>(*options.destination) : DOM::RustFFI::RequestDestination::None;
-    if (!DOM::RustFFI::rust_html_link_type_matches_destination(options.type.raw_identity(), destination))
-        return;
-
-    // 2. If options's destination is "image" and options's source set is not null:
-    //    1. Assert: options's document is not null.
-    //    2. Let selected be the result of selecting an image source from a source set given options's source set and
-    //       options's document.
-    //    3. If selected is null, then return.
-    //    4. Set options's href to selected[0].
-    // NB: A link with neither an href nor an imagesrcset has an empty source set, with no image source to select.
-    if (options.destination == Fetch::Infrastructure::Request::Destination::Image && options.image_source_from_source_set.has_value())
-        options.href = *options.image_source_from_source_set;
-    if (options.href.is_empty())
-        return;
-
-    // 3. Let request be the result of creating a link request given options.
-    auto request = create_link_request(options);
-
-    // 4. If request is null, then return.
-    if (!request)
-        return;
-
-    // FIXME: 5. Let unsafeEndTime be 0.
-
-    // 6. Let entry be a new preload entry whose integrity metadata is options's integrity.
-    auto entry = PreloadEntry::create();
-    entry->integrity_metadata = options.integrity;
-
-    // 7. Let key be the result of creating a preload key given request.
-    auto key = create_a_preload_key(*request);
-
-    // 8. If options's document is null, then set request's initiator type to "early hint".
-    if (!options.document)
-        request->set_initiator_type(Fetch::Infrastructure::Request::InitiatorType::EarlyHint);
-    // AD-HOC: Otherwise, set request's initiator type to "link", as the default fetch and process the linked resource
-    //         steps do. Without an initiator type, the preload is never reported to Resource Timing, but other engines
-    //         report it with an initiatorType of "link". Fetch then reports the timing itself once the body is read.
-    else
-        request->set_initiator_type(Fetch::Infrastructure::Request::InitiatorType::Link);
-
-    // 9. Let controller be null.
-    auto controller_holder = Fetch::Infrastructure::FetchControllerHolder::create();
-
-    // 10. Let reportTiming given a Document document be to report timing for controller given document's relevant global object.
-    auto report_timing = GC::create_function(GC::Heap::the(), GC::captures(controller_holder), [](auto& controller_holder, DOM::Document const& document) {
-        controller_holder->controller()->report_timing(relevant_settings_object(document));
-    });
-
-    // 11. Set controller to the result of fetching request, with processResponseConsumeBody set to the following steps
-    //     given a response response and null, failure, or a byte sequence bodyBytes:
-    Fetch::Infrastructure::FetchAlgorithms::Input fetch_algorithms_input { Fetch::Engine::BodyIntent::ConsumeForCallback };
-    fetch_algorithms_input.process_response_consume_body = GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { options }, process_response, entry, report_timing), [](auto& options, auto& process_response, auto& entry, auto& report_timing, GC::Ref<Fetch::Infrastructure::ResponseView> response_view, Fetch::Infrastructure::FetchAlgorithms::BodyBytes body_bytes) {
-        // FIXME: If the response is CORS cross-origin, we must use its internal response to query any of its data. See:
-        //        https://github.com/whatwg/html/issues/9355
-        // NB: Step 1 sets the body of a clone of response, so the response fetch delivered never changes. Nothing can
-        //     observe the difference.
-        // NB: Keep the filtered response, which main fetch uses as is. Unfiltered, it would be treated as same-origin.
-        auto response = response_view->record()->clone();
-
-        // 1. If bodyBytes is a byte sequence, then set response's body to bodyBytes as a body.
-        if (auto* byte_sequence = body_bytes.get_pointer<Core::ImmutableBytes>())
-            response->unsafe_response()->set_body(Fetch::Infrastructure::ResponseBody::from_bytes(*byte_sequence));
-        // 2. Otherwise, set response to a network error.
-        else
-            response = Fetch::Infrastructure::Response::network_error("Expected preload response to contain a body"_string);
-
-        // FIXME: 3. Set unsafeEndTime to the unsafe shared current time.
-
-        // 4. If options's document is not null, then call reportTiming given options's document.
-        // AD-HOC: Only when reading the body failed. A preload with a document has the "link" initiator type (see
-        //         above), so fetch has already reported its timing once the body was read, and reporting it again would
-        //         add a second entry. Fetch does not report a failed body read.
-        if (options->document && body_bytes.has<Fetch::Infrastructure::FetchAlgorithms::ConsumeBodyFailureTag>())
-            report_timing->function()(*options->document);
-
-        // 5. If entry's on response available is null, then set entry's response to response; otherwise call entry's
-        //    on response available given response.
-        // AD-HOC: A cancelled entry takes no response, and an entry gives its response once.
-        if (!entry->on_response_available) {
-            if (!entry->cancelled)
-                entry->response = response;
-        } else {
-            auto on_response_available = entry->on_response_available;
-            entry->on_response_available = nullptr;
-            on_response_available->function()(response);
-        }
-
-        // 6. If processResponse is given, then call processResponse with response.
-        if (process_response)
-            process_response->function()(response);
-    });
-
-    auto controller = Fetch::Fetching::fetch(*options.environment, *request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
-    controller_holder->set_controller(controller);
-    entry->controller = controller;
-
-    // AD-HOC: A stopped preload cancels its entry, so no consumer waits for a response that may never come.
-    controller->set_stop_steps(GC::create_function(GC::Heap::the(), GC::captures(entry), [](auto& entry) {
-        entry->cancel();
-    }));
-
-    // 12. Let commit be the following steps given a Document document:
-    auto commit = GC::create_function(GC::Heap::the(), GC::captures(entry, report_timing, move(key)), [](auto& entry, auto& report_timing, auto& key, DOM::Document& document) {
-        // 1. If entry's response is not null, then call reportTiming given document.
-        if (entry->response)
-            report_timing->function()(document);
-
-        // 2. Set document's map of preloaded resources[key] to entry.
-        document.map_of_preloaded_resources().set(key, entry);
-    });
-
-    // 13. If options's document is null, then set options's on document ready to commit. Otherwise, call commit with
-    //     options's document.
-    if (!options.document)
-        options.on_document_ready = commit;
-    else
-        commit->function()(*options.document);
+    return link.stylesheet_linked_resource_fetch_setup_steps(*render_blocking);
 }
 
-void HTMLLinkElement::modulepreload(LinkProcessingOptions const& options)
+void web_html_link_element_stop_blocking_on_style_sheet(HTMLLinkElement& link)
 {
-    if (options.href.is_empty())
-        return;
-
-    auto url = DOMURL::parse(options.href.utf16_view(), options.base_url);
-    if (!url.has_value())
-        return;
-
-    auto& settings_object = *options.environment;
-
-    auto integrity_metadata = options.integrity;
-    if (integrity_metadata.is_empty())
-        integrity_metadata = resolve_a_module_integrity_metadata(*url, settings_object);
-
-    ScriptFetchOptions script_fetch_options {
-        .derpbird_insertion_authority = options.derpbird_insertion_authority,
-        .cryptographic_nonce = options.cryptographic_nonce_metadata,
-        .integrity_metadata = move(integrity_metadata),
-        .parser_metadata = Fetch::Infrastructure::Request::ParserMetadata::NotParserInserted,
-        .credentials_mode = cors_settings_attribute_credentials_mode(options.crossorigin),
-        .referrer_policy = options.referrer_policy,
-        .fetch_priority = options.fetch_priority,
-    };
-
-    auto on_complete = GC::create_function(GC::Heap::the(), [](GC::Ptr<Script>) { });
-    fetch_modulepreload_module_script_graph(*url, *options.destination, settings_object, script_fetch_options, on_complete);
+    link.stop_blocking_on_style_sheet();
 }
 
-// https://html.spec.whatwg.org/multipage/semantics.html#extract-links-from-headers
-static Vector<HTTP::Link> extract_links_from_headers(HTTP::HeaderList const& headers, URL::URL const& response_url)
+void web_html_link_element_process_linked_resource(HTMLLinkElement& link, bool success, URL::FFI::RustUrl const* rust_request_url, Fetch::Infrastructure::ResponseView const& response, bool origin_clean, Core::ImmutableBytes const* body_bytes)
 {
-    // 1. Let links be a new list.
-    Vector<HTTP::Link> links;
-
-    // 2. Let rawLinkHeaders be the result of getting, decoding, and splitting `Link` from headers.
-    // AD-HOC: Keep a URL that contains a comma in one piece, matching other engines. See:
-    //         https://github.com/whatwg/html/issues/11468
-    auto value = headers.get("Link"sv);
-    if (!value.has_value())
-        return links;
-    auto raw_link_headers = HTTP::get_decode_and_split_link_header_value(*value);
-
-    // NB: The URL of the representation has no fragment, since a request target never has one.
-    auto representation_url = response_url;
-    representation_url.set_fragment({});
-
-    // 3. For each linkHeader of rawLinkHeaders:
-    for (auto const& link_header : raw_link_headers) {
-        // 1. Let linkObject be the result of parsing linkHeader. [WEBLINK]
-        // NB: Parsing yields one link object for each relation type, and none if linkHeader is not a link.
-        for (auto& link_object : HTTP::parse_link_field_value(link_header, representation_url)) {
-            // 2. If linkObject["target_uri"] does not exist, then continue.
-            if (!link_object.target_uri.has_value())
-                continue;
-
-            // AD-HOC: Skip a link whose anchor makes it about another resource. RFC 8288 forbids processing a link
-            //         without applying its anchor. See: https://www.rfc-editor.org/rfc/rfc8288#section-3.2
-            if (link_object.context_uri != representation_url)
-                continue;
-
-            // 3. Append linkObject to links.
-            links.append(move(link_object));
-        }
+    if (link.has_link_type(DOM::RustFFI::LINK_TYPE_STYLESHEET) && link.m_derpbird_stylesheet_authority && !link.m_derpbird_stylesheet_authority->active()) {
+        success = false;
+        body_bytes = nullptr;
     }
-
-    // 4. Return links.
-    return links;
+    URL::URL request_url;
+    request_url.set_from_rust(*rust_request_url);
+    link.process_linked_resource(success, request_url, response, origin_clean ? CSS::StyleScope::OriginClean::Yes : CSS::StyleScope::OriginClean::No, body_bytes);
 }
 
 // https://html.spec.whatwg.org/multipage/semantics.html#process-link-headers
-void HTMLLinkElement::process_link_headers(DOM::Document& document, HTTP::HeaderList const& response_header_list, URL::URL const& response_url, LinkHeaderPhase phase)
+void HTMLLinkElement::process_link_headers(DOM::Document& document, NonnullRefPtr<HTTP::HeaderList> response_header_list, URL::URL const& response_url, LinkHeaderPhase phase)
 {
-    // 1. Let links be the result of extracting links from response's header list.
-    auto links = extract_links_from_headers(response_header_list, response_url);
-
-    // 2. For each linkObject in links:
-    for (auto const& link_object : links) {
-        // 1. Let rel be linkObject["relation_type"].
-        auto const& rel = link_object.relation_type;
-
-        // OPTIMIZATION: Step 9 does nothing for any other relation type.
-        if (!rel.is_one_of("preconnect"sv, "preload"sv, "modulepreload"sv))
-            continue;
-
-        // 2. Let attribs be linkObject["target_attributes"].
-        auto media = link_object.target_attribute("media"sv);
-
-        // 3. Let expectedPhase be "media" if either "srcset", "imagesrcset", or "media" exist in attribs; otherwise
-        //    "pre-media".
-        auto expected_phase = LinkHeaderPhase::PreMedia;
-        if (link_object.target_attribute("srcset"sv).has_value() || link_object.target_attribute("imagesrcset"sv).has_value() || media.has_value())
-            expected_phase = LinkHeaderPhase::Media;
-
-        // 4. If expectedPhase is not phase, then continue.
-        if (expected_phase != phase)
-            continue;
-
-        // 5. If attribs["media"] exists and attribs["media"] does not match the environment, then continue.
-        if (media.has_value()) {
-            auto media_query = Utf16String::from_utf8(*media);
-            if (!CSS::RustMediaList::parse(media_query).evaluate(document))
-                continue;
-        }
-
-        // 6. Let options be a new link processing options with
-        auto options = GC::Heap::the().allocate<LinkProcessingOptions>(
-            CORSSettingAttribute::NoCORS,
-            ReferrerPolicy::ReferrerPolicy::EmptyString,
-
-            // base URL
-            //     doc's document base URL
-            // AD-HOC: Use the response's URL instead, so that a base element parsed before the "media" phase does not
-            //         apply to the URLs of a source set, matching other engines. See:
-            //         https://github.com/whatwg/html/issues/8330
-            response_url,
-
-            // origin
-            //     doc's origin
-            document.origin(),
-
-            // environment
-            //     doc's relevant settings object
-            document.relevant_settings_object(),
-
-            // policy container
-            //     doc's policy container
-            document.policy_container(),
-
-            // document
-            //     doc
-            document,
-
-            Utf16String {},
-            Fetch::Infrastructure::Request::Priority::Auto);
-
-        // href
-        //     linkObject["target_uri"]
-        options->href = Utf16String::from_utf8(link_object.target_uri->serialize());
-
-        // 7. Apply link options from parsed header attributes to options given attribs and rel. If that returned
-        //    false, then return.
-        // AD-HOC: Skip only this link, matching other engines.
-        if (!apply_link_options_from_parsed_header_attributes(options, link_object))
-            continue;
-
-        // 8. If attribs["imagesrcset"] exists and attribs["imagesizes"] exists, then set options's source set to the
-        //    result of creating a source set given linkObject["target_uri"], attribs["imagesrcset"],
-        //    attribs["imagesizes"], and null.
-        // AD-HOC: Create the source set when attribs["imagesizes"] does not exist as well, as for the element and
-        //         matching other engines.
-        if (auto image_srcset = link_object.target_attribute("imagesrcset"sv); image_srcset.has_value()) {
-            auto default_source = Utf16String::from_utf8(link_object.target_uri->serialize());
-            auto srcset = Utf16String::from_utf8(*image_srcset);
-            auto image_sizes = link_object.target_attribute("imagesizes"sv);
-            auto sizes = image_sizes.has_value() ? Utf16String::from_utf8(*image_sizes) : Utf16String {};
-            size_t image_source = 0;
-            double pixel_density = 0;
-            if (DOM::RustFFI::rust_html_select_an_image_source_from_new_source_set(&document, default_source.raw_identity(), srcset.raw_identity(), sizes.raw_identity(), device_pixel_ratio_of(options->environment), &image_source, &pixel_density))
-                options->image_source_from_source_set = Utf16String::adopt_raw(image_source);
-        }
-
-        // 9. Run the process a link header steps for rel given options.
-        if (rel == "preconnect"sv) {
-            preconnect(options);
-        } else if (rel == "preload"sv) {
-            preload(options);
-        }
-        // AD-HOC: The process a link header steps for modulepreload are to do nothing. Fetch the module script graph
-        //         as the element does instead, matching other engines. See: https://github.com/whatwg/html/pull/7862
-        else if (rel == "modulepreload"sv) {
-            modulepreload(options);
-        }
-    }
-}
-
-// https://html.spec.whatwg.org/multipage/semantics.html#apply-link-options-from-parsed-header-attributes
-bool HTMLLinkElement::apply_link_options_from_parsed_header_attributes(LinkProcessingOptions& options, HTTP::Link const& link_object)
-{
-    // 1. If rel is "preload":
-    if (link_object.relation_type == "preload"sv) {
-        // 1. If attribs["as"] does not exist, then return false.
-        auto as = link_object.target_attribute("as"sv);
-        if (!as.has_value())
-            return false;
-
-        // 2. Let destination be the result of translating attribs["as"].
-        auto as_value = Utf16String::from_utf8(*as);
-        auto destination = translate_a_preload_destination(as_value);
-
-        // 3. If destination is null, then return false.
-        if (destination.has<Empty>())
-            return false;
-
-        // 4. Set options's destination to destination.
-        options.destination = destination.get<Optional<Fetch::Infrastructure::Request::Destination>>();
-    }
-    // AD-HOC: Set options's destination for modulepreload as well, from attribs["as"] as the element does.
-    else if (link_object.relation_type == "modulepreload"sv) {
-        auto as = link_object.target_attribute("as"sv);
-        auto destination = module_preload_destination_from_as_attribute(as.map([](auto const& as) { return Utf16String::from_utf8(as); }));
-        if (!destination.has_value())
-            return false;
-        options.destination = destination;
-    }
-
-    // 2. If attribs["crossorigin"] exists and is an ASCII case-insensitive match for one of the CORS settings attribute
-    //    keywords, then set options's crossorigin to the CORS settings attribute state corresponding to that keyword.
-    if (auto crossorigin = link_object.target_attribute("crossorigin"sv); crossorigin.has_value()) {
-        if (crossorigin->is_empty() || crossorigin->equals_ignoring_ascii_case("anonymous"sv)) {
-            options.crossorigin = CORSSettingAttribute::Anonymous;
-        } else if (crossorigin->equals_ignoring_ascii_case("use-credentials"sv)) {
-            options.crossorigin = CORSSettingAttribute::UseCredentials;
-        }
-    }
-
-    // 3. If attribs["integrity"] exists, then set options's integrity to attribs["integrity"].
-    if (auto integrity = link_object.target_attribute("integrity"sv); integrity.has_value())
-        options.integrity = Utf16String::from_utf8(*integrity);
-
-    // 4. If attribs["referrerpolicy"] exists and is an ASCII case-insensitive match for some referrer policy, then set
-    //    options's referrer policy to that referrer policy.
-    if (auto referrer_policy = link_object.target_attribute("referrerpolicy"sv); referrer_policy.has_value()) {
-        if (auto policy = ReferrerPolicy::from_string(referrer_policy->bytes_as_string_view()); policy.has_value())
-            options.referrer_policy = *policy;
-    }
-
-    // 5. If attribs["nonce"] exists, then set options's nonce to attribs["nonce"].
-    if (auto nonce = link_object.target_attribute("nonce"sv); nonce.has_value())
-        options.cryptographic_nonce_metadata = Utf16String::from_utf8(*nonce);
-
-    // 6. If attribs["type"] exists, then set options's type to attribs["type"].
-    if (auto type = link_object.target_attribute("type"sv); type.has_value())
-        options.type = Utf16String::from_utf8(*type);
-
-    // 7. If attribs["fetchpriority"] exists and is an ASCII case-insensitive match for a fetch priority attribute
-    //    keyword, then set options's fetch priority to that fetch priority attribute keyword.
-    if (auto fetch_priority = link_object.target_attribute("fetchpriority"sv); fetch_priority.has_value()) {
-        if (auto priority = Fetch::Infrastructure::request_priority_from_string(Utf16String::from_utf8(*fetch_priority)); priority.has_value())
-            options.fetch_priority = *priority;
-    }
-
-    // 8. Return true.
-    return true;
+    Vector<Fetch::FFI::FfiHeader> headers;
+    headers.ensure_capacity(response_header_list->headers().size());
+    for (auto const& header : *response_header_list)
+        headers.unchecked_append({ header.name.bytes(), header.value.bytes() });
+    web_html_process_link_headers(document, headers.span(), response_url.to_rust(), to_underlying(phase));
 }
 
 // https://html.spec.whatwg.org/multipage/semantics.html#process-the-linked-resource
@@ -1287,14 +442,14 @@ void HTMLLinkElement::process_icon_resource(bool success, URL::URL const& reques
                 return;
 
             element.m_loaded_icon = make<LoadedFavicon>(favicon.bitmap, request_url, favicon.svg_image.ptr(), favicon.color_scheme);
-            element.document().check_favicon_after_loading_link_resource();
+            element.document().update_favicon(FaviconChangeCause::Page);
         }))
         .when_rejected(GC::weak_callback(*this, [generation](HTMLLinkElement& element, Error&) {
             if (element.m_link_core.current_fetch_generation != generation || !element.document().is_fully_active())
                 return;
 
             element.m_loaded_icon.clear();
-            element.document().check_favicon_after_loading_link_resource();
+            element.document().update_favicon(FaviconChangeCause::Page);
         }));
 }
 
@@ -1344,7 +499,7 @@ void HTMLLinkElement::process_stylesheet_resource(bool success, Fetch::Infrastru
     //     default_fetch_and_process_linked_resource().
 
     // 3. If el has an associated CSS style sheet, remove the CSS style sheet.
-    remove_associated_css_style_sheet();
+    DOM::RustFFI::rust_link_remove_associated_css_style_sheet(this);
 
     // 4. If success is true, then:
     if (success) {
@@ -1398,7 +553,7 @@ void HTMLLinkElement::process_stylesheet_resource(bool success, Fetch::Infrastru
                         return;
                     // NB: An inactive document's element tasks cannot run. Release its result here.
                     if (&link->document() != loaded_document.ptr() || !loaded_document->is_fully_active()) {
-                        loaded_document->remove_from_script_blocking_style_sheet_set(*link);
+                        DOM::RustFFI::rust_html_script_blocking_style_sheet_set_remove(loaded_document.ptr(), link.ptr());
                         link->cancel_pending_stylesheet_processing();
                         return;
                     }
@@ -1411,7 +566,7 @@ void HTMLLinkElement::process_stylesheet_resource(bool success, Fetch::Infrastru
                                 return;
                             if (&link->document() != loaded_document.ptr() || !loaded_document->is_fully_active()
                                 || !link->is_browsing_context_connected() || !link->has_link_type(DOM::RustFFI::LINK_TYPE_STYLESHEET)) {
-                                loaded_document->remove_from_script_blocking_style_sheet_set(*link);
+                                DOM::RustFFI::rust_html_script_blocking_style_sheet_set_remove(loaded_document.ptr(), link.ptr());
                                 link->finish_processing_stylesheet_resource(fetch_generation);
                                 return;
                             }
@@ -1432,7 +587,7 @@ void HTMLLinkElement::process_stylesheet_resource(bool success, Fetch::Infrastru
                             link->set_derpbird_insertion_authority(authority);
                             {
                                 ScopeGuard restore = [&] { link->set_derpbird_insertion_authority(move(previous_authority)); };
-                                link->associate_style_sheet(*sheet, origin_clean);
+                                CSS::StyleEngineFFI::rust_link_associate_style_sheet(link.ptr(), sheet->native_sheet().handle(), origin_clean == CSS::StyleScope::OriginClean::Yes);
                             }
 
                             // NB: The sheet has to be associated before its critical subresources (@import rules)
@@ -1462,31 +617,6 @@ void HTMLLinkElement::process_stylesheet_resource(bool success, Fetch::Infrastru
     finish_processing_stylesheet_resource(fetch_generation);
 }
 
-void HTMLLinkElement::remove_associated_css_style_sheet()
-{
-    if (!m_loaded_style_sheet)
-        return;
-    document_or_shadow_root_style_scope().remove_a_css_style_sheet(*m_loaded_style_sheet);
-    m_loaded_style_sheet = nullptr;
-}
-
-void HTMLLinkElement::associate_style_sheet(CSS::StyleSheetState& sheet, CSS::StyleScope::OriginClean origin_clean)
-{
-    auto media = attribute(HTML::AttributeNames::media);
-    auto title = in_a_document_tree() ? attribute(HTML::AttributeNames::title) : Optional<Utf16String> {};
-    document_or_shadow_root_style_scope().initialize_a_css_style_sheet(
-        sheet, this, media.has_value() ? media->utf16_view() : u""sv,
-        title.has_value() ? title.release_value() : Utf16String {},
-        (has_link_type(DOM::RustFFI::LINK_TYPE_ALTERNATE) && !(m_link_core.flags & DOM::RustFFI::LINK_EXPLICITLY_ENABLED)) ? CSS::StyleScope::Alternate::Yes : CSS::StyleScope::Alternate::No,
-        origin_clean, nullptr, nullptr);
-    m_loaded_style_sheet = sheet;
-    m_loaded_style_sheet_fetch_generation = m_link_core.current_fetch_generation;
-
-    // NB: Removing disabled explicitly enables the sheet, even if its title would disable it.
-    if (m_link_core.flags & DOM::RustFFI::LINK_EXPLICITLY_ENABLED)
-        sheet.set_disabled(false);
-}
-
 // AD-HOC: The spec creates no style sheet for a link whose resource failed to load, but all major engines associate an
 //         empty one with it. Its origin-clean flag is still set only if the response was CORS-same-origin, which a
 //         network error never is.
@@ -1497,7 +627,8 @@ void HTMLLinkElement::associate_empty_style_sheet(Fetch::Infrastructure::Respons
         return;
 
     auto location = response.url_list().is_empty() ? document().encoding_parse_url(href()) : response.url_list().first();
-    associate_style_sheet(*parse_css_stylesheet(CSS::Parser::ParsingParams { document() }, u""sv, move(location)), origin_clean);
+    auto sheet = parse_css_stylesheet(CSS::Parser::ParsingParams { document() }, u""sv, move(location));
+    CSS::StyleEngineFFI::rust_link_associate_style_sheet(this, sheet->native_sheet().handle(), origin_clean == CSS::StyleScope::OriginClean::Yes);
 }
 
 void HTMLLinkElement::cancel_pending_stylesheet_processing(UnblockRendering unblock_rendering)
@@ -1511,7 +642,7 @@ void HTMLLinkElement::cancel_pending_stylesheet_processing(UnblockRendering unbl
 
 void HTMLLinkElement::stop_blocking_on_style_sheet(UnblockRendering unblock_rendering)
 {
-    document().remove_from_script_blocking_style_sheet_set(*this);
+    DOM::RustFFI::rust_html_script_blocking_style_sheet_set_remove(&document(), this);
     if (unblock_rendering == UnblockRendering::Yes)
         this->unblock_rendering();
     m_document_load_event_delayer.clear();
@@ -1524,12 +655,12 @@ void HTMLLinkElement::finish_processing_stylesheet_resource(u64 fetch_generation
         return;
 
     // 6. If el contributes a script-blocking style sheet, then:
-    if (document().script_blocking_style_sheet_set().contains(*this)) {
+    if (DOM::RustFFI::rust_html_script_blocking_style_sheet_set_contains(&document(), this)) {
         // 1. Assert: el's node document's script-blocking style sheet set contains el.
-        VERIFY(document().script_blocking_style_sheet_set().contains(*this));
+        VERIFY(DOM::RustFFI::rust_html_script_blocking_style_sheet_set_contains(&document(), this));
 
         // 2. Remove el from its node document's script-blocking style sheet set.
-        document().remove_from_script_blocking_style_sheet_set(*this);
+        DOM::RustFFI::rust_html_script_blocking_style_sheet_set_remove(&document(), this);
     }
 
     // 7. Unblock rendering on el.
@@ -1537,8 +668,8 @@ void HTMLLinkElement::finish_processing_stylesheet_resource(u64 fetch_generation
 
     m_stylesheet_processing_pending = false;
 
-    if (m_loaded_style_sheet) {
-        auto style_sheet_loading_state = m_loaded_style_sheet->loading_state();
+    if (auto const* sheet = static_cast<CSS::StyleSheetState const*>(DOM::RustFFI::rust_link_associated_css_style_sheet(this))) {
+        auto style_sheet_loading_state = sheet->loading_state();
         if (style_sheet_loading_state == CSS::StyleSheetState::LoadingState::Loaded || style_sheet_loading_state == CSS::StyleSheetState::LoadingState::Error) {
             finished_loading_critical_style_subresources(style_sheet_loading_state == CSS::StyleSheetState::LoadingState::Error ? AnyFailed::Yes : AnyFailed::No);
         }
@@ -1560,12 +691,12 @@ void HTMLLinkElement::load_fallback_favicon_if_needed(GC::Ref<DOM::Document> doc
         return;
     if (!document->url().scheme().is_one_of("http"sv, "https"sv))
         return;
-    auto icon_link_elements = DOM::HTMLCollection::create(*document, DOM::HTMLCollection::Scope::Descendants, GC::create_function(GC::Heap::the(), [](DOM::Element const& element) {
-        if (!is<HTMLLinkElement>(element))
-            return false;
-
-        return static_cast<HTMLLinkElement const&>(element).has_icon_keyword(); }), DOM::HTMLCollection::AttributeInvalidationType::None);
-    if (icon_link_elements->length() != 0)
+    bool has_icon_link = false;
+    document->for_each_in_subtree_of_type<HTMLLinkElement>([&](HTMLLinkElement const& link) {
+        has_icon_link = link.has_icon_keyword();
+        return has_icon_link ? TraversalDecision::Break : TraversalDecision::Continue;
+    });
+    if (has_icon_link)
         return;
 
     // AD-HOC: Don't load fallback favicon for auxiliary browsing contexts (popup windows).
@@ -1588,6 +719,8 @@ void HTMLLinkElement::load_fallback_favicon_if_needed(GC::Ref<DOM::Document> doc
     request->set_destination(Fetch::Infrastructure::Request::Destination::Image);
     request->set_credentials_mode(Fetch::Infrastructure::Request::CredentialsMode::Include);
     request->set_use_url_credentials(true);
+    // AD-HOC: The icon of a page does not prompt the end user for credentials.
+    request->set_prompts_for_credentials(false);
 
     // 2. Fetch request, with processResponse set to the following steps given response response:
     Fetch::Infrastructure::FetchAlgorithms::Input fetch_algorithms_input { Fetch::Engine::BodyIntent::DeliverStreamToConsumerAgent };
@@ -1605,7 +738,7 @@ void HTMLLinkElement::load_fallback_favicon_if_needed(GC::Ref<DOM::Document> doc
                     if (document.has_active_favicon())
                         return;
                     if (favicon.svg_image)
-                        document.set_fallback_svg_favicon(*favicon.svg_image, icon_url, favicon.color_scheme);
+                        document.set_fallback_svg_favicon(*favicon.svg_image, favicon.bitmap, icon_url, favicon.color_scheme);
                     else
                         document.clear_fallback_svg_favicon();
                     navigable->page().client().page_did_change_favicon(document.id(), icon_url, *favicon.bitmap, FaviconChangeCause::Page);
@@ -1626,37 +759,5 @@ void HTMLLinkElement::load_fallback_favicon_if_needed(GC::Ref<DOM::Document> doc
 
     Fetch::Fetching::fetch(document->relevant_settings_object(), request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
 }
-
-HTMLLinkElement::LinkProcessingOptions::LinkProcessingOptions(
-    CORSSettingAttribute crossorigin,
-    ReferrerPolicy::ReferrerPolicy referrer_policy,
-    URL::URL base_url,
-    URL::Origin origin,
-    GC::Ref<HTML::EnvironmentSettingsObject> environment,
-    NonnullRefPtr<HTML::PolicyContainer> policy_container,
-    GC::Ptr<Web::DOM::Document> document,
-    Utf16String cryptographic_nonce_metadata,
-    Fetch::Infrastructure::Request::Priority fetch_priority)
-    : cryptographic_nonce_metadata(move(cryptographic_nonce_metadata))
-    , crossorigin(crossorigin)
-    , referrer_policy(referrer_policy)
-    , base_url(move(base_url))
-    , origin(move(origin))
-    , environment(environment)
-    , policy_container(policy_container)
-    , document(document)
-    , fetch_priority(fetch_priority)
-{
-}
-
-void HTMLLinkElement::LinkProcessingOptions::visit_edges(Cell::Visitor& visitor)
-{
-    Base::visit_edges(visitor);
-    visitor.visit(environment);
-    visitor.visit(document);
-    visitor.visit(on_document_ready);
-}
-
-GC_DEFINE_ALLOCATOR(HTMLLinkElement::LinkProcessingOptions);
 
 }

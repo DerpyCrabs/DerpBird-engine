@@ -9,7 +9,6 @@
 #include <LibGC/CellAllocator.h>
 #include <LibJS/Runtime/NativeFunction.h>
 #include <LibJS/Runtime/Realm.h>
-#include <LibJS/Runtime/ValueInlines.h>
 #include <LibJS/Script.h>
 #include <LibTest/TestCase.h>
 #include <LibWeb/Bindings/HostDefined.h>
@@ -18,18 +17,18 @@
 #include <LibWeb/Bindings/PrincipalHostDefined.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
+#include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibWeb/DOM/BindingsGlue.h>
-#include <LibWeb/CSS/ImageStyleValueResourceKey.h>
+#include <LibWeb/HTML/SharedResourceRequest.h>
 #include <AK/HashMap.h>
 #include <LibWeb/DOM/Event.h>
-#include <LibWeb/DOM/IDLEventListener.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibCore/EventLoop.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/HTMLDocument.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/Window.h>
-#include <LibWeb/HTML/Scripting/ModuleMap.h>
+#include <LibWeb/HTML/Scripting/Fetching.h>
 #include <LibWeb/HTML/WindowProxy.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Page/DerpBirdIsolatedScriptlets.h>
@@ -153,7 +152,7 @@ TEST_CASE(derpbird_script_world_isolates_globals_prototypes_and_dom_expandos)
     auto world = TRY_OR_FAIL(Web::DerpBirdScriptWorld::create(*document));
     auto check = [&](Web::DerpBirdScriptWorld& target, Utf16View source) {
         auto result = TRY_OR_FAIL(target.run(source));
-        VERIFY(!result.is_abrupt());
+        VERIFY(result.type() == JS::Completion::Type::Normal);
         EXPECT(result.value().is_boolean());
         EXPECT(result.value().as_bool());
     };
@@ -218,7 +217,7 @@ TEST_CASE(derpbird_script_world_isolates_globals_prototypes_and_dom_expandos)
         resizeObserver.observe(probe);
         resizeObserver;
     )JS"_utf16));
-    VERIFY(!resize_result.is_abrupt());
+    VERIFY(resize_result.type() == JS::Completion::Type::Normal);
     deliver_resize_observations(1);
     check(*world, "resizeIsolated === true"_utf16);
 
@@ -232,11 +231,11 @@ TEST_CASE(derpbird_script_world_isolates_globals_prototypes_and_dom_expandos)
         intersectionObserver.observe(probe);
         intersectionObserver;
     )JS"_utf16));
-    VERIFY(!intersection_result.is_abrupt());
+    VERIFY(intersection_result.type() == JS::Completion::Type::Normal);
     document->run_the_update_intersection_observations_steps(0);
     for (size_t turn = 0; turn < 64; ++turn) {
         auto delivered = MUST(world->run("intersectionIsolated"_utf16));
-        VERIFY(!delivered.is_abrupt());
+        VERIFY(delivered.type() == JS::Completion::Type::Normal);
         if (delivered.value().as_bool()) break;
         Web::HTML::main_thread_event_loop().process();
     }
@@ -252,11 +251,11 @@ TEST_CASE(derpbird_script_world_isolates_globals_prototypes_and_dom_expandos)
         }); performanceObserver.observe({ entryTypes: ["mark"] });
         performance.mark("derpbird-world-callback"); performanceObserver;
     )JS"_utf16));
-    VERIFY(!performance_result.is_abrupt());
+    VERIFY(performance_result.type() == JS::Completion::Type::Normal);
     // Exercise the real delivery task; PerformanceObserver now lives in Rust.
     for (size_t turn = 0; turn < 64; ++turn) {
         auto delivered = MUST(world->run("performanceIsolated"_utf16));
-        VERIFY(!delivered.is_abrupt());
+        VERIFY(delivered.type() == JS::Completion::Type::Normal);
         if (delivered.value().as_bool()) break;
         Web::HTML::main_thread_event_loop().process();
     }
@@ -275,7 +274,7 @@ TEST_CASE(derpbird_script_world_isolates_globals_prototypes_and_dom_expandos)
         walker.nextNode();
         walker;
     )JS"_utf16));
-    VERIFY(!walker_result.is_abrupt());
+    VERIFY(walker_result.type() == JS::Completion::Type::Normal);
     GC::Root<JS::Object> walker = walker_result.value().as_object();
     VERIFY(walker);
     check(*world, "filterIsolated === true"_utf16);
@@ -302,7 +301,7 @@ TEST_CASE(derpbird_script_world_isolates_globals_prototypes_and_dom_expandos)
         auto tree_walker_ctor = MUST(main_realm.global_object().get("TreeWalker"_utf16_fly_string));
         auto tree_walker_proto = MUST(tree_walker_ctor.as_object().get("prototype"_utf16_fly_string));
         auto next_node_fn = MUST(tree_walker_proto.as_object().get("nextNode"_utf16_fly_string));
-        auto closed_filter_result = JS::call(vm, next_node_fn, walker.ptr());
+        auto closed_filter_result = Web::derpbird_call_js(next_node_fn, walker.ptr());
         VERIFY(closed_filter_result.is_error());
         auto exception_value = closed_filter_result.release_error().value();
         VERIFY(exception_value.is_object());
@@ -657,7 +656,7 @@ TEST_CASE(derpbird_script_world_revocation_releases_queued_web_lock)
         });
         true;
     )JS"_utf16));
-    VERIFY(!queued.is_abrupt());
+    VERIFY(queued.type() == JS::Completion::Type::Normal);
     world->close();
     run(R"JS(
         globalThis.pageLockAcquired = false;
@@ -1108,8 +1107,8 @@ TEST_CASE(derpbird_raw_world_uses_page_objects_without_publishing_capabilities)
             && promise instanceof Promise && typeof globalThis.GM === 'undefined'
             && typeof globalThis.__derpbirdGM === 'undefined';
     })())JS"_utf16));
-    EXPECT(!result.is_abrupt());
-    if (!result.is_abrupt()) EXPECT(result.value().as_bool());
+    EXPECT(result.type() == JS::Completion::Type::Normal);
+    if (result.type() == JS::Completion::Type::Normal) EXPECT(result.value().as_bool());
     EXPECT_EQ(requests, 1u);
     world->close();
     EXPECT(world->run_raw("true"_utf16).is_error());
@@ -1153,8 +1152,8 @@ TEST_CASE(derpbird_userscript_insertion_is_grant_and_document_bound)
         try { __derpbirdConfigureElement(document.createElement('style'), 'textContent', {toString() { converted = true; return ''; }}); } catch { denied++; }
         return denied === 9 && !converted;
     })())JS"_utf16));
-    EXPECT(!result.is_abrupt());
-    if (!result.is_abrupt()) EXPECT(result.value().to_boolean());
+    EXPECT(result.type() == JS::Completion::Type::Normal);
+    if (result.type() == JS::Completion::Type::Normal) EXPECT(Web::derpbird_value_to_boolean(result.value()));
     for (auto operation : { "connect"sv, "attribute"sv, "text"sv, "remove"sv, "adopt"sv }) {
         auto pending = TRY_OR_FAIL(world->run(R"JS((() => {
             globalThis.pendingContainer = document.createElement('div');
@@ -1163,7 +1162,7 @@ TEST_CASE(derpbird_userscript_insertion_is_grant_and_document_bound)
             __derpbirdInsertElement(pendingStyle, pendingContainer);
             return pendingStyle;
         })())JS"_utf16));
-        VERIFY(!pending.is_abrupt() && pending.value().is_object());
+        VERIFY(pending.type() == JS::Completion::Type::Normal && pending.value().is_object());
         auto* element = static_cast<Web::DOM::Element*>(Web::derpbird_node_of_wrapper(pending.value().as_object(), true));
         VERIFY(element && element->derpbird_insertion_pending());
         auto authority = element->derpbird_insertion_authority();
@@ -1174,7 +1173,7 @@ TEST_CASE(derpbird_userscript_insertion_is_grant_and_document_bound)
             : operation == "remove"sv ? u"pendingStyle.remove()"sv
             : u"document.implementation.createHTMLDocument('other').adoptNode(pendingStyle)"sv;
         auto mutated = TRY_OR_FAIL(world->run(mutation));
-        VERIFY(!mutated.is_abrupt());
+        VERIFY(mutated.type() == JS::Completion::Type::Normal);
         EXPECT(!element->derpbird_insertion_pending());
         EXPECT(!element->derpbird_insertion_authority());
         EXPECT_EQ(authority->active(), operation == "connect"sv);
@@ -1182,35 +1181,49 @@ TEST_CASE(derpbird_userscript_insertion_is_grant_and_document_bound)
     auto ungranted = TRY_OR_FAIL(Web::DerpBirdScriptWorld::create(*document));
     ungranted->install_element_insertion({}, false);
     auto absent = TRY_OR_FAIL(ungranted->run(u"typeof __derpbirdInsertElement === 'undefined' && typeof __derpbirdConfigureElement === 'undefined'"sv));
-    EXPECT(!absent.is_abrupt());
-    if (!absent.is_abrupt()) EXPECT(absent.value().to_boolean());
+    EXPECT(absent.type() == JS::Completion::Type::Normal);
+    if (absent.type() == JS::Completion::Type::Normal) EXPECT(Web::derpbird_value_to_boolean(absent.value()));
     world->close();
     EXPECT(world->run(u"__derpbirdInsertElement(document.createElement('style'), document.head)"sv).is_error());
 }
 
 TEST_CASE(derpbird_css_image_cache_separates_page_and_script_authorities)
 {
+    install_test_fonts();
+    auto& test_window = Web::Bindings::create_a_window_for_testing();
+    auto& vm = Web::derpbird_realm_for_window(test_window, nullptr)->vm();
+    auto client = vm.heap().allocate<TestPageClient>();
+    auto page = Web::Page::create(client);
+    client->m_page = page.ptr();
+    auto traversable = Web::HTML::LocalTraversableNavigable::create_a_new_top_level_traversable(page, nullptr, {});
+    page->set_top_level_traversable(traversable);
+    auto document = GC::Ref { *traversable->active_document() };
+    vm.pop_execution_context();
     bool first_active = true;
     auto first = Web::DerpBirdInsertionAuthority::create([&] { return first_active; });
     auto second = Web::DerpBirdInsertionAuthority::create([] { return true; });
     auto url = URL::Parser::basic_parse("https://assets.example/image.png"sv).release_value();
-    Web::CSS::ImageStyleValueResourceKey page_key { .url = url, .cross_origin = {}, .integrity = {}, .referrer_policy = {}, .derpbird_insertion_authority = {} };
-    auto first_key = page_key;
-    first_key.derpbird_insertion_authority = first;
-    auto second_key = page_key;
-    second_key.derpbird_insertion_authority = second;
-    HashMap<Web::CSS::ImageStyleValueResourceKey, int> cache;
-    cache.set(page_key, 1);
-    cache.set(first_key, 2);
-    cache.set(second_key, 3);
-    EXPECT_EQ(cache.size(), 3u);
-    EXPECT_EQ(cache.get(page_key).value(), 1);
-    EXPECT_EQ(cache.get(first_key).value(), 2);
-    EXPECT_EQ(cache.get(second_key).value(), 3);
+    auto make_request = [&](RefPtr<Web::DerpBirdInsertionAuthority> authority) {
+        auto request = Web::Fetch::Infrastructure::Request::create();
+        request->set_url(url);
+        request->set_derpbird_insertion_authority(move(authority));
+        return request;
+    };
+    auto page_first = Web::HTML::SharedResourceRequest::get_or_create(*document, *make_request({}));
+    auto page_second = Web::HTML::SharedResourceRequest::get_or_create(*document, *make_request({}));
+    auto first_shared = Web::HTML::SharedResourceRequest::get_or_create(*document, *make_request(first));
+    auto second_shared = Web::HTML::SharedResourceRequest::get_or_create(*document, *make_request(second));
+    EXPECT_EQ(page_first.ptr(), page_second.ptr());
+    EXPECT(first_shared.ptr() != page_first.ptr());
+    EXPECT(second_shared.ptr() != page_first.ptr());
+    EXPECT(first_shared.ptr() != second_shared.ptr());
+    EXPECT(page_first->can_be_shared());
+    EXPECT(!first_shared->can_be_shared());
+    EXPECT(!second_shared->can_be_shared());
     first_active = false;
-    EXPECT(!first_key.derpbird_insertion_authority->active());
-    EXPECT(second_key.derpbird_insertion_authority->active());
-    EXPECT_EQ(cache.get(page_key).value(), 1);
+    EXPECT(!first->active());
+    EXPECT(second->active());
+    EXPECT_EQ(Web::HTML::SharedResourceRequest::get_or_create(*document, *make_request({})).ptr(), page_first.ptr());
 }
 
 TEST_CASE(derpbird_insertion_identity_expiry_cannot_become_page_authority)
@@ -1233,41 +1246,54 @@ TEST_CASE(derpbird_insertion_identity_expiry_cannot_become_page_authority)
 }
 
 
+namespace {
+struct ModuleWaiterCalls : RefCounted<ModuleWaiterCalls> {
+    GC_HOLDS_NO_CELL_EDGES;
+    size_t value { 0 };
+};
+}
+
 TEST_CASE(derpbird_module_waiters_do_not_cross_insertion_authorities)
 {
     auto& test_window = Web::Bindings::create_a_window_for_testing();
-    auto& vm = Web::derpbird_realm_for_window(test_window, nullptr)->vm();
-    auto map = GC::Root { vm.heap().allocate<Web::HTML::ModuleMap>() };
-    auto url = URL::Parser::basic_parse("https://example.com/shared.mjs"sv).release_value();
+    auto& realm = *Web::derpbird_realm_for_window(test_window, nullptr);
+    auto& vm = realm.vm();
+    constexpr auto url = "https://example.com/shared.mjs"sv;
+    auto module_type = "javascript-or-wasm"_utf16;
     auto first = Web::DerpBirdInsertionAuthority::create([] { return true; });
     auto second = Web::DerpBirdInsertionAuthority::create([] { return true; });
-    struct Calls : RefCounted<Calls> {
-        GC_HOLDS_NO_CELL_EDGES;
-        size_t value { 0 };
-    };
-    auto page_calls = make_ref_counted<Calls>();
-    auto first_calls = make_ref_counted<Calls>();
-    auto second_calls = make_ref_counted<Calls>();
-    auto callback = [&](NonnullRefPtr<Calls> calls) {
-        return GC::create_function(vm.heap(), GC::captures(move(calls)), [](auto& calls, GC::Ptr<Web::HTML::ModuleScript> script) {
+    auto page_calls = make_ref_counted<ModuleWaiterCalls>();
+    auto first_calls = make_ref_counted<ModuleWaiterCalls>();
+    auto second_calls = make_ref_counted<ModuleWaiterCalls>();
+    auto callback = [&](NonnullRefPtr<ModuleWaiterCalls> calls) {
+        return Web::HTML::create_on_fetch_script_complete(vm.heap(), GC::captures(move(calls)), [](auto& calls, GC::Ptr<Web::HTML::Script> script) {
             EXPECT(!script);
             ++calls->value;
         });
     };
-    map->set(url, u"javascript-or-wasm"sv, { callback(page_calls) });
-    map->set(url, u"javascript-or-wasm"sv, { callback(first_calls) }, first->identity());
-    map->set(url, u"javascript-or-wasm"sv, { callback(second_calls) }, second->identity());
-    map->append(url, u"javascript-or-wasm"sv, callback(first_calls), first->identity());
+    auto append = [&](Web::HTML::OnFetchScriptComplete cb, u64 authority_id = 0) {
+        Web::derpbird_module_map_append_waiter(realm, reinterpret_cast<u8 const*>(url.characters_without_null_termination()), url.length(), module_type.raw_identity(), authority_id, cb.ptr());
+    };
+    auto has_entry = [&](u64 authority_id = 0) {
+        return Web::derpbird_module_map_has_entry(realm, reinterpret_cast<u8 const*>(url.characters_without_null_termination()), url.length(), module_type.raw_identity(), authority_id);
+    };
+    auto complete_null = [&](u64 authority_id = 0) {
+        Web::derpbird_module_map_complete_fetch_null(realm, reinterpret_cast<u8 const*>(url.characters_without_null_termination()), url.length(), module_type.raw_identity(), authority_id);
+    };
+    append(callback(page_calls));
+    append(callback(first_calls), first->identity());
+    append(callback(second_calls), second->identity());
+    append(callback(first_calls), first->identity());
     first->revoke();
-    map->complete_fetch(url, u"javascript-or-wasm"sv, nullptr, first->identity());
+    complete_null(first->identity());
     EXPECT_EQ(first_calls->value, 2u);
     EXPECT_EQ(page_calls->value, 0u);
     EXPECT_EQ(second_calls->value, 0u);
-    EXPECT(map->get(url, u"javascript-or-wasm"sv).has_value());
-    EXPECT(map->get(url, u"javascript-or-wasm"sv, second->identity()).has_value());
-    EXPECT(!map->get(url, u"javascript-or-wasm"sv, first->identity()).has_value());
-    map->complete_fetch(url, u"javascript-or-wasm"sv, nullptr);
-    map->complete_fetch(url, u"javascript-or-wasm"sv, nullptr, second->identity());
+    EXPECT(has_entry());
+    EXPECT(has_entry(second->identity()));
+    EXPECT(!has_entry(first->identity()));
+    complete_null();
+    complete_null(second->identity());
     EXPECT_EQ(page_calls->value, 1u);
     EXPECT_EQ(second_calls->value, 1u);
     vm.pop_execution_context();

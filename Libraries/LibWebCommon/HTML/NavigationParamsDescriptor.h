@@ -38,6 +38,7 @@
 #include <LibWebCommon/PermissionsPolicy/PermissionsPolicy.h>
 #include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
 #include <LibWebCommon/ServiceWorker/ServiceWorkerDescriptor.h>
+#include <LibWebCommon/WebExtensions/ContentScripts.h>
 
 namespace Web::HTML {
 
@@ -155,12 +156,16 @@ struct DocumentInitialization {
     Optional<ServiceWorker::ServiceWorkerDescriptor> active_service_worker;
     bool agent_cluster_is_origin_keyed { false };
     Optional<u64> new_browsing_context_group_id;
+    SandboxingFlagSet popup_sandboxing_flags {};
 
     Optional<URL::URL> referrer;
     Optional<HTTP::CacheMode> navigation_cache_mode;
     bool text_directive_user_activation { false };
     bool browsing_context_group_has_multiple_contexts { false };
     u16 redirect_count { 0 };
+
+    // The files of the content scripts of extensions that go into the document, which the Hub chose for it.
+    Vector<WebExtensions::ContentScriptsOfExtension> content_scripts {};
 };
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#non-fetch-scheme-navigation-params

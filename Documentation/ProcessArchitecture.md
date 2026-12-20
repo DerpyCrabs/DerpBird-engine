@@ -47,7 +47,7 @@ This is the application itself, and the only process that talks to the window sy
 
 **UI** and **Hub** talk over the protocols in `Services/Hub/HubServer.ipc` and `Services/Hub/HubClient.ipc`. **UI** may wait for **Hub** to answer, but **Hub** never waits for **UI**, which is why they cannot deadlock. Neither outlives the other: **Hub** ends once the connection closes, and **UI** ends with it if **Hub** is gone.
 
-With `--headless`, **UI** has nothing to do, and **Hub** takes over its process. On Windows, **Hub** does not have a process of its own yet, and runs inside **UI** over the same protocols.
+With `--headless`, **UI** has nothing to do, and **Hub** takes over its process. Windows cannot put another program in a process, so there **UI** starts **Hub**, waits for it, and ends with its exit status.
 
 ### Process: Hub
 
@@ -87,7 +87,9 @@ A decoder sees the images of every process it serves, so a malicious image that 
 
 ### Processes: MediaServer, AudioServer and VideoDecoderServer
 
-**MediaServer** plays the media of a renderer. Its video decoders run in a **VideoDecoderServer**, which **Hub** launches on its request. **AudioServer** talks to the audio devices of the system, for both a renderer's **MediaServer** and its WebAudio output.
+**MediaServer** plays the media of a renderer and encodes the audio and video it sends to peers. **WebContent** sends each live audio block once in its original format. **MediaServer** converts the samples for playback and runs an Opus encoder on a thread for each sender. **WebContent** handles RTP timing and script transforms, decodes received audio and resamples track audio for WebAudio.
+
+**WebContent** lends each camera or canvas picture once to **MediaServer**. **MediaServer** keeps the latest picture and shares it with the playbacks and encoders of that source. It plays these pictures as raw video. Its decoders for compressed video run in a **VideoDecoderServer**, which **Hub** launches on its request. **AudioServer** talks to the audio devices of the system, for both a renderer's **MediaServer** and its WebAudio output.
 
 ### Process: CameraServer
 
@@ -107,7 +109,7 @@ Documents that can script each other synchronously belong to one agent, and an a
 
 ## How processes are spawned
 
-`WebView::Process` spawns every helper. It creates the IPC transport first, gives the helper its end, and passes it only the environment variables that the helper needs. On Linux, the transport is a socket pair, and the helper takes its end by name from the table of inherited handles that `Core::Process::spawn()` writes into its environment. On macOS, it is a pair of Mach ports, which the helper fetches from **Hub** by name. On Windows, it is a pipe, along with a connection to a handle broker in **Hub**, since a pipe cannot carry handles.
+`WebView::Process` spawns every helper. It creates the IPC transport first, gives the helper its end, and passes it only the environment variables that the helper needs. On Linux, the transport is a socket pair, and the helper takes its end by name from the table of inherited handles that `Core::Process::spawn()` writes into its environment. On macOS, it is a pair of Mach ports, which the helper fetches from **Hub** by name. On Windows, it is a pipe, along with a connection to a handle broker in **Hub**, since a pipe cannot carry handles. **UI** starts **Hub** the same way, and its handles reach **Hub** and come back through that broker too.
 
 Once two processes need to talk, **Hub** creates a channel and hands an end to each of them as an `IPC::TransportHandle`. Helpers that serve several clients, such as **RequestServer** and **ImageDecoder**, have a separate control connection that only **Hub** speaks, which it uses to connect new clients.
 

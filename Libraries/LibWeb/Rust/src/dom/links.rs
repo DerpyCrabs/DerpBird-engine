@@ -81,7 +81,7 @@ pub(crate) enum SubtreeRoots {
     /// Every node of the subtree.
     All,
     /// The subtree's root alone. Every other node keeps the root it had, until the caller gives it its new one with
-    /// settle_root(), which it must do before anything reads the root of any of them.
+    /// settle_root() or set_descendant_roots(), before anything reads the root of any of them.
     RootOnly,
 }
 
@@ -121,10 +121,7 @@ pub(crate) fn change_associated_animation_count(node: NodeRef, delta: i32) {
     while let Some(node) = current {
         let count = node.associated_animation_count_in_subtree();
         count.set(count.get().wrapping_add_signed(delta));
-        current = match node.is_shadow_root() {
-            true => node.host(),
-            false => node.parent(),
-        };
+        current = node.parent_or_shadow_host();
     }
 }
 
@@ -163,9 +160,9 @@ fn link_child(parent: NodeRef, node: NodeRef, child: Option<NodeRef>, roots: Sub
         }
     }
     node_core.set_parent(Some(parent.pointer()));
-    match roots {
-        SubtreeRoots::All => set_root_for_subtree(node, parent.core().root()),
-        SubtreeRoots::RootOnly => node_core.set_root(parent.core().root()),
+    node_core.set_root(parent.core().root());
+    if roots == SubtreeRoots::All {
+        set_descendant_roots(node, |_| {});
     }
     child_index::child_linked(parent, node, child);
 }
@@ -188,32 +185,21 @@ fn unlink_child(parent: NodeRef, node: NodeRef, roots: SubtreeRoots) {
     node_core.set_next_sibling(None);
     node_core.set_previous_sibling(None);
     node_core.set_parent(None);
-    match roots {
-        SubtreeRoots::All => set_root_for_subtree(node, node.pointer()),
-        SubtreeRoots::RootOnly => node_core.set_root(node.pointer()),
+    node_core.set_root(node.pointer());
+    if roots == SubtreeRoots::All {
+        set_descendant_roots(node, |_| {});
     }
 }
 
-/// Makes `root` the root of every node of `node`'s inclusive subtree, in tree order.
+/// Give each descendant its new root in tree order. The visitor can read that root and the roots of
+/// ancestors. It must leave the tree in place and cannot run script or read a later descendant's root.
 /// https://dom.spec.whatwg.org/#concept-tree-root
-fn set_root_for_subtree(node: NodeRef, root: NodePointer) {
-    let mut current = node;
-    loop {
-        current.core().set_root(root);
-        if let Some(first_child) = current.first_child() {
-            current = first_child;
-            continue;
-        }
-        loop {
-            if current == node {
-                return;
-            }
-            if let Some(next_sibling) = current.next_sibling() {
-                current = next_sibling;
-                break;
-            }
-            current = current.parent().expect("a node below the subtree's root has a parent");
-        }
+#[inline]
+pub(super) fn set_descendant_roots(node: NodeRef, mut visit: impl FnMut(NodeRef)) {
+    let root = node.core().root();
+    for descendant in node.descendants() {
+        descendant.core().set_root(root);
+        visit(descendant);
     }
 }
 
@@ -227,10 +213,8 @@ fn set_root_for_subtree(node: NodeRef, root: NodePointer) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_settle_subtree_roots(node: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
-    set_root_for_subtree(node, node.core().root());
+    let (_, node) = unsafe { main_thread_and_node(node) };
+    set_descendant_roots(node, |_| {});
 }
 
 /// Appends `node`, a node that the fragment parser just made, which has no parent and no children, to the children of
@@ -238,8 +222,8 @@ pub unsafe extern "C" fn rust_dom_settle_subtree_roots(node: &NodeCell) {
 ///
 /// NB: The parser builds the tree below each node it inserts before it inserts it, and nothing can reach the nodes of
 ///     that tree meanwhile: no script runs, and no collection, observer, range or cache has seen them. So this writes
-///     the links and the root of `node`, and adds the subtree name filter of an element to those of `parent` and its
-///     ancestors, but leaves out the rest of insert_child(), which can do nothing for them:
+///     the links and the root of `node`, leaving the subtree name filter to finish_element_for_parser().
+///     It leaves out the rest of insert_child(), which can do nothing for them:
 ///     - Moving the node tree version and the element tree version of the node document, which the live collections
 ///       follow. No collection can hold a node of the new tree, and the versions move as the parser inserts it.
 ///     - Beginning a new generation of `parent`'s child list, which only an element that joins before another child
@@ -257,15 +241,30 @@ pub(crate) fn append_new_child_for_parser(parent: NodeRef, node: NodeRef) {
     let node_core = node.core();
     node_core.set_parent(Some(parent.pointer()));
     node_core.set_root(parent.core().root());
-    if let Some(element_core) = node.element_core() {
-        add_to_subtree_name_filter(parent, element_core.subtree_name_filter());
-    }
+}
+
+/// Closes an element the fragment parser made and returns the enclosing element, if any.
+/// Only the completed tree can be queried. Fold each element's filter into its parent's
+/// once, with all its descendants included, instead of walking up from each new child.
+#[inline]
+pub(crate) fn finish_element_for_parser(element: NodeRef) -> Option<NodeRef> {
+    let parent = element.parent()?;
+    let filter = parent
+        .element_core()
+        .expect("the parser only appends to elements")
+        .subtree_name_filter_cell();
+    let bits = element
+        .element_core()
+        .expect("the parser only closes elements")
+        .subtree_name_filter();
+    filter.set(filter.get() | bits);
+    Some(parent)
 }
 
 /// Makes a Text node whose data is `data`, with the node document of `parent`, and appends it to the children of
 /// `parent`, for the fragment parser, see append_new_child_for_parser().
 pub(crate) fn append_new_text_for_parser(main_thread: &mut MainThread<'_>, parent: NodeRef, data: ak::Utf16String) {
-    let text = create_text(main_thread, parent.document(), data);
+    let text = create_text(main_thread, parent, data);
     append_new_child_for_parser(parent, text);
 }
 
@@ -278,9 +277,7 @@ pub(crate) fn append_new_text_for_parser(main_thread: &mut MainThread<'_>, paren
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_change_associated_animation_count(node: &NodeCell, delta: i32) {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
+    let (_, node) = unsafe { main_thread_and_node(node) };
     change_associated_animation_count(node, delta);
 }
 
@@ -303,7 +300,7 @@ mod tests {
     }
 
     fn children(parent: NodeRef) -> Vec<NodeRef> {
-        core::iter::successors(parent.first_child(), |child| child.next_sibling()).collect()
+        parent.children().collect()
     }
 
     fn children_backwards(parent: NodeRef) -> Vec<NodeRef> {

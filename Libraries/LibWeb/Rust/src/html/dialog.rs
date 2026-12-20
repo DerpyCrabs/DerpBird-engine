@@ -17,13 +17,16 @@ use core::cell::UnsafeCell;
 
 use libgc_api::Trace;
 
+use crate::css::style::bridge::FfiStateFact;
+use crate::css::style::dom_inputs::record_element_state_changed;
 use crate::dom::attributes::remove_an_attribute_by_name;
 use crate::dom::attributes::set_an_attribute_value;
-use crate::dom::element::Element;
+use crate::dom::element::as_element;
 use crate::dom::element_core::DIALOG_IS_MODAL;
 use crate::dom::element_objects::PayloadClass;
 use crate::dom::element_objects::RustPayload;
 use crate::dom::element_objects::payload_class;
+use crate::dom::fullscreen::fullscreen_flag;
 use crate::dom::hooks;
 use crate::dom::hooks::DialogStep;
 use crate::dom::hooks::IsSubtreeRoot;
@@ -39,26 +42,26 @@ use crate::dom::rare_extras::ensure_rare_extras;
 use crate::dom::rare_extras::rare_extras;
 use crate::dom::slots::NodeListField;
 use crate::dom::strings::BorrowedString;
-use crate::dom::strings::units_equal_ascii;
 use crate::dom::top_layer;
 use crate::html::button;
+use crate::html::button::command_is;
 use crate::html::close_watcher;
 use crate::html::close_watcher::ElementCloseWatcher;
 use crate::html::focus;
 use crate::html::focus::FocusTrigger;
 use crate::html::focus::RequestedFocusVisibility;
 use crate::html::focus::ScrollIntoViewOnFocus;
+use crate::html::inertness;
 use crate::html::popover;
 use crate::html::popover::LightDismissEventType;
 use crate::html::presentational_hints::attribute;
-use crate::html::presentational_hints::equals_ignoring_case;
 use crate::html::presentational_hints::has_attribute;
 use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
-/// The open attribute of dialog elements, a short string, which is its own interned string.
-const OPEN: usize = ak::utf16_short_string_raw("open").expect("open is a short string");
+/// The raw word of the interned string of the open attribute of dialog elements.
+const OPEN: usize = ak::fly_string_raw!("open");
 
 /// The state of a dialog element, but for its is modal flag, which is in the class state of its core.
 #[derive(Trace)]
@@ -141,16 +144,8 @@ fn dialog_core(dialog: &NodeRef) -> &DialogCore {
     unsafe { dialog.payload::<DialogCore>() }
 }
 
-/// `dialog` as an element, to read its attributes, for as long as `main_thread` is borrowed.
-fn as_element<'a>(main_thread: &'a MainThread<'_>, dialog: NodeRef) -> Element<'a> {
-    dialog
-        .read(main_thread)
-        .as_element()
-        .expect("a dialog element is an element")
-}
-
 fn has_open_attribute(main_thread: &MainThread<'_>, dialog: NodeRef) -> bool {
-    has_attribute(as_element(main_thread, dialog), "open")
+    has_attribute(as_element(main_thread, dialog), ak::fly_string_raw!("open"))
 }
 
 /// The open dialogs list and the dialog pointerdown target of a document, which its rarer extras keep from the first
@@ -228,15 +223,12 @@ pub(crate) fn is_modal(dialog: NodeRef) -> bool {
 /// Whether `document` is blocked by a modal dialog: whether its top layer contains a modal dialog element.
 /// https://html.spec.whatwg.org/multipage/interactive-elements.html#blocked-by-a-modal-dialog
 pub(crate) fn document_is_blocked_by_a_modal_dialog(document: NodeRef) -> bool {
-    (0..top_layer::top_layer_len(document)).rev().any(|index| {
-        let element = top_layer::top_layer_element(document, index);
-        element.class_id().is_a(NodeClassId::HTMLDialogElement) && is_modal(element)
-    })
+    inertness::blocking_modal_dialog(document).is_some()
 }
 
 /// Sets the is modal flag of `dialog` to `is_modal`, and tells the style engine where it changes. Returns whether it
 /// changed.
-fn set_is_modal(main_thread: &mut MainThread<'_>, dialog: NodeRef, is_modal: bool) -> bool {
+fn set_is_modal(dialog: NodeRef, is_modal: bool) -> bool {
     let core = dialog.element_core().expect("a dialog element is an element");
     let state = core.class_state();
     if (state & DIALOG_IS_MODAL != 0) == is_modal {
@@ -247,7 +239,8 @@ fn set_is_modal(main_thread: &mut MainThread<'_>, dialog: NodeRef, is_modal: boo
     } else {
         state & !DIALOG_IS_MODAL
     });
-    hooks::dialog_step(main_thread, dialog, DialogStep::ModalStateChanged, is_modal);
+    // NB: A fullscreen element is modal whether or not it is a dialog shown as modal.
+    record_element_state_changed(dialog, FfiStateFact::Modal, is_modal || fullscreen_flag(dialog));
     true
 }
 
@@ -328,8 +321,8 @@ fn remove_open_attribute(main_thread: &mut MainThread<'_>, dialog: NodeRef) {
 }
 
 /// The focused area of the node document of `dialog`, or null for the viewport.
-fn focused_area(main_thread: &mut MainThread<'_>, dialog: NodeRef) -> Option<NodeRef> {
-    focus::focused_area(main_thread, dialog.document())
+fn focused_area(dialog: NodeRef) -> Option<NodeRef> {
+    focus::focused_area(dialog.document())
 }
 
 /// https://html.spec.whatwg.org/multipage/interactive-elements.html#dom-dialog-show
@@ -363,7 +356,7 @@ pub(crate) fn show(main_thread: &mut MainThread<'_>, this: NodeRef) -> Result<()
     add_open_attribute(main_thread, this);
 
     // 7. Set this's previously focused element to the focused element.
-    let focused_element = focused_area(main_thread, this);
+    let focused_element = focused_area(this);
     dialog_core(&this)
         .previously_focused_element
         .set(focused_element.map(NodeRef::pointer));
@@ -448,7 +441,7 @@ fn show_a_modal_dialog(
     assert!(dialog_core(&subject).has_close_watcher.get());
 
     // 13. Set is modal of subject to true.
-    let modal_state_changed = set_is_modal(main_thread, subject, true);
+    let modal_state_changed = set_is_modal(subject, true);
 
     // 14. Set subject's node document to be blocked by the modal dialog subject.
     // NB: The document is blocked by the topmost modal dialog in its top layer, so the inertness that blocking gives
@@ -463,11 +456,11 @@ fn show_a_modal_dialog(
         top_layer::add_an_element_to_the_top_layer(main_thread, subject);
     }
     if modal_state_changed {
-        hooks::dialog_step(main_thread, subject, DialogStep::BlockingChanged, true);
+        inertness::update_inertness_after_modal_blocking_change(main_thread, subject);
     }
 
     // 16. Set subject's previously focused element to the focused element.
-    let focused_element = focused_area(main_thread, subject);
+    let focused_element = focused_area(subject);
     dialog_core(&subject)
         .previously_focused_element
         .set(focused_element.map(NodeRef::pointer));
@@ -571,7 +564,7 @@ pub(crate) fn closed_by(main_thread: &MainThread<'_>, this: NodeRef) -> ak::Utf1
 /// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#xattr-reflectsetter
 pub(crate) fn set_closed_by(main_thread: &mut MainThread<'_>, this: NodeRef, value: ak::Utf16String) {
     // NB: closedBy is [ReflectSetter], whose setter steps set the closedby content attribute to the given value.
-    let local_name = ak::Utf16FlyString::from_utf8("closedby");
+    let local_name = ak::fly_string!("closedby");
     set_an_attribute_value(main_thread, this, local_name.raw_identity(), value, 0, 0);
 }
 
@@ -612,8 +605,8 @@ pub(crate) fn close_the_dialog(
 
     // 8. Set is modal of subject to false.
     // NB: The document is no longer blocked by subject, which only a pending removal keeps in the top layer.
-    if set_is_modal(main_thread, subject, false) {
-        hooks::dialog_step(main_thread, subject, DialogStep::BlockingChanged, false);
+    if set_is_modal(subject, false) {
+        inertness::update_inertness_after_modal_blocking_change(main_thread, subject);
     }
 
     // 9. If result is not null, then set subject's returnValue attribute to result.
@@ -639,7 +632,7 @@ pub(crate) fn close_the_dialog(
         // 3. If subject's node document's focused area of the document's DOM anchor is a shadow-including inclusive
         //    descendant of subject, or wasModal is true, then run the focusing steps for element; the viewport should
         //    not be scrolled by doing this step.
-        let focused_element = focused_area(main_thread, subject);
+        let focused_element = focused_area(subject);
         let is_focus_within_dialog =
             focused_element.is_some_and(|focused| is_shadow_including_inclusive_descendant_of(focused, subject));
         if is_focus_within_dialog || was_modal {
@@ -656,7 +649,7 @@ pub(crate) fn close_the_dialog(
 
     // 13. Queue an element task on the user interaction task source given the subject element to fire an event named
     //     close at subject.
-    hooks::dialog_step(main_thread, subject, DialogStep::QueueCloseEventTask, false);
+    hooks::dialog_step(main_thread, subject, DialogStep::QueueCloseEventTask);
 }
 
 /// A state of the closedby attribute, as a computed closed-by state.
@@ -670,13 +663,13 @@ enum ClosedByState {
 
 /// https://html.spec.whatwg.org/multipage/interactive-elements.html#computed-closed-by-state
 fn computed_closed_by_state(main_thread: &MainThread<'_>, dialog: NodeRef) -> ClosedByState {
-    let state = attribute(as_element(main_thread, dialog), "closedby").and_then(|closedby| {
+    let state = attribute(as_element(main_thread, dialog), ak::fly_string_raw!("closedby")).and_then(|closedby| {
         let closedby = closedby.units();
-        if equals_ignoring_case(closedby, "any") {
+        if closedby.eq_ignore_ascii_case("any") {
             Some(ClosedByState::Any)
-        } else if equals_ignoring_case(closedby, "closerequest") {
+        } else if closedby.eq_ignore_ascii_case("closerequest") {
             Some(ClosedByState::CloseRequest)
-        } else if equals_ignoring_case(closedby, "none") {
+        } else if closedby.eq_ignore_ascii_case("none") {
             Some(ClosedByState::None)
         } else {
             None
@@ -758,11 +751,6 @@ fn run_dialog_cleanup_steps(main_thread: &mut MainThread<'_>, subject: NodeRef) 
         // 2. Set subject's close watcher to null.
         core.has_close_watcher.set(false);
     }
-}
-
-/// Whether `command`, the value the command getter of a button returns, is in the state whose keyword is `keyword`.
-fn command_is(command: &ak::Utf16String, keyword: &str) -> bool {
-    units_equal_ascii(command.as_units(), keyword)
 }
 
 /// The is valid command steps of dialog elements.
@@ -956,8 +944,8 @@ pub(crate) fn removing_steps(
     }
 
     // 3. Set is modal of removedNode to false.
-    if set_is_modal(main_thread, removed_node, false) {
-        hooks::dialog_step(main_thread, removed_node, DialogStep::BlockingChanged, false);
+    if set_is_modal(removed_node, false) {
+        inertness::update_inertness_after_modal_blocking_change(main_thread, removed_node);
     }
 }
 
@@ -979,13 +967,13 @@ pub(crate) fn attribute_change_steps(
     }
 
     // 2. If localName is not open, then return.
-    if !units_equal_ascii(name.local_name().units(), "open") {
+    if name.local_name().raw_identity() != ak::fly_string_raw!("open") {
         return;
     }
 
     let has_old_value = old_value.is_some();
     let has_value = has_open_attribute(main_thread, element);
-    hooks::dialog_step(main_thread, element, DialogStep::OpenStateChanged, has_value);
+    record_element_state_changed(element, FfiStateFact::Open, has_value);
 
     // 3. If value is null and oldValue is not null, then run the dialog cleanup steps given element.
     if !has_value && has_old_value {
@@ -1048,9 +1036,7 @@ pub unsafe extern "C" fn rust_html_run_light_dismiss_activities(
     client_y: f64,
 ) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let target = unsafe { NodeRef::from_cell(target, &main_thread) };
+    let (mut main_thread, target) = unsafe { main_thread_and_node(target) };
 
     // To run light dismiss activities, given a PointerEvent event:
 

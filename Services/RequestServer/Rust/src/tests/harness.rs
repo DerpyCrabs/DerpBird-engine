@@ -26,8 +26,8 @@ use crate::curl_sys::{CURL_GLOBAL_DEFAULT, CURLE_OK, curl_global_init};
 use crate::ipc_types::{
     HTTP_CacheMode, HTTP_Cookie_IncludeCredentials, HTTP_Cookie_SameSiteContext, HTTP_Cookie_SameSiteStatus,
     HTTP_Header, HTTP_NetworkIsolationKey, RequestServer_IsPrivate, RequestServer_SiteBinding,
-    Requests_CertificateError, Requests_NetworkError, URL_URL, UnixDateTime, request_client, request_server,
-    request_server_control, request_server_control_client,
+    Requests_CertificateError, Requests_NetworkError, URL_URL, request_client, request_server, request_server_control,
+    request_server_control_client,
 };
 use crate::request::{
     FETCH_BODY_STALL_TIMEOUT, FETCH_PRE_HEADER_STALL_TIMEOUT, MAXIMUM_WAIT_FOR_CACHE, REVALIDATION_STALL_TIMEOUT,
@@ -57,6 +57,7 @@ pub fn default_options() -> Options {
         fetch_pre_header_stall_timeout: FETCH_PRE_HEADER_STALL_TIMEOUT,
         fetch_body_stall_timeout: FETCH_BODY_STALL_TIMEOUT,
         guess_mime_type: Box::new(|_| "application/octet-stream".to_owned()),
+        response_body_filter_budget: Default::default(),
     }
 }
 
@@ -80,7 +81,7 @@ pub fn run_test_with_two_services<Test: Future<Output = ()>>(
     });
 }
 
-fn run_services<const COUNT: usize>(options: [Options; COUNT], test: impl AsyncFnOnce([TestService; COUNT])) {
+fn test_runtime() -> tokio::runtime::Runtime {
     static INITIALIZE: Once = Once::new();
     INITIALIZE.call_once(|| {
         // SAFETY: Nothing uses libcurl before this, and no other test gets here meanwhile.
@@ -89,16 +90,40 @@ fn run_services<const COUNT: usize>(options: [Options; COUNT], test: impl AsyncF
         tls::initialize(true);
     });
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .expect("the runtime starts");
+        .expect("the runtime starts")
+}
+
+fn service_pair() -> (Transport, TestService) {
+    let (control, handle) = Transport::create_paired().expect("a pair of sockets");
+    let service = TestService::new(Transport::from_handle(handle).expect("a transport for the other socket"));
+    (control, service)
+}
+
+pub fn run_test_with_deferred_tasks(test: impl AsyncFnOnce(TestService, &tokio::task::LocalSet)) {
+    let runtime = test_runtime();
+    let tasks = tokio::task::LocalSet::new();
+    let _guard = tasks.enter();
+    runtime.block_on(async {
+        let (control, service) = service_pair();
+        tokio::time::timeout(4 * TIMEOUT, async {
+            tokio::join!(server::run(control, default_options()), test(service, &tasks));
+        })
+        .await
+        .expect("the test finishes in time");
+    });
+}
+
+fn run_services<const COUNT: usize>(options: [Options; COUNT], test: impl AsyncFnOnce([TestService; COUNT])) {
+    let runtime = test_runtime();
     tokio::task::LocalSet::new().block_on(&runtime, async {
         let mut services = Vec::new();
         let test_services = options.map(|options| {
-            let (control, handle) = Transport::create_paired().expect("a pair of sockets");
+            let (control, service) = service_pair();
             services.push(tokio::task::spawn_local(server::run(control, options)));
-            TestService::new(Transport::from_handle(handle).expect("a transport for the other socket"))
+            service
         });
 
         tokio::time::timeout(4 * TIMEOUT, test(test_services))
@@ -208,6 +233,14 @@ impl<Message: Send + 'static, Response: Send + 'static> Connection<Message, Resp
     /// Waits for something that `select` picks, and drops whatever arrives before it.
     async fn wait_for<Selected>(
         &mut self,
+        select: impl FnMut(Received<Message, Response>) -> Option<Selected>,
+    ) -> Selected {
+        self.wait_for_within(TIMEOUT, select).await
+    }
+
+    async fn wait_for_within<Selected>(
+        &mut self,
+        timeout: Duration,
         mut select: impl FnMut(Received<Message, Response>) -> Option<Selected>,
     ) -> Selected {
         let wait = async {
@@ -222,7 +255,7 @@ impl<Message: Send + 'static, Response: Send + 'static> Connection<Message, Resp
                 }
             }
         };
-        tokio::time::timeout(TIMEOUT, wait)
+        tokio::time::timeout(timeout, wait)
             .await
             .expect("the service sends what the test waits for")
     }
@@ -266,10 +299,19 @@ impl TestService {
     /// Waits for a message that `select` picks, and drops whatever the service sends before it.
     pub async fn wait_for<Selected>(
         &mut self,
+        select: impl FnMut(request_server_control_client::Message) -> Option<Selected>,
+    ) -> Selected {
+        self.wait_for_within(TIMEOUT, select).await
+    }
+
+    /// Like `wait_for`, for what takes longer than usual.
+    pub async fn wait_for_within<Selected>(
+        &mut self,
+        timeout: Duration,
         mut select: impl FnMut(request_server_control_client::Message) -> Option<Selected>,
     ) -> Selected {
         self.connection
-            .wait_for(|received| match received {
+            .wait_for_within(timeout, |received| match received {
                 Received::Message(message) => select(message),
                 Received::Response(_) => None,
             })
@@ -304,7 +346,7 @@ impl TestService {
         let cache_size_estimation_id = NEXT_CACHE_SIZE_ESTIMATION_ID.fetch_add(1, Ordering::Relaxed);
         self.post(request_server_control::messages::EstimateCacheSizeAccessedSince {
             cache_size_estimation_id,
-            since: UnixDateTime(libhttp_rust::time::UnixDateTime::from_parts(0, 0)),
+            since: ak::time::UnixDateTime::epoch(),
         });
         self.wait_for(|message| match message {
             request_server_control_client::Message::EstimatedCacheSize(estimated)
@@ -533,6 +575,13 @@ pub fn start_request(request_id: u64, url: &str) -> request_server::messages::St
             is_top_level_navigation: false,
             is_safe_method: false,
         },
+        web_request_type: ByteString(Vec::new()),
+        web_request_document_url: None,
+        web_request_document_namespace_id: None,
+        web_request_document_local_id: None,
+        web_request_chain_id: 0,
+        allows_http_authentication: false,
+        authentication_entry_id: None,
         suppress_response_cookies: false,
         query_response_policy: 0,
     }

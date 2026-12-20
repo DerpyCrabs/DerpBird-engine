@@ -24,8 +24,12 @@ use core::ptr::NonNull;
 use std::rc::Rc;
 
 use libcompositing_rust::css_pixels::CssPixels;
+use libgc_api::WeakImpl;
+use libgc_api::capi::GCWeakImpl;
 use libgfx_rust::image_frame::ImageFrameHandle;
 use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, ExternalMemorySize, Gc, Trace, Visitor, Vm};
+use libweb_rust::dom::bindings::{OnMainThreadByContract, svg_element_has_active_view_box, svg_element_view_box_size};
+use libweb_rust::dom::node::NodeCell;
 use libweb_rust::html::bitmap_image::{self, BitmapImage};
 use libweb_rust::html::decoded_image::{
     AnimatedImageFactsForTesting, DECODED_IMAGE_DATA_FACTS_OFFSET, DecodedImageDataFacts, DecodedImageKind,
@@ -59,10 +63,8 @@ unsafe extern "C" {
         image_decoder_client_generation: u64,
     );
 
-    /// The sizing of the SVG image whose root element is `root`, from its style and its viewBox.
+    /// The sizing of the SVG image whose root element is `root`, from its style.
     fn web_svg_image_sizing(root: NonNull<c_void>, sizing: &mut VectorSizing);
-    /// Whether the root element of the SVG image has an active viewBox.
-    fn web_svg_image_has_active_view_box(root: NonNull<c_void>) -> bool;
     /// The host of the document of the SVG image, if it keeps a rendering of the image for the key already.
     fn web_svg_image_kept_rendering(
         root: NonNull<c_void>,
@@ -317,9 +319,14 @@ impl Vector {
             natural_size.has_aspect_ratio = true;
             natural_size.aspect_ratio_numerator = sizing.width;
             natural_size.aspect_ratio_denominator = sizing.height;
-        } else if sizing.has_view_box {
-            let view_box_width = CssPixels::nearest_value_for(sizing.view_box_width);
-            let view_box_height = CssPixels::nearest_value_for(sizing.view_box_height);
+        } else if let Some((view_box_width, view_box_height)) =
+            // SAFETY: The root element is live, and the image is sized on the main thread.
+            unsafe {
+                svg_element_view_box_size(OnMainThreadByContract::new(), self.root().cast::<NodeCell>().as_ref())
+            }
+        {
+            let view_box_width = CssPixels::nearest_value_for(view_box_width);
+            let view_box_height = CssPixels::nearest_value_for(view_box_height);
             if view_box_width.raw_value() != 0 && view_box_height.raw_value() != 0 {
                 natural_size.has_aspect_ratio = true;
                 natural_size.aspect_ratio_numerator = view_box_width.raw_value();
@@ -492,8 +499,11 @@ impl Vector {
         // raster size and its recorded coordinates land on the raster's pixel grid exactly. Without one, the layout
         // viewport determines the content's proportions, so layout happens at the local size and only the raster
         // resolution follows the scale.
-        // SAFETY: The root element is live.
-        let (key, list_size) = if unsafe { web_svg_image_has_active_view_box(self.root()) } {
+        // SAFETY: The root element is live, and the image paints on the main thread.
+        let has_active_view_box = unsafe {
+            svg_element_has_active_view_box(OnMainThreadByContract::new(), self.root().cast::<NodeCell>().as_ref())
+        };
+        let (key, list_size) = if has_active_view_box {
             let key = VectorImageKey {
                 css_width: CssPixels::from_integer(i64::from(raster_size.0)),
                 css_height: CssPixels::from_integer(i64::from(raster_size.1)),
@@ -795,27 +805,62 @@ pub extern "C" fn web_rust_decoded_image_data_set_is_cors_cross_origin(
     data.facts.is_cors_cross_origin.set(value);
 }
 
-/// Registers `client`, an HTML::DecodedImageData::Client, which unregisters before it dies.
+/// Registers the element `client` as a client of `image_data` where there is image data, and remembers in `registered`,
+/// which holds the raw GC::WeakImpl of the image data the element registered with or 0, what it registered with.
 ///
 /// # Safety
 ///
-/// `client` must be a live client.
+/// `client` must be a live element, which unregisters with web_rust_image_client_unregister() before it dies.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_decoded_image_data_register_client(
-    cell: &EmbedderCell<DecodedImageData>,
+pub unsafe extern "C" fn web_rust_image_client_register(
     client: NonNull<c_void>,
+    registered: &Cell<usize>,
+    image_data: Option<&EmbedderCell<DecodedImageData>>,
 ) {
+    let Some(cell) = image_data else {
+        return;
+    };
+    // SAFETY: The cell is live, and the call is made on the main thread, which owns its heap.
+    let weak = unsafe { WeakImpl::for_cell(NonNull::from(cell).cast()) };
+    let previous = registered.replace(weak.into_raw().as_ptr() as usize);
+    if let Some(previous) = NonNull::new(previous as *mut GCWeakImpl) {
+        // SAFETY: The slot owned the reference to the GC::WeakImpl it held.
+        drop(unsafe { WeakImpl::from_raw(previous) });
+    }
+    register_client(cell, client);
+}
+
+/// Unregisters the element `client` from the image data it registered with as `registered` remembers, if that is still
+/// alive, and forgets it. An element unregisters from its finalizer, when its image data may have been collected.
+///
+/// # Safety
+///
+/// `client` must be the element that registered as `registered` remembers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_rust_image_client_unregister(client: NonNull<c_void>, registered: &Cell<usize>) {
+    let Some(raw) = NonNull::new(registered.replace(0) as *mut GCWeakImpl) else {
+        return;
+    };
+    // SAFETY: The slot owned the reference to the GC::WeakImpl it held.
+    let weak = unsafe { WeakImpl::from_raw(raw) };
+    if let Some(cell) = weak.cell() {
+        // SAFETY: The weak reference names a live cell of decoded image data.
+        unregister_client(
+            unsafe { cell.cast::<EmbedderCell<DecodedImageData>>().as_ref() },
+            client,
+        );
+    }
+}
+
+/// Registers `client`, an element or a tagged CSS image resource, as a client of the image data `cell`.
+pub(crate) fn register_client(cell: &EmbedderCell<DecodedImageData>, client: NonNull<c_void>) {
     let (_, data) = lent(cell);
     data.clients.register(client);
     data.update_has_clients();
     data.on_client_registered();
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_decoded_image_data_unregister_client(
-    cell: &EmbedderCell<DecodedImageData>,
-    client: NonNull<c_void>,
-) {
+pub(crate) fn unregister_client(cell: &EmbedderCell<DecodedImageData>, client: NonNull<c_void>) {
     let (_, data) = lent(cell);
     data.clients.unregister(client);
     data.update_has_clients();

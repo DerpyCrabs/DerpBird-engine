@@ -6,6 +6,8 @@
 
 //! A borrowed string of code units, as `AK::Utf16View` is in C++.
 
+use crate::{Utf16String, Utf16StringUnits};
+
 /// A borrowed string of code units, in either of the two forms `AK::Utf16String` stores them in: one byte per code
 /// unit, all of them below U+0100, or UTF-16.
 #[derive(Clone, Copy, Debug)]
@@ -38,6 +40,25 @@ impl PartialEq<&str> for Utf16View<'_> {
     }
 }
 
+impl<'a> From<Utf16StringUnits<'a>> for Utf16View<'a> {
+    #[inline]
+    fn from(units: Utf16StringUnits<'a>) -> Self {
+        match units {
+            Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => Self::Latin1(units),
+            Utf16StringUnits::Utf16(units) => Self::Utf16(units),
+        }
+    }
+}
+
+impl From<Utf16View<'_>> for Utf16String {
+    fn from(view: Utf16View<'_>) -> Self {
+        match view {
+            Utf16View::Latin1(units) => Self::from_latin1(units),
+            Utf16View::Utf16(units) => Self::from_utf16(units),
+        }
+    }
+}
+
 impl<'a> Utf16View<'a> {
     pub fn code_units(self) -> impl Iterator<Item = u16> + 'a {
         let (narrow, wide): (&[u8], &[u16]) = match self {
@@ -55,6 +76,7 @@ impl<'a> Utf16View<'a> {
         }
     }
 
+    #[inline]
     pub fn eq_ignore_ascii_case(self, other: &str) -> bool {
         self.len() == other.len() && self.starts_with_ignore_ascii_case(other)
     }
@@ -62,10 +84,17 @@ impl<'a> Utf16View<'a> {
     /// Whether this starts with `prefix`, which must be ASCII, in any mix of ASCII upper and lower case.
     pub fn starts_with_ignore_ascii_case(self, prefix: &str) -> bool {
         debug_assert!(prefix.is_ascii());
-        self.len() >= prefix.len()
-            && self.code_units().zip(prefix.bytes()).all(|(code_unit, byte)| {
-                u8::try_from(code_unit).is_ok_and(|code_unit| code_unit.eq_ignore_ascii_case(&byte))
-            })
+        let prefix = prefix.as_bytes();
+        match self {
+            Self::Latin1(code_units) => code_units
+                .get(..prefix.len())
+                .is_some_and(|code_units| code_units.eq_ignore_ascii_case(prefix)),
+            Self::Utf16(code_units) => code_units.get(..prefix.len()).is_some_and(|code_units| {
+                code_units.iter().zip(prefix).all(|(&code_unit, byte)| {
+                    u8::try_from(code_unit).is_ok_and(|code_unit| code_unit.eq_ignore_ascii_case(byte))
+                })
+            }),
+        }
     }
 
     pub fn len(&self) -> usize {

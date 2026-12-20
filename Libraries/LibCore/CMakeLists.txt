@@ -9,6 +9,7 @@ set(SOURCES
     ElapsedTimer.cpp
     Environment.cpp
     EventLoop.cpp
+    EventLoopFFI.cpp
     EventLoopImplementation.cpp
     EventReceiver.cpp
     File.cpp
@@ -77,6 +78,10 @@ if (HAVE_INOTIFY)
     list(APPEND SOURCES FileWatcherInotify.cpp)
 else()
     list(APPEND SOURCES FileWatcherUnimplemented.cpp)
+endif()
+
+if (LINUX)
+    list(APPEND SOURCES Zygote.cpp)
 endif()
 
 # FIXME: Implement MemoryPressure for *BSD

@@ -16,6 +16,7 @@ use super::Flow;
 use super::GenericInfo;
 use super::GraphBuilder;
 use super::SlotState;
+use super::environments::InitializationCheck;
 use crate::CompileFailure;
 use crate::bytecode::Instruction;
 use crate::bytecode::OpCode;
@@ -39,16 +40,12 @@ impl<'a> GraphBuilder<'a, '_> {
         info: GenericInfo,
     ) -> Result<Flow, CompileFailure> {
         match *instruction {
-            Instruction::GetBinding { .. }
-            | Instruction::GetInitializedBinding { .. }
-            | Instruction::SetLexicalBinding { .. }
-            | Instruction::SetVariableBinding { .. }
-            | Instruction::InitializeLexicalBinding { .. }
-            | Instruction::InitializeVariableBinding { .. }
-            | Instruction::CreateVariable { .. } => match self.try_build_binding(instruction)? {
-                Some(flow) => Ok(flow),
-                None => self.build_generic(instruction, info),
-            },
+            Instruction::GetBinding { dst, cache, .. } => {
+                self.build_get_binding(dst, cache, super::environments::BindingRead::Checked)
+            }
+            Instruction::SetLexicalBinding { src, cache } => {
+                self.build_store_binding(src, cache, InitializationCheck::Required)
+            }
             Instruction::ThrowIfTDZ { src } => {
                 let value = self.read(src)?;
                 let initialized = self.check_initialized(value)?;
@@ -77,12 +74,7 @@ impl<'a> GraphBuilder<'a, '_> {
                 self.build_conversion(BranchCondition::Object, false, dst, value)
             }
             Instruction::ResolveThisBinding => self.build_resolve_this_binding(),
-            Instruction::GetIterator {
-                iterable,
-                hint,
-                fast_array_mode_allowed,
-                ..
-            } => match self.try_build_get_iterator(iterable, hint, fast_array_mode_allowed)? {
+            Instruction::GetIterator { iterable, mode, .. } => match self.try_build_get_iterator(iterable, mode)? {
                 Some(flow) => Ok(flow),
                 None => self.build_generic(instruction, info),
             },
@@ -99,6 +91,7 @@ impl<'a> GraphBuilder<'a, '_> {
                 iterator_done,
                 ..
             } => self.build_iterator_step(iterator_object, iterator_next, iterator_done, |outputs| outputs),
+            Instruction::GetObjectPropertyIterator { object, .. } => self.build_get_object_property_iterator(object),
             Instruction::ObjectPropertyIteratorNext {
                 dst_value,
                 receiver,
@@ -112,12 +105,8 @@ impl<'a> GraphBuilder<'a, '_> {
             Instruction::ConcatString { dst, src } => self.build_concat_string(instruction, info, dst, src),
             Instruction::GetById { .. } => self.build_get_by_id(instruction),
             Instruction::PutById { .. } => self.build_put_by_id(instruction),
+            Instruction::DefineField { .. } => self.build_define_field(instruction),
             Instruction::IteratorClose { .. } => self.build_iterator_close(instruction),
-            Instruction::GetCompletionFields {
-                type_dst,
-                value_dst,
-                completion,
-            } => self.build_get_completion_fields(type_dst, value_dst, completion),
             Instruction::GetGlobal { .. } => self.build_get_global(instruction),
             Instruction::SetGlobal { .. } => self.build_set_global(instruction),
             _ => match super::speculation::Operation::of(instruction) {
@@ -385,6 +374,17 @@ impl<'a> GraphBuilder<'a, '_> {
             _ => {}
         }
         self.join_blocks(&edges);
+        true
+    }
+
+    pub(super) fn start_cold_case(&mut self, slow_paths: &mut SlowPaths<'a>) -> bool {
+        for edge in &slow_paths.next_case {
+            self.graph.blocks[edge.index()].is_cold = true;
+        }
+        if !self.start_next_case(slow_paths) {
+            return false;
+        }
+        self.graph.blocks[self.block.index()].is_cold = true;
         true
     }
 

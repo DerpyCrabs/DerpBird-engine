@@ -9,6 +9,7 @@
 #include <AK/Time.h>
 #include <AK/HashMap.h>
 #include <AK/HashTable.h>
+#include <AK/Math.h>
 #include <AK/Optional.h>
 #include <AK/Utf16FlyString.h>
 #include <AK/Utf16String.h>
@@ -21,8 +22,8 @@
 #include <LibWeb/MediaCapture/VideoPictureSource.h>
 #include <LibWeb/Bindings/MediaStreamConstraints.h>
 #include <LibWeb/DOM/EventTarget.h>
-#include <LibWeb/DOM/IDLEventListener.h>
 #include <LibWeb/MediaCapture/MediaStreamTrack.h>
+#include <LibWeb/WebIDL/CallbackType.h>
 #include <LibWeb/WebIDL/Promise.h>
 
 namespace Web::MediaCapture {
@@ -30,7 +31,6 @@ namespace Web::MediaCapture {
 class MediaDeviceInfo;
 class MediaStream;
 
-using MediaStreamConstraints = Bindings::MediaStreamConstraints;
 using MediaTrackSupportedConstraints = Bindings::MediaTrackSupportedConstraints;
 
 // https://w3c.github.io/mediacapture-main/#dfn-required-constraints
@@ -40,14 +40,21 @@ struct DeviceIdConstraint final {
     bool is_required { false };
 };
 
+struct RequiredRange final {
+    bool contains(double value) const { return value >= min && value <= max; }
+
+    double min { -AK::Infinity<double> };
+    double max { AK::Infinity<double> };
+};
+
 // What a getUserMedia() call wants of its "video": which camera, and what to ask it for.
 struct VideoRequest final {
     Optional<DeviceIdConstraint> device_id_constraint;
     Camera::StreamRequest stream_request;
     // What the constraints require of the track's settings, which the camera is only asked to come close to.
-    decltype(MediaTrackConstraints::width) width;
-    decltype(MediaTrackConstraints::height) height;
-    decltype(MediaTrackConstraints::frame_rate) frame_rate;
+    RequiredRange width;
+    RequiredRange height;
+    RequiredRange frame_rate;
 };
 
 // https://w3c.github.io/mediacapture-main/#mediadevices
@@ -58,8 +65,8 @@ class MediaDevices final : public DOM::EventTarget {
 public:
     // Ends every live track whose device the document may no longer use: the microphone's, the camera's, or both.
     void end_tracks_without_permission();
-    void track_was_cloned(Badge<MediaStreamTrack>, MediaStreamTrack& clone);
-    void track_source_ended(Badge<MediaStreamTrack>, MediaStreamTrack&);
+    void track_was_cloned(Badge<TrackMedia>, MediaStreamTrack& clone);
+    void track_source_ended(Badge<TrackMedia>, MediaStreamTrack&);
     HTML::Window& window() const { return m_window; }
     // getUserMedia() waits while the page lacks system focus, and the Window sees no event when that changes.
     void system_focus_changed();
@@ -73,7 +80,7 @@ public:
     void enumerate_devices(GC::Ref<WebIDL::Promise>);
     WEB_API static void set_display_request(int (*)(Web::PageClient&));
     void get_display_media(Bindings::DisplayMediaOptions const&, GC::Ref<WebIDL::Promise>);
-    void get_user_media(Optional<MediaStreamConstraints> const& constraints, GC::Ref<WebIDL::Promise>);
+    void get_user_media(GC::Ref<WebIDL::Promise>, bool audio_requested, Optional<DeviceIdConstraint>, Optional<VideoRequest>);
 
 private:
     struct StoredDevice final {
@@ -169,7 +176,7 @@ private:
     Vector<PendingGetUserMediaRequest> m_pending_get_user_media_requests;
     Vector<GC::Ref<GC::Function<void()>>> m_awaiting_fresh_audio_device_list;
     Vector<GC::Ref<GC::Function<void()>>> m_awaiting_camera_device_list;
-    GC::Ptr<DOM::IDLEventListener> m_pending_request_state_change_listener;
+    GC::Ptr<WebIDL::CallbackType> m_pending_request_state_change_listener;
     Optional<u64> m_audio_device_cache_listener_id;
     Optional<u64> m_camera_device_list_listener_id;
 };

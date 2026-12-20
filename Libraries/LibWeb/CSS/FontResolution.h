@@ -30,6 +30,7 @@ struct AK::Traits<Web::CSS::ComputedFontCacheKey> : public AK::DefaultTraits<Web
         }
 
         hash = pair_int_hash(hash, to_underlying(key.font_optical_sizing));
+        hash = pair_int_hash(hash, to_underlying(key.generic_font_language));
         hash = pair_int_hash(hash, Traits<Web::CSSPixels>::hash(key.font_size));
         if (key.font_size_adjust.has_value())
             hash = pair_int_hash(hash, pair_int_hash(to_underlying(key.font_size_adjust->metric), Traits<double>::hash(key.font_size_adjust->value)));
@@ -52,6 +53,10 @@ namespace Web::CSS {
 // The @font-feature-values a resolution reads for a family, in the tree scope the request comes from.
 using FontFeatureValuesProvider = Function<FontFeatureValues const&(Utf16FlyString const&)>;
 
+#ifdef AK_OS_MACOS
+[[nodiscard]] bool generic_font_uses_feature_values_for_family(ComputedFontCacheKey const&, Utf16FlyString const&);
+#endif
+
 // Resolve a font cascade from the @font-face snapshot and the process-wide font services alone. It starts no load: a web
 // face it selects waits in the cascade until a rendered code point or a font-relative length wants it.
 [[nodiscard]] NonnullRefPtr<Gfx::FontCascadeList const> resolve_font_cascade(FontFaceSnapshot const&, ComputedFontCacheKey const&, FontFeatureValuesProvider const&);
@@ -61,10 +66,6 @@ using FontFeatureValuesProvider = Function<FontFeatureValues const&(Utf16FlyStri
 
 using FontResolutionFeatureInput = StyleEngineFFI::FontResolutionFeatureInput;
 static_assert(font_resolution_feature_input_count == StyleEngineFFI::FONT_RESOLUTION_FEATURE_INPUT_COUNT);
-
-// Resolve a request against a document's @font-face table, through the cascades it has resolved before. Outside a
-// style update, the web faces the resolution selects start loading here.
-[[nodiscard]] NonnullRefPtr<Gfx::FontCascadeList const> resolve_font_for_style_values(FontComputer const&, ComputedFontCacheKey);
 
 // The cascades already resolved for a document, by request: a memo of a pure function of the snapshot and the request,
 // which the document forgets entries of when a change to its @font-face table makes them stale.

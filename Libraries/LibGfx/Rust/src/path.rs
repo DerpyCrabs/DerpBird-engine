@@ -10,12 +10,14 @@ use std::sync::OnceLock;
 
 use foldhash::fast::RandomState;
 use hashbrown::HashMap;
+use liballocator::BoxedSlice;
 
 use crate::geometry::{FloatPoint, FloatRect, FloatSize};
 use crate::matrix::AffineTransform;
 use crate::paint_enums::WindingRule;
-use geometry::PathGeometry;
+pub use arcs::elliptical_arc_tangent_angles;
 pub use geometry::PathVerb;
+use geometry::{PathElement, PathGeometry, Segment};
 pub use measure::PathVertex;
 
 mod arcs;
@@ -48,9 +50,9 @@ pub struct GlyphRun {
 const MAX_CACHED_GLYPH_OUTLINES: usize = 4096;
 
 struct CachedGlyphOutline {
-    verbs: Box<[PathVerb]>,
-    points: Box<[FloatPoint]>,
-    conic_weights: Box<[f32]>,
+    verbs: BoxedSlice<PathVerb>,
+    points: BoxedSlice<FloatPoint>,
+    conic_weights: BoxedSlice<f32>,
 }
 
 type GlyphOutlineCache = HashMap<(u64, u16), CachedGlyphOutline, RandomState>;
@@ -334,6 +336,44 @@ impl Path {
         ))
     }
 
+    // https://html.spec.whatwg.org/multipage/canvas.html#trace-a-path
+    // 2. Prune all zero-length line segments from path.
+    // 3. Remove from path any subpaths containing no lines (i.e. subpaths with just one point).
+    pub fn without_zero_length_segments(&self) -> Path {
+        let mut pruned = PathGeometry::new();
+        pruned.set_fill_rule(self.geometry.fill_rule());
+        let mut subpath_has_lines = false;
+        for element in self.geometry.elements() {
+            let segment = match element {
+                PathElement::MoveTo(_) => {
+                    subpath_has_lines = false;
+                    continue;
+                }
+                PathElement::Close(_) => {
+                    if subpath_has_lines {
+                        pruned.contour_close();
+                    }
+                    subpath_has_lines = false;
+                    continue;
+                }
+                PathElement::Segment(segment) if segment.is_degenerate() => continue,
+                PathElement::Segment(segment) => segment,
+            };
+            if !subpath_has_lines {
+                pruned.contour_move_to(segment.start());
+                subpath_has_lines = true;
+            }
+            match segment {
+                Segment::Line([_, end]) => pruned.contour_line_to(end),
+                Segment::Quad([_, control, end]) => pruned.contour_quad_to(control, end),
+                Segment::Conic([_, control, end], weight) => pruned.contour_conic_to(control, end, weight),
+                Segment::Cubic([_, control1, control2, end]) => pruned.contour_cubic_to(control1, control2, end),
+            }
+        }
+        pruned.update_state_from_contours();
+        Self::from_geometry(pruned)
+    }
+
     pub fn copy_transformed(&self, affine_values: [f32; 6]) -> Path {
         Self::from_geometry(
             self.geometry
@@ -397,8 +437,9 @@ impl Path {
     /// text on a path: Each glyph is centered on the point at the distance of the middle of its advance (its x position
     /// plus the offset, plus half its advance), turned to the direction of the path there, and moved off the path, at
     /// a right angle to it, by as much as its baseline is shifted. A glyph whose middle is off either end isn't drawn.
+    /// The x positions and the glyphs are scaled along the path by `x_scale` first.
     /// https://svgwg.org/svg2-draft/text.html#TextLayoutPath
-    pub fn place_glyph_runs_along(&self, runs: &[GlyphRun], offset: f32) -> Path {
+    pub fn place_glyph_runs_along(&self, runs: &[GlyphRun], offset: f32, x_scale: f32) -> Path {
         let mut geometry = PathGeometry::new();
         let Some(contour) = measure::ContourMeasure::contours_of(&self.geometry).next() else {
             return Self::from_geometry(geometry);
@@ -412,8 +453,8 @@ impl Path {
             let mut glyphs = Vec::with_capacity(run.glyphs.len());
             let mut transforms = Vec::with_capacity(run.glyphs.len());
             for placed in run.glyphs.placed() {
-                let half_advance = placed.glyph.advance / 2.0;
-                let midpoint_distance = offset + placed.x + half_advance;
+                let half_advance = placed.glyph.advance * x_scale / 2.0;
+                let midpoint_distance = offset + placed.x * x_scale + half_advance;
                 // "Glyphs whose midpoint-on-the-path are off the path are not rendered."
                 if !(0.0..=path_length).contains(&midpoint_distance) {
                     continue;
@@ -426,8 +467,8 @@ impl Path {
                 let normal = (-tangent.y, tangent.x);
                 transforms.push(AffineTransform {
                     values: [
-                        tangent.x,
-                        tangent.y,
+                        tangent.x * x_scale,
+                        tangent.y * x_scale,
                         normal.0,
                         normal.1,
                         midpoint.x - tangent.x * half_advance + normal.0 * baseline_shift,
@@ -506,6 +547,52 @@ mod tests {
         ] {
             assert_approximately(actual, expected, 0.000_000_5);
         }
+    }
+
+    #[test]
+    fn path_storage_stays_data_across_reuse_and_decoding() {
+        use liballocator::{Element, Storage};
+
+        assert_eq!(PathVerb::STORAGE, Storage::Data);
+        assert_eq!(FloatPoint::STORAGE, Storage::Data);
+        let mut path = Path::new();
+        path.move_to(point(0.0, 0.0));
+        path.arc_to(point(20.0, 0.0), 10.0, false, true);
+        path.close();
+        assert!(!path.geometry.conic_weights().is_empty());
+        let original = path.clone();
+        let bytes = path.serialize_to_bytes();
+
+        path.clear();
+        path.move_to(point(1.0, 2.0));
+        path.line_to(point(3.0, 4.0));
+        assert_eq!(Path::from_serialized_bytes(&bytes), original);
+        assert_ne!(path, original);
+        assert!(path.geometry.conic_weights().is_empty());
+    }
+
+    #[test]
+    fn cached_glyph_owns_its_outline() {
+        let mut path = Path::new();
+        path.move_to(point(0.0, 0.0));
+        path.arc_to(point(20.0, 0.0), 10.0, false, true);
+        let original = path.clone();
+        let data = ffi::PathGeometryData::of(&path.geometry);
+        let glyphs = [crate::text_layout::DrawGlyph::new(1.0, 12, 1, true)];
+        let mut cache = GlyphOutlineCache::default();
+        let mut sink = GlyphOutlineCacheSink {
+            cache: &mut cache,
+            font_id: 7,
+            glyphs: &glyphs,
+        };
+        // SAFETY: The sink, glyph and path stay live until the callback returns.
+        unsafe { insert_cached_glyph_outline(std::ptr::from_mut(&mut sink).cast(), 0, &data) };
+        drop(path);
+
+        let outline = &cache[&(7, 12)];
+        assert_eq!(&*outline.verbs, original.geometry.verbs());
+        assert_eq!(&*outline.points, original.geometry.points());
+        assert_eq!(&*outline.conic_weights, original.geometry.conic_weights());
     }
 
     #[test]

@@ -4,6 +4,7 @@ set(SOURCES
     ApplyHistoryStep.cpp
     AudioServerActivity.cpp
     AudioServerControlClient.cpp
+    AuthenticationStore.cpp
     Authenticator.cpp
     AuthenticatorManager.cpp
     BluetoothAdvertScanner.cpp
@@ -35,9 +36,23 @@ set(SOURCES
     DownloadSegmentation.cpp
     DownloadStore.cpp
     Extension.cpp
+    ExtensionActions.cpp
     ExtensionBackgroundPage.cpp
+    ExtensionContentScripts.cpp
+    ExtensionCookies.cpp
+    ExtensionDownloads.cpp
+    ExtensionIdentity.cpp
+    ExtensionPlaces.cpp
     ExtensionPopup.cpp
+    ExtensionPorts.cpp
     ExtensionRegistry.cpp
+    ExtensionSidebar.cpp
+    ExtensionMenus.cpp
+    ExtensionNativeApplication.cpp
+    ExtensionTabs.cpp
+    ExtensionToolbarIcons.cpp
+    ExtensionWebNavigation.cpp
+    ExtensionWebRequests.cpp
     ExternalURLHandler.cpp
     FaviconStore.cpp
     FetchController.cpp
@@ -50,6 +65,7 @@ set(SOURCES
     HelperProcess.cpp
     HistoryDebug.cpp
     HistoryStore.cpp
+    HostDisplay.cpp
     HybridSession.cpp
     HSTSStore.cpp
     ImageDecoderControlClient.cpp
@@ -66,6 +82,7 @@ set(SOURCES
     NotificationManager.cpp
     NowPlayingInfo.cpp
     PageBackingStores.cpp
+    PageHost.cpp
     PageTranslation.cpp
     PartitionedRequestServerClient.cpp
     PictureInPictureManager.cpp
@@ -75,6 +92,7 @@ set(SOURCES
     PlatformFeatureDecisions.cpp
     Process.cpp
     ProcessManager.cpp
+    ProcessResponsiveness.cpp
     ProcessSnapshot.cpp
     SecurityKey.cpp
     TabDiscarder.cpp
@@ -131,6 +149,7 @@ set(SOURCES
     WebUI/CertificateUI.cpp
     WebUI/CrashReportsUI.cpp
     WebUI/DerpBirdUI.cpp
+    WebUI/ExtensionsUI.cpp
     WebUI/SupportUI.cpp
     WebUI/SettingsUI.cpp
     WebWorkerClient.cpp
@@ -151,13 +170,13 @@ if (APPLE)
     )
     set_source_files_properties(BluetoothAdvertScannerMacOS.mm MediaSessionPlatformBackendMacOS.mm NotificationBackendMacOS.mm PlatformAuthenticatorBackendMacOS.mm QuarantineMacOS.mm StringConversionsMacOS.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 elseif (LINUX)
-    list(APPEND SOURCES AudioDaemonSocket.cpp BluetoothAdvertScannerLinux.cpp CameraDaemonSocket.cpp CrashReportPOSIX.cpp FidoHIDDeviceLinux.cpp PlatformAuthenticatorBackendLinux.cpp)
+    list(APPEND SOURCES AudioDaemonSocket.cpp BluetoothAdvertScannerLinux.cpp CameraDaemonSocket.cpp CrashReportPOSIX.cpp CrashSymbolizerClient.cpp FidoHIDDeviceLinux.cpp PlatformAuthenticatorBackendLinux.cpp)
 endif()
 
 if (NOT WIN32)
     list(APPEND SOURCES TerminalInputParser.cpp TerminalWebView.cpp)
 else()
-    list(APPEND SOURCES CrashReportWindows.cpp HelperOutputRelay.cpp)
+    list(APPEND SOURCES CrashReportWindows.cpp HelperOutputRelay.cpp MediaSessionPlatformBackendWindows.cpp ZoneIdentifierWindows.cpp)
 endif()
 
 if (LINUX OR CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
@@ -173,6 +192,8 @@ set(GENERATED_SOURCES ${CURRENT_LIB_GENERATED})
 
 compile_ipc(UIProcessServer.ipc UIProcessServerEndpoint.h)
 compile_ipc(UIProcessClient.ipc UIProcessClientEndpoint.h)
+compile_ipc(../../Services/VideoDecoderServer/VideoDecoderServerControl.ipc ../../Services/VideoDecoderServer/VideoDecoderServerControlEndpoint.h)
+compile_ipc(../../Services/VideoDecoderServer/VideoDecoderServerControlClient.ipc ../../Services/VideoDecoderServer/VideoDecoderServerControlClientEndpoint.h)
 
 set(GENERATED_SOURCES
     ${GENERATED_SOURCES}
@@ -224,7 +245,7 @@ if (LADYBIRD_ENABLE_UPDATE_CHECK)
 endif()
 
 target_link_libraries(LibWebView PUBLIC LibCompositing LibFetch LibPlatformFeatures LibSandbox LibWebCommon)
-target_link_libraries(LibWebView PRIVATE LibRegex LibCamera LibCore LibCrypto LibDatabase LibDevTools LibFileSystem LibGfx LibHTTP LibImageDecoderClient LibIPC LibRequests LibMedia LibMediaClient LibUnicode LibURL LibTextCodec LibThreading LibWakeLock)
+target_link_libraries(LibWebView PRIVATE LibRegex LibAudio LibCamera LibCore LibCrypto LibDatabase LibDevTools LibFileSystem LibGfx LibHTTP LibImageDecoderClient LibIPC LibRequests LibMediaClient LibMediaCodecs LibUnicode LibURL LibTextCodec LibThreading LibWakeLock)
 
 import_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libwebview_rust FEATURES allocator FFI_HEADER RustFFI.h)
 # The crate calls OpenSSL through libcrypto_rust, which leaves linking it to its users.
@@ -262,6 +283,10 @@ endif()
 
 if (LINUX OR CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
     target_link_libraries(LibWebView PRIVATE PkgConfig::DBUS)
+endif()
+
+if (WIN32)
+    target_link_libraries(LibWebView PRIVATE ntdll.dll runtimeobject)
 endif()
 
 # Third-party

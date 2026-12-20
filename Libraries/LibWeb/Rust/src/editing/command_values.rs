@@ -13,15 +13,15 @@ use crate::css::css_enums::keyword;
 use crate::css::declaration_block::SharedDeclarationBlock;
 use crate::css::property_metadata::property_id;
 use crate::css::serialize::{serialize_resolved_style_value_to_utf16, serialize_style_value_to_utf16};
-use crate::dom::element::Element;
+use crate::dom::element::as_element;
 use crate::dom::hooks;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::range::{RangeCell, range_boundary_points};
 use crate::dom::strings::units_equal_ascii;
 use crate::editing::algorithms::{
-    declared_value, for_each_formattable_node_effectively_contained, is_inline_node, property_in_style_attribute,
-    resolved_value, value_contains_keyword,
+    declared_value, for_each_formattable_node_effectively_contained, has_local_name, is_inline_node,
+    property_in_style_attribute, resolved_value, string, value_contains_keyword,
 };
 use crate::html::presentational_hints::{attribute, font_element_presentational_hint};
 use crate::stage::MainThread;
@@ -63,29 +63,23 @@ impl Command {
             | Self::Unlink => None,
         }
     }
+
+    /// The keyword and the name of the line of "text-decoration" that the strikethrough and underline commands set.
+    pub(crate) fn text_decoration_line(self) -> Option<(u16, &'static str)> {
+        match self {
+            Self::Strikethrough => Some((keyword::LINE_THROUGH, "line-through")),
+            Self::Underline => Some((keyword::UNDERLINE, "underline")),
+            _ => None,
+        }
+    }
 }
 
-fn string(ascii: &str) -> ak::Utf16String {
-    ak::Utf16String::from_ascii(ascii.as_bytes())
+fn has_attribute(main_thread: &MainThread<'_>, element: NodeRef, name: usize) -> bool {
+    attribute(as_element(main_thread, element), name).is_some()
 }
 
-fn element_of<'a>(main_thread: &'a MainThread<'_>, node: NodeRef) -> Element<'a> {
-    node.read(main_thread).as_element().expect("the node is an element")
-}
-
-fn local_name_is_one_of(main_thread: &MainThread<'_>, node: NodeRef, names: &[&str]) -> bool {
-    node.read(main_thread).as_element().is_some_and(|element| {
-        let name = element.local_name().units();
-        names.iter().any(|candidate| units_equal_ascii(name, candidate))
-    })
-}
-
-fn has_attribute(main_thread: &MainThread<'_>, element: NodeRef, name: &str) -> bool {
-    attribute(element_of(main_thread, element), name).is_some()
-}
-
-fn attribute_value(main_thread: &MainThread<'_>, element: NodeRef, name: &str) -> Option<ak::Utf16String> {
-    attribute(element_of(main_thread, element), name).map(|value| value.to_utf16_string())
+fn attribute_value(main_thread: &MainThread<'_>, element: NodeRef, name: usize) -> Option<ak::Utf16String> {
+    attribute(as_element(main_thread, element), name).map(|value| value.to_utf16_string())
 }
 
 /// The number of declarations of the style attribute declarations `block`, as the length attribute of the
@@ -94,22 +88,20 @@ fn declaration_count(block: &SharedDeclarationBlock) -> usize {
     block.properties().entries().len() + block.custom_properties().len()
 }
 
-fn sets_property(block: &SharedDeclarationBlock, property: u16) -> bool {
-    declared_value(block, property).is_some()
-}
-
 /// https://w3c.github.io/editing/docs/execCommand/#indentation-element
 pub(crate) fn is_indentation_element(main_thread: &mut MainThread<'_>, node: NodeRef) -> bool {
     // An indentation element is either a blockquote,
     if !node.is_element() {
         return false;
     }
-    if local_name_is_one_of(main_thread, node, &["blockquote"]) {
+    if has_local_name(node, &["blockquote"]) {
         return true;
     }
 
     // or a div that has a style attribute that sets "margin" or some subproperty of it.
-    if !node.class_id().is_a(NodeClassId::HTMLDivElement) || !has_attribute(main_thread, node, "style") {
+    if !node.class_id().is_a(NodeClassId::HTMLDivElement)
+        || !has_attribute(main_thread, node, ak::fly_string_raw!("style"))
+    {
         return false;
     }
     hooks::inline_style_declarations(main_thread, node).is_some_and(|block| {
@@ -121,7 +113,7 @@ pub(crate) fn is_indentation_element(main_thread: &mut MainThread<'_>, node: Nod
             property_id::MARGIN_LEFT,
         ]
         .into_iter()
-        .any(|property| sets_property(&block, property))
+        .any(|property| declared_value(&block, property).is_some())
     })
 }
 
@@ -134,12 +126,12 @@ pub(crate) fn is_simple_indentation_element(main_thread: &mut MainThread<'_>, no
     let block = hooks::inline_style_declarations(main_thread, node);
 
     // that has no attributes except possibly
-    element_of(main_thread, node).attributes().iter().all(|attribute| {
-        let name = attribute.name().parts().local_name().units();
+    as_element(main_thread, node).attributes().iter().all(|attribute| {
+        let name = attribute.name().parts().local_name().raw_identity();
 
         // * a style attribute that sets no properties other than "margin", "border", "padding", or subproperties of
         //   those;
-        if units_equal_ascii(name, "style") {
+        if name == ak::fly_string_raw!("style") {
             return block.as_ref().is_none_or(|block| {
                 block.properties().iter().all(|declaration| {
                     matches!(
@@ -165,7 +157,7 @@ pub(crate) fn is_simple_indentation_element(main_thread: &mut MainThread<'_>, no
         }
 
         // * and/or a dir attribute.
-        units_equal_ascii(name, "dir")
+        name == ak::fly_string_raw!("dir")
     })
 }
 
@@ -181,9 +173,8 @@ pub(crate) fn is_simple_modifiable_element(main_thread: &mut MainThread<'_>, nod
     // * It is an a, b, em, font, i, s, span, strike, strong, sub, sup, or u element with no attributes.
     // * It is an a, b, em, font, i, s, span, strike, strong, sub, sup, or u element with exactly one attribute, which
     //   is style, which sets no CSS properties (including invalid or unrecognized properties).
-    let attribute_count = element_of(main_thread, node).attributes().len();
-    if local_name_is_one_of(
-        main_thread,
+    let attribute_count = as_element(main_thread, node).attributes().len();
+    if has_local_name(
         node,
         &[
             "a", "b", "em", "font", "i", "s", "span", "strike", "strong", "sub", "sup", "u",
@@ -193,7 +184,8 @@ pub(crate) fn is_simple_modifiable_element(main_thread: &mut MainThread<'_>, nod
             return true;
         }
 
-        if attribute_count == 1 && has_attribute(main_thread, node, "style") && sets_no_properties {
+        if attribute_count == 1 && has_attribute(main_thread, node, ak::fly_string_raw!("style")) && sets_no_properties
+        {
             return true;
         }
     }
@@ -204,15 +196,21 @@ pub(crate) fn is_simple_modifiable_element(main_thread: &mut MainThread<'_>, nod
     }
 
     // * It is an a element with exactly one attribute, which is href.
-    if node.class_id().is_a(NodeClassId::HTMLAnchorElement) && has_attribute(main_thread, node, "href") {
+    if node.class_id().is_a(NodeClassId::HTMLAnchorElement)
+        && has_attribute(main_thread, node, ak::fly_string_raw!("href"))
+    {
         return true;
     }
 
     // * It is a font element with exactly one attribute, which is either color, face, or size.
     if node.class_id().is_a(NodeClassId::HTMLFontElement)
-        && ["color", "face", "size"]
-            .into_iter()
-            .any(|name| has_attribute(main_thread, node, name))
+        && [
+            ak::fly_string_raw!("color"),
+            ak::fly_string_raw!("face"),
+            ak::fly_string_raw!("size"),
+        ]
+        .into_iter()
+        .any(|name| has_attribute(main_thread, node, name))
     {
         return true;
     }
@@ -221,19 +219,19 @@ pub(crate) fn is_simple_modifiable_element(main_thread: &mut MainThread<'_>, nod
     let Some(block) = block.filter(|block| declaration_count(block) == 1) else {
         return false;
     };
-    if !has_attribute(main_thread, node, "style") {
+    if !has_attribute(main_thread, node, ak::fly_string_raw!("style")) {
         return false;
     }
 
     // * It is a b or strong element with exactly one attribute, which is style, and the style attribute sets exactly
     //   one CSS property (including invalid or unrecognized properties), which is "font-weight".
-    if local_name_is_one_of(main_thread, node, &["b", "strong"]) && sets_property(&block, property_id::FONT_WEIGHT) {
+    if has_local_name(node, &["b", "strong"]) && declared_value(&block, property_id::FONT_WEIGHT).is_some() {
         return true;
     }
 
     // * It is an i or em element with exactly one attribute, which is style, and the style attribute sets exactly one
     //   CSS property (including invalid or unrecognized properties), which is "font-style".
-    if local_name_is_one_of(main_thread, node, &["i", "em"]) && sets_property(&block, property_id::FONT_STYLE) {
+    if has_local_name(node, &["i", "em"]) && declared_value(&block, property_id::FONT_STYLE).is_some() {
         return true;
     }
 
@@ -241,7 +239,7 @@ pub(crate) fn is_simple_modifiable_element(main_thread: &mut MainThread<'_>, nod
     //   exactly one CSS property (including invalid or unrecognized properties), and that property is not
     //   "text-decoration".
     let text_decoration = declared_value(&block, property_id::TEXT_DECORATION);
-    if local_name_is_one_of(main_thread, node, &["a", "font", "span"]) && text_decoration.is_none() {
+    if has_local_name(node, &["a", "font", "span"]) && text_decoration.is_none() {
         return true;
     }
 
@@ -249,7 +247,7 @@ pub(crate) fn is_simple_modifiable_element(main_thread: &mut MainThread<'_>, nod
     //   attribute sets exactly one CSS property (including invalid or unrecognized properties), which is
     //   "text-decoration", which is set to "line-through" or "underline" or "overline" or "none".
     if let Some((text_decoration, _)) = text_decoration
-        && local_name_is_one_of(main_thread, node, &["a", "font", "s", "span", "strike", "u"])
+        && has_local_name(node, &["a", "font", "s", "span", "strike", "u"])
     {
         let text_decoration = serialize_style_value_to_utf16(&text_decoration);
         return ["line-through", "underline", "overline", "none"]
@@ -279,18 +277,18 @@ pub(crate) fn specified_command_value(
     if matches!(command, Command::CreateLink | Command::Unlink) {
         // 1. If element is an a element and has an href attribute, return the value of that attribute.
         // 2. Return null.
-        return attribute_value(main_thread, element, "href");
+        return attribute_value(main_thread, element, ak::fly_string_raw!("href"));
     }
 
     // 3. If command is "subscript" or "superscript":
     if matches!(command, Command::Subscript | Command::Superscript) {
         // 1. If element is a sup, return "superscript".
-        if local_name_is_one_of(main_thread, element, &["sup"]) {
+        if has_local_name(element, &["sup"]) {
             return Some(string("superscript"));
         }
 
         // 2. If element is a sub, return "subscript".
-        if local_name_is_one_of(main_thread, element, &["sub"]) {
+        if has_local_name(element, &["sub"]) {
             return Some(string("subscript"));
         }
 
@@ -304,12 +302,7 @@ pub(crate) fn specified_command_value(
     //         a value list, so read the `text-decoration-line` longhand the attribute sets.
     // 6. If command is "underline", and element has a style attribute set, and that attribute sets "text-decoration":
     // AD-HOC: Read the `text-decoration-line` longhand, as above.
-    let line = match command {
-        Command::Strikethrough => Some((keyword::LINE_THROUGH, "line-through")),
-        Command::Underline => Some((keyword::UNDERLINE, "underline")),
-        _ => None,
-    };
-    if let Some((line_keyword, line_name)) = line
+    if let Some((line_keyword, line_name)) = command.text_decoration_line()
         && let Some(text_decoration_line) =
             property_in_style_attribute(main_thread, element, property_id::TEXT_DECORATION_LINE)
     {
@@ -321,12 +314,12 @@ pub(crate) fn specified_command_value(
     }
 
     // 5. If command is "strikethrough" and element is an s or strike element, return "line-through".
-    if command == Command::Strikethrough && local_name_is_one_of(main_thread, element, &["s", "strike"]) {
+    if command == Command::Strikethrough && has_local_name(element, &["s", "strike"]) {
         return Some(string("line-through"));
     }
 
     // 7. If command is "underline" and element is a u element, return "underline".
-    if command == Command::Underline && local_name_is_one_of(main_thread, element, &["u"]) {
+    if command == Command::Underline && has_local_name(element, &["u"]) {
         return Some(string("underline"));
     }
 
@@ -349,7 +342,7 @@ pub(crate) fn specified_command_value(
     //     property, return the value that the hint sets property to. (For a size of 7, this will be the non-CSS value
     //     "xxx-large".)
     if element.class_id().is_a(NodeClassId::HTMLFontElement)
-        && let Some(hint) = font_element_presentational_hint(element_of(main_thread, element), property)
+        && let Some(hint) = font_element_presentational_hint(as_element(main_thread, element), property)
     {
         return Some(ak::Utf16String::from_utf16(&serialize_style_value_to_utf16(&hint)));
     }
@@ -358,10 +351,10 @@ pub(crate) fn specified_command_value(
     //     string listed for it.
     //     * b, strong: font-weight: "bold"
     //     * i, em: font-style: "italic"
-    if property == property_id::FONT_WEIGHT && local_name_is_one_of(main_thread, element, &["b", "strong"]) {
+    if property == property_id::FONT_WEIGHT && has_local_name(element, &["b", "strong"]) {
         return Some(string("bold"));
     }
-    if property == property_id::FONT_STYLE && local_name_is_one_of(main_thread, element, &["i", "em"]) {
+    if property == property_id::FONT_STYLE && has_local_name(element, &["i", "em"]) {
         return Some(string("italic"));
     }
 
@@ -385,12 +378,13 @@ pub(crate) fn effective_command_value(
     if matches!(command, Command::CreateLink | Command::Unlink) {
         // 1. While node is not null, and is not an a element that has an href attribute, set node to its parent.
         // 2. If node is null, return null.
-        let anchor = core::iter::successors(Some(node), |node| node.parent()).find(|node| {
-            node.class_id().is_a(NodeClassId::HTMLAnchorElement) && has_attribute(main_thread, *node, "href")
+        let anchor = node.inclusive_ancestors().find(|node| {
+            node.class_id().is_a(NodeClassId::HTMLAnchorElement)
+                && has_attribute(main_thread, *node, ak::fly_string_raw!("href"))
         })?;
 
         // 3. Return the value of node's href attribute.
-        return attribute_value(main_thread, anchor, "href");
+        return attribute_value(main_thread, anchor, ak::fly_string_raw!("href"));
     }
 
     // 4. If command is "backColor" or "hiliteColor":
@@ -425,11 +419,11 @@ pub(crate) fn effective_command_value(
             && is_inline_node(main_thread, inline_node)
         {
             // 1. If node is a sub, set affected by subscript to true.
-            if local_name_is_one_of(main_thread, inline_node, &["sub"]) {
+            if has_local_name(inline_node, &["sub"]) {
                 affected_by_subscript = true;
             }
             // 2. Otherwise, if node is a sup, set affected by superscript to true.
-            else if local_name_is_one_of(main_thread, inline_node, &["sup"]) {
+            else if has_local_name(inline_node, &["sup"]) {
                 affected_by_superscript = true;
             }
 
@@ -453,22 +447,14 @@ pub(crate) fn effective_command_value(
     //    value containing "line-through", return "line-through". Otherwise, return null.
     // 7. If command is "underline", and the "text-decoration" property of node or any of its ancestors has resolved
     //    value containing "underline", return "underline". Otherwise, return null.
-    let line = match command {
-        Command::Strikethrough => Some((keyword::LINE_THROUGH, "line-through")),
-        Command::Underline => Some((keyword::UNDERLINE, "underline")),
-        _ => None,
-    };
-    if let Some((line_keyword, line_name)) = line {
-        let mut inclusive_ancestor = Some(node);
-        while let Some(ancestor) = inclusive_ancestor {
-            if resolved_value(main_thread, ancestor, property_id::TEXT_DECORATION_LINE)
-                .is_some_and(|value| value_contains_keyword(value.data(), line_keyword))
-            {
-                return Some(string(line_name));
-            }
-            inclusive_ancestor = ancestor.parent();
-        }
-        return None;
+    if let Some((line_keyword, line_name)) = command.text_decoration_line() {
+        return node
+            .inclusive_ancestors()
+            .any(|ancestor| {
+                resolved_value(main_thread, ancestor, property_id::TEXT_DECORATION_LINE)
+                    .is_some_and(|value| value_contains_keyword(value.data(), line_keyword))
+            })
+            .then(|| string(line_name));
     }
 
     // 8. Return the resolved value for node of the relevant CSS property for command.
@@ -496,14 +482,11 @@ pub(crate) fn standard_inline_indeterminate(
         let Some(node_value) = effective_command_value(main_thread, node, command) else {
             return true;
         };
-        match &first_node_value {
-            None => first_node_value = Some(node_value),
-            Some(first_node_value) if *first_node_value != node_value => {
-                has_distinct_values = true;
-                return false;
-            }
-            Some(_) => {}
+        if let Some(first_node_value) = &first_node_value {
+            has_distinct_values = *first_node_value != node_value;
+            return !has_distinct_values;
         }
+        first_node_value = Some(node_value);
         true
     });
     has_distinct_values

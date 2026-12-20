@@ -11,8 +11,6 @@
 //! state C++ keeps, mutation records, the editing history, the children changed steps of the node's parent, and the
 //! style and layout of the node's text, C++ does in one callback, which Rust skips where it has nothing to do.
 
-use core::ptr::NonNull;
-
 use super::hooks;
 use super::hooks::CHARACTER_DATA_DATA_CHANGED;
 use super::hooks::CHARACTER_DATA_RUN_CHILDREN_CHANGED_STEPS;
@@ -29,7 +27,6 @@ use super::node_core::NodeType;
 use super::node_objects::create_text;
 use super::node_ref::NodeRef;
 use super::queries::concatenated_data;
-use super::queries::is_text;
 use super::range::adjust_live_ranges_for_normalize;
 use super::range::adjust_live_ranges_for_replaced_data;
 use super::range::adjust_live_ranges_for_split_text;
@@ -39,6 +36,7 @@ use super::strings::BorrowedString;
 use super::strings::StringField;
 use super::strings::raw_strings_equal;
 use crate::css::style::dom_inputs;
+use crate::editing::algorithms::is_text;
 use crate::editing::history;
 use crate::stage::MainThread;
 use ak::Utf16StringUnits;
@@ -241,9 +239,7 @@ pub unsafe extern "C" fn rust_dom_replace_data(
     data_string: usize,
 ) -> bool {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
+    let (mut main_thread, node) = unsafe { main_thread_and_node(node) };
     // SAFETY: The code units and the string are live for the call.
     let (data, data_string) = unsafe {
         (
@@ -252,22 +248,6 @@ pub unsafe extern "C" fn rust_dom_replace_data(
         )
     };
     replace_data(&mut main_thread, node, offset, count, data, data_string)
-}
-
-/// "Substring data" of the CharacterData node with `offset` and `count`: the raw word of a reference to the string it
-/// answers, which passes to the caller, or 0 where it throws an "IndexSizeError" DOMException.
-/// https://dom.spec.whatwg.org/#concept-cd-substring
-///
-/// # Safety
-///
-/// The node must be a live CharacterData node, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_substring_data(node: &NodeCell, offset: usize, count: usize) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
-    substring_data(&main_thread, node, offset, count).map_or(0, ak::Utf16String::into_raw)
 }
 
 /// "Substring data" of the CharacterData node with `offset` and `count`, or none where it throws an "IndexSizeError"
@@ -314,25 +294,8 @@ pub(crate) fn substring_of_data(data: &StringField, offset: usize, count: usize)
     }
 }
 
-/// Runs steps 3 to 9 of splitting the Text node `node` at `offset`, which the caller checked against its length. Gives
-/// back the new node, or null where step 8 throws an IndexSizeError, as it does where inserting the new node ran script
-/// that shortened the node's data.
-/// https://dom.spec.whatwg.org/#concept-text-split
-///
-/// # Safety
-///
-/// The node must be a live Text node, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_split_text(node: &NodeCell, offset: usize) -> Option<NonNull<NodeCell>> {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
-    split_text_after_checking_offset(&mut main_thread, node, offset).map(|new_node| NonNull::from(new_node.cell()))
-}
-
-/// Steps 3 to 9 of splitting the Text node `node` at `offset`, which the caller checked against its length, see
-/// rust_dom_split_text(). Answers none where step 8 throws an IndexSizeError.
+/// Steps 3 to 9 of splitting the Text node `node` at `offset`, which the caller checked against its length. Answers
+/// none where step 8 throws an IndexSizeError.
 /// https://dom.spec.whatwg.org/#concept-text-split
 pub(crate) fn split_text_after_checking_offset(
     main_thread: &mut MainThread<'_>,
@@ -347,7 +310,7 @@ pub(crate) fn split_text_after_checking_offset(
     let new_data = substring_of_data(data, offset, count);
 
     // 5. Let new node be a new Text node, with the same node document as node. Set new node's data to new data.
-    let new_node = create_text(main_thread, node.document(), new_data);
+    let new_node = create_text(main_thread, node, new_data);
 
     // 6. Let parent be node's parent.
     // 7. If parent is not null, then:
@@ -427,18 +390,7 @@ pub(super) fn normalize(main_thread: &mut MainThread<'_>, this: NodeRef, nodes: 
         if is_exclusive_text(node) {
             nodes.push(node);
         }
-        current = node.first_child().or_else(|| {
-            let mut up = node;
-            loop {
-                if up == this {
-                    return None;
-                }
-                if let Some(next) = up.next_sibling() {
-                    return Some(next);
-                }
-                up = up.parent().expect("a descendant of this has a parent");
-            }
-        });
+        current = node.next_in_subtree(this);
     }
 
     for index in 0..nodes.len() {

@@ -28,6 +28,7 @@ namespace Ladybird::ChromeStyle {
 
 constexpr inline int LOCATION_EDIT_CORNER_RADIUS = 7;
 constexpr inline int UPDATE_BUTTON_HEIGHT = 28;
+constexpr inline int SEPARATOR_LENGTH = 16;
 // One turn of the loading ring.
 constexpr inline int LOADING_RING_PERIOD_MS = 900;
 // Before the site responds, the ring turns more slowly, at half opacity.
@@ -109,6 +110,7 @@ QString find_in_page_style_sheet(QPalette const&);
 QColor find_in_page_unavailable_control_color();
 QString javascript_dialog_style_sheet(QPalette const&);
 QString bookmark_dialog_style_sheet(QPalette const&);
+QString extension_dialog_style_sheet(QPalette const&);
 QString report_review_style_sheet(QPalette const&);
 QColor report_review_placeholder_text(QPalette const&);
 QString devtools_banner_style_sheet(QPalette const&);

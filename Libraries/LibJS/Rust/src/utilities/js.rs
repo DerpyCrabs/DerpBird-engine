@@ -24,6 +24,7 @@ use libgc_api::Trace;
 
 use crate::ast::ProgramType;
 use crate::breakpoint::{Breakpoint, BreakpointID};
+use crate::bytecode::dump_options::set_dump_bytecode;
 use crate::compile::parse;
 use crate::console::{Console, ConsoleClient, ConsoleClientMethods, LogLevel, PrinterArguments};
 use crate::contrib::test262::global_object::Test262GlobalObject;
@@ -31,13 +32,13 @@ use crate::debugger::{Debugger, PauseInfo, PauseOnExceptions, PauseReason, Resum
 use crate::gc::class::{GcCell, cast_ref, define_cell};
 use crate::gc::root::{CellRoot, Root};
 use crate::hash_table::HashTable;
-use crate::interpreter::run::set_dump_bytecode;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::lexical_path;
 use crate::parser_error::ParserError;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Throw, ThrowCompletionOr};
 use crate::runtime::error::{Error, ErrorKind};
 use crate::runtime::error_data::CompactTraceback;
@@ -56,7 +57,9 @@ use crate::runtime::source_text_module::SourceTextModule;
 use crate::script::Script;
 use crate::source_code::SourceCode;
 use crate::standard_output::{self, StandardOutputWriter, UnbufferedWriter};
-use crate::utf16::{Utf16View, string_from_utf8_with_replacement_character, utf16_formatted, utf16_from_wtf8};
+use crate::utf16::{
+    Utf16StringBuilder, Utf16View, string_from_utf8_with_replacement_character, utf16_formatted, utf16_from_wtf8,
+};
 use crate::utilities::initialize_realm_with_global_object;
 use crate::utilities::line_editor::{self, JSLineEditor};
 
@@ -298,7 +301,7 @@ impl ReplObject {
         object.define_native_accessor(
             vm,
             realm,
-            &vm.names.underscore,
+            &NAMES.underscore,
             raw_native!(ReplObject::last_value_getter),
             raw_native!(ReplObject::last_value_setter),
             attr,
@@ -316,12 +319,12 @@ impl ReplObject {
         standard_output::outln(b"Disable writing last value to '_'");
 
         // We must delete first otherwise this setter gets called recursively.
-        global_object.internal_delete(vm, &vm.names.underscore)?;
+        global_object.internal_delete(vm, &NAMES.underscore)?;
 
         let value = vm.argument(0);
         global_object.internal_set(
             vm,
-            &vm.names.underscore,
+            &NAMES.underscore,
             value,
             Value::from_object(global_object),
             None,
@@ -1068,17 +1071,13 @@ fn parse_and_run(
     vm: &'static Vm,
     realm: Gc<Realm>,
     options: &Options,
-    source: &[u8],
+    source_text: Utf16String,
     source_name: &str,
     parse_only: bool,
     sleep_for_async_waits: bool,
 ) -> Result<bool, String> {
     let mut result: ThrowCompletionOr<Value> = Ok(Value::UNDEFINED);
     let mut module_evaluation = None;
-    // Like Utf16String::from_utf8(), this stops the process for a source that is not valid UTF-8, which the caller
-    // has ruled out.
-    let source_text = Utf16String::from_utf8(core::str::from_utf8(source).expect("the source is valid UTF-8"));
-
     let program_type = if options.as_module {
         ProgramType::Module
     } else {
@@ -1411,6 +1410,7 @@ define_cell!(ReplConsoleClient, Other, extends: [ConsoleClient]);
 
 static REPL_CONSOLE_CLIENT_METHODS: ConsoleClientMethods = ConsoleClientMethods {
     printer: ReplConsoleClient::printer,
+    wants_table: |_| true,
     add_css_style_to_current_message: |_, _| {},
     report_exception: |_, _, _, _, _| {},
     clear: ReplConsoleClient::clear,
@@ -1789,8 +1789,8 @@ mod repl {
                 continue;
             }
 
-            REPL_STATEMENTS.with_borrow_mut(|statements| statements.push(piece.clone()));
-            parse_and_run(vm, realm, options, &piece, "REPL", false, false)?;
+            REPL_STATEMENTS.with_borrow_mut(|statements| statements.push(piece));
+            parse_and_run(vm, realm, options, Utf16String::from_utf16(&code), "REPL", false, false)?;
         }
         Ok(())
     }
@@ -1903,13 +1903,36 @@ fn decode_to_utf8_with_windows_1252_fallback(input: &[u8]) -> String {
         .collect()
 }
 
-fn read_file(path: &str) -> Result<Vec<u8>, ()> {
+fn read_script(path: &str) -> Result<Utf16String, ()> {
     let mut file =
         std::fs::File::open(path).map_err(|error| report_runtime_error(&system_error_string("open", &error)))?;
     let mut file_contents = Vec::new();
     file.read_to_end(&mut file_contents)
         .map_err(|error| report_runtime_error(&system_error_string("read", &error)))?;
-    Ok(file_contents)
+    // Validate UTF-8 directly so that checking the encoding does not require a temporary UTF-16 copy.
+    Ok(if let Ok(text) = core::str::from_utf8(&file_contents) {
+        Utf16String::from_utf8(text)
+    } else if let Some(units) = utf16_from_wtf8(&file_contents) {
+        Utf16String::from_utf16(&units)
+    } else {
+        Utf16String::from_utf8(&decode_to_utf8_with_windows_1252_fallback(&file_contents))
+    })
+}
+
+/// Release the file buffers before the parser needs its own work memory.
+fn read_scripts(paths: &[String]) -> Result<Utf16String, ()> {
+    if let [path] = paths {
+        return read_script(path);
+    }
+
+    eprintln!(
+        "Warning: Multiple files supplied, this will concatenate the sources and resolve modules as if it was the first file"
+    );
+    let mut builder = Utf16StringBuilder::new();
+    for path in paths {
+        builder.append(Utf16View::of_string(&read_script(path)?));
+    }
+    Ok(builder.to_utf16_string())
 }
 
 fn ladybird_main(arguments: &[String], line_editor: Option<JSLineEditor>) -> c_int {
@@ -2009,34 +2032,16 @@ fn ladybird_main(arguments: &[String], line_editor: Option<JSLineEditor>) -> c_i
     vm.heap()
         .set_should_collect_on_every_allocation(options.gc_on_every_allocation);
 
-    let mut builder = Vec::new();
-    let source_name = if options.evaluate_script.is_empty() {
-        if options.script_paths.len() > 1 {
-            eprintln!(
-                "Warning: Multiple files supplied, this will concatenate the sources and resolve modules as if it was the first file"
-            );
-        }
-
-        for path in &options.script_paths {
-            let Ok(file_contents) = read_file(path) else {
-                return 1;
-            };
-            if utf16_from_wtf8(&file_contents).is_some() {
-                builder.extend_from_slice(&file_contents);
-            } else {
-                builder.extend_from_slice(decode_to_utf8_with_windows_1252_fallback(&file_contents).as_bytes());
-            }
-        }
-
-        options.script_paths[0].as_str()
+    let (source_name, source) = if options.evaluate_script.is_empty() {
+        let Ok(source) = read_scripts(&options.script_paths) else {
+            return 1;
+        };
+        (options.script_paths[0].as_str(), source)
     } else {
-        builder.extend_from_slice(options.evaluate_script.as_bytes());
-        "eval"
+        ("eval", Utf16String::from_utf8(&options.evaluate_script))
     };
 
-    // We resolve modules as if it is the first file
-
-    let result = parse_and_run(vm, realm, &options, &builder, source_name, options.parse_only, true);
+    let result = parse_and_run(vm, realm, &options, source, source_name, options.parse_only, true);
     // NB: The VM lives until the process exits.
     vm.jit.flush_coverage();
     vm.jit.print_hint_stats();

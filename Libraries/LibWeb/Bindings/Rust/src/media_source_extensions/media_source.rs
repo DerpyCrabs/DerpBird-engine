@@ -8,24 +8,41 @@
 //! MediaSource, https://w3c.github.io/media-source/#mediasource
 //!
 //! The media element stays in C++, so a MediaSource reaches the element it is attached to through the
-//! web_media_source_* hooks, which also ask LibMedia whether a type is supported.
+//! web_media_source_* hooks.
 
 use core::cell::Cell;
 use core::ffi::c_void;
 use core::ops::Deref;
 use core::ptr::NonNull;
+use std::rc::Rc;
 
 use ak::Utf16String;
-use libjs_rust::api::{Gc, GcRefCell, Realm, ThrowCompletionOr, Trace, Value, Vm};
+use ak::character_types::is_ascii_space;
+use ak::time::Duration;
+use libjs_rust::api::{Gc, GcRefCell, Realm, Throw, ThrowCompletionOr, Trace, Value, Vm};
+use libmedia_rust::codec_id::{CodecID, track_type_from_codec_id};
+use libmedia_rust::codec_parameters::parse_codec_parameters_string;
+use libmedia_rust::media_source_extensions::byte_stream_formats::{
+    isobmff_byte_stream_supports_codec, webm_byte_stream_supports_codec,
+};
+use libmedia_rust::time_ranges::Range;
+use libmedia_rust::track_type::TrackType;
+use libmediaclient_rust::client::Client;
+use libmediaclient_rust::remote_playback_manager::RemotePlaybackManager;
+use libweb_rust::dom::node::NodeCell;
+use libweb_rust::media_element_playback_manager;
+use libwebcommon_rust::mime_sniff::mime_type::MimeType;
 
 use crate::bindings::conversions::ToJs;
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::dom_node::dom_exception;
-use crate::bindings::event_target::{CppEvent, CppEventTarget, GetTheParent};
+use crate::bindings::event_target::{CppEventTarget, GetTheParent};
 use crate::bindings::interface::{Inherits, InterfaceCell, Ref, Wrappable, allocate, cell_if_abi, cell_into_abi};
 use crate::bindings::promise::{pending_steps, run_pending_steps};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
+use crate::clipboard::clipboard::string_to_code_points;
+use crate::dom::event::Event;
 use crate::html::audio_track_list::AudioTrackList;
 use crate::html::text_track::{TextTrack, TextTrackMode};
 use crate::html::text_track_list::TextTrackList;
@@ -34,6 +51,7 @@ use crate::html::video_track_list::VideoTrackList;
 use crate::media_source_extensions::managed_media_source::ManagedMediaSource;
 use crate::media_source_extensions::source_buffer::{AnySourceBuffer, SourceBuffer};
 use crate::media_source_extensions::source_buffer_list::SourceBufferList;
+use crate::webidl::quota_exceeded_error;
 
 /// The kinds of the lists of tracks of a media element, as MediaSourceExtensions/MediaSource.cpp numbers them.
 #[repr(u8)]
@@ -44,18 +62,37 @@ pub(crate) enum TrackListKind {
     Text,
 }
 
+/// The media data processing steps of the resource fetch algorithm that the end of stream algorithm runs, as
+/// HTMLMediaElement::MediaSourceFailureSteps numbers them.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MediaSourceFailureSteps {
+    MediaDataCannotBeFetched,
+    ConnectionInterrupted,
+    UnsupportedFormat,
+    MediaDataIsCorrupted,
+}
+
 unsafe extern "C" {
-    fn web_media_source_is_type_supported(r#type: usize) -> bool;
+    fn web_html_media_element_current_playback_position(element: *mut c_void) -> f64;
+    fn web_media_source_media_element_duration_changed(
+        media_element: *mut c_void,
+        new_duration: f64,
+        playback_position_before_the_change: f64,
+    );
     fn web_media_source_queue_a_media_source_task(
         media_element: *mut c_void,
         cell: *mut c_void,
         steps: unsafe extern "C" fn(*mut c_void),
     );
-    fn web_media_source_set_live_seekable_range(media_element: *mut c_void, has_range: bool, start: f64, end: f64);
-    fn web_media_source_run_media_element_duration_change(media_element: *mut c_void, new_duration: f64);
     pub(crate) fn web_media_source_media_element_has_error(media_element: *mut c_void) -> bool;
     pub(crate) fn web_media_source_media_element_update_ready_state(media_element: *mut c_void);
     pub(crate) fn web_media_source_media_element_metadata_available(media_element: *mut c_void);
+    fn web_media_source_media_element_ready_state_is_have_nothing(media_element: *mut c_void) -> bool;
+    fn web_media_source_queue_media_element_failure_steps(
+        media_element: *mut c_void,
+        failure_steps: MediaSourceFailureSteps,
+    );
     fn web_media_source_media_element_track_list(media_element: *mut c_void, kind: TrackListKind) -> *mut c_void;
     pub(crate) fn web_media_source_media_element_add_track(
         media_element: *mut c_void,
@@ -159,10 +196,114 @@ pub(crate) fn attached_media_source(media_element: *mut c_void) -> Option<AnyMed
     (!cell.is_null()).then(|| unsafe { AnyMediaSource::from_abi(cell) })
 }
 
+pub(crate) fn codecs_parameter_of(mime_type: &MimeType) -> Option<&str> {
+    mime_type
+        .parameters()
+        .find(|(name, _)| *name == "codecs")
+        .map(|(_, value)| value)
+}
+
+// https://w3c.github.io/media-source/#dom-mediasource-istypesupported
+pub(crate) fn mime_type_is_supported_in_a_byte_stream(mime_type: &MimeType) -> bool {
+    // 3. If type contains a media type or media subtype that the MediaSource does not support, then return false.
+    if mime_type.type_() != "video" && mime_type.type_() != "audio" {
+        return false;
+    }
+
+    let supports_codec: fn(&str, CodecID) -> bool = match mime_type.subtype() {
+        "webm" => webm_byte_stream_supports_codec,
+        "mp4" => isobmff_byte_stream_supports_codec,
+        // NB: A subtype that no byte stream format handles is the media subtype half of the step above.
+        _ => return false,
+    };
+
+    // 4. If type contains a codec that the MediaSource does not support, then return false.
+    // 5. If the MediaSource does not support the specified combination of media type, media subtype, and codecs then
+    //    return false.
+    let Some(codecs) = codecs_parameter_of(mime_type) else {
+        return false;
+    };
+
+    let mut codec_strings: Vec<&str> = Vec::new();
+    if !codecs.is_empty() {
+        codec_strings = codecs.split(',').collect();
+    }
+    if codec_strings.is_empty() {
+        return false;
+    }
+
+    for codec_string in codec_strings {
+        let codec_string = codec_string.trim_matches(|character: char| is_ascii_space(character));
+        let Some(codec) = parse_codec_parameters_string(codec_string) else {
+            return false;
+        };
+
+        // AD-HOC: An underspecified codec string names a family rather than a specific codec, so we cannot confirm
+        //         support in this case.
+        if !codec.is_fully_specified() {
+            return false;
+        }
+
+        if mime_type.type_() == "audio" && track_type_from_codec_id(codec.codec_id()) != TrackType::Audio {
+            return false;
+        }
+
+        if !supports_codec(codec_string, codec.codec_id()) {
+            return false;
+        }
+    }
+
+    // NB: Steps 4 and 5 also ask whether the codecs can be decoded, which the caller answers.
+    true
+}
+
 /// Whether the user agent supports the type, https://w3c.github.io/media-source/#dom-mediasource-istypesupported
 pub(crate) fn type_is_supported(r#type: &Utf16String) -> bool {
-    // SAFETY: The call borrows the string.
-    unsafe { web_media_source_is_type_supported(r#type.raw_identity()) }
+    // 1. If type is an empty string, then return false.
+    if r#type.is_empty() {
+        return false;
+    }
+
+    // 2. If type does not contain a valid MIME type string, then return false.
+    let Some(mime_type) = MimeType::parse(&string_to_code_points(r#type)) else {
+        return false;
+    };
+
+    // 3. If type contains a media type or media subtype that the MediaSource does not support, then return false.
+    // 4. If type contains a codec that the MediaSource does not support, then return false.
+    // 5. If the MediaSource does not support the specified combination of media type, media subtype, and codecs then
+    //    return false.
+    if !mime_type_is_supported_in_a_byte_stream(&mime_type) {
+        return false;
+    }
+
+    let Ok(media_client) = Client::acquire() else {
+        return false;
+    };
+    if media_client
+        .query_decoder_capabilities(codecs_parameter_of(&mime_type).unwrap_or_default())
+        .is_none()
+    {
+        return false;
+    }
+
+    // 6. Return true.
+    true
+}
+
+/// The playback manager of the media element, which has one while a media source is attached to it.
+pub(crate) fn playback_manager_of(media_element: *mut c_void) -> Rc<RemotePlaybackManager> {
+    // SAFETY: The media element is live, and the bindings run on the main thread.
+    unsafe { media_element_playback_manager(&*media_element.cast::<NodeCell>()) }
+        .expect("the media element has a playback manager while a media source is attached to it")
+}
+
+fn set_live_seekable_range_of_media_element(media_element: *mut c_void, range: Option<(f64, f64)>) {
+    let range = range.map(|(start, end)| Range {
+        start: Duration::from_seconds_f64(start),
+        end: Duration::from_seconds_f64(end),
+    });
+    playback_manager_of(media_element).set_live_seekable_range(range);
 }
 
 /// The list of tracks of the kind of the media element.
@@ -269,6 +410,16 @@ impl MediaSource {
             .map_or(core::ptr::null_mut(), CppCell::as_ptr)
     }
 
+    fn can_create_source_buffer(&self) -> bool {
+        let media_element = self.media_element_ptr();
+        if media_element.is_null() {
+            return true;
+        }
+        // SAFETY: The media element is live, and the bindings run on the main thread.
+        unsafe { media_element_playback_manager(&*media_element.cast::<NodeCell>()) }
+            .is_none_or(|playback_manager| playback_manager.can_create_source_buffer())
+    }
+
     /// The media element this is assigned to, which an attached MediaSource has.
     pub(crate) fn media_element(&self) -> *mut c_void {
         let media_element = self.media_element_ptr();
@@ -297,7 +448,7 @@ impl MediaSource {
     /// Queues a task to fire an event named the name at the target, an object of this MediaSource.
     pub(crate) fn queue_a_task_to_fire_an_event(&self, vm: &Vm, target: &CppEventTarget, name: &'static str) {
         self.queue_a_media_source_task(vm, (target.clone(), self.realm, name), |_, (target, realm, name)| {
-            target.dispatch_event(&CppEvent::create(realm, name, false, false, false));
+            target.dispatch_event(Event::create(realm, name, false, false, false));
         });
     }
 
@@ -313,7 +464,7 @@ impl MediaSource {
             vm,
             (list.clone(), self.realm, name, track),
             |vm, (list, realm, name, track)| {
-                list.dispatch_event(&create_track_event(vm, realm, name, track));
+                list.dispatch_event(create_track_event(vm, realm, name, track));
             },
         );
     }
@@ -354,8 +505,7 @@ impl MediaSource {
         if let Some((start, end)) = self.live_seekable_range.get()
             && !media_element.is_null()
         {
-            // SAFETY: The media element is live.
-            unsafe { web_media_source_set_live_seekable_range(media_element, true, start, end) };
+            set_live_seekable_range_of_media_element(media_element, Some((start, end)));
         }
 
         // AD-HOC: Notify all demuxers that we have new data coming in and cannot consider the end of the buffer to be
@@ -525,9 +675,14 @@ impl MediaSource {
             return Err(dom_exception("NotSupportedError", "Unsupported MIME type"));
         }
 
-        // FIXME: 3. If the user agent can't handle any more SourceBuffer objects or if creating a SourceBuffer
-        //           based on type would result in an unsupported SourceBuffer configuration, then throw a
-        //           QuotaExceededError exception and abort these steps.
+        // 3. If the user agent can't handle any more SourceBuffer objects or if creating a SourceBuffer based on type
+        //    would result in an unsupported SourceBuffer configuration, then throw a QuotaExceededError exception and
+        //    abort these steps.
+        // FIXME: Check whether type would result in an unsupported SourceBuffer configuration.
+        if !self.can_create_source_buffer() {
+            let message = Utf16String::from_ascii(b"Too many SourceBuffers");
+            return Err(Throw::new(Value::from_object(quota_exceeded_error::create(cx.realm(), message))).into());
+        }
 
         // 4. If the readyState attribute is not in the "open" state then throw an InvalidStateError exception and abort these steps.
         if self.ready_state.get() != ReadyState::Open {
@@ -861,6 +1016,8 @@ impl MediaSource {
             source_buffer.set_reached_end_of_stream(true);
         }
 
+        // AD-HOC: The media element runs the steps for an error in a media element task, since the append error
+        //         algorithm runs this algorithm from within a callback of the media client.
         match error {
             // 3. If error is not set:
             None => {
@@ -878,23 +1035,53 @@ impl MediaSource {
                 // FIXME: Signal to the HTMLMediaElement that all data has been provided.
             }
             // 4. If error is set to "network":
+            //    Use the mirror if necessary algorithm to run the following steps in Window:
+            // NB: Only a MediaSource constructed in a Window can be attached, so the steps run here.
             Some(EndOfStreamError::Network) => {
-                // FIXME: If the HTMLMediaElement's readyState attribute equals HAVE_NOTHING:
-                //            Run the "If the media data cannot be fetched at all" steps of the resource fetch algorithm.
-                //        Otherwise:
-                //            Run the "If the connection is interrupted after some media data has been received" steps
-                //            of the resource fetch algorithm.
+                // If the HTMLMediaElement's readyState attribute equals HAVE_NOTHING
+                if self.media_element_ready_state_is_have_nothing() {
+                    // Run the "If the media data cannot be fetched at all, due to network errors, causing the user
+                    // agent to give up trying to fetch the resource" steps of the resource fetch algorithm's media
+                    // data processing steps list.
+                    self.queue_media_element_failure_steps(MediaSourceFailureSteps::MediaDataCannotBeFetched);
+                }
+                // If the HTMLMediaElement's readyState attribute is greater than HAVE_NOTHING
+                else {
+                    // Run the "If the connection is interrupted after some media data has been received, causing the
+                    // user agent to give up trying to fetch the resource" steps of the resource fetch algorithm's
+                    // media data processing steps list.
+                    self.queue_media_element_failure_steps(MediaSourceFailureSteps::ConnectionInterrupted);
+                }
             }
             // 5. If error is set to "decode":
+            //    Use the mirror if necessary algorithm to run the following steps in Window:
+            // NB: Only a MediaSource constructed in a Window can be attached, so the steps run here.
             Some(EndOfStreamError::Decode) => {
-                // FIXME: If the HTMLMediaElement's readyState attribute equals HAVE_NOTHING:
-                //            Run the "If the media data can be fetched but is found by inspection to be in an
-                //            unsupported format" steps of the resource fetch algorithm.
-                //        Otherwise:
-                //            Run the "If the media data can be fetched but has fatal network errors" steps of the
-                //            resource fetch algorithm.
+                // If the HTMLMediaElement's readyState attribute equals HAVE_NOTHING
+                if self.media_element_ready_state_is_have_nothing() {
+                    // Run the "If the media data can be fetched but is found by inspection to be in an unsupported
+                    // format, or can otherwise not be rendered at all" steps of the resource fetch algorithm's media
+                    // data processing steps list.
+                    self.queue_media_element_failure_steps(MediaSourceFailureSteps::UnsupportedFormat);
+                }
+                // If the HTMLMediaElement's readyState attribute is greater than HAVE_NOTHING
+                else {
+                    // Run the "If the media data is corrupted" steps of the resource fetch algorithm's media data
+                    // processing steps list.
+                    self.queue_media_element_failure_steps(MediaSourceFailureSteps::MediaDataIsCorrupted);
+                }
             }
         }
+    }
+
+    fn media_element_ready_state_is_have_nothing(&self) -> bool {
+        // SAFETY: The media element is live.
+        unsafe { web_media_source_media_element_ready_state_is_have_nothing(self.media_element()) }
+    }
+
+    fn queue_media_element_failure_steps(&self, failure_steps: MediaSourceFailureSteps) {
+        // SAFETY: The media element is live.
+        unsafe { web_media_source_queue_media_element_failure_steps(self.media_element(), failure_steps) }
     }
 
     pub(crate) fn duration_value(&self) -> f64 {
@@ -986,8 +1173,21 @@ impl MediaSource {
         // FIXME: Mirror to the Window when workers are supported.
         //        Update the media element's duration to new duration.
         //        Run the HTMLMediaElement duration change algorithm.
+        // NB: The element seeks if its playback position is past the new duration, and that seek reads the seekable
+        //     ranges, which the playback manager computes from the duration. So the playback manager gets the new
+        //     duration first, but the element compares the position from before the change: The playback manager caps
+        //     a pending seek's target at its duration. An infinite duration, a live stream's, is unbounded for the
+        //     playback manager.
+        let media_element = self.media_element();
         // SAFETY: The media element is live.
-        unsafe { web_media_source_run_media_element_duration_change(self.media_element(), new_duration) };
+        let playback_position = unsafe { web_html_media_element_current_playback_position(media_element) };
+        let mut duration = Duration::max();
+        if !new_duration.is_infinite() {
+            duration = Duration::from_seconds_f64(new_duration);
+        }
+        playback_manager_of(media_element).set_duration(duration);
+        // SAFETY: The media element is live.
+        unsafe { web_media_source_media_element_duration_changed(media_element, new_duration, playback_position) };
     }
 
     // https://w3c.github.io/media-source/#dom-mediasource-setliveseekablerange
@@ -1007,8 +1207,7 @@ impl MediaSource {
         // 3. Set [[live seekable range]] to be a new normalized TimeRanges object containing a single range whose start
         //    position is start and end position is end.
         self.live_seekable_range.set(Some((start, end)));
-        // SAFETY: The media element is live.
-        unsafe { web_media_source_set_live_seekable_range(self.media_element(), true, start, end) };
+        set_live_seekable_range_of_media_element(self.media_element(), Some((start, end)));
         Ok(())
     }
 
@@ -1022,8 +1221,7 @@ impl MediaSource {
         // 2. If [[live seekable range]] contains a range, then set [[live seekable range]] to be a new empty TimeRanges
         //    object.
         self.live_seekable_range.set(None);
-        // SAFETY: The media element is live.
-        unsafe { web_media_source_set_live_seekable_range(self.media_element(), false, 0.0, 0.0) };
+        set_live_seekable_range_of_media_element(self.media_element(), None);
         Ok(())
     }
 

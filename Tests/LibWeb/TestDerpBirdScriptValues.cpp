@@ -2,7 +2,6 @@
 #include <LibJS/Script.h>
 #include <LibWeb/Page/DerpBirdScriptValues.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
-#include <LibJS/Runtime/Intrinsics.h>
 #include <LibWebView/WebUI/DerpBirdValueStore.h>
 #include <LibWeb/Page/DerpBirdValueCodec.h>
 #include <LibWeb/Page/DerpBirdValueKey.h>
@@ -69,15 +68,15 @@ TEST_CASE(derpbird_value_codec_retains_types_graphs_and_utf16)
     EXPECT(!MUST(store->get("script"_string, "not-stored"_string)).has_value());
     // Restoring into another script realm must use that realm's objects, never
     // share source-realm prototypes or arrays through the persistence boundary.
-    auto depth = realm.vm().execution_context_stack().size();
+    auto depth = Web::derpbird_js_execution_context_stack_size();
     auto target = Web::derpbird_realm_for_window(Web::Bindings::create_a_window_for_testing(), nullptr);
     ScopeGuard restore_context = [&] {
-        while (realm.vm().execution_context_stack().size() > depth)
+        while (Web::derpbird_js_execution_context_stack_size() > depth)
             realm.vm().pop_execution_context();
     };
     auto cross_realm = MUST(Web::decode_derpbird_value(realm.vm(), encoded.bytes(), *target));
-    EXPECT(cross_realm.as_object().prototype() == target->intrinsics().object_prototype().ptr());
-    EXPECT(MUST(cross_realm.as_object().get("array"_utf16_fly_string)).as_object().prototype() == target->intrinsics().array_prototype().ptr());
+    EXPECT(Web::derpbird_js_object_prototype_of(cross_realm.as_object()) == Web::derpbird_js_object_prototype(*target));
+    EXPECT(Web::derpbird_js_object_prototype_of(MUST(cross_realm.as_object().get("array"_utf16_fly_string)).as_object()) == Web::derpbird_js_array_prototype(*target));
     EXPECT(&cross_realm.as_object() != &source.as_object());
 }
 
@@ -111,7 +110,7 @@ TEST_CASE(derpbird_value_keys_preserve_js_strings_across_protocol_and_sqlite)
              "'\\ud800'"_utf16, "'\\udc00'"_utf16, "'\\ufffd'"_utf16,
              "'\\ud83d\\ude80'"_utf16, "'é'"_utf16, "'e\\u0301'"_utf16,
              "'u16:ANg='"_utf16, "'u8:normal'"_utf16 }) {
-        auto key = evaluate_value_script(realm, expression).as_string().utf16_string();
+        auto key = MUST(evaluate_value_script(realm, expression).to_utf16_string(realm.vm()));
         auto encoded = MUST(Web::DerpBirdValueKey::encode(key.utf16_view()));
         EXPECT(!encoded_keys.contains(encoded));
         encoded_keys.set(encoded);
@@ -152,15 +151,15 @@ TEST_CASE(derpbird_value_key_codec_rejects_aliases_corruption_and_quota_overflow
     for (auto invalid : { "key"sv, "u16:QQA="sv, "u16:ANg"sv, "u16: ANg="sv, "u16:AA=="sv, "u16:!!!="sv, "u16:"sv })
         EXPECT(Web::DerpBirdValueKey::decode(MUST(String::from_utf8(invalid))).is_error());
     auto& realm = *Web::derpbird_realm_for_window(*principal_test_window().window, nullptr);
-    auto boundary = evaluate_value_script(realm, "'x'.repeat(1021)"_utf16).as_string().utf16_string();
+    auto boundary = MUST(evaluate_value_script(realm, "'x'.repeat(1021)"_utf16).to_utf16_string(realm.vm()));
     auto encoded_boundary = MUST(Web::DerpBirdValueKey::encode(boundary.utf16_view()));
     EXPECT_EQ(encoded_boundary.bytes().size(), 1024u);
-    auto oversized = evaluate_value_script(realm, "'x'.repeat(1022)"_utf16).as_string().utf16_string();
+    auto oversized = MUST(evaluate_value_script(realm, "'x'.repeat(1022)"_utf16).to_utf16_string(realm.vm()));
     EXPECT(Web::DerpBirdValueKey::encode(oversized.utf16_view()).is_error());
-    auto surrogate_boundary = evaluate_value_script(realm, "'\\ud800'.repeat(382)"_utf16).as_string().utf16_string();
+    auto surrogate_boundary = MUST(evaluate_value_script(realm, "'\\ud800'.repeat(382)"_utf16).to_utf16_string(realm.vm()));
     auto encoded_surrogate_boundary = MUST(Web::DerpBirdValueKey::encode(surrogate_boundary.utf16_view()));
     EXPECT_EQ(encoded_surrogate_boundary.bytes().size(), 1024u);
-    auto surrogate_overflow = evaluate_value_script(realm, "'\\ud800'.repeat(383)"_utf16).as_string().utf16_string();
+    auto surrogate_overflow = MUST(evaluate_value_script(realm, "'\\ud800'.repeat(383)"_utf16).to_utf16_string(realm.vm()));
     EXPECT(Web::DerpBirdValueKey::encode(surrogate_overflow.utf16_view()).is_error());
 }
 
@@ -178,10 +177,10 @@ TEST_CASE(derpbird_value_key_js_conversion_propagates_exceptions_and_side_effect
 }
 
 
-static void value_microtask_checkpoint(JS::VM& vm)
+static void value_microtask_checkpoint(JS::VM&)
 {
-    vm.save_execution_context_stack();
-    ScopeGuard restore = [&] { vm.restore_execution_context_stack(); };
+    Web::derpbird_js_save_execution_context_stack();
+    ScopeGuard restore = [] { Web::derpbird_js_restore_execution_context_stack(); };
     Web::HTML::perform_a_microtask_checkpoint();
 }
 
@@ -198,7 +197,7 @@ TEST_CASE(derpbird_value_promises_queue_in_order_and_preserve_defaults)
             queue.append({ move(payload), move(completion) });
             return {};
         }, [&] { return active; });
-    auto gm = JS::Object::create(realm, realm.intrinsics().object_prototype());
+    auto gm = JS::Object::create(realm, Web::derpbird_js_object_prototype(realm));
     api->install(*gm, { "GM.getValue"_string, "GM.setValue"_string, "GM.deleteValue"_string, "GM.listValues"_string });
     realm.global_object().define_direct_property("derpGM"_utf16_fly_string, gm, JS::default_attributes);
     evaluate_value_script(realm, R"JS(
@@ -295,7 +294,7 @@ TEST_CASE(derpbird_value_promises_recheck_limits_and_revocation_after_getters)
     size_t sends = 0;
     auto api = Values::create(realm, "script"_string,
         [&](ByteBuffer, Values::Completion) -> ErrorOr<void> { ++sends; return {}; }, [&] { return active->value; });
-    auto gm = JS::Object::create(realm, realm.intrinsics().object_prototype());
+    auto gm = JS::Object::create(realm, Web::derpbird_js_object_prototype(realm));
     api->install(*gm, { "GM.getValue"_string, "GM.setValue"_string });
     realm.global_object().define_direct_property("derpBoundedGM"_utf16_fly_string, gm, JS::default_attributes);
     evaluate_value_script(realm, R"JS(
@@ -313,7 +312,7 @@ TEST_CASE(derpbird_value_promises_recheck_limits_and_revocation_after_getters)
 
     auto revoked_api = Values::create(realm, "script"_string,
         [&](ByteBuffer, Values::Completion) -> ErrorOr<void> { ++sends; return {}; }, [&] { return active->value; });
-    auto revoked_gm = JS::Object::create(realm, realm.intrinsics().object_prototype());
+    auto revoked_gm = JS::Object::create(realm, Web::derpbird_js_object_prototype(realm));
     revoked_api->install(*revoked_gm, { "GM.setValue"_string });
     realm.global_object().define_direct_property("derpRevokedGM"_utf16_fly_string, revoked_gm, JS::default_attributes);
     auto revoke = JS::NativeFunction::create(realm, GC::create_function(realm.vm().heap(), GC::captures(active), [](auto& active, JS::VM&) -> JS::ThrowCompletionOr<JS::Value> {
@@ -342,7 +341,7 @@ TEST_CASE(derpbird_value_promises_reject_failures_and_retry_open)
             callbacks.append(move(completion));
             return {};
         }, [] { return true; });
-    auto gm = JS::Object::create(realm, realm.intrinsics().object_prototype());
+    auto gm = JS::Object::create(realm, Web::derpbird_js_object_prototype(realm));
     api->install(*gm, { "GM.getValue"_string });
     realm.global_object().define_direct_property("derpFailureGM"_utf16_fly_string, gm, JS::default_attributes);
     evaluate_value_script(realm, "globalThis.valueErrors=0; derpFailureGM.getValue('x').catch(()=>valueErrors++)"_utf16);
@@ -379,7 +378,7 @@ TEST_CASE(derpbird_value_batch_promises_types_defaults_and_atomic_preparation)
         [&](ByteBuffer payload, Values::Completion completion) -> ErrorOr<void> {
             queue.append({ move(payload), move(completion) }); return {};
         }, [] { return true; });
-    auto gm = JS::Object::create(realm, realm.intrinsics().object_prototype());
+    auto gm = JS::Object::create(realm, Web::derpbird_js_object_prototype(realm));
     api->install(*gm, { "GM.getValues"_string, "GM.setValues"_string, "GM.deleteValues"_string });
     realm.global_object().define_direct_property("batchGM"_utf16_fly_string, gm, JS::default_attributes);
     evaluate_value_script(realm, R"JS(
@@ -468,7 +467,7 @@ TEST_CASE(derpbird_value_listeners_deliver_remove_and_revoke)
             completion(MUST(Protocol::encode(response)));
             return {};
         }, [&] { return active; });
-    auto gm = JS::Object::create(realm, realm.intrinsics().object_prototype());
+    auto gm = JS::Object::create(realm, Web::derpbird_js_object_prototype(realm));
     api->install(*gm, { "GM.addValueChangeListener"_string, "GM.removeValueChangeListener"_string });
     realm.global_object().define_direct_property("listenerGM"_utf16_fly_string, gm, JS::default_attributes);
     evaluate_value_script(realm, R"JS(
@@ -513,7 +512,7 @@ TEST_CASE(derpbird_value_listener_roots_pending_quota_and_reentrant_close)
     auto api = Values::create(realm, "listener-roots"_string,
         [&](ByteBuffer payload, Values::Completion completion) -> ErrorOr<void> { queue.append({ move(payload), move(completion) }); return {}; },
         [] { return true; });
-    auto gm = JS::Object::create(realm, realm.intrinsics().object_prototype());
+    auto gm = JS::Object::create(realm, Web::derpbird_js_object_prototype(realm));
     api->install(*gm, { "GM.addValueChangeListener"_string });
     realm.global_object().define_direct_property("rootedListenerGM"_utf16_fly_string, gm, JS::default_attributes);
     auto revoke = JS::NativeFunction::create(realm, GC::create_function(realm.vm().heap(), GC::captures(api->make_weak_ptr()), [](auto& weak, JS::VM& vm) -> JS::ThrowCompletionOr<JS::Value> {

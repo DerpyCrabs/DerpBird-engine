@@ -7,55 +7,23 @@
 
 //! StylePropertyMap, https://drafts.css-houdini.org/css-typed-om-1/#stylepropertymap
 
-use core::ffi::c_void;
-
 use ak::Utf16String;
 use libjs_rust::api::{MarkedVec, Trace, Vm};
-use libweb_rust::typed_om::{RetainedStyleValue, property_is_shorthand};
+use libweb_rust::typed_om::{RetainedStyleValue, property_is_shorthand, property_map_rejects_value};
 
+use super::css_style_declaration::CSSStyleDeclaration;
+use super::css_style_properties::CSSStyleProperties;
 use super::css_style_value::AnyCSSStyleValue;
-use super::style_property_map_read_only::{Property, SERIALIZATION_MODE_NORMAL, StylePropertyMapReadOnly};
+use super::style_property_map_read_only::{
+    Property, SERIALIZATION_MODE_NORMAL, SERIALIZATION_MODE_NORMAL_FOR_REPARSE, StylePropertyMapReadOnly,
+};
 use super::typed_om::{comma_separated_style_value_list, parse_values, to_rust_string};
 use crate::bindings::conversions::UsvString;
-use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::css::css_style_value::PerformTypeCheck;
 
-unsafe extern "C" {
-    fn web_css_style_map_parse(declaration: *mut c_void, property_id: u16, css_text: usize) -> *const c_void;
-    fn web_css_style_map_declared_value(declaration: *mut c_void, name: usize) -> *const c_void;
-    fn web_css_style_map_set_value(
-        declaration: *mut c_void,
-        name: usize,
-        value: *const c_void,
-        message: *mut usize,
-    ) -> u8;
-    fn web_css_style_map_remove(declaration: *mut c_void, name: usize, message: *mut usize) -> u8;
-    fn web_css_style_map_clear(declaration: *mut c_void, message: *mut usize) -> u8;
-}
-
-/// What a change to a declaration reported, as the ChangeResult of C++.
-const CHANGE_RESULT_SUCCESS: u8 = 0;
-const CHANGE_RESULT_TYPE_ERROR: u8 = 1;
-
-/// Runs a change to a declaration, which writes a message if it fails.
-fn change_declaration(change: impl FnOnce(*mut usize) -> u8) -> WebIdlResult<()> {
-    let mut message = 0;
-    let result = change(&raw mut message);
-    if result == CHANGE_RESULT_SUCCESS {
-        return Ok(());
-    }
-    // SAFETY: C++ hands over a reference to a string when a change fails.
-    let message = unsafe { Utf16String::from_raw_owned(message) };
-    if result == CHANGE_RESULT_TYPE_ERROR {
-        return Err(Exception::TypeError(message));
-    }
-    Err(Exception::Dom("NoModificationAllowedError", message))
-}
-
-/// The union (CSSStyleValue or USVString) of CSS/StylePropertyMap.idl.
 #[derive(Clone, Trace)]
 pub(crate) enum CSSStyleValueOrUSVString {
     CSSStyleValue(AnyCSSStyleValue),
@@ -72,14 +40,6 @@ fn any_have_non_matching_associated_property(property: &Utf16String, values: &[C
             .associated_property()
             .is_some_and(|associated_property| associated_property != property)
     })
-}
-
-/// The value of the text according to the grammar of the property, parsed for the declaration if one is given.
-fn parse(declaration: *mut c_void, property_id: u16, css_text: Utf16String) -> Option<RetainedStyleValue> {
-    // SAFETY: The declaration is live or null, and this hands over a reference to the string.
-    let value = unsafe { web_css_style_map_parse(declaration, property_id, css_text.into_raw()) };
-    // SAFETY: C++ hands over a strong reference, if it parsed the value.
-    (!value.is_null()).then(|| unsafe { RetainedStyleValue::from_raw(value) })
 }
 
 fn is_custom_property(property: &Property) -> bool {
@@ -143,7 +103,7 @@ fn create_an_internal_representation(
         // If value does not match the grammar of a list-valued property iteration of property, throw a TypeError.
         // NB: A property's component types do not establish that a numeric value alone matches its whole grammar.
         let serialized_value = internal_representation.serialize(SERIALIZATION_MODE_NORMAL);
-        if parse(core::ptr::null_mut(), property.id, serialized_value).is_none() {
+        if libweb_rust::typed_om::parse_value_for_property(property.id, &serialized_value).is_none() {
             return Err(Exception::type_error(
                 "Numeric value does not match the property's grammar",
             ));
@@ -159,7 +119,7 @@ fn create_an_internal_representation(
         )
     {
         let serialized_value = internal_representation.serialize(SERIALIZATION_MODE_NORMAL);
-        if let Some(items) = parse(core::ptr::null_mut(), property.id, serialized_value)
+        if let Some(items) = libweb_rust::typed_om::parse_value_for_property(property.id, &serialized_value)
             .and_then(|parsed_value| parsed_value.value_list_items())
             && let [item] = items.as_slice()
         {
@@ -177,7 +137,7 @@ fn create_an_internal_representation(
 }
 
 fn normalize_overflow_clip_margin_internal_representation(
-    declaration: *mut c_void,
+    declaration: &CSSStyleDeclaration,
     property: &Property,
     value: RetainedStyleValue,
 ) -> WebIdlResult<RetainedStyleValue> {
@@ -201,8 +161,9 @@ fn normalize_overflow_clip_margin_internal_representation(
     // https://drafts.css-houdini.org/css-typed-om-1/#create-an-internal-representation
     // If value is a CSSStyleValue subclass, if value does not match the grammar of a list-valued property
     // iteration of property, throw a TypeError.
-    let serialized_value = value.serialize(SERIALIZATION_MODE_NORMAL);
-    parse(declaration, property.id, serialized_value.clone()).ok_or_else(|| {
+    // NB: The serialization keeps the exact numbers, since it is parsed back into the value.
+    let serialized_value = value.serialize(SERIALIZATION_MODE_NORMAL_FOR_REPARSE);
+    declaration.parse_value(property.id, &serialized_value).ok_or_else(|| {
         Exception::type_error(&format!(
             "Property '{property_name}' does not accept the value '{}'",
             to_rust_string(&serialized_value)
@@ -232,7 +193,7 @@ fn should_wrap_value_in_list(property: &Property, value: &RetainedStyleValue) ->
 ///         either the keyword on its own, as for `box-shadow: none`, or a list with the identifier as its only item, as
 ///         for `container-name: foo`. So we parse it as a value of the property.
 fn parsed_identifier_value(
-    declaration: *mut c_void,
+    declaration: &CSSStyleDeclaration,
     property: &Property,
     value: &RetainedStyleValue,
 ) -> Option<RetainedStyleValue> {
@@ -242,7 +203,7 @@ fn parsed_identifier_value(
     if !value.is_custom_ident() && !(value.is_keyword() && !value.is_css_wide_keyword()) {
         return None;
     }
-    parse(declaration, property.id, value.serialize(SERIALIZATION_MODE_NORMAL))
+    declaration.parse_value(property.id, &value.serialize(SERIALIZATION_MODE_NORMAL))
 }
 
 /// AD-HOC: Our parser represents the track sizes of grid-auto-columns and grid-auto-rows as a single track size list,
@@ -280,24 +241,25 @@ impl Inherits<StylePropertyMapReadOnly> for StylePropertyMap {
 }
 
 impl StylePropertyMap {
-    pub(crate) fn create(vm: &Vm, declaration: CppCell) -> Ref<Self> {
+    pub(crate) fn create(vm: &Vm, declaration: Ref<CSSStyleProperties>) -> Ref<Self> {
         allocate(vm, |_| Self {
             read_only: StylePropertyMapReadOnly::new_declared(declaration),
         })
     }
 
     fn set_property_style_value(&self, property: &Property, value: RetainedStyleValue) -> WebIdlResult<()> {
-        change_declaration(|message| {
-            // SAFETY: The declaration is live, and this hands over references to the string and the value.
-            unsafe {
-                web_css_style_map_set_value(
-                    self.read_only.declaration(),
-                    property.name.clone().into_raw(),
-                    value.into_raw(),
-                    message,
-                )
-            }
-        })
+        if property_map_rejects_value(property.id, &value) {
+            return Err(Exception::type_error(&format!(
+                "Setting {} to '{}' is not allowed.",
+                to_rust_string(&property.name),
+                to_rust_string(&value.serialize(SERIALIZATION_MODE_NORMAL))
+            )));
+        }
+        self.read_only.declared().change_declarations(|block| {
+            block.cssom_append(property.id, &property.name, value);
+            true
+        });
+        Ok(())
     }
 
     // https://drafts.css-houdini.org/css-typed-om-1/#dom-stylepropertymap-set
@@ -353,7 +315,7 @@ impl StylePropertyMap {
         //        https://github.com/w3c/css-houdini-drafts/issues/1157
 
         // 6. Let props be the value of this’s [[declarations]] internal slot.
-        let props = self.read_only.declaration();
+        let props = self.read_only.declared();
 
         // 8. Let values to set be an empty list.
         let mut values_to_set = Vec::with_capacity(values.len());
@@ -440,14 +402,9 @@ impl StylePropertyMap {
         //        https://github.com/w3c/css-houdini-drafts/issues/1157
 
         // 6. Let props be the value of this’s [[declarations]] internal slot.
-        let props = self.read_only.declaration();
 
         // 7. If props[property] does not exist, set props[property] to an empty list.
-        // SAFETY: The declaration is live, and this hands over a reference to the string.
-        let existing_value = unsafe { web_css_style_map_declared_value(props, property.name.clone().into_raw()) };
-        // SAFETY: C++ hands over a strong reference, if the property has a value.
-        let existing_value =
-            (!existing_value.is_null()).then(|| unsafe { RetainedStyleValue::from_raw(existing_value) });
+        let existing_value = self.read_only.declared_value(&property);
 
         // 8. If props[property] contains a var() reference, throw a TypeError.
         if existing_value.as_ref().is_some_and(RetainedStyleValue::is_unresolved) {
@@ -501,10 +458,10 @@ impl StylePropertyMap {
         let property = Property::from_name(&property.into_utf16_string())?;
 
         // 3. If this’s [[declarations]] internal slot contains property, remove it.
-        change_declaration(|message| {
-            // SAFETY: The declaration is live, and this hands over a reference to the string.
-            unsafe { web_css_style_map_remove(self.read_only.declaration(), property.name.into_raw(), message) }
-        })
+        self.read_only
+            .declared()
+            .remove_declared_property(property.id, &property.name);
+        Ok(())
     }
 
     // https://drafts.css-houdini.org/css-typed-om-1/#dom-stylepropertymap-clear
@@ -512,9 +469,10 @@ impl StylePropertyMap {
         // The clear() method, when called on a StylePropertyMap this, must perform the following steps:
 
         // 1. Remove all of the declarations in this’s [[declarations]] internal slot.
-        change_declaration(|message| {
-            // SAFETY: The declaration is live.
-            unsafe { web_css_style_map_clear(self.read_only.declaration(), message) }
-        })
+        self.read_only.declared().change_declarations(|block| {
+            block.cssom_clear();
+            true
+        });
+        Ok(())
     }
 }

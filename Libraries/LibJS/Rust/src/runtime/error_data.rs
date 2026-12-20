@@ -6,6 +6,7 @@
 
 use core::cell::Cell;
 use core::ops::ControlFlow;
+use liballocator::Vector;
 
 use ak::Utf16String;
 use libgc_api::Trace;
@@ -16,6 +17,7 @@ use crate::layout::cell::{CellHeader, Gc};
 use crate::layout::object::Object;
 use crate::layout::realm::Realm;
 use crate::layout::value::Value;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::function_object::FunctionObject;
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::weak_map::WeakMap;
@@ -86,7 +88,7 @@ pub fn stack_trace_limit(vm: &Vm, realm: Option<Gc<Realm>>) -> Option<usize> {
         return Some(DEFAULT_STACK_TRACE_LIMIT as usize);
     };
     let error_constructor = realm.intrinsics().error_constructor(vm);
-    let value = error_constructor.storage_get(vm, &vm.names.stackTraceLimit)?.value;
+    let value = error_constructor.storage_get(vm, &NAMES.stackTraceLimit)?.value;
     if value.is_int32() {
         return Some(usize::try_from(value.as_i32()).unwrap_or(0));
     }
@@ -368,9 +370,9 @@ impl ErrorData {
             return Utf16String::default();
         }
 
-        let mut stack_string_builder: Vec<u16> = Vec::new();
+        let mut stack_string_builder: Vector<u16> = Vector::new();
 
-        let append_frame = |builder: &mut Vec<u16>, frame: &TracebackFrame| {
+        let append_frame = |builder: &mut Vector<u16>, frame: &TracebackFrame| {
             let function_name = Utf16View::of_string(&frame.function_name);
             let (filename, line, column) = frame.source_position();
             if syntax == StackFrameSyntax::AtSign {
@@ -463,9 +465,6 @@ pub struct ErrorDataCell {
 
 define_cell!(ErrorDataCell, Other, external_memory_size: external_memory_size);
 
-/// Where an error data cell keeps its error data.
-pub const ERROR_DATA_CELL_ERROR_DATA_OFFSET: usize = core::mem::offset_of!(ErrorDataCell, error_data);
-
 impl ExternalMemorySize for ErrorDataCell {
     fn external_memory_size(&self) -> usize {
         self.error_data.external_memory_size()
@@ -486,11 +485,6 @@ impl ErrorDataCell {
             return Self::create(vm, ErrorData::without_frames(), None);
         };
         Self::create(vm, ErrorData::new(vm, Some(realm)), Some(realm))
-    }
-
-    /// Error data with every frame of the call stack, as ErrorData::with_whole_stack() has.
-    pub fn capture_whole_stack(vm: &Vm) -> Gc<ErrorDataCell> {
-        Self::create(vm, ErrorData::with_whole_stack(vm), vm.current_realm())
     }
 
     /// Error data for an exception whose source location came from another agent.

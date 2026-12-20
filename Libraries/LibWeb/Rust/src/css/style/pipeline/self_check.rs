@@ -130,7 +130,7 @@ pub(super) fn pseudo_element_name(kind: u8) -> String {
 
 pub(super) fn pseudo_element_target_name(target: super::PseudoElementTarget) -> String {
     match target.is_custom_highlight() {
-        true => format!("::highlight() of atom {}", target.highlight_name.0),
+        true => format!("::highlight() of atom {}", target.name.0),
         false => pseudo_element_name(target.kind),
     }
 }
@@ -698,7 +698,7 @@ mod tests {
         let mut live = engine.retained.live_style.take().expect("the engine is live");
         let mut cells = RecordCells::default();
         cells.reserve(engine.retained.projection.element_slot_count());
-        Records::new(&engine.retained, &cells, None).insert(nodes[1], seeded, nodes[1], None);
+        Records::new(&engine.retained, &cells, None).insert(nodes[1], seeded, None);
         live.records
             .absorb(&mut cells, &[nodes[1]], None, &mut Default::default());
         engine.retained.live_style = Some(live);

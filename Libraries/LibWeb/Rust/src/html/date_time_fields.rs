@@ -10,8 +10,8 @@
 //!     and with the separators the user's locale uses. Each field is edited on its own with the keyboard, and the
 //!     value only becomes non-empty once every field holds a number.
 //!
-//! C++ makes the container of the fields as it builds the shadow tree of the input, and hands each mousedown event at
-//! it to rust_html_input_date_time_fields_mousedown(). The fields are the span elements among the children of the
+//! The container of the fields is made with the shadow tree of the input, see html/input_shadow_tree.rs, and C++ hands
+//! each mousedown event at it to rust_html_input_date_time_fields_mousedown(). The fields are the span elements among the children of the
 //! container, in order, each holding one text node, and the text nodes between them are the separators.
 
 use crate::dom::dispatch::{CHANGE, EVENT_INIT_BUBBLES, fire_an_event};
@@ -20,13 +20,15 @@ use core::cell::OnceCell;
 use core::cell::RefCell;
 
 use crate::dom::attributes::set_an_attribute_value;
+use crate::dom::element::as_element;
 use crate::dom::element_core::INPUT_TYPE_STATE_DATE;
 use crate::dom::element_core::INPUT_TYPE_STATE_LOCAL_DATE_AND_TIME;
 use crate::dom::element_core::INPUT_TYPE_STATE_MONTH;
 use crate::dom::element_core::INPUT_TYPE_STATE_TIME;
 use crate::dom::element_core::INPUT_TYPE_STATE_WEEK;
+use crate::dom::element_factory;
+use crate::dom::element_factory::CreatedElementName;
 use crate::dom::hooks;
-use crate::dom::hooks::CreatedElementName;
 use crate::dom::hooks::DATE_TIME_PATTERN_DAY;
 use crate::dom::hooks::DATE_TIME_PATTERN_HOUR;
 use crate::dom::hooks::DATE_TIME_PATTERN_MINUTE;
@@ -34,14 +36,11 @@ use crate::dom::hooks::DATE_TIME_PATTERN_MONTH;
 use crate::dom::hooks::DATE_TIME_PATTERN_SECOND;
 use crate::dom::hooks::DATE_TIME_PATTERN_YEAR;
 use crate::dom::hooks::DateTimePartKind;
-use crate::dom::hooks::InputStep;
 use crate::dom::node::NodeCell;
 use crate::dom::node_core::NodeMember;
 use crate::dom::node_interface::replace_all_data;
 use crate::dom::node_objects::create_text;
 use crate::dom::node_ref::NodeRef;
-use crate::dom::pre_insert::PreInsertValidity;
-use crate::dom::pre_insert::pre_insert;
 use crate::dom::rare_extras::ensure_rare_extras;
 use crate::dom::rare_extras::rare_extras;
 use crate::dom::remove::remove_all_children;
@@ -49,17 +48,20 @@ use crate::dom::strings::BorrowedString;
 use crate::dom::strings::StringField;
 use crate::dom::strings::units_equal;
 use crate::dom::strings::units_equal_ascii;
-use crate::html::dates::is_leap_year;
 use crate::html::focus::focused_area;
+use crate::html::frameset::trim_ascii_space;
 use crate::html::input_interaction;
 use crate::html::input_interaction::UserInputValue;
+use crate::html::input_shadow_tree;
 use crate::html::input_state;
 use crate::html::presentational_hints::attribute_in_no_namespace;
+use crate::html::select_rendering::append;
 use crate::html::text_control::TEXT_CONTROL_DIRTY_VALUE;
 use crate::html::text_control::TEXT_CONTROL_USER_VALIDITY;
 use crate::html::text_control::relevant_value_was_changed;
 use crate::html::text_control::text_control_core;
 use crate::stage::MainThread;
+use ak::time::is_leap_year;
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
@@ -71,6 +73,10 @@ const SAMPLE_EPOCH_MILLISECONDS: f64 = 1793454965000.0; // 2026-10-31T13:56:05Z
 const FIELD_STYLE: &str = "font-variant-numeric: tabular-nums; border-radius: 2px;";
 const ACTIVE_FIELD_STYLE: &str =
     "font-variant-numeric: tabular-nums; border-radius: 2px; background-color: AccentColor; color: AccentColorText;";
+// The input is as wide as the widest text each of its fields can show, which a hidden row after the fields lists, so
+// that it keeps its width as its value changes.
+const SIZER_STYLE: &str = "display: block; height: 0; overflow: hidden; visibility: hidden;";
+const SIZER_FIELD_STYLE: &str = "display: inline-flex; flex-direction: column; font-variant-numeric: tabular-nums;";
 
 /// The component of the value of a date and time input that a field holds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -94,7 +100,7 @@ struct Field {
 
 /// The fields of a date and time input. No borrow of a RefCell here lasts across a DOM mutation, a hook or script.
 pub(crate) struct DateTimeFields {
-    /// The element of the shadow tree of the input that holds the fields, which C++ makes.
+    /// The element of the shadow tree of the input that holds the fields.
     container: NodeMember,
     fields: RefCell<Vec<Field>>,
     /// The names of the two day periods, for a morning and an afternoon hour, which a 12-hour clock shows.
@@ -148,7 +154,7 @@ fn state<'a>(input: NodeRef) -> Option<&'a DateTimeFields> {
 }
 
 /// The container of the fields of `input`, if its shadow tree has one.
-fn container(input: NodeRef) -> Option<NodeRef> {
+pub(crate) fn container(input: NodeRef) -> Option<NodeRef> {
     // SAFETY: The input keeps the container alive, see the Trace implementation above.
     state(input).and_then(|state| unsafe { NodeRef::from_member(&state.container) })
 }
@@ -252,22 +258,10 @@ fn is_ascii_whitespace_unit(unit: u16) -> bool {
     matches!(unit, 0x20 | 0x09 | 0x0A | 0x0B | 0x0C | 0x0D)
 }
 
-fn trim_ascii_whitespace(units: &[u16]) -> &[u16] {
-    let start = units
-        .iter()
-        .position(|&unit| !is_ascii_whitespace_unit(unit))
-        .unwrap_or(units.len());
-    let end = units
-        .iter()
-        .rposition(|&unit| !is_ascii_whitespace_unit(unit))
-        .map_or(start, |end| end + 1);
-    &units[start..end]
-}
-
 /// The integer that all of `units` but leading and trailing ASCII whitespace spell, as AK's to_number<i32>() parses
 /// it.
 fn parse_integer(units: &[u16]) -> Option<i32> {
-    let units = trim_ascii_whitespace(units);
+    let units = trim_ascii_space(units);
     let (negative, digits) = match units.first() {
         Some(&unit) if unit == u16::from(b'-') => (true, &units[1..]),
         Some(&unit) if unit == u16::from(b'+') => (false, &units[1..]),
@@ -349,11 +343,8 @@ fn want_seconds(main_thread: &MainThread<'_>, input: NodeRef) -> bool {
     }
 
     // NB: A step that is not a whole number of minutes lets the user pick seconds.
-    let element = input
-        .read(main_thread)
-        .as_element()
-        .expect("an input element is an element");
-    if let Some(step) = attribute_in_no_namespace(element, "step") {
+    let element = as_element(main_thread, input);
+    if let Some(step) = attribute_in_no_namespace(element, ak::fly_string_raw!("step")) {
         let parsed = match step.units() {
             ak::Utf16StringUnits::Ascii(units) | ak::Utf16StringUnits::Latin1(units) => parse_double(units),
             ak::Utf16StringUnits::Utf16(units) => parse_double(units),
@@ -391,12 +382,6 @@ fn split_dropping_empty<'a>(units: &'a [u16], separator: &[u16]) -> Vec<&'a [u16
     parts
 }
 
-/// Appends `child`, a node no tree holds, to `parent`, a node of the shadow tree of an input.
-fn append(main_thread: &mut MainThread<'_>, parent: NodeRef, child: NodeRef) {
-    let validity = pre_insert(main_thread, child, parent, None, &[child]);
-    debug_assert!(validity == PreInsertValidity::Valid, "the shadow tree takes the node");
-}
-
 /// A part of the row of fields: a field, or a separator.
 enum Part {
     Field(FieldKind),
@@ -414,6 +399,33 @@ fn field_kind_for_part(kind: DateTimePartKind) -> Option<FieldKind> {
         DateTimePartKind::Second => Some(FieldKind::Second),
         DateTimePartKind::DayPeriod => Some(FieldKind::DayPeriod),
     }
+}
+
+fn field_pattern(type_state: u8, show_seconds: bool) -> u8 {
+    let mut pattern = 0;
+    if type_state != INPUT_TYPE_STATE_TIME {
+        pattern |= DATE_TIME_PATTERN_YEAR | DATE_TIME_PATTERN_MONTH;
+        if type_state != INPUT_TYPE_STATE_MONTH {
+            pattern |= DATE_TIME_PATTERN_DAY;
+        }
+    }
+    if type_state == INPUT_TYPE_STATE_TIME || type_state == INPUT_TYPE_STATE_LOCAL_DATE_AND_TIME {
+        pattern |= DATE_TIME_PATTERN_HOUR | DATE_TIME_PATTERN_MINUTE;
+        if show_seconds {
+            pattern |= DATE_TIME_PATTERN_SECOND;
+        }
+    }
+    pattern
+}
+
+pub(crate) fn format_value(main_thread: &mut MainThread<'_>, input: NodeRef, milliseconds: f64) -> String {
+    let seconds = want_seconds(main_thread, input) || milliseconds % crate::html::dates::MS_PER_MINUTE != 0.0;
+    let pattern = field_pattern(input_state::type_state(input), seconds);
+    let mut text = String::new();
+    for (_, _, part) in hooks::format_date_time_parts(main_thread, pattern, &[milliseconds]) {
+        text.push_str(&String::from_utf16_lossy(&part.to_utf16()));
+    }
+    text
 }
 
 /// Builds the fields of `input` in its container again, for its type and its value.
@@ -436,19 +448,7 @@ fn create(main_thread: &mut MainThread<'_>, input: NodeRef) {
         parts.push(Part::Literal(ak::Utf16String::from_ascii(b", ")));
         parts.push(Part::Field(FieldKind::Year));
     } else {
-        let mut pattern = 0;
-        if type_state != INPUT_TYPE_STATE_TIME {
-            pattern |= DATE_TIME_PATTERN_YEAR | DATE_TIME_PATTERN_MONTH;
-            if type_state != INPUT_TYPE_STATE_MONTH {
-                pattern |= DATE_TIME_PATTERN_DAY;
-            }
-        }
-        if type_state == INPUT_TYPE_STATE_TIME || type_state == INPUT_TYPE_STATE_LOCAL_DATE_AND_TIME {
-            pattern |= DATE_TIME_PATTERN_HOUR | DATE_TIME_PATTERN_MINUTE;
-            if state.show_seconds.get() {
-                pattern |= DATE_TIME_PATTERN_SECOND;
-            }
-        }
+        let pattern = field_pattern(type_state, state.show_seconds.get());
 
         // NB: The names of the two day periods, as the formatter writes them for a morning and an afternoon hour.
         let samples: &[f64] = if pattern & DATE_TIME_PATTERN_HOUR != 0 {
@@ -472,9 +472,13 @@ fn create(main_thread: &mut MainThread<'_>, input: NodeRef) {
 
     let document = input.document();
     let has_day_period_names = state.day_period_names.borrow().len() == 2;
+    let sizer = element_factory::create_html_element(main_thread, document, CreatedElementName::Div);
+    set_style(main_thread, sizer, SIZER_STYLE);
     for part in parts {
         let kind = match part {
             Part::Literal(literal) => {
+                let sizer_text = create_text(main_thread, document, literal.clone());
+                append(main_thread, sizer, sizer_text);
                 let text = create_text(main_thread, document, literal);
                 append(main_thread, container, text);
                 continue;
@@ -485,19 +489,36 @@ fn create(main_thread: &mut MainThread<'_>, input: NodeRef) {
             continue;
         }
 
-        let element = hooks::create_html_element(main_thread, document, CreatedElementName::Span);
+        let element = element_factory::create_html_element(main_thread, document, CreatedElementName::Span);
         let text = create_text(main_thread, document, ak::Utf16String::default());
         append(main_thread, element, text);
+
+        let mut texts: Vec<u16> = field_placeholder(kind).encode_utf16().collect();
+        if kind == FieldKind::DayPeriod {
+            for name in state.day_period_names.borrow().iter() {
+                texts.push(u16::from(b'\n'));
+                texts.extend_from_slice(&name.to_utf16());
+            }
+        } else {
+            texts.push(u16::from(b'\n'));
+            texts.extend("0".repeat(if kind == FieldKind::Year { 6 } else { 2 }).encode_utf16());
+        }
+        let sizer_field = element_factory::create_html_element(main_thread, document, CreatedElementName::Span);
+        set_style(main_thread, sizer_field, SIZER_FIELD_STYLE);
+        let sizer_text = create_text(main_thread, document, ak::Utf16String::from_utf16(&texts));
+        append(main_thread, sizer_field, sizer_text);
+        append(main_thread, sizer, sizer_field);
         append(main_thread, container, element);
         state.fields.borrow_mut().push(Field { kind, value: None });
     }
+    append(main_thread, container, sizer);
 
     *state.shown_value.borrow_mut() = None;
     update(main_thread, input);
 }
 
 /// Has the fields of `input` show its value, where it changed since they last showed it.
-fn update(main_thread: &mut MainThread<'_>, input: NodeRef) {
+pub(crate) fn update(main_thread: &mut MainThread<'_>, input: NodeRef) {
     let Some(state) = state(input) else {
         return;
     };
@@ -601,7 +622,7 @@ fn update_elements(main_thread: &mut MainThread<'_>, input: NodeRef) {
         return;
     };
 
-    let is_focused = focused_area(main_thread, input.document()) == Some(input);
+    let is_focused = focused_area(input.document()) == Some(input);
     let mut index = 0;
     let mut child = container.first_child();
     while let Some(element) = child {
@@ -625,35 +646,30 @@ fn update_elements(main_thread: &mut MainThread<'_>, input: NodeRef) {
 
         let text_node = element.first_child().expect("a date and time field holds a text node");
         if !units_equal(text_node.read(main_thread).data().units(), text.as_units()) {
-            // SAFETY: The string lives for the call.
-            replace_all_data(main_thread, text_node, unsafe {
-                BorrowedString::from_raw(text.raw_identity())
-            });
+            replace_all_data(main_thread, text_node, BorrowedString::of(&text));
         }
 
         let is_active = is_focused && index == state.active_field.get();
         let style = if is_active { ACTIVE_FIELD_STYLE } else { FIELD_STYLE };
-        let has_style = attribute_in_no_namespace(
-            element
-                .read(main_thread)
-                .as_element()
-                .expect("a date and time field is an element"),
-            "style",
-        )
-        .is_some_and(|value: &StringField| units_equal_ascii(value.units(), style));
+        let has_style = attribute_in_no_namespace(as_element(main_thread, element), ak::fly_string_raw!("style"))
+            .is_some_and(|value: &StringField| units_equal_ascii(value.units(), style));
         if !has_style {
-            let local_name = ak::Utf16FlyString::from_utf8("style");
-            set_an_attribute_value(
-                main_thread,
-                element,
-                local_name.raw_identity(),
-                ak::Utf16String::from_ascii(style.as_bytes()),
-                0,
-                0,
-            );
+            set_style(main_thread, element, style);
         }
         index += 1;
     }
+}
+
+fn set_style(main_thread: &mut MainThread<'_>, element: NodeRef, style: &str) {
+    let local_name = ak::fly_string!("style");
+    set_an_attribute_value(
+        main_thread,
+        element,
+        local_name.raw_identity(),
+        ak::Utf16String::from_ascii(style.as_bytes()),
+        0,
+        0,
+    );
 }
 
 fn set_active_field(main_thread: &mut MainThread<'_>, input: NodeRef, index: usize) {
@@ -745,7 +761,7 @@ fn commit_value(main_thread: &mut MainThread<'_>, input: NodeRef, new_value: ak:
     core.set(TEXT_CONTROL_DIRTY_VALUE, true);
     core.replace_value(new_value);
     relevant_value_was_changed(main_thread, input);
-    hooks::input_step(main_thread, input, InputStep::UpdateShadowTree, false);
+    input_shadow_tree::update_shadow_tree(main_thread, input);
 
     // the user agent must queue an element task on the user interaction task source
     input_interaction::user_interaction_did_change_input_value(main_thread, input, UserInputValue::NotTyped);
@@ -967,73 +983,20 @@ fn field_count_of(input: NodeRef) -> usize {
     state(input).map_or(0, field_count)
 }
 
-/// Has `input` show its date and time fields in `container`, a new element of its shadow tree, for C++, which builds
-/// the shadow tree.
-///
-/// # Safety
-///
-/// The nodes must be live, the input a date and time input, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_input_create_date_time_fields(input: &NodeCell, container: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The nodes are live.
-    let (input, container) = unsafe {
-        (
-            NodeRef::from_cell(input, &main_thread),
-            NodeRef::from_cell(container, &main_thread),
-        )
-    };
-    let rarer = ensure_rare_extras(&mut main_thread, input).ensure_rarer();
+/// Has `input` show its date and time fields in `container`, a new element of its shadow tree.
+pub(crate) fn create_in(main_thread: &mut MainThread<'_>, input: NodeRef, container: NodeRef) {
+    let rarer = ensure_rare_extras(main_thread, input).ensure_rarer();
     let state = rarer.date_time_fields.0.get_or_init(Box::default);
     state.container.set(Some(container.pointer()));
-    create(&mut main_thread, input);
+    create(main_thread, input);
 }
 
-/// Forgets the date and time fields of `input`, whose shadow tree is gone, for C++.
-///
-/// # Safety
-///
-/// The input must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_input_forget_date_time_fields(input: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The input is live.
-    let input = unsafe { NodeRef::from_cell(input, &main_thread) };
+/// Forgets the date and time fields of `input`, whose shadow tree is gone.
+pub(crate) fn forget(input: NodeRef) {
     if let Some(state) = state(input) {
         state.container.set(None);
         state.fields.borrow_mut().clear();
     }
-}
-
-/// The container of the date and time fields of `input`, if its shadow tree has one, for C++.
-///
-/// # Safety
-///
-/// The input must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_input_date_time_fields_container(input: &NodeCell) -> Option<&NodeCell> {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The input is live.
-    let this = unsafe { NodeRef::from_cell(input, &main_thread) };
-    // SAFETY: The input keeps the container alive, for as long as the caller makes no call into C++.
-    container(this).map(|container| unsafe { &*core::ptr::from_ref(container.cell()) })
-}
-
-/// Has the date and time fields of `input` show its value, for C++, which updates its shadow tree.
-///
-/// # Safety
-///
-/// The input must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_input_update_date_time_fields(input: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The input is live.
-    let input = unsafe { NodeRef::from_cell(input, &main_thread) };
-    update(&mut main_thread, input);
 }
 
 /// Builds the fields of `input` again where its step attribute changed whether they show seconds.
@@ -1060,9 +1023,7 @@ pub unsafe extern "C" fn rust_html_input_date_time_fields_focus_changed(
     keep_active_field: bool,
 ) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The input is live.
-    let input = unsafe { NodeRef::from_cell(input, &main_thread) };
+    let (mut main_thread, input) = unsafe { main_thread_and_node(input) };
     if !has_fields(input) {
         return;
     }
@@ -1084,9 +1045,7 @@ pub unsafe extern "C" fn rust_html_input_date_time_fields_focus_changed(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_input_date_time_fields_mousedown(input: &NodeCell, target: Option<&NodeCell>) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The input is live.
-    let input = unsafe { NodeRef::from_cell(input, &main_thread) };
+    let (mut main_thread, input) = unsafe { main_thread_and_node(input) };
     let Some(target) = target else {
         return;
     };
@@ -1134,9 +1093,7 @@ pub unsafe extern "C" fn rust_html_input_date_time_fields_mousedown(input: &Node
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_input_commit_date_time_value(input: &NodeCell, value: usize) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The input is live.
-    let input = unsafe { NodeRef::from_cell(input, &main_thread) };
+    let (mut main_thread, input) = unsafe { main_thread_and_node(input) };
     // SAFETY: Guaranteed by the caller.
     let value = unsafe { ak::Utf16String::from_raw_owned(value) };
     let value = input_state::sanitize_value(&mut main_thread, input, value);

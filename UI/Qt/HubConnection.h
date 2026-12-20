@@ -30,6 +30,8 @@ public:
     explicit HubConnection(NonnullOwnPtr<IPC::Transport>);
     virtual ~HubConnection() override;
 
+    Vector<String> const& extension_shortcuts(bool is_private) const { return is_private ? m_private_extension_shortcuts : m_extension_shortcuts; }
+
     static HubConnection& the();
     static HubConnection* the_if_connected();
 
@@ -110,11 +112,23 @@ private:
     virtual void pip_hide(u64 view_id) override;
     virtual void pip_set_video_size(u64 view_id, Gfx::IntSize video_size) override;
     virtual void pip_close(u64 view_id) override;
-    virtual void extension_actions_changed(Vector<Hub::ExtensionAction> actions) override;
+    Vector<String> m_extension_shortcuts;
+    Vector<String> m_private_extension_shortcuts;
+    virtual void extension_shortcuts_changed(Vector<String>, Vector<String>) override;
+    virtual void extension_actions_changed(Vector<Hub::ExtensionAction> actions, bool has_loaded_extensions) override;
     virtual void video_super_resolution_status_changed(bool available, bool active, u8 effective_quality, u32 input_width, u32 input_height, u32 output_width, u32 output_height, double cost_ms) override;
+    virtual void extension_sidebar_open(u64 view_id, u64 window_key, String extension_id) override;
+    virtual void extension_sidebar_visibility(u64 view_id, bool visible) override;
+    virtual void extension_sidebar_close(u64 view_id) override;
     virtual void extension_popup_open(u64 view_id, u64 owner_view_id, String extension_id, Gfx::IntSize size) override;
     virtual void extension_popup_resize(u64 view_id, Gfx::IntSize size) override;
+    virtual void extension_popup_show(u64 view_id) override;
     virtual void extension_popup_close(u64 view_id) override;
+    virtual void extension_install_prompt(Hub::ExtensionInstallPrompt prompt) override;
+    virtual void extension_permission_prompt(Hub::ExtensionPermissionPrompt prompt) override;
+    virtual void extension_permission_prompt_close(u64 request_id) override;
+    virtual void extension_notice(String title, String text) override;
+    virtual void choose_extension_to_install() override;
     virtual void notification_show(u64 id, u64 page_id, Optional<u64> replaces, Web::NotificationsAPI::NotificationData data, String attribution, Optional<Gfx::ShareableBitmap> icon) override;
     virtual void notification_close(u64 id) override;
     virtual void media_session_update(Optional<Web::MediaSession::MediaSessionState>) override;
@@ -164,8 +178,11 @@ private:
     virtual void app_did_disable_devtools() override;
     virtual void app_gpu_painting_changed(bool gpu_painting_enabled) override;
     virtual void app_open_urls_in_new_tabs(Vector<URL::URL> urls) override;
-    virtual void app_activate_or_open_tab_with_url(URL::URL url) override;
     virtual void app_open_view_in_new_tab(u64 view_id, Optional<u64> source_view_id, WebView::IsPrivate is_private, Web::HTML::ActivateTab activate_tab) override;
+    virtual void window_request(WebView::WindowRequest request) override;
+    virtual void extension_history_search(WebView::ExtensionHistorySearch search) override;
+    virtual void extension_bookmarks_read(u64 request_id) override;
+    virtual void extension_sessions_request(u64 request_id, bool restore, Optional<u64> closed_tab_id) override;
     virtual void app_display_error_dialog(String message) override;
     virtual void app_display_openssl_mismatch(String curl_openssl_version, String linked_openssl_version) override;
     virtual void app_display_update_check_result(WebView::UpdateCheckResult::Kind, Optional<String> version, Optional<URL::URL> release_notes, WebView::InstallMethod, WebView::UpdateCheckTrigger) override;
@@ -174,6 +191,7 @@ private:
     virtual void app_read_clipboard_item(u64 request_id) override;
     virtual void app_ask_user_for_download_path(u64 request_id, ByteString file, Optional<ByteString> initial_directory) override;
     virtual void settings_changed(ByteString settings_json, u64 last_applied_change_id) override;
+    virtual void private_host_settings_forgotten() override;
     virtual void web_ui_opened(u64 web_ui_id, String host, WebView::IsPrivate is_private) override;
     virtual void web_ui_message(u64 web_ui_id, String name, JsonValue data) override;
     virtual void web_ui_closed(u64 web_ui_id) override;
@@ -206,20 +224,22 @@ private:
     virtual void view_keep_front_backing_store_as_backup(u64 view_id) override;
     virtual void view_clear_backup_backing_store(u64 view_id) override;
     virtual void view_clear_backing_stores(u64 view_id) override;
-    virtual void view_set_remote_layer(u64 view_id, Compositing::RemoteLayerHostHandle host_handle) override;
+    virtual void page_host_set_remote_layer(u64 page_host_id, Compositing::RemoteLayerHostHandle host_handle) override;
+    // NB: A page host waits for these while CoreAnimation commits a resize, and ignores those that come too late.
+    virtual void page_host_did_hold_synchronized_resize_frame(u64, u64) override { }
+    virtual void page_host_did_commit_synchronized_resize(u64, u64) override { }
     virtual void view_did_present_frame_in_remote_layer(u64 view_id, Gfx::IntSize size, double device_pixel_ratio) override;
     virtual void view_did_take_frame_snapshot(u64 view_id, u64 request_id, Optional<Gfx::ShareableBitmap> snapshot) override;
-    // NB: A view waits for these while CoreAnimation commits a resize, and ignores those that come too late.
-    virtual void view_did_hold_synchronized_resize_frame(u64, u64) override { }
-    virtual void view_did_commit_synchronized_resize(u64, u64) override { }
     virtual void view_finish_handling_key_event(u64 view_id, u64 input_id, Web::KeyEvent event) override;
     virtual void view_finish_handling_mouse_event(u64 view_id, u64 input_id, Web::MouseEvent event, Web::EventResult result) override;
     virtual void view_finish_handling_drag_event(u64 view_id, u64 input_id, Web::DragEvent event) override;
     virtual void view_release_input(u64 view_id, u64 input_id) override;
     virtual void view_state_changed(u64 view_id, Hub::ViewState state) override;
+    virtual void view_single_word_host_resolved(u64 view_id, u64 lookup_id, URL::URL url) override;
     virtual void view_load_start(u64 view_id) override;
     virtual void view_load_finish(u64 view_id, URL::URL url) override;
     virtual void view_activate_tab(u64 view_id) override;
+    virtual void view_activate_tab_and_window(u64 view_id) override;
     virtual void view_close(u64 view_id) override;
     virtual void view_discard(u64 view_id) override;
     virtual void view_link_hover(u64 view_id, URL::URL url) override;
@@ -227,7 +247,7 @@ private:
     virtual void view_title_change(u64 view_id, Utf16String title) override;
     virtual void view_url_change(u64 view_id, URL::URL url) override;
     virtual void view_loading_state_change(u64 view_id, bool is_loading) override;
-    virtual void view_top_level_navigation_commit(u64 view_id) override;
+    virtual void view_top_level_navigation_commit(u64 view_id, bool commits_load) override;
     virtual void view_browser_history_traversal_complete(u64 view_id) override;
     virtual void view_cursor_change(u64 view_id, Gfx::Cursor cursor) override;
     virtual void view_input_method_state_change(u64 view_id) override;
@@ -239,6 +259,9 @@ private:
     virtual void view_http_authentication_succeeded(u64, String, String) override;
     virtual void view_http_authentication(u64, u64, String, bool) override;
     virtual void view_request_prompt(u64 view_id, Utf16String message, Utf16String default_value) override;
+    virtual void view_request_authentication(u64 view_id, u64 request_id, URL::URL url, bool navigates_top_level_traversable) override;
+    virtual void view_cancel_authentication_request(u64 view_id, u64 request_id) override;
+    virtual void view_page_cover_change(u64 view_id, bool is_covered) override;
     virtual void view_request_set_prompt_text(u64 view_id, Utf16String message) override;
     virtual void view_before_browser_initiated_navigation(u64 view_id) override;
     virtual void view_request_accept_dialog(u64 view_id) override;
@@ -266,7 +289,7 @@ private:
     virtual void view_request_file_picker(u64 view_id, Web::HTML::FileFilter accepted_file_types, Web::HTML::AllowMultipleFiles allow_multiple_files) override;
     virtual void view_show_validation_message(u64 view_id, Gfx::IntPoint position, Utf16String message) override;
     virtual void view_close_select_dropdown(u64 view_id) override;
-    virtual void view_request_select_dropdown(u64 view_id, u64 request_id, Gfx::IntPoint content_position, i32 minimum_width, Vector<Web::HTML::SelectItem> items) override;
+    virtual void view_request_select_dropdown(u64 view_id, u64 request_id, Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items) override;
     virtual void view_picture_in_picture_control_activated(u64 view_id, Compositing::PictureInPictureControl control) override;
     virtual void view_find_in_page(u64 view_id, size_t current_match_index, Optional<size_t> total_match_count) override;
     virtual void view_page_background_color_change(u64 view_id, Gfx::Color color) override;

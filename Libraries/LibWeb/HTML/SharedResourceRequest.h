@@ -13,6 +13,7 @@
 #include <LibGC/Ptr.h>
 #include <LibURL/URL.h>
 #include <LibWeb/DOM/RustFFI.h>
+#include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/HTML/CORSSettingAttribute.h>
 #include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
@@ -22,7 +23,7 @@ namespace Web::HTML {
 // The state of a shared resource request and the callbacks of its users are kept in
 // Bindings/Rust/src/html/shared_resource_request.rs, which C++ reads the facts of a request from without a call.
 // C++ fetches the resource and decodes the image.
-class SharedResourceRequest final : public GC::ForeignCell {
+class WEB_API SharedResourceRequest final : public GC::ForeignCell {
 public:
     // NB: Only requests with the same mode, credentials mode, integrity metadata and referrer policy share a
     //     resource. The origin is the same for every request of a document.
@@ -120,6 +121,10 @@ private:
         bool can_be_shared;
     };
     static_assert(sizeof(Facts) == DOM::RustFFI::SHARED_RESOURCE_REQUEST_FACTS_SIZE);
+    // NB: libweb_rust reads whether the request of an image button is pending, see Rust/src/html/image_provider.rs.
+    static_assert(offsetof(Facts, state) == DOM::RustFFI::SHARED_RESOURCE_REQUEST_FACTS_STATE_OFFSET);
+    static_assert(to_underlying(State::New) == DOM::RustFFI::SHARED_RESOURCE_REQUEST_STATE_NEW);
+    static_assert(to_underlying(State::Fetching) == DOM::RustFFI::SHARED_RESOURCE_REQUEST_STATE_FETCHING);
 
     Facts const& facts() const { return *reinterpret_cast<Facts const*>(reinterpret_cast<u8 const*>(this) + DOM::RustFFI::SHARED_RESOURCE_REQUEST_FACTS_OFFSET); }
     DOM::Document& document() const { return facts().document; }

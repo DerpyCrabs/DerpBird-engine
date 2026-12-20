@@ -7,10 +7,7 @@
 //! Emit the chosen slots and replay intervals in paint order.
 
 use super::*;
-use crate::display_list::layers::{
-    CompositingNode, ForeignLayer, GroupIndex, MAXIMUM_NESTING_OF_COMPOSITED_EFFECTS, PaintedLayer,
-};
-use crate::display_list::storage::ListSpan;
+use crate::display_list::layers::{CompositingNode, GroupIndex, MAXIMUM_NESTING_OF_COMPOSITED_EFFECTS, PaintedLayer};
 
 struct OpenGroup<'a> {
     index: GroupIndex,
@@ -27,7 +24,7 @@ fn empty_painted_layer(placement: LayerPlacement) -> CompositingNode {
 }
 
 impl GroupChildren {
-    fn paint(&mut self, slot: usize, location: LayerPlacement, reach: IntRect, span: ListSpan) {
+    fn paint(&mut self, slot: usize, location: LayerPlacement, reach: IntRect, runs: Range<usize>) {
         if slot == self.0.len() {
             self.0.push(empty_painted_layer(location));
         } else {
@@ -41,11 +38,11 @@ impl GroupChildren {
         }
         layer.reach = layer.reach.united(reach);
         if let Some(last) = layer.runs.last_mut()
-            && last.end == span.begin
+            && last.end == runs.start
         {
-            last.end = span.end;
+            last.end = runs.end;
         } else {
-            layer.runs.push(span);
+            layer.runs.push(runs);
         }
     }
 }
@@ -85,6 +82,13 @@ impl ScenePlacement<'_, '_> {
                 parent.children = rest;
                 let child = &mut self.resolved[index];
                 let Some(slot) = child.slot else { continue };
+                if let Some(planes) = child.planes.take() {
+                    debug_assert_eq!(slot, groups[parent.index.0].0.len());
+                    let (container, boundary) = (parent.index, parent.effect);
+                    let nesting = self.emit_planes(&mut groups, container, boundary, &planes, 0);
+                    deepest = deepest.max(open.len() + nesting);
+                    continue;
+                }
                 let item = &self.scene.items[index];
                 if let SceneItem::EffectScope { effect, children } = &item.kind
                     && let Some(why) = child.group
@@ -108,7 +112,7 @@ impl ScenePlacement<'_, '_> {
                     {
                         composited_reader_bounds.insert(*effect, (child.location.raster_space_index, child.reach));
                     }
-                    prefix = child.flat_prefix.take();
+                    prefix = child.flat_prefix.take().map(|prefix| *prefix);
                     open.push(OpenGroup {
                         index: group,
                         effect: *effect,
@@ -142,13 +146,10 @@ impl ScenePlacement<'_, '_> {
             let siblings = &mut groups[parent.index.0];
             if let Some(media) = media.and_then(|index| self.media_for_layer(index, reach, &mut ordinals)) {
                 debug_assert_eq!(slot, siblings.0.len());
-                siblings.0.push(CompositingNode::Foreign(ForeignLayer {
+                siblings.0.push(CompositingNode::Foreign {
                     placement: location,
-                    reach,
-                    content: media.content,
-                    ordinal: media.ordinal,
-                    record_span: media.record_span,
-                }));
+                    media,
+                });
             } else {
                 if self.result.placement.runs[runs.clone()]
                     .iter()
@@ -156,15 +157,7 @@ impl ScenePlacement<'_, '_> {
                 {
                     self.result.moving_tiles[location.raster_space_index.0] = true;
                 }
-                siblings.paint(
-                    slot,
-                    location,
-                    reach,
-                    ListSpan {
-                        begin: self.placing.list.span_of_run(runs.start).begin,
-                        end: self.placing.list.span_of_run(runs.end - 1).end,
-                    },
-                );
+                siblings.paint(slot, location, reach, runs);
             }
         }
 
@@ -172,6 +165,51 @@ impl ScenePlacement<'_, '_> {
             return Err(WhyListIsOneLayer::CompositedEffectsNestTooDeep);
         }
         Ok(groups)
+    }
+
+    // Emits the layers of the planes of a 3D rendering context into `container`, inside groups for the effects composited
+    // around them from `level` on, and answers how deep those groups nest. Each node of the outermost level takes the
+    // next slot of the container, as packing reserved them.
+    fn emit_planes(
+        &mut self,
+        groups: &mut Vec<GroupChildren>,
+        container: GroupIndex,
+        boundary: EffectNodeIndex,
+        planes: &[PlaneLayer],
+        level: usize,
+    ) -> usize {
+        let mut nesting = 0;
+        for node in nodes_of_planes_at(planes, level) {
+            let (location, reach) = self.location_and_reach_of_node_of_planes(&planes[node.clone()], level);
+            if let Some(&effect) = planes[node.start].effects_composited_around.get(level) {
+                let group = GroupIndex(groups.len());
+                groups[container.0].0.push(CompositingNode::EffectGroup {
+                    effect,
+                    placement: location,
+                    reach: Reach::Within(reach),
+                    children: group,
+                });
+                groups.push(GroupChildren::default());
+                self.result.placement.composited_effects_by_group_index.push(Some((
+                    WhyEffectIsComposited::ItHoldsContentInAnotherSpace,
+                    Reach::Nothing,
+                )));
+                nesting = nesting.max(1 + self.emit_planes(groups, group, effect, &planes[node], level + 1));
+                continue;
+            }
+            let plane = &planes[node.start];
+            let reach = self.rasterize_in_group(plane.runs.clone(), &location, boundary);
+            if self.result.placement.runs[plane.runs.clone()]
+                .iter()
+                .any(|run| run.moves_within_space)
+                || self.placing.tree_has_transform_animations()
+            {
+                self.result.moving_tiles[location.raster_space_index.0] = true;
+            }
+            let slot = groups[container.0].0.len();
+            groups[container.0].paint(slot, location, reach, plane.runs.clone());
+        }
+        nesting
     }
 
     fn media_for_layer(
@@ -190,18 +228,17 @@ impl ScenePlacement<'_, '_> {
         media.ordinal = *ordinal;
         *ordinal += 1;
         media.reach = reach;
-        self.media_of_run[run] = None;
         Some(*media)
     }
 
     pub(super) fn finish_placement(&mut self) {
-        // Emitting a foreign layer clears its entry. A raster-only prefix may have absorbed other candidates.
+        // A candidate only has a reach if it got a layer of its own.
         let placement = &mut self.result.placement;
         placement.placed_media.retain(|media| {
-            let i = media.run_index.0 as usize;
-            if self.media_of_run[i].is_none() {
+            if !media.reach.is_empty() {
                 return true;
             }
+            let i = media.run_index.0 as usize;
             placement.media_without_layers.push((
                 media.content,
                 if placement.runs[i].reach.is_empty() {

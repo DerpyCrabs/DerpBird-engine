@@ -654,6 +654,8 @@ pub(crate) struct Row {
     pub(crate) final_block_size: CssPixels,
     /// The baseline established by the row's baseline-aligned cells, if it has any (see row_baseline).
     pub(crate) baseline: Option<CssPixels>,
+    /// The mirror shift of that baseline, from the cell that gives it (see formatting_context::DerivedBaselines).
+    pub(crate) baseline_mirror_shift: CssPixels,
     /// How far below their baseline the row's baseline-aligned cells reach at most (see grow_rows_to_aligned_cells).
     pub(crate) max_cell_descent: CssPixels,
     /// The smallest bottom padding and border among the row's cells, which puts the bottom content edge of the lowest
@@ -674,6 +676,7 @@ impl Row {
             reference_block_size: CssPixels::default(),
             final_block_size: CssPixels::default(),
             baseline: None,
+            baseline_mirror_shift: CssPixels::default(),
             max_cell_descent: CssPixels::default(),
             smallest_cell_block_end_offset: None,
             min_size: CssPixels::default(),
@@ -2529,20 +2532,41 @@ impl<'pass> TableFormattingContext<'pass> {
                     + style.border_right_width()
                     + style.margin_right().to_px(basis)
             };
-            let mut contribution = outer(self.calculate_min_content_inline_size_of_caption(caption));
-            let width = style.width();
-            if width.is_length_percentage() && !width.contains_percentage() {
-                let mut preferred = width.to_px(basis);
-                if style.box_sizing() == box_sizing::BORDER_BOX {
-                    preferred = formatting_context::subtract_border_box_adjustment(
-                        preferred,
-                        style.border_left_width(),
-                        style.padding_left().to_px(basis),
-                        style.border_right_width(),
-                        style.padding_right().to_px(basis),
-                    );
+            // NB: The content inline size a fixed size of the caption gives it, if the size is fixed.
+            let fixed_content_size = |size: &ComputedSize| {
+                if !size.is_length_percentage() || size.contains_percentage() {
+                    return None;
                 }
-                contribution = contribution.max(outer(preferred));
+                let size = size.to_px(basis);
+                if style.box_sizing() != box_sizing::BORDER_BOX {
+                    return Some(size);
+                }
+                Some(formatting_context::subtract_border_box_adjustment(
+                    size,
+                    style.border_left_width(),
+                    style.padding_left().to_px(basis),
+                    style.border_right_width(),
+                    style.padding_right().to_px(basis),
+                ))
+            };
+            let min_content = self.calculate_min_content_inline_size_of_caption(caption);
+            let mut contribution = outer(min_content);
+            let width = style.width();
+            if let Some(mut preferred) = fixed_content_size(width) {
+                if let Some(max_width) = fixed_content_size(style.max_width()) {
+                    preferred = preferred.min(max_width);
+                }
+                let min_width = style.min_width();
+                if let Some(min_width) = fixed_content_size(min_width) {
+                    preferred = preferred.max(min_width);
+                } else if min_width.is_min_content() || min_width.is_fit_content() {
+                    preferred = preferred.max(min_content);
+                } else if min_width.is_max_content() {
+                    preferred = preferred.max(self.calculate_max_content_inline_size_of_caption(caption));
+                }
+                // https://drafts.csswg.org/css-sizing-3/#min-content-contribution
+                // NB: A caption with a fixed width contributes that width, as content wider than it overflows it.
+                contribution = outer(preferred);
             } else if width.is_max_content() {
                 contribution = contribution.max(outer(self.calculate_max_content_inline_size_of_caption(caption)));
             }
@@ -3046,8 +3070,18 @@ impl<'pass> TableFormattingContext<'pass> {
         let collapsed = cell_box.uses_collapsing_borders_model;
         let block_end_offset = cell_box.border_box_bottom(collapsed);
         let block_size = cell_box.border_box_block_size(collapsed);
+        // NB: The mirror shift of the first baseline that cell_baseline takes as it is, where the cell has one.
+        let content_baselines = self.cell_layouts[cell_index].content_baselines;
+        let cell_mirror_shift = if content_baselines.first.is_some() {
+            content_baselines.first_mirror_shift
+        } else {
+            CssPixels::default()
+        };
         let row = &mut self.rows[cell.row_index];
         if box_alignment::cell_alignment(*style) == box_alignment::CellAlignment::Baseline {
+            if row.baseline.is_none_or(|baseline| cell.baseline > baseline) {
+                row.baseline_mirror_shift = cell_mirror_shift;
+            }
             row.baseline = Some(
                 row.baseline
                     .map_or(cell.baseline, |baseline| baseline.max(cell.baseline)),
@@ -3728,6 +3762,7 @@ impl<'pass> TableFormattingContext<'pass> {
         if relaid_out_any_cell {
             for row in &mut self.rows {
                 row.baseline = None;
+                row.baseline_mirror_shift = CssPixels::default();
                 row.max_cell_descent = CssPixels::default();
                 row.smallest_cell_block_end_offset = None;
             }
@@ -4008,6 +4043,7 @@ impl<'pass> TableFormattingContext<'pass> {
                 first: Some(baseline),
                 last: Some(baseline),
                 inline_alignment: Some(baseline),
+                ..Default::default()
             });
             return;
         }
@@ -4027,6 +4063,13 @@ impl<'pass> TableFormattingContext<'pass> {
             last: visible_rows
                 .last()
                 .map(|&row_index| baseline_in_wrapper(row_index) - content_block_offset),
+            first_mirror_shift: visible_rows.first().map_or_else(CssPixels::default, |&row_index| {
+                self.rows[row_index].baseline_mirror_shift
+            }),
+            last_mirror_shift: visible_rows.last().map_or_else(CssPixels::default, |&row_index| {
+                self.rows[row_index].baseline_mirror_shift
+            }),
+            inline_alignment_mirror_shift: CssPixels::default(),
         });
     }
 

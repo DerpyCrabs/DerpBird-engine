@@ -78,8 +78,14 @@ fn unique_id_of_slot(directory: &Directory, index: u32) -> i64 {
     (i64::from(directory.slots[index as usize].generation) << 32) | i64::from(index)
 }
 
+/// The unique ID of `node`, if it was asked for before.
+pub(crate) fn unique_id_if_named(main_thread: &mut MainThread<'_>, node: NodeRef) -> Option<i64> {
+    let slot = node.node_directory_slot().get();
+    (slot != 0).then(|| unique_id_of_slot(directory(main_thread), slot))
+}
+
 /// The unique ID of `node`, which takes a slot of the directory the first time it is asked for.
-fn unique_id(main_thread: &mut MainThread<'_>, node: NodeRef) -> i64 {
+pub(crate) fn unique_id(main_thread: &mut MainThread<'_>, node: NodeRef) -> i64 {
     let directory = directory(main_thread);
     let node_slot = node.node_directory_slot();
     if node_slot.get() != 0 {
@@ -132,9 +138,7 @@ fn free_slot(main_thread: &mut MainThread<'_>, node: NodeRef) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_node_unique_id(node: &NodeCell) -> i64 {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
+    let (mut main_thread, node) = unsafe { main_thread_and_node(node) };
     unique_id(&mut main_thread, node)
 }
 
@@ -148,6 +152,14 @@ pub unsafe extern "C" fn rust_dom_node_from_unique_id(unique_id: i64) -> Option<
     // SAFETY: Guaranteed by the caller.
     let mut main_thread = unsafe { main_thread() };
     live_node_slot(&mut main_thread, unique_id)
+}
+
+/// The node whose unique ID is `unique_id`, or none where no live node has it.
+pub fn live_node_from_unique_id(
+    on_main_thread: impl crate::stage::OnMainThread,
+    unique_id: i64,
+) -> Option<NonNull<NodeCell>> {
+    live_node_slot(&mut MainThread::of(on_main_thread), unique_id)
 }
 
 fn live_node_slot(main_thread: &mut MainThread<'_>, unique_id: i64) -> Option<NonNull<NodeCell>> {

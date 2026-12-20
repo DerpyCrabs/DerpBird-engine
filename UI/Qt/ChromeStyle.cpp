@@ -104,9 +104,9 @@ QColor chrome_background(QPalette const& palette)
     return Theme::chrome(palette).toolbar;
 }
 
-QColor chrome_surface(QPalette const&)
+QColor chrome_surface(QPalette const& palette)
 {
-    return Theme::panel().surface;
+    return Theme::panel(palette).surface;
 }
 
 QColor chrome_surface_recessed(QPalette const&)
@@ -291,14 +291,12 @@ QWidget#LadybirdMenuZoomRow QPushButton:pressed {{
 
 QString toolbar_container_style_sheet(QPalette const& palette)
 {
-    auto dark = is_dark(palette);
-
     auto background_color = chrome_background(palette);
     auto background = style_sheet_color(background_color);
     auto surface_hover = style_sheet_color(chrome_control_surface_hover(palette));
     auto surface_pressed = style_sheet_color(chrome_control_surface_pressed(palette));
     auto separator = style_sheet_color(chrome_border(palette));
-    auto window_controls_separator = style_sheet_color(mix(chrome_background(palette), chrome_border(palette), dark ? 0.36 : 0.46));
+    auto window_controls_separator = style_sheet_color(chrome_separator(palette));
     auto text = style_sheet_color(chrome_button_text(palette));
     auto disabled_text = style_sheet_color(chrome_muted_text(palette));
     auto close_hover = style_sheet_color(chrome_destructive_hover());
@@ -774,6 +772,10 @@ QWidget#LadybirdJavaScriptDialogOverlay {{
     background: rgba(0, 0, 0, 56);
 }}
 
+QWidget#LadybirdJavaScriptDialogOverlay[dimsPage="false"] {{
+    background: transparent;
+}}
+
 QFrame#LadybirdJavaScriptDialogPanel {{
     color: {0};
     background: {1};
@@ -972,6 +974,157 @@ QDialog#LadybirdBookmarkDialog QPushButton:focus {{
             chrome_text(palette));
 }
 
+// The dialogs about extensions look like a permission prompt. The user chose the extension to install, so the button that
+// installs it is the primary one. An extension asks for more permissions by itself, so those answers are equal.
+QString extension_dialog_style_sheet(QPalette const&)
+{
+    auto const& panel = Theme::panel();
+    auto primary = Theme::primary();
+    // Qt paints the sides and corners of a border one by one, and a translucent color adds up where they meet.
+    auto focus_edge = over(Theme::focus_edge(), panel.surface);
+    return qformatted(R"(
+QFrame#LadybirdExtensionDialog {{
+    color: {0};
+    background: {1};
+    border: 1px solid {2};
+    border-radius: 12px;
+}}
+
+QFrame#LadybirdExtensionDialog QLabel {{
+    color: {3};
+    background: transparent;
+    border: 0;
+    font-size: 13px;
+}}
+
+QFrame#LadybirdExtensionDialog QLabel#LadybirdExtensionDialogTitle {{
+    color: {0};
+    font-size: 15px;
+    font-weight: 600;
+}}
+
+QFrame#LadybirdExtensionDialog QLabel#LadybirdExtensionDialogSubtitle {{
+    color: {4};
+    font-size: 12px;
+}}
+
+QFrame#LadybirdExtensionDialog QLabel#LadybirdExtensionDialogHeading {{
+    color: {0};
+    font-weight: 600;
+}}
+
+/* Breeze fills the rectangle behind the scroll bar, and the padding keeps that clear of the rounded corners. */
+QScrollArea#LadybirdExtensionDialogList {{
+    background: {5};
+    border: 1px solid {6};
+    border-radius: 8px;
+    padding: 3px;
+}}
+
+QScrollArea#LadybirdExtensionDialogList:focus {{
+    border-color: {7};
+}}
+
+QWidget#LadybirdExtensionDialogListViewport,
+QWidget#LadybirdExtensionDialogListContent {{
+    background: transparent;
+    border: 0;
+}}
+
+QToolButton#LadybirdExtensionDialogToggle {{
+    color: {0};
+    background: transparent;
+    border: 0;
+    /* The icon has clear room around it, which would indent it from the text above. */
+    margin-left: -4px;
+    padding: 0;
+    font-size: 13px;
+    font-weight: 500;
+}}
+
+QToolButton#LadybirdExtensionDialogToggle:hover,
+QToolButton#LadybirdExtensionDialogToggle:focus {{
+    text-decoration: underline;
+}}
+
+QCheckBox#LadybirdExtensionDialogCheckBox {{
+    color: {3};
+    background: transparent;
+    font-size: 13px;
+}}
+
+QFrame#LadybirdExtensionDialog QPushButton {{
+    color: {0};
+    background: {8};
+    border: 1px solid transparent;
+    border-radius: 7px;
+    min-height: 26px;
+    padding: 0 13px;
+    font-size: 13px;
+}}
+
+QFrame#LadybirdExtensionDialog QPushButton:hover,
+QFrame#LadybirdExtensionDialog QPushButton:pressed {{
+    background: {9};
+}}
+
+QFrame#LadybirdExtensionDialog QPushButton:focus {{
+    border-color: {7};
+}}
+
+QFrame#LadybirdExtensionDialog QPushButton[primary="true"] {{
+    color: #ffffff;
+    background: {10};
+    font-weight: 500;
+}}
+
+QFrame#LadybirdExtensionDialog QPushButton[primary="true"]:hover {{
+    background: {11};
+}}
+
+QFrame#LadybirdExtensionDialog QPushButton[primary="true"]:pressed {{
+    background: {12};
+}}
+
+/* The color of the other focus rings would not stand out from the primary color. */
+QFrame#LadybirdExtensionDialog QPushButton[primary="true"]:focus {{
+    border-color: {0};
+}}
+
+QFrame#LadybirdExtensionDialog QPushButton:disabled,
+QFrame#LadybirdExtensionDialog QPushButton[primary="true"]:disabled {{
+    color: {4};
+    background: {8};
+}}
+
+QScrollArea#LadybirdExtensionDialogList QScrollBar:vertical {{
+    background: transparent;
+    width: 8px;
+    margin: 1px 0;
+}}
+
+QScrollArea#LadybirdExtensionDialogList QScrollBar::handle:vertical {{
+    background: {4};
+    border-radius: 4px;
+    min-height: 20px;
+}}
+
+QScrollArea#LadybirdExtensionDialogList QScrollBar::add-line:vertical,
+QScrollArea#LadybirdExtensionDialogList QScrollBar::sub-line:vertical {{
+    height: 0;
+}}
+
+QScrollArea#LadybirdExtensionDialogList QScrollBar::add-page:vertical,
+QScrollArea#LadybirdExtensionDialogList QScrollBar::sub-page:vertical {{
+    background: transparent;
+}}
+)",
+        style_sheet_color(panel.text), style_sheet_color(panel.surface), style_sheet_color(over(panel.edge, panel.surface)), style_sheet_color(panel.body),
+        style_sheet_color(panel.muted), style_sheet_color(panel.page), style_sheet_color(panel.separator), style_sheet_color(focus_edge),
+        style_sheet_color(panel.control), style_sheet_color(panel.pressed), style_sheet_color(primary), style_sheet_color(primary.darker(110)),
+        style_sheet_color(primary.darker(122)));
+}
+
 QString report_review_style_sheet(QPalette const& palette)
 {
     auto recessed = style_sheet_color(chrome_surface_recessed(palette));
@@ -1046,6 +1199,7 @@ QString devtools_banner_style_sheet(QPalette const& palette)
     auto hover = style_sheet_color(chrome_surface_hover(palette));
     auto pressed = style_sheet_color(chrome_surface_pressed(palette));
     auto text = style_sheet_color(chrome_text(palette));
+    auto link = style_sheet_color(Theme::panel().link);
 
     return qformatted(R"(
 QWidget#LadybirdDevToolsBanner {{
@@ -1075,8 +1229,20 @@ QWidget#LadybirdDevToolsBanner QPushButton:pressed {{
     background: {4};
     border-color: {2};
 }}
+
+QWidget#LadybirdDevToolsBanner QPushButton#LadybirdDevToolsBannerLink {{
+    color: {6};
+    border: 0;
+    padding: 2px 3px;
+}}
+
+QWidget#LadybirdDevToolsBanner QPushButton#LadybirdDevToolsBannerLink:hover,
+QWidget#LadybirdDevToolsBanner QPushButton#LadybirdDevToolsBannerLink:pressed {{
+    background: transparent;
+    text-decoration: underline;
+}}
 )",
-        background, border, control_border, hover, pressed, text);
+        background, border, control_border, hover, pressed, text, link);
 }
 
 QString notification_bar_style_sheet(QPalette const& palette)
@@ -1267,9 +1433,9 @@ QWidget#LadybirdVerticalTabBar[verticalTabsPosition="right"] {{
         style_sheet_color(chrome_sidebar_background(palette)));
 }
 
-QString autocomplete_popup_style_sheet(QPalette const&)
+QString autocomplete_popup_style_sheet(QPalette const& palette)
 {
-    auto const& panel = Theme::panel();
+    auto const& panel = Theme::panel(palette);
     return qformatted(R"(
 QListView#LadybirdAutocompleteList {{
     color: {0};
@@ -1345,22 +1511,28 @@ QFrame#LadybirdPopoverSeparator {{
     border: 0;
 }}
 
-QPushButton#LadybirdPopoverLink {{
+QPushButton#LadybirdPopoverHeaderButton {{
     color: {0};
     background: transparent;
     border: 0;
-    border-radius: 5px;
-    padding: 4px 6px;
+    border-radius: 6px;
+    padding: 4px 8px;
     font-size: 12px;
     font-weight: 500;
 }}
 
-QPushButton#LadybirdPopoverLink:hover {{
-    text-decoration: underline;
-}}
-
+QPushButton#LadybirdPopoverHeaderButton:hover,
 QPushButton#LadybirdPopoverRow:hover {{
     background: {6};
+}}
+
+QPushButton#LadybirdPopoverHeaderButton:pressed,
+QPushButton#LadybirdPopoverRow:pressed {{
+    background: {8};
+}}
+
+QPushButton#LadybirdPopoverHeaderButton:disabled {{
+    color: {3};
 }}
 
 QPushButton#LadybirdPopoverRow {{
@@ -2085,6 +2257,7 @@ static constexpr int MENU_PADDING = 6;
 static constexpr int MENU_RADIUS = 10;
 static constexpr int MENU_ROW_HEIGHT = 26;
 static constexpr int SELECT_DROPDOWN_ROW_HEIGHT = 22;
+static constexpr int SELECT_DROPDOWN_ROW_VERTICAL_INSET = 3;
 static constexpr int MENU_ROW_INSET = 10;
 static constexpr int MENU_ROW_RADIUS = 6;
 static constexpr int MENU_SEPARATOR_HEIGHT = 11;
@@ -2244,6 +2417,20 @@ static void paint_menu_item(QStyleOptionMenuItem const& item, QPainter& painter,
     painter.restore();
 }
 
+static bool is_in_ladybird_menu(QMenu const& menu)
+{
+    if (menu.objectName() == "LadybirdMenu")
+        return true;
+
+    // The menu bar shares these submenus, so only a parent in the open Ladybird menu counts.
+    for (auto* object : menu.menuAction()->associatedObjects()) {
+        auto* parent = qobject_cast<QMenu*>(object);
+        if (parent && parent->isVisible() && is_in_ladybird_menu(*parent))
+            return true;
+    }
+    return false;
+}
+
 class ApplicationStyle final : public QProxyStyle {
 public:
     AK_ALLOC_WITH_KMALLOC;
@@ -2310,7 +2497,12 @@ public:
                     width += MENU_CHEVRON_SIZE + MENU_SHORTCUT_GAP;
                 if (auto const* menu = as_if<WidthLimitedMenu>(widget))
                     width = qMin(width, menu->maximum_row_width());
-                return { width, is_select_dropdown ? SELECT_DROPDOWN_ROW_HEIGHT : MENU_ROW_HEIGHT };
+                if (is_select_dropdown) {
+                    // A select's options take its font size, so a large font needs taller rows.
+                    auto const text_height = QFontMetrics(widget->font()).height() + (2 * SELECT_DROPDOWN_ROW_VERTICAL_INSET);
+                    return { width, qMax(SELECT_DROPDOWN_ROW_HEIGHT, text_height) };
+                }
+                return { width, MENU_ROW_HEIGHT };
             }
         }
         return QProxyStyle::sizeFromContents(type, option, contents_size, widget);
@@ -2322,8 +2514,12 @@ public:
             return TOOLTIP_DELAY_MS;
         if (hint == SH_ToolTip_FallAsleepDelay)
             return TOOLTIP_GRACE_PERIOD_MS;
-        if (hint == SH_MenuBar_AltKeyNavigation && show_menu_bar_option_available() && widget && widget->objectName() == "LadybirdMenuBar")
-            return true;
+        if (hint == SH_MenuBar_AltKeyNavigation) {
+            if (auto const* menu = qobject_cast<QMenu const*>(widget); menu && is_in_ladybird_menu(*menu))
+                return false;
+            if (show_menu_bar_option_available() && widget && widget->objectName() == "LadybirdMenuBar")
+                return true;
+        }
         if (hint == SH_Menu_Scrollable && is<WidthLimitedMenu>(widget))
             return true;
         if (hint == SH_Menu_SubMenuPopupDelay || hint == SH_Menu_SubMenuSloppyCloseTimeout)

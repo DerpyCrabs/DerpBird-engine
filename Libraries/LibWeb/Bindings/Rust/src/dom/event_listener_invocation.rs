@@ -11,27 +11,21 @@
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
-use libjs_rust::api::{Gc, Object, Realm, ThrowCompletionOr, Value, Vm};
-use libweb_rust::dom::bindings::{self as dom_bindings, EventCell, EventState, EventTargetCell};
+use libjs_rust::api::{Gc, Realm, ThrowCompletionOr, Value, Vm};
+use libweb_rust::dom::bindings::{self as dom_bindings, EventCell, EventTargetCell};
 
 use crate::bindings::Exception;
-use crate::bindings::callback::{CallbackFunction, CallbackInterface};
-use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
+use crate::bindings::callback::{CallbackFunction, CallbackTypeData};
 use crate::bindings::dom_node::wrap_wrappable;
 use crate::bindings::global_object::window_cell_of_global_object;
-use crate::bindings::interface::{InterfaceCell, report_an_exception_to_global_object};
+use crate::bindings::interface::report_an_exception_to_global_object;
 use crate::bindings::realm_data::{is_of_another_world, wrapper_world_of};
 use crate::bindings::world;
-use crate::bindings::world::BrandedCallContext;
+use crate::bindings::world::on_main_thread;
 use crate::bindings::world::with_call_context;
+use crate::dom::event::AnyEvent;
 use crate::html::error_event::ErrorEvent;
 use crate::html::promise_rejection_event::PromiseRejectionEvent;
-
-/// The event's currentTarget attribute value in the realm, which is null if the event has no current target.
-fn current_target_wrapper(cx: &BrandedCallContext<'_>, event: NonNull<c_void>) -> Option<Gc<Object>> {
-    // SAFETY: The event is live.
-    crate::dom::event::current_target_wrapper(cx, unsafe { event.cast::<EventCell>().as_ref() })
-}
 
 unsafe extern "C" {
     /// Steps 8 to 15 of inner invoke where the listener's callback's associated realm's global object is the Window
@@ -41,7 +35,7 @@ unsafe extern "C" {
     /// web_dom_invoke_event_listener() for step 13, and answers whether the callback threw.
     fn web_dom_run_listener_with_window(
         event: &EventCell,
-        callback: NonNull<c_void>,
+        callback: &CallbackTypeData,
         listener_window: Option<NonNull<EventTargetCell>>,
         listener_world: *mut c_void,
         target_global: Option<NonNull<EventTargetCell>>,
@@ -59,8 +53,9 @@ fn non_node_target_global(
     callback_realm: Gc<Realm>,
     current_target: NonNull<EventTargetCell>,
 ) -> Option<NonNull<EventTargetCell>> {
+    let cx = on_main_thread(vm);
     // SAFETY: The event keeps its current target alive.
-    if unsafe { dom_bindings::event_target_is_window(current_target.as_ref()) } {
+    if unsafe { dom_bindings::event_target_is_window(cx, current_target.as_ref()) } {
         return Some(current_target);
     }
     // SAFETY: An event target is a live Bindings::GCAllocatedWrappable.
@@ -68,7 +63,7 @@ fn non_node_target_global(
     window_cell_of_global_object(wrapper.shape().realm().global_object())
 }
 
-/// Steps 6 to 15 of inner invoke for a listener whose callback is the WebIDL::CallbackType `callback`, for the dispatch
+/// Steps 6 to 15 of inner invoke for a listener with the callback data `callback`, for the dispatch
 /// in libweb_rust, which ran steps 1 to 5, and which DOM/EventDispatcher.cpp registers this with. Answers whether the
 /// callback threw.
 /// https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke
@@ -77,26 +72,24 @@ fn non_node_target_global(
 ///
 /// The event and the callback must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_dom_run_listener(
+pub(crate) unsafe extern "C" fn web_dom_run_listener(
     event: &EventCell,
-    callback: NonNull<c_void>,
+    callback: &CallbackTypeData,
     invocation_target_in_shadow_tree: bool,
     passive: bool,
 ) -> bool {
     let vm = Vm::of_this_thread();
-    // SAFETY: The caller passes a live WebIDL::CallbackType.
-    let callback_interface =
-        CallbackInterface::from_lent(unsafe { callback.cast::<LentCppCell<cpp_class::CallbackType>>().as_ref() });
-    let callback_realm = callback_interface.associated_realm();
+    let cx = on_main_thread(vm);
+    let callback_realm = callback.associated_realm();
 
     // 6. Let targetGlobal be event's currentTarget's node document's relevant global object if event's currentTarget
     //    is a node; otherwise event's currentTarget's relevant global object.
     // NB: LibWeb's C++ code finds that of a node, see web_dom_run_listener_with_window().
-    // SAFETY: The event is live, and dispatched on this thread.
-    let current_target = unsafe { dom_bindings::event_current_target(event) };
+    let event = AnyEvent::of_cell(event);
+    let current_target = dom_bindings::event_current_target(cx, event.core());
     // SAFETY: The event keeps its current target alive.
     let current_target_is_node = current_target
-        .is_some_and(|current_target| unsafe { dom_bindings::event_target_is_node(current_target.as_ref()) });
+        .is_some_and(|current_target| unsafe { dom_bindings::event_target_is_node(cx, current_target.as_ref()) });
     let target_global = match current_target {
         Some(current_target) if !current_target_is_node => non_node_target_global(vm, callback_realm, current_target),
         _ => None,
@@ -114,7 +107,7 @@ pub unsafe extern "C" fn web_dom_run_listener(
         //         event keeps its current target alive, whose wrapper's realm keeps the target's Window alive.
         return unsafe {
             web_dom_run_listener_with_window(
-                event,
+                event.cell(),
                 callback,
                 listener_window,
                 listener_world,
@@ -130,8 +123,7 @@ pub unsafe extern "C" fn web_dom_run_listener(
 
     // 11. If listener's passive is true, then set event's in passive listener flag.
     if passive {
-        // SAFETY: The event is live, and dispatched on this thread.
-        unsafe { dom_bindings::set_event_state(event, EventState::InPassiveListener(true)) };
+        event.core().set_in_passive_listener(true);
     }
 
     // FIXME: 12. If listenerGlobal is a Window object, then record timing info for event listener given event and listener.
@@ -142,64 +134,51 @@ pub unsafe extern "C" fn web_dom_run_listener(
     //        object.
     //     2. Set legacyOutputDidListenersThrowFlag if given.
     // NB: The dispatch in libweb_rust sets the flag, given whether the callback threw.
-    let threw = invoke_event_listener(vm, &callback_interface, NonNull::from(event).cast());
+    let threw = invoke_event_listener(vm, callback, event);
 
     // 14. Unset event's in passive listener flag.
-    // SAFETY: The event is live, and dispatched on this thread.
-    unsafe { dom_bindings::set_event_state(event, EventState::InPassiveListener(false)) };
+    event.core().set_in_passive_listener(false);
 
     threw
 }
 
-/// Whether the callback of a listener is of the wrapper world that an event for one world is dispatched in, for C++,
-/// which passes the ErrorEvent or the PromiseRejectionEvent that owns the event, whichever does. The events that report
-/// an exception or a promise rejection of script of one world are for that world, so that script of another world never
-/// sees what that script threw or rejected with, nor where.
+/// Whether the callback of a listener is of the wrapper world that an event for one world is dispatched in. The events
+/// that report an exception or a promise rejection of script of one world are for that world, so that script of another
+/// world never sees what that script threw or rejected with, nor where.
 #[unsafe(no_mangle)]
-pub extern "C" fn web_dom_listener_is_of_world_of_event(
-    callback: &LentCppCell<cpp_class::CallbackType>,
-    error_event: Option<&InterfaceCell>,
-    promise_rejection_event: Option<&InterfaceCell>,
-) -> bool {
-    let world_realm = match (error_event, promise_rejection_event) {
-        (Some(error_event), _) => error_event.implementation::<ErrorEvent>().world_realm(),
-        (None, Some(promise_rejection_event)) => promise_rejection_event
-            .implementation::<PromiseRejectionEvent>()
-            .world_realm(),
-        (None, None) => None,
+pub(crate) extern "C" fn web_dom_listener_is_of_world_of_event(event: &EventCell, callback: &CallbackTypeData) -> bool {
+    let event = AnyEvent::of_cell(event);
+    let world_realm = if let Some(error_event) = event.downcast::<ErrorEvent>() {
+        error_event.world_realm()
+    } else {
+        event
+            .downcast::<PromiseRejectionEvent>()
+            .and_then(|event| event.world_realm())
     };
     let Some(world_realm) = world_realm else {
         return true;
     };
-    let callback = CallbackInterface::from_lent(callback);
     !is_of_another_world(Vm::of_this_thread(), callback.associated_realm(), world_realm)
 }
 
 /// Step 13 of inner invoke, for LibWeb's C++ code, see invoke_event_listener().
 #[unsafe(no_mangle)]
-pub extern "C" fn web_dom_invoke_event_listener(
-    callback: &LentCppCell<cpp_class::CallbackType>,
-    event: &LentCppCell<cpp_class::Event>,
-) -> bool {
-    invoke_event_listener(
-        Vm::of_this_thread(),
-        &CallbackInterface::from_lent(callback),
-        NonNull::from(event).cast(),
-    )
+pub(crate) extern "C" fn web_dom_invoke_event_listener(callback: &CallbackTypeData, event: &EventCell) -> bool {
+    invoke_event_listener(Vm::of_this_thread(), callback, AnyEvent::of_cell(event))
 }
 
 /// Step 13 of inner invoke: calls a user object's operation with the listener's callback, "handleEvent", « event », and
 /// the event's currentTarget attribute value, and reports what that throws for the global object of the callback's
 /// associated realm. Answers whether it threw.
 /// https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke
-fn invoke_event_listener(vm: &Vm, callback: &CallbackInterface, event: NonNull<c_void>) -> bool {
-    let Some(callback_realm) = callback.active_realm() else {
+fn invoke_event_listener(vm: &Vm, callback: &CallbackTypeData, event: AnyEvent) -> bool {
+    let callback_realm = callback.associated_realm();
+    if wrapper_world_of(vm, callback_realm).is_detached() {
         return false;
-    };
-    let this_value = with_call_context(vm, callback_realm, |cx| current_target_wrapper(cx, event));
+    }
+    let this_value = with_call_context(vm, callback_realm, |cx| event.current_target_wrapper(cx));
     let event_realm: Gc<Realm> = this_value.map_or(callback_realm, |this_value| this_value.shape().realm());
-    // SAFETY: An event is a live Bindings::GCAllocatedWrappable.
-    let wrapped_event = unsafe { with_call_context(vm, event_realm, |cx| wrap_wrappable(cx, event)) };
+    let wrapped_event = with_call_context(vm, event_realm, |cx| event.wrap(cx));
 
     // 13. Call a user object’s operation with listener’s callback, "handleEvent", « event », and event’s currentTarget
     //     attribute value.
@@ -226,14 +205,14 @@ fn invoke_event_listener(vm: &Vm, callback: &CallbackInterface, event: NonNull<c
 pub(crate) fn invoke_event_handler(
     vm: &Vm,
     callback: &CallbackFunction,
-    event: NonNull<c_void>,
+    event: AnyEvent,
     error_arguments: Option<[Value; 5]>,
 ) -> ThrowCompletionOr<Value> {
     let Some(callback_realm) = callback.active_realm() else {
         return Ok(Value::UNDEFINED);
     };
     with_call_context(vm, callback_realm, |cx| {
-        let this_value = current_target_wrapper(cx, event);
+        let this_value = event.current_target_wrapper(cx);
         let this_argument = this_value.map_or(Value::UNDEFINED, Value::from_object);
 
         cx.with_brand(|cx| {
@@ -244,8 +223,7 @@ pub(crate) fn invoke_event_handler(
                 None => {
                     let event_realm: Gc<Realm> =
                         this_value.map_or(callback_realm, |this_value| this_value.shape().realm());
-                    // SAFETY: An event is a live Bindings::GCAllocatedWrappable.
-                    let wrapped_event = unsafe { with_call_context(vm, event_realm, |cx| wrap_wrappable(cx, event)) };
+                    let wrapped_event = with_call_context(vm, event_realm, |cx| event.wrap(cx));
                     callback.invoke(cx, this_argument, (Value::from_object(wrapped_event),))
                 }
             };

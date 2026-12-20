@@ -34,11 +34,6 @@ use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, BrandedCallContext, StoredValue};
 use crate::bindings::{Exception, WebIdlResult};
 
-unsafe extern "C" {
-    fn web_animation_effect_set_target(effect: *const c_void, element: *mut c_void, update: bool);
-    fn web_animation_effect_set_keyframe_set(effect: *const c_void, keyframe_set: *const c_void);
-}
-
 // https://www.w3.org/TR/web-animations-1/#dictdef-keyframeeffectoptions
 pub(crate) struct KeyframeEffectOptions {
     pub(crate) parent: EffectTiming,
@@ -900,10 +895,6 @@ impl KeyframeEffect {
         &self.effect
     }
 
-    fn record_ptr(&self) -> *const c_void {
-        self.effect.record().as_host_ptr()
-    }
-
     fn invalidate(&self) {
         self.effect.record().invalidate();
     }
@@ -911,8 +902,7 @@ impl KeyframeEffect {
     /// Sets the target element of the effect to the host's `DOM::Element`, or to none, invalidating what that changes
     /// where `update`.
     pub(crate) fn set_target_element(&self, element: *mut c_void, update: bool) {
-        // SAFETY: The effect holds a reference to the record, and the element is null or a live element.
-        unsafe { web_animation_effect_set_target(self.record_ptr(), element, update) };
+        self.effect.record().set_target_element(NonNull::new(element), update);
     }
 
     fn set_target_pseudo_element(&self, pseudo_element: Option<&ParsedPseudoElement>) {
@@ -952,8 +942,7 @@ impl KeyframeEffect {
         // NB: Keyframes script sets replace those of CSS for good.
         self.effect.record().note_keyframes_set_by_script();
         *self.keyframes.borrow_mut() = keyframes;
-        // SAFETY: The effect holds a reference to the record, and hands over the reference to the keyframe set.
-        unsafe { web_animation_effect_set_keyframe_set(self.record_ptr(), keyframe_set.into_host_ptr()) };
+        self.effect.record().set_keyframe_set(keyframe_set);
     }
 
     /// The bytes the effect holds, as Animation's memory report counts them.
@@ -1255,16 +1244,19 @@ impl KeyframeEffect {
             //     prototype of the object defines.
             let set = |key: &PropertyKey, value: Value| object.create_data_property_or_throw(vm, key, value);
             set(
-                &PropertyKey::from_utf8("offset"),
+                const { &PropertyKey::from_constant_string("offset") },
                 keyframe.offset.map_or(Value::NULL, Value::from_f64),
             )?;
             set(
-                &PropertyKey::from_utf8("computedOffset"),
+                const { &PropertyKey::from_constant_string("computedOffset") },
                 Value::from_f64(keyframe.computed_offset),
             )?;
-            set(&PropertyKey::from_utf8("easing"), string(keyframe.easing))?;
             set(
-                &PropertyKey::from_utf8("composite"),
+                const { &PropertyKey::from_constant_string("easing") },
+                string(keyframe.easing),
+            )?;
+            set(
+                const { &PropertyKey::from_constant_string("composite") },
                 string(Utf16String::from_ascii(keyframe.composite.as_bytes())),
             )?;
             for (key, value) in keyframe.properties {

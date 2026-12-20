@@ -39,6 +39,7 @@ class PreflightCache;
 
 namespace Web::Fetch::Engine {
 
+class AuthenticationEntries;
 class FetchEngineRecords;
 class FetchExecutor;
 class KnownHSTSHostProvider;
@@ -90,6 +91,10 @@ public:
     void wait_for_handle_fetch(Infrastructure::FetchParams const&, NonnullRefPtr<Infrastructure::Request>, Function<void(RefPtr<Infrastructure::Response>)> resume);
     void resolve_handle_fetch(ContinuationId, RefPtr<Infrastructure::Response>);
 
+    // A stop, abort or termination of the fetch runs the steps.
+    void wait_for_credentials(Function<void()> on_stop);
+    void did_stop_waiting_for_credentials();
+
     [[nodiscard]] CorsPreflightId start_cors_preflight();
 
     void report_violation(ContentSecurityPolicy::RequestViolation violation)
@@ -103,7 +108,7 @@ public:
 
     // The transport of the response body the fetch receives, which stopping, aborting or terminating the fetch stops.
     void set_body_transport(FetchBodyDeliveryGate::Transport&);
-    void stop_body_transport();
+    void stop_body_transport(BodyStopReason = BodyStopReason::Stopped);
 
     // The transport of the response body a CORS preflight for the fetch receives, which stopping, aborting or
     // terminating the fetch leaves alone.
@@ -149,6 +154,7 @@ public:
     void main_fetch_cannot_hand_over();
 
     [[nodiscard]] KnownHSTSHostProvider& known_hsts_host_provider();
+    [[nodiscard]] AuthenticationEntries& authentication_entries();
     [[nodiscard]] Infrastructure::PreflightCache& preflight_cache();
 
     // The loader of the fetch's network requests, which its agent gave with its start, kept until the fetch ends.
@@ -185,7 +191,7 @@ private:
 
     // Closes the open redirect continuation, releasing the lease of its network transport and stopping the body
     // transport.
-    void close_redirect_continuation();
+    void close_redirect_continuation(BodyStopReason = BodyStopReason::Stopped);
     void abandon_redirect();
     void did_end_load();
     // Main fetch's end drops a preload's response that came before main fetch waited for it.
@@ -222,6 +228,8 @@ private:
         Function<void(RefPtr<Infrastructure::Response>)> resume;
     };
     Optional<HandleFetchWait> m_handle_fetch_wait;
+
+    Function<void()> m_stop_waiting_for_credentials;
 
     bool m_stopped { false };
 

@@ -19,6 +19,7 @@
 #include <AK/Weakable.h>
 #include <LibRequests/CertificateError.h>
 #include <LibURL/Forward.h>
+#include <LibWebView/AuthenticationStore.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/Forward.h>
 
@@ -68,6 +69,7 @@ public:
     // NB: Null if the store could not be created, which leaves the session without an origin private file system.
     OwnPtr<FileSystemStore> file_system_store;
     OwnPtr<HSTSStore> hsts_store;
+    AuthenticationStore authentication_store;
     OwnPtr<ServiceWorkerStore> service_worker_store;
     OwnPtr<ServiceWorkerCacheStore> service_worker_cache_store;
     OwnPtr<PermissionManager> permission_manager;

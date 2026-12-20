@@ -193,6 +193,7 @@ DerpBirdChrome::DerpBirdChrome(BrowserWindow& window)
     initial.maximum_frames_per_second = window.refresh_rate();
     initial.display_id = window.display_id();
     m_shell = new WebContentView(this, {}, initial);
+    m_shell->show_in_page_host_of_its_own();
     // Loading profile stores can dispatch a resize before the shell exists.
     // Apply the current size even if Qt does not send another resize.
     m_shell->set_device_pixel_ratio(devicePixelRatioF());
@@ -856,6 +857,10 @@ ErrorOr<void> DerpBirdChrome::inspect_tab(Tab& tab, Optional<Web::UniqueNodeID> 
         if (view.on_derpbird_devtools)
             return Error::from_string_literal("This tab is already attached to another debugger");
         tools = new DerpBirdDevTools(view, &m_window, *m_shell_preferences);
+        tools->on_dock_changed = [this] { place_content(); };
+        if (auto* ui = tools->ui_view())
+            connect(ui, &WebContentView::native_surface_changed, this, [this] { place_content(); }, Qt::QueuedConnection);
+        connect(tools, &QObject::destroyed, this, [this] { place_content(); }, Qt::QueuedConnection);
     }
     tools->inspect(node);
     return {};
@@ -3874,10 +3879,23 @@ void DerpBirdChrome::place_content()
         if (tab->geometry() != geometry) tab->setGeometry(geometry);
         tab->show();
     };
+    auto docked_devtools_view = [&](Tab* tab) -> WebContentView* {
+        if (!tab) return nullptr;
+        auto tools = m_devtools.value(tab);
+        return (tools && tools->is_docked()) ? tools->ui_view() : nullptr;
+    };
+    WebContentView* top_view = nullptr;
+    auto stack_view = [&](WebContentView* view) {
+        if (!view) return;
+        view->set_compositing_above(top_view);
+        top_view = view;
+    };
     show_tab(first, first_rect);
     show_tab(second, second_rect);
-    if (first && first->is_loaded()) first->view().set_compositing_above(nullptr);
-    if (second && second->is_loaded()) second->view().set_compositing_above(first && first->is_loaded() ? &first->view() : nullptr);
+    if (first && first->is_loaded()) stack_view(&first->view());
+    stack_view(docked_devtools_view(first));
+    if (second && second->is_loaded()) stack_view(&second->view());
+    stack_view(docked_devtools_view(second));
 
     if (hold_active && m_transition_hold_tab) {
         if (m_transition_hold_tab->geometry() != first_rect)
@@ -3886,7 +3904,7 @@ void DerpBirdChrome::place_content()
         m_transition_hold_tab->raise();
         if (m_transition_hold_tab->is_loaded()) {
             m_transition_hold_tab->view().set_system_visibility_state(Web::HTML::VisibilityState::Hidden);
-            m_transition_hold_tab->view().set_compositing_above(first && first->is_loaded() ? &first->view() : nullptr);
+            stack_view(&m_transition_hold_tab->view());
         }
     } else if (m_transition_hold_tab) {
         // Target tab is already shown and presented; release the held tab cleanly in the same parent commit.
@@ -3900,8 +3918,7 @@ void DerpBirdChrome::place_content()
         tab->hide();
     }
 
-    auto* top = (hold_active && m_transition_hold_tab) ? m_transition_hold_tab.data() : (second ? second.data() : first.data());
-    m_shell->set_compositing_above(top && top->is_loaded() ? &top->view() : nullptr);
+    m_shell->set_compositing_above(top_view);
     bool changed = m_content->isHidden() || active != m_placed_active || first != m_placed_first
         || second != m_placed_second || m_surface_state.captures_input() != m_placed_capture;
     m_content->show();

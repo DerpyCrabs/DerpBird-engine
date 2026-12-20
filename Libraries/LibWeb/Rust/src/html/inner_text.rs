@@ -13,12 +13,12 @@
 use ak::Utf16StringUnits;
 
 use crate::dom::character_data::replace_data;
-use crate::dom::character_data::units_of_view;
 use core::ffi::c_void;
 
 use crate::css::css_enums;
+use crate::dom::element_factory;
+use crate::dom::element_factory::CreatedElementName;
 use crate::dom::hooks;
-use crate::dom::hooks::CreatedElementName;
 use crate::dom::hooks::RENDERED_TEXT_BOX_ATOMIC_INLINE;
 use crate::dom::hooks::RENDERED_TEXT_BOX_BLOCK_LEVEL_OR_TABLE_CAPTION;
 use crate::dom::hooks::RENDERED_TEXT_BOX_CONTENT_VISIBILITY_HIDDEN;
@@ -42,15 +42,11 @@ use crate::dom::remove::remove;
 use crate::dom::replace::replace;
 use crate::dom::replace::replace_all_collecting;
 use crate::dom::rooted_nodes::with_rooted_node_list;
+use crate::editing::algorithms::is_text;
 use crate::html::option;
 use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
-
-/// Whether `node` is a Text node.
-fn is_text(node: NodeRef) -> bool {
-    node.class_id().is_a(NodeClassId::Text)
-}
 
 /// Appends `node`, a new node, to `fragment`, a new DocumentFragment node.
 fn append_to_fragment(main_thread: &mut MainThread<'_>, node: NodeRef, fragment: NodeRef) {
@@ -121,7 +117,7 @@ fn rendered_text_fragment_of<T: Copy + Into<u16>>(
             position += 1;
 
             // 3. Append the result of creating an element given document, "br", and the HTML namespace to fragment.
-            let br = hooks::create_html_element(main_thread, document, CreatedElementName::Br);
+            let br = element_factory::create_html_element(main_thread, document, CreatedElementName::Br);
             append_to_fragment(main_thread, br, fragment);
         }
     }
@@ -205,14 +201,9 @@ pub(crate) fn set_outer_text(
     }
 
     // 6. Replace this with fragment within this's parent.
-    // SAFETY: The list is only used for the call.
-    let validity = unsafe {
-        with_rooted_node_list(|list| {
-            with_nodes_to_insert(fragment, list, |nodes| {
-                replace(main_thread, this, fragment, parent, nodes)
-            })
-        })
-    };
+    let validity = with_nodes_to_insert(main_thread, fragment, None, |main_thread, nodes| {
+        replace(main_thread, this, fragment, parent, nodes)
+    });
     if validity != PreInsertValidity::Valid {
         return Err(OuterTextException::Replace(validity));
     }
@@ -232,28 +223,6 @@ pub(crate) fn set_outer_text(
     }
 
     Ok(())
-}
-
-/// Runs the set the inner text steps for `element`, an HTML element, with the value whose code units C++ passes as a
-/// view of `length` Latin-1 code units at `latin1`, where it is not null, or UTF-16 code units at `utf16`.
-///
-/// # Safety
-///
-/// The element must be live, the code units live for the call, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_set_the_inner_text_steps(
-    element: &NodeCell,
-    latin1: *const u8,
-    utf16: *const u16,
-    length: usize,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
-    // SAFETY: The code units are live for the call.
-    let value = unsafe { units_of_view(latin1, utf16, length) };
-    set_the_inner_text_steps(&mut main_thread, element, value);
 }
 
 /// An item of the list that the rendered text collection steps produce.
@@ -758,8 +727,6 @@ pub unsafe extern "C" fn rust_html_get_the_text_steps(
     element_is_inline: bool,
 ) -> usize {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
     get_the_text_steps(&mut main_thread, read, element, element_is_inline).into_raw()
 }

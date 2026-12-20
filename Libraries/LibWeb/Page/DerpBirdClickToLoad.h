@@ -2,7 +2,6 @@
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/Event.h>
-#include <LibWeb/DOM/IDLEventListener.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
@@ -25,6 +24,6 @@ inline void install_derpbird_click_to_load(DOM::Document& document, URL::URL con
         navigable->derpbird_click_to_load_url = blocked_url;
         navigable->reload({}, HTML::UserNavigationInvolvement::Activation);
     }));
-    document.add_event_listener("click"_utf16_fly_string, DOM::IDLEventListener::create(*callback), {});
+    document.add_event_listener("click"_utf16_fly_string, *callback, {});
 }
 }

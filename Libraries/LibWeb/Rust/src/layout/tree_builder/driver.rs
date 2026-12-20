@@ -45,9 +45,6 @@ pub(super) fn update_marked_child_lists(
     for &node in &dirty {
         roots_of_marked_node(host.arena(), document, node, &mut roots);
     }
-    if top_layer_member_box_is_stale(host) {
-        roots.push(UnitRoot::Viewport);
-    }
     let mut units: Vec<Unit> = roots
         .into_iter()
         .filter_map(|root| {
@@ -69,6 +66,18 @@ pub(super) fn update_marked_child_lists(
             UnitRoot::Element(element) => marked_children.remove(&element).unwrap_or_default(),
         };
         run_unit(host, state, document, unit, marked_children);
+    }
+    // NB: The units can change whether a top layer member renders, as when the box that would hold it turns replaced.
+    if top_layer_member_box_is_stale(host) {
+        let row = row_of(host.arena(), UnitRoot::Viewport);
+        if !row.is_invalid() {
+            let unit = Unit {
+                label: host.arena().node_pre_order_label(row),
+                root: UnitRoot::Viewport,
+                row,
+            };
+            run_unit(host, state, document, &unit, Vec::new());
+        }
     }
 
     retire_marks(host.arena_mut(), &dirty);
@@ -367,8 +376,9 @@ fn marked_children_of_window_candidates(
     marked_children
 }
 
-/// Whether `node` is in the content of an SVG mask, clip path or pattern, or is one.
+/// Whether `node` is in the content of an SVG mask, clip path, pattern or marker, or is one.
 fn lies_in_svg_resource(arena: &LayoutNodeArena, node: StyleNodeID) -> bool {
+    use crate::css::style::bridge::element_construction_fact::IS_SVG_MARKER_ELEMENT;
     use element_adjustment_fact::{
         IS_SVG_CLIP_PATH_ELEMENT, IS_SVG_ELEMENT, IS_SVG_MASK_ELEMENT, IS_SVG_PATTERN_ELEMENT,
     };
@@ -383,7 +393,9 @@ fn lies_in_svg_resource(arena: &LayoutNodeArena, node: StyleNodeID) -> bool {
             if facts & IS_SVG_ELEMENT == 0 {
                 return false;
             }
-            if facts & (IS_SVG_MASK_ELEMENT | IS_SVG_CLIP_PATH_ELEMENT | IS_SVG_PATTERN_ELEMENT) != 0 {
+            if facts & (IS_SVG_MASK_ELEMENT | IS_SVG_CLIP_PATH_ELEMENT | IS_SVG_PATTERN_ELEMENT) != 0
+                || engine.element_construction_facts(element) & IS_SVG_MARKER_ELEMENT != 0
+            {
                 return true;
             }
             current = engine.parent_element_or_host(element);
@@ -423,8 +435,37 @@ fn top_layer_member_box_is_stale(host: &TreeBuilderHost<'_>) -> bool {
         }
         let row = arena.bound_row(member);
         let has_box = !row.is_invalid() && !arena.data(row).parent.get().is_invalid();
-        has_box != (!display.is_none() && !has_unrendered_flat_tree_ancestor(host, Some(member)))
+        has_box
+            != (!display.is_none()
+                && !has_unrendered_flat_tree_ancestor(host, Some(member))
+                && !layout_parent_box_holds_no_children(host, member))
     })
+}
+
+/// Whether the box built for the element that would hold `member` outside the top layer holds no children, as a
+/// replaced box or a table column does, which keeps the member from rendering.
+fn layout_parent_box_holds_no_children(host: &TreeBuilderHost<'_>, member: StyleNodeID) -> bool {
+    let arena = host.arena();
+    let mut ancestor = arena.flat_tree_parent(member);
+    while let Some(current) = ancestor {
+        let Some(facts) = arena.published_box_facts(Some(current)) else {
+            return false;
+        };
+        if facts.display.is_contents() {
+            ancestor = arena.flat_tree_parent(current);
+            continue;
+        }
+        if facts.display.is_table_column() {
+            return true;
+        }
+        let row = arena.bound_row(current);
+        if row.is_invalid() {
+            return false;
+        }
+        let data = arena.data(row);
+        return !crate::layout::tree_plan::planner::kind_can_have_children(data.kind.get(), data.flags.get());
+    }
+    false
 }
 
 /// Plans the child list of `unit` again, where an earlier list did not build its box again or take it away.

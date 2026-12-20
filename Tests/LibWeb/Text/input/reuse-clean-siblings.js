@@ -481,6 +481,21 @@ const parallelReuseScenarios = [
         undefined,
         () => `c top ${$("c").offsetTop - stage.offsetTop}`,
     ],
+    [
+        "an empty child and an independent flow between two siblings",
+        `<div id=a class=b></div><div id=first><div>x</div></div><div style="height: 0"><div></div></div><div style="display: flow-root"><div>y</div></div><div id=last><div>z</div></div>`,
+        () => ($("a").style.height = "20px"),
+        undefined,
+        () => `last top ${$("last").offsetTop - stage.offsetTop}`,
+    ],
+    [
+        "a positioned child that adds overflow and has a fixed descendant",
+        `<div id=a class=b></div><div id=row style="position: relative; width: 70px; height: 20px"><div style="position: absolute; top: 50%; left: 80%; width: 30px; height: 40px" id=child><div id=fixed style="position: fixed; top: 3px"></div></div></div><div class=b><div>x</div></div>`,
+        () => ($("a").style.height = "20px"),
+        undefined,
+        () =>
+            `child top ${$("child").getBoundingClientRect().top}, fixed top ${$("fixed").getBoundingClientRect().top}, scroll size ${$("row").scrollWidth}x${$("row").scrollHeight}`,
+    ],
 ];
 
 function $(id) {

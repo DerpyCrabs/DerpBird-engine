@@ -23,18 +23,6 @@ inline DOM::RustFFI::SelectCore const& select_core(HTMLSelectElement const& sele
     return *reinterpret_cast<DOM::RustFFI::SelectCore const*>(reinterpret_cast<u8 const*>(&select) + sizeof(DOM::RustFFI::HTMLElementPrefix));
 }
 
-// Whether the drop-down box of the select element is open.
-inline bool select_is_open(HTMLSelectElement const& select)
-{
-    return select_core(select).flags & DOM::RustFFI::SELECT_IS_OPEN;
-}
-
-// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#user-validity
-inline bool select_user_validity(HTMLSelectElement const& select)
-{
-    return select_core(select).flags & DOM::RustFFI::SELECT_USER_VALIDITY;
-}
-
 // Forgets the keys typed into the type-ahead search of the select element, as it loses focus.
 void forget_select_type_ahead(HTMLSelectElement const&);
 
@@ -43,6 +31,12 @@ void forget_select_type_ahead(HTMLSelectElement const&);
 inline HTMLOptionElement* select_item(HTMLSelectElement const& select, WebIDL::UnsignedLong index)
 {
     return static_cast<HTMLOptionElement*>(const_cast<DOM::Node*>(DOM::RustFFI::rust_html_select_item(&select, index)));
+}
+
+// https://html.spec.whatwg.org/multipage/form-elements.html#the-select-element:set-the-value-of-a-new-indexed-property
+inline WebIDL::ExceptionOr<void> select_set_value_of_indexed_property(HTMLSelectElement& select, u32 index, Optional<GC::Ref<DOM::Element>> option)
+{
+    return DOM::throw_if_not_valid(DOM::RustFFI::rust_html_options_set_value_of_indexed_property(&select, index, option.has_value() ? option->ptr() : nullptr));
 }
 
 }

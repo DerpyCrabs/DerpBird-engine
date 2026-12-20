@@ -99,14 +99,23 @@ class TreeChangeEventTests(AccessibilityBridgeTestCase):
         self.addCleanup(collector.close)
         collector.pump(0.5)
         action()
-        self.assertTrue(wait_for(until, description=description), f"timed out waiting for {description}")
+        self._list_error = None
+        reached = wait_for(until, description=description)
+        error = f" (the last list read failed: {self._list_error.message})" if self._list_error else ""
+        self.assertTrue(reached, f"timed out waiting for {description}{error}")
         collector.pump(1.0)
         return collector.indexes
 
-    def _list_items(self, list_name: str) -> list[str]:
-        list_obj = wait_for_descendant_by_role(self.doc, "list", name=list_name)
-        items = [list_obj.get_child_at_index(i) for i in range(list_obj.get_child_count())]
-        return [Atspi.Text.get_text(item, 0, -1).strip() for item in items]
+    def _list_items(self, list_name: str) -> list[str] | None:
+        try:
+            list_obj = wait_for_descendant_by_role(self.doc, "list", name=list_name)
+            items = [list_obj.get_child_at_index(i) for i in range(list_obj.get_child_count())]
+            texts = [Atspi.Text.get_text(item, 0, -1).strip() for item in items]
+        except GLib.GError as error:
+            self._list_error = error
+            return None
+        self._list_error = None
+        return texts
 
     def test_reordered_siblings_are_moved(self):
         # Of three items that reverse, only one can keep its place: The other two leave and arrive again.
@@ -178,7 +187,7 @@ class TreeChangeEventTests(AccessibilityBridgeTestCase):
         self.assertIsNotNone(box, "the named box has no object of its own")
         events = self._collect_while(
             lambda: self._press("Unname"),
-            lambda: self._parent_role_of_heading("Boxed") == "document web",
+            lambda: self._parent_role_of("heading", "Boxed") == "document web",
             "the Boxed heading to move up to the document",
         )
         # The box's object is gone by the time its removal arrives, so that event names no child.
@@ -280,25 +289,26 @@ class TreeChangeEventTests(AccessibilityBridgeTestCase):
         self.assertIn("Outer destination", adds, f"events: {collector.events}")
         self.assertNotIn("Inner keep", adds, f"events: {collector.events}")
 
-    def _parent_role_of(self, role: str, name: str) -> str | None:
+    def _parent_of(self, role: str, name: str):
         obj = next((o for o in find_all_by_role(self.doc, role) if o.get_name() == name), None)
-        parent = obj.get_parent() if obj is not None else None
-        return parent.get_role_name() if parent is not None else None
+        return obj.get_parent() if obj is not None else None
 
-    def _heading_parent(self, name: str):
-        heading = next((h for h in find_all_by_role(self.doc, "heading") if h.get_name() == name), None)
-        return heading.get_parent() if heading is not None else None
-
-    def _parent_role_of_heading(self, name: str) -> str | None:
-        parent = self._heading_parent(name)
-        return parent.get_role_name() if parent is not None else None
+    def _parent_role_of(self, role: str, name: str) -> str | None:
+        try:
+            parent = self._parent_of(role, name)
+            return parent.get_role_name() if parent is not None else None
+        except GLib.GError:
+            return None
 
     def _parent_name_of_heading(self, name: str) -> str:
-        parent = self._heading_parent(name)
-        if parent is None:
+        try:
+            parent = self._parent_of("heading", name)
+            if parent is None:
+                return ""
+            text = Atspi.Text.get_text(parent, 0, -1) if parent.get_text_iface() else ""
+            return parent.get_name() or text
+        except GLib.GError:
             return ""
-        text = Atspi.Text.get_text(parent, 0, -1) if parent.get_text_iface() else ""
-        return parent.get_name() or text
 
 
 class CachingClientTests(AccessibilityBridgeTestCase):

@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/AnyOf.h>
+#include <AK/HashMap.h>
 #include <LibURL/Parser.h>
 #include <LibWebView/SearchEngine.h>
 #include <LibWebView/Settings.h>
@@ -16,6 +18,7 @@
 #include <UI/Qt/Tab.h>
 #include <UI/Qt/WebContentView.h>
 
+#include <QGuiApplication>
 #include <QMenu>
 
 namespace Ladybird {
@@ -239,7 +242,7 @@ static QMenu& create_page_context_menu(WebContentView& view, ContextMenuRequest 
     report_website_issue_action.setEnabled(view.can_report_website_issue());
     menu->addSeparator();
     if (is_about_page) {
-        add_menu_action(*menu, "Take Screenshot..."sv, on_view(view_id, [](RemoteView& view) {
+        add_menu_action(*menu, "Take Screenshot…"sv, on_view(view_id, [](RemoteView& view) {
             if (view.on_request_screenshot)
                 view.on_request_screenshot();
         }));
@@ -373,7 +376,52 @@ static QMenu& create_media_context_menu(WebContentView& view, ContextMenuRequest
     return *menu;
 }
 
-QMenu& create_context_menu(WebContentView& view, ContextMenuRequest const& request)
+void add_extension_menu_items(QMenu& menu, u64 view_id, Vector<WebView::ExtensionMenuItem> const& items)
+{
+    HashMap<u64, QMenu*> submenus;
+    for (auto const& item : items) {
+        auto* target = item.parent_id.has_value() ? submenus.get(*item.parent_id).value_or(nullptr) : &menu;
+        if (!target)
+            continue;
+        if (item.type == "separator"sv) {
+            target->addSeparator();
+            continue;
+        }
+        auto has_children = any_of(items, [&](auto const& other) { return other.parent_id == item.id; });
+        if (has_children) {
+            auto* submenu = target->addMenu(qstring_from_ak_string(item.title));
+            submenu->setEnabled(item.enabled);
+            submenus.set(item.id, submenu);
+            continue;
+        }
+        auto* action = add_menu_action(*target, item.title, [view_id, item_id = item.id] {
+            // NB: The window system is asked, as an open menu may keep Qt from seeing keys that were pressed meanwhile.
+            auto modifiers = get_modifiers_from_qt_keyboard_modifiers(QGuiApplication::queryKeyboardModifiers());
+            HubConnection::the().async_view_click_extension_menu_item(view_id, item_id, modifiers);
+        });
+        action->setEnabled(item.enabled);
+        if (item.type.is_one_of("checkbox"sv, "radio"sv)) {
+            action->setCheckable(true);
+            action->setChecked(item.checked);
+        }
+    }
+}
+
+// NB: An extension with one top-level item shows it in the menu itself, and one with more shows them in a submenu of its
+//     name, as other browsers do.
+static void add_extension_items(QMenu& menu, u64 view_id, ContextMenuRequest const& request)
+{
+    for (auto const& extension_menu : request.extension_menus) {
+        size_t top_level_count = 0;
+        for (auto const& item : extension_menu.items)
+            top_level_count += item.parent_id.has_value() ? 0 : 1;
+        menu.addSeparator();
+        auto* top_level_menu = top_level_count > 1 ? menu.addMenu(escape_ampersands(qstring_from_ak_string(extension_menu.extension_name))) : &menu;
+        add_extension_menu_items(*top_level_menu, view_id, extension_menu.items);
+    }
+}
+
+static QMenu& create_menu_for_request(WebContentView& view, ContextMenuRequest const& request)
 {
     switch (request.kind) {
     case ContextMenuKind::Page:
@@ -396,6 +444,13 @@ QMenu& create_context_menu(WebContentView& view, ContextMenuRequest const& reque
         break;
     }
     return create_page_context_menu(view, request);
+}
+
+QMenu& create_context_menu(WebContentView& view, ContextMenuRequest const& request)
+{
+    auto& menu = create_menu_for_request(view, request);
+    add_extension_items(menu, view.view_id(), request);
+    return menu;
 }
 
 }

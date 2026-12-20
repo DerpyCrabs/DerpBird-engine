@@ -20,6 +20,7 @@ use super::node::Node;
 use super::node::NodeCell;
 use super::node::compress;
 use super::node_class::NodeClassId;
+use super::node_core::CPP_NODE_HAS_ASSIGNED_SLOT;
 use super::node_core::CharacterDataCore;
 use super::node_core::DocumentCore;
 use super::node_core::DocumentFragmentCore;
@@ -171,6 +172,7 @@ fn attach_shadow_root<'a>(
 
 /// Assigns `slottable`, an element or a Text node, to `slot`.
 pub(crate) fn set_assigned_slot(slottable: Node<'_>, slot: Node<'_>) {
+    slottable.core().cpp_flags().set(CPP_NODE_HAS_ASSIGNED_SLOT, true);
     if let Some(element) = slottable.as_element() {
         element.core().set_assigned_slot_for_test(Some(pointer_of(slot)));
         return;
@@ -325,7 +327,7 @@ pub(crate) fn set_document(node: Node<'_>, document: Node<'_>) {
 
 /// Gives the node the identity `node` in its document's style engine, or none.
 pub(crate) fn set_style_node_id(node: Node<'_>, style_node_id: Option<StyleNodeID>) {
-    node.core().set_style_node_id_for_test(style_node_id);
+    node.core().set_style_node_id(style_node_id);
 }
 
 /// Numbers the tree scope of a shadow root.

@@ -16,10 +16,14 @@
 
 use core::ffi::c_void;
 
+use ak::Utf16StringUnits;
+use ak::character_types::is_ascii_space;
+
 use libcompositing_rust::ipc_types::Web_UIEvents_KeyCode as KeyCode;
 
 use crate::css::css_enums::keyword;
 use crate::css::property_metadata::property_id;
+use crate::dom::character_data::units_of_view;
 use crate::dom::cssom_view::document_element;
 use crate::dom::dispatch::{
     DispatchOutcome, PlatformInputEvent, PlatformKeyboardEvent, UserInputEventType, create_beforeinput_event,
@@ -30,14 +34,18 @@ use crate::dom::element_core::{
     INPUT_TYPE_STATE_NUMBER, INPUT_TYPE_STATE_PASSWORD, INPUT_TYPE_STATE_RADIO_BUTTON, INPUT_TYPE_STATE_RANGE,
 };
 use crate::dom::fullscreen::fullscreen_element;
-use crate::dom::hooks::{self, DIRECTIONALITY_LTR, FocusStep, SelectStep};
+use crate::dom::hooks::{self, DIRECTIONALITY_LTR, FocusStep, InputStep, SelectStep};
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::DOCUMENT_STYLE_EDITING_FOLLOWS_CARET;
 use crate::dom::node_ref::{NodeRef, NullableNodeRef, RawNullableNodeRef};
-use crate::dom::prefix::CONTENT_EDITABLE_STATE_PLAINTEXT_ONLY;
+use crate::dom::prefix::{CONTENT_EDITABLE_STATE_PLAINTEXT_ONLY, CONTENT_EDITABLE_STATE_TRUE};
+use crate::dom::queries::is_shadow_including_inclusive_descendant_of;
+use crate::editing::algorithms::{is_br, is_text};
+use crate::editing::clipboard::sanitize_clipboard_html;
+use crate::editing::command_table::EditingCommand;
 use crate::editing::deletion::backspace_start;
-use crate::editing::exec_command::{insert_text_for_the_user, is_mutable};
+use crate::editing::exec_command::{insert_text_for_the_user, is_mutable, run_user_edit};
 use crate::editing::history::{HistoryAction, perform_history_action};
 use crate::editing::writing_suggestions;
 use crate::html::close_watcher::process_close_watchers;
@@ -47,17 +55,19 @@ use crate::html::focus::{
     FocusTrigger, RequestedFocusVisibility, ScrollIntoViewOnFocus, SequentialFocusDirection, focused_area,
     keyboard_activation_target, navigate_focus_sequentially, radio_button_group_neighbor, run_focusing_steps,
 };
-use crate::html::input_interaction::{step_for_range_key, step_for_user_interaction};
+use crate::html::input_activation;
+use crate::html::input_interaction::{self, step_for_range_key, step_for_user_interaction};
 use crate::html::input_state::{self, INPUT_FACT_CAN_HAVE_TEXT_EDITING_CURSOR, INPUT_FACT_HAS_DATE_PICKER};
 use crate::html::select_rendering::{self, DropDownKey, ListBoxKey};
-use crate::html::text_control::text_control_core;
+use crate::html::text_control::{self, SELECTION_DIRECTION_NONE, SelectionSource, is_text_control, text_control_core};
 use crate::html::text_control_editing;
 use crate::html::title::body_element;
 use crate::selection::caret_navigation::{
-    SelectionAlteration, SelectionDirection, SelectionGranularity, grapheme_boundary,
+    CharacterArrowStep, SelectionAlteration, SelectionDirection, SelectionGranularity, character_arrow_origin,
+    character_arrow_step, grapheme_boundary, selection_runs_opposite,
 };
-use crate::selection::core::get_selection;
-use crate::selection::modifier::modify;
+use crate::selection::core::{BoundaryPoint, get_selection};
+use crate::selection::modifier::{collapsed_deletion_target, modify, move_editing_host_cursor, select_all};
 use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
@@ -151,8 +161,10 @@ pub enum InputType {
     DeleteContentForward,
     DeleteWordBackward,
     DeleteWordForward,
+    DeleteSoftLineBackward,
     DeleteHardLineForward,
     DeleteByCut,
+    InsertCompositionText,
 }
 
 /// What kind of InputEventsTarget receives the edits of a document.
@@ -183,9 +195,17 @@ pub struct KeyInputState {
 /// The InputEventsTarget of a document, which the steps hold across events and compare to the one the document has
 /// after them.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct InputEventsTarget {
-    kind: InputEventsTargetKind,
-    node: NodeRef,
+pub(crate) struct InputEventsTarget {
+    pub(crate) kind: InputEventsTargetKind,
+    pub(crate) node: NodeRef,
+}
+
+/// Whether `focused_area`, a text control, edits its own value: whether it is no input element, or one with a text
+/// editing cursor.
+pub(crate) fn is_text_entry_control(focused_area: NodeRef) -> bool {
+    is_text_control(&focused_area)
+        && (!focused_area.class_id().is_a(NodeClassId::HTMLInputElement)
+            || input_state::facts(input_state::type_state(focused_area)) & INPUT_FACT_CAN_HAVE_TEXT_EDITING_CURSOR != 0)
 }
 
 impl KeyInputState {
@@ -201,20 +221,16 @@ impl KeyInputState {
     fn input_events_target(&self, main_thread: &MainThread<'_>) -> Option<InputEventsTarget> {
         let document = self.active_document()?;
         let focused_area = self.focused_area()?;
-        let is_form_text_element = is_text_control(focused_area);
+        let is_form_text_element = is_text_control(&focused_area);
 
         // NB: A focused text control edits its own value, even when it is also editable or an editing host (for example
         //     <input contenteditable> or an <input> inside a contenteditable element). So we check for it first. Inputs
         //     without a text editing cursor (such as checkboxes) leave editing to the editing host.
-        let is_text_entry_control = is_form_text_element
-            && (!focused_area.class_id().is_a(NodeClassId::HTMLInputElement)
-                || input_state::facts(input_state::type_state(focused_area)) & INPUT_FACT_CAN_HAVE_TEXT_EDITING_CURSOR
-                    != 0);
         let text_control = InputEventsTarget {
             kind: InputEventsTargetKind::TextControl,
             node: focused_area,
         };
-        if is_text_entry_control {
+        if is_text_entry_control(focused_area) {
             return Some(text_control);
         }
 
@@ -249,6 +265,7 @@ struct KeyEventDescription {
     code_point: u32,
     key_code: u32,
     physical_key: u32,
+    unmodified_key: u32,
 }
 
 /// What firing a key event answers.
@@ -373,30 +390,21 @@ struct BeforeInputEventDescription {
 }
 
 /// An edit that the InputEventsTarget of a document makes.
-#[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum InputEventsTargetEdit {
+pub(crate) enum InputEventsTargetEdit {
     /// Inserts the data, and then runs Editing::replace_word_after_typing() for the typed code point if it is not zero.
     Insert,
-    /// Runs handle_return_key(), inserts the data where that did not handle the key, and then runs
+    /// Runs what the Enter key does, inserts the data where that did not handle the key, and then runs
     /// Editing::replace_word_after_typing() for the typed code point.
     ReturnKey,
-    /// Runs handle_delete().
     Delete,
-    /// Runs Editing::replace_word_after_typing() for the typed code point.
-    ReplaceWordAfterTyping,
-    /// Runs handle_insert_from_clipboard() with the data as plain text, and its HTML, if any.
+    /// Inserts the data as plain text, or its HTML, if any, where the target takes rich text.
     InsertFromClipboard,
-    /// Answers whether the target has a deletion target range for the input type, and gives it.
-    DeletionTargetRange,
-    /// Gives the target's mouse selection scope as the start of the range, if it has one.
-    MouseSelectionScope,
 }
 
-/// A movement of the selection of the InputEventsTarget of a document, as one of its move_cursor_* methods makes it.
-#[repr(u8)]
+/// A movement of the selection of the InputEventsTarget of a document, as the user moves its cursor.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum InputEventsTargetMovement {
+pub(crate) enum InputEventsTargetMovement {
     Start,
     End,
     StartOfCurrentLine,
@@ -493,6 +501,7 @@ pub struct KeyDown {
     modifiers: u32,
     code_point: u32,
     physical_key: u32,
+    unmodified_key: u32,
     repeat: bool,
     should_insert_text: bool,
     async_scroll_performed_default_action: bool,
@@ -511,10 +520,6 @@ fn editing_follows_caret(document: NodeRef) -> bool {
 
 fn is_input(node: Option<NodeRef>) -> Option<NodeRef> {
     node.filter(|node| node.class_id().is_a(NodeClassId::HTMLInputElement))
-}
-
-fn is_text_control(node: NodeRef) -> bool {
-    node.class_id().is_a(NodeClassId::HTMLInputElement) || node.class_id().is_a(NodeClassId::HTMLTextAreaElement)
 }
 
 fn has_date_picker(input: NodeRef) -> bool {
@@ -621,6 +626,16 @@ fn ends_a_word(code_point: u32) -> bool {
 }
 
 impl InputEventsTarget {
+    /// The InputEventsTarget whose node is `node`: the document whose active editing host it edits, or a text control.
+    pub(crate) fn of_node(node: NodeRef) -> Self {
+        let kind = if node.is_document() {
+            InputEventsTargetKind::EditingHost
+        } else {
+            InputEventsTargetKind::TextControl
+        };
+        Self { kind, node }
+    }
+
     /// Makes an edit with `input_type` and `data`, which runs script.
     fn edit(
         self,
@@ -629,53 +644,354 @@ impl InputEventsTarget {
         input_type: InputType,
         data: InputData,
         typed_code_point: u32,
-    ) -> bool {
-        let mut range = TargetRange::none();
-        hooks::input_events_target_edit(
-            main_thread,
-            self.node,
-            self.kind,
-            edit,
-            input_type,
-            data,
-            typed_code_point,
-            &mut range,
-        )
+    ) {
+        let input_type_name = hooks::input_type_name(main_thread, input_type);
+        self.edit_with_name(main_thread, edit, input_type, input_type_name, data, typed_code_point);
     }
 
-    /// Inserts the data as the target does where the user types it, with the input type whose raw word is
-    /// `input_type`, and the editing services `services`.
-    /// NB: This runs the edit of the target in Rust itself, which C++'s InputEventsTarget::handle_insert() would run
-    ///     through a hook.
-    fn insert_typed_data(
+    /// Makes an edit with `input_type`, the raw word of whose interned name, which lives as long as the process, is
+    /// `input_type_name`, and `data`, which runs script.
+    fn edit_with_name(
         self,
         main_thread: &mut MainThread<'_>,
-        input_type: usize,
-        services: u8,
+        edit: InputEventsTargetEdit,
+        input_type: InputType,
+        input_type_name: usize,
         data: InputData,
         typed_code_point: u32,
     ) {
         // SAFETY: The name of an input type lives as long as the process.
-        let input_type_name = unsafe { ak::Utf16FlyString::from_raw_borrowed(input_type) };
-        let value = data.to_utf16_string();
+        let input_type_name = unsafe { ak::Utf16FlyString::from_raw_borrowed(input_type_name) };
+        match edit {
+            InputEventsTargetEdit::Insert => {
+                self.handle_insert(main_thread, &input_type_name, &data.to_utf16_string());
+                if typed_code_point != 0 {
+                    self.replace_word_after_typing(main_thread, typed_code_point);
+                }
+            }
+            InputEventsTargetEdit::ReturnKey => {
+                if !self.handle_return_key(main_thread, input_type, &input_type_name) {
+                    self.handle_insert(main_thread, &input_type_name, &data.to_utf16_string());
+                }
+                self.replace_word_after_typing(main_thread, typed_code_point);
+            }
+            InputEventsTargetEdit::Delete => self.handle_delete(main_thread, input_type, &input_type_name),
+            InputEventsTargetEdit::InsertFromClipboard => {
+                self.handle_insert_from_clipboard(main_thread, &input_type_name, data);
+            }
+        }
+    }
+
+    /// Runs Editing::replace_word_after_typing() for the typed code point, which does nothing for one that does not end
+    /// a word.
+    fn replace_word_after_typing(self, main_thread: &mut MainThread<'_>, typed_code_point: u32) {
+        if ends_a_word(typed_code_point)
+            && active_input_events_target(main_thread, self.node.document(), None)
+                .is_some_and(|target| target.node == self.node)
+        {
+            hooks::replace_word_after_typing(main_thread, self.node, typed_code_point);
+        }
+    }
+
+    fn handle_insert(self, main_thread: &mut MainThread<'_>, input_type: &ak::Utf16FlyString, value: &ak::Utf16String) {
         match self.kind {
             InputEventsTargetKind::EditingHost => {
-                insert_text_for_the_user(main_thread, self.node, &value, &input_type_name, services);
+                let services = hooks::editing_services(main_thread, self.node);
+                insert_text_for_the_user(main_thread, self.node, value, input_type, services);
             }
             InputEventsTargetKind::TextControl => {
-                text_control_editing::handle_insert(main_thread, self.node, &input_type_name, &value);
+                text_control_editing::handle_insert(main_thread, self.node, input_type, value);
             }
         }
-        // NB: Editing::replace_word_after_typing() does nothing for a code point that does not end a word.
-        if typed_code_point != 0 && ends_a_word(typed_code_point) {
-            self.edit(
-                main_thread,
-                InputEventsTargetEdit::ReplaceWordAfterTyping,
-                InputType::InsertText,
-                InputData::none(),
-                typed_code_point,
-            );
+    }
+
+    fn handle_insert_from_clipboard(
+        self,
+        main_thread: &mut MainThread<'_>,
+        input_type: &ak::Utf16FlyString,
+        data: InputData,
+    ) {
+        let plain_text = data.to_utf16_string();
+        if self.kind == InputEventsTargetKind::TextControl {
+            self.handle_insert(main_thread, input_type, &plain_text);
+            return;
         }
+        let document = self.node;
+        let selection = get_selection(document);
+        let range = selection.and_then(|selection| selection.range());
+        let accepts_rich_text = selection
+            .and_then(|selection| selection.points(main_thread))
+            .and_then(|(start, _)| editing_host(main_thread, start.0))
+            .and_then(|host| host.html_element_prefix().map(|prefix| prefix.content_editable_state()))
+            .is_none_or(|state| state != CONTENT_EDITABLE_STATE_PLAINTEXT_ONLY);
+        let (Some(range), true, true) = (range, data.has_html, accepts_rich_text) else {
+            self.handle_insert(main_thread, input_type, &plain_text);
+            return;
+        };
+
+        // SAFETY: The caller keeps the HTML alive.
+        let html = unsafe { ak::Utf16String::from_raw_borrowed(data.html) };
+        let Some(fragment) = sanitize_clipboard_html(main_thread, range, &html).filter(|it| it.first_child().is_some())
+        else {
+            self.handle_insert(main_thread, input_type, &plain_text);
+            return;
+        };
+
+        // INTEROP: Rich editing hosts prefer text/html over text/plain when both clipboard representations are present.
+        //          Run insertHTML as one user edit so its DOM mutations and final selection form one undo unit.
+        // NB: insertHTML inserts the sanitized fragment itself. Serializing and reparsing it could produce a different
+        //     tree from the one the sanitizer inspected.
+        let services = hooks::editing_services(main_thread, document);
+        let _ = run_user_edit(
+            main_thread,
+            document,
+            EditingCommand::InsertHTML,
+            &ak::Utf16String::from_ascii(b""),
+            Some(input_type),
+            services,
+            None,
+            Some(fragment),
+        );
+    }
+
+    /// Runs what the Enter key does in the target, and answers whether that handled it.
+    fn handle_return_key(
+        self,
+        main_thread: &mut MainThread<'_>,
+        input_type: InputType,
+        input_type_name: &ak::Utf16FlyString,
+    ) -> bool {
+        if self.kind == InputEventsTargetKind::TextControl {
+            if self.node.class_id() == NodeClassId::HTMLInputElement {
+                input_interaction::handle_return_key(main_thread, self.node);
+            } else {
+                // NB: Avoid the platform code point.
+                self.handle_insert(main_thread, input_type_name, &ak::Utf16String::from_ascii(b"\n"));
+            }
+            return true;
+        }
+
+        assert!(matches!(
+            input_type,
+            InputType::InsertParagraph | InputType::InsertLineBreak
+        ));
+
+        // https://w3c.github.io/editing/docs/execCommand/#additional-requirements
+        // When the user instructs the user agent to insert a line break inside an editing host, such as by pressing the
+        // Enter key while the cursor is in an editable node, the user agent must call execCommand("insertparagraph") on
+        // the relevant document.
+        // When the user instructs the user agent to insert a line break inside an editing host without breaking out of
+        // the current block, such as by pressing Shift-Enter or Option-Enter while the cursor is in an editable node,
+        // the user agent must call execCommand("insertlinebreak") on the relevant document.
+        let command = if input_type == InputType::InsertParagraph {
+            EditingCommand::InsertParagraph
+        } else {
+            EditingCommand::InsertLineBreak
+        };
+        // NB: Use the internal entry point like the other user edits, so that a script that focuses a text control
+        //     during the key press does not redirect this edit to that text control.
+        let services = hooks::editing_services(main_thread, self.node);
+        let empty = ak::Utf16String::from_ascii(b"");
+        run_user_edit(main_thread, self.node, command, &empty, None, services, None, None) == Ok(true)
+    }
+
+    fn handle_delete(
+        self,
+        main_thread: &mut MainThread<'_>,
+        input_type: InputType,
+        input_type_name: &ak::Utf16FlyString,
+    ) {
+        if self.kind == InputEventsTargetKind::TextControl {
+            text_control_editing::handle_delete(main_thread, self.node, input_type_name);
+            return;
+        }
+
+        // https://w3c.github.io/editing/docs/execCommand/#additional-requirements
+        // When the user instructs the user agent to delete the previous character inside an editing host, such as by
+        // pressing the Backspace key while the cursor is in an editable node, the user agent must call
+        // execCommand("delete") on the relevant document.
+        // When the user instructs the user agent to delete the next character inside an editing host, such as by
+        // pressing the Delete key while the cursor is in an editable node, the user agent must call
+        // execCommand("forwarddelete") on the relevant document.
+        //
+        // NB: A cut deletes the selection like Backspace does, and passes its input type along so the input event fires
+        //     with inputType "deleteByCut" and the cut forms its own undo unit.
+        let granular = matches!(
+            input_type,
+            InputType::DeleteWordBackward
+                | InputType::DeleteWordForward
+                | InputType::DeleteSoftLineBackward
+                | InputType::DeleteHardLineForward
+        );
+        let mut range = None;
+        if granular {
+            let Some(target) = self.editing_host_deletion_target_range(main_thread, input_type) else {
+                return;
+            };
+            range = Some(target);
+        }
+        let forward = matches!(
+            input_type,
+            InputType::DeleteContentForward | InputType::DeleteWordForward | InputType::DeleteHardLineForward
+        );
+        let command = if forward {
+            EditingCommand::ForwardDelete
+        } else {
+            EditingCommand::Delete
+        };
+        let services = hooks::editing_services(main_thread, self.node);
+        let empty = ak::Utf16String::from_ascii(b"");
+        let _ = run_user_edit(
+            main_thread,
+            self.node,
+            command,
+            &empty,
+            Some(input_type_name),
+            services,
+            range,
+            None,
+        );
+    }
+
+    fn deletion_target_range(self, main_thread: &mut MainThread<'_>, input_type: InputType) -> Option<TargetRange> {
+        if self.kind == InputEventsTargetKind::EditingHost {
+            let (start, end) = self.editing_host_deletion_target_range(main_thread, input_type)?;
+            return Some(TargetRange::new(start, end));
+        }
+        let input_type_name = hooks::input_type_name(main_thread, input_type);
+        // SAFETY: The name of an input type lives as long as the process.
+        let input_type_name = unsafe { ak::Utf16FlyString::from_raw_borrowed(input_type_name) };
+        let (start, end) = text_control_editing::deletion_target_range(main_thread, self.node, &input_type_name)?;
+        let text = text_control::text_node(&self.node)?;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the offsets are those of the data of a text node"
+        )]
+        Some(TargetRange::new((text, start as u32), (text, end as u32)))
+    }
+
+    fn editing_host_deletion_target_range(
+        self,
+        main_thread: &mut MainThread<'_>,
+        input_type: InputType,
+    ) -> Option<(BoundaryPoint, BoundaryPoint)> {
+        let document = self.node;
+        let (start, end) = get_selection(document).and_then(|selection| selection.points(main_thread))?;
+        let host = document.document_core().active_editing_host()?;
+        if !host.is_connected()
+            || editing_host(main_thread, start.0) != Some(host)
+            || editing_host(main_thread, end.0) != Some(host)
+        {
+            return None;
+        }
+        if start != end {
+            return Some((start, end));
+        }
+
+        let direction = if matches!(
+            input_type,
+            InputType::DeleteContentBackward | InputType::DeleteWordBackward | InputType::DeleteSoftLineBackward
+        ) {
+            SelectionDirection::Backward
+        } else {
+            SelectionDirection::Forward
+        };
+        let granularity = match input_type {
+            InputType::DeleteWordBackward | InputType::DeleteWordForward => SelectionGranularity::Word,
+            InputType::DeleteSoftLineBackward => SelectionGranularity::LineBoundary,
+            InputType::DeleteHardLineForward => SelectionGranularity::ParagraphBoundary,
+            _ => SelectionGranularity::Character,
+        };
+        // NB: See selection/modifier.rs for where the deletion ends.
+        collapsed_deletion_target(main_thread, document, host, start, direction, granularity)
+    }
+
+    /// Collapses the target's selection to (`node`, `offset`), with the upstream affinity where `affinity_is_upstream`.
+    pub(crate) fn set_selection_anchor(
+        self,
+        main_thread: &mut MainThread<'_>,
+        node: NodeRef,
+        offset: u32,
+        affinity_is_upstream: bool,
+    ) {
+        if self.kind == InputEventsTargetKind::EditingHost {
+            set_editing_host_selection_anchor(main_thread, self.node, node, offset, affinity_is_upstream);
+            return;
+        }
+        set_editing_host_selection_anchor(main_thread, self.node.document(), node, offset, false);
+        if text_control::text_node(&self.node) != Some(node) {
+            return;
+        }
+        text_control_editing::move_selection_end_to(
+            main_thread,
+            self.node,
+            offset,
+            u8::from(affinity_is_upstream),
+            true,
+        );
+        text_control_editing::selection_was_changed_by_user(main_thread, self.node);
+    }
+
+    /// Extends the target's selection to (`node`, `offset`), with the upstream affinity where `affinity_is_upstream`.
+    pub(crate) fn set_selection_focus(
+        self,
+        main_thread: &mut MainThread<'_>,
+        node: NodeRef,
+        offset: u32,
+        affinity_is_upstream: bool,
+    ) {
+        if self.kind == InputEventsTargetKind::EditingHost {
+            set_editing_host_selection_focus(main_thread, self.node, node, offset, affinity_is_upstream);
+            return;
+        }
+        set_editing_host_selection_focus(main_thread, self.node.document(), node, offset, false);
+        if text_control::text_node(&self.node) != Some(node) {
+            return;
+        }
+        text_control_editing::move_selection_end_to(
+            main_thread,
+            self.node,
+            offset,
+            u8::from(affinity_is_upstream),
+            false,
+        );
+        text_control_editing::selection_was_changed_by_user(main_thread, self.node);
+    }
+
+    /// The node that mouse-driven selection through the target is constrained to: the text node inside a text control,
+    /// or the active editing host. Dragging outside it snaps the selection focus to its closest position.
+    pub(crate) fn mouse_selection_scope(self) -> Option<NodeRef> {
+        match self.kind {
+            InputEventsTargetKind::EditingHost => self.node.document_core().active_editing_host(),
+            InputEventsTargetKind::TextControl => text_control::text_node(&self.node),
+        }
+    }
+
+    pub(crate) fn select_all(self, main_thread: &mut MainThread<'_>) {
+        if self.kind == InputEventsTargetKind::EditingHost {
+            if self.node.document_core().active_editing_host().is_none() || get_selection(self.node).is_none() {
+                return;
+            }
+            select_all(main_thread, self.node);
+            return;
+        }
+        let Some(text) = text_control::text_node(&self.node) else {
+            return;
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the length of the data of a text node fits 32 bits"
+        )]
+        let length = text.read(main_thread).data().units().len() as u32;
+        text_control::set_the_selection_range(
+            main_thread,
+            self.node,
+            Some(0),
+            Some(length),
+            SELECTION_DIRECTION_NONE,
+            SelectionSource::Dom,
+        );
+        text_control_editing::selection_was_changed_by_user(main_thread, self.node);
     }
 
     fn insert(self, main_thread: &mut MainThread<'_>, input_type: InputType, data: InputData, typed_code_point: u32) {
@@ -698,43 +1014,280 @@ impl InputEventsTarget {
         );
     }
 
-    fn deletion_target_range(self, main_thread: &mut MainThread<'_>, input_type: InputType) -> Option<TargetRange> {
-        let mut range = TargetRange::none();
-        hooks::input_events_target_edit(
-            main_thread,
-            self.node,
-            self.kind,
-            InputEventsTargetEdit::DeletionTargetRange,
-            input_type,
-            InputData::none(),
-            0,
-            &mut range,
-        )
-        .then_some(range)
-    }
-
-    fn mouse_selection_scope(self, main_thread: &mut MainThread<'_>) -> Option<NodeRef> {
-        let mut range = TargetRange::none();
-        hooks::input_events_target_edit(
-            main_thread,
-            self.node,
-            self.kind,
-            InputEventsTargetEdit::MouseSelectionScope,
-            InputType::InsertText,
-            InputData::none(),
-            0,
-            &mut range,
-        );
-        range.start_container.into()
+    fn character_arrow_step(
+        self,
+        main_thread: &mut MainThread<'_>,
+        rtl: bool,
+        forward: bool,
+    ) -> Option<CharacterArrowStep> {
+        let (start, end, affinity) = if self.is_text_control() {
+            let core = text_control_core(&self.node);
+            let text = text_control::text_node(&self.node)?;
+            (
+                (text, core.selection_start()),
+                (text, core.selection_end()),
+                core.selection_end_affinity.get(),
+            )
+        } else {
+            let selection = get_selection(self.node)?;
+            let (start, end) = selection.points(main_thread)?;
+            if start == end && !is_editable_or_editing_host(main_thread, start.0) {
+                return None;
+            }
+            (start, end, selection.focus_affinity())
+        };
+        if start != end {
+            return selection_runs_opposite(main_thread, start, end, rtl, self.is_text_control())
+                .then_some(CharacterArrowStep::Reverse);
+        }
+        let downstream = affinity == text_control::TEXT_AFFINITY_DOWNSTREAM;
+        let caret = character_arrow_origin(main_thread, (start.0, start.1 as usize, downstream));
+        character_arrow_step(main_thread, caret, rtl, forward)
     }
 
     fn move_cursor(self, main_thread: &mut MainThread<'_>, movement: InputEventsTargetMovement, collapse: bool) {
-        hooks::input_events_target_move(main_thread, self.node, self.kind, movement, collapse);
+        if self.is_text_control() {
+            text_control_editing::move_cursor_for_user(main_thread, self.node, movement, collapse);
+        } else {
+            move_editing_host_cursor(main_thread, self.node, movement, collapse);
+        }
     }
 
-    fn is_text_control(self) -> bool {
+    fn is_text_control(&self) -> bool {
         self.kind == InputEventsTargetKind::TextControl
     }
+}
+
+fn set_editing_host_selection_anchor(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    node: NodeRef,
+    offset: u32,
+    affinity_is_upstream: bool,
+) {
+    let selection = get_selection(document).expect("a document with an input events target has a selection");
+    selection
+        .collapse(main_thread, Some(node), offset)
+        .unwrap_or_else(|_| panic!("the anchor is a valid boundary point"));
+    selection.set_focus_affinity(u8::from(affinity_is_upstream));
+    document.document_core().reset_cursor_blink_cycle();
+}
+
+fn set_editing_host_selection_focus(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    node: NodeRef,
+    offset: u32,
+    affinity_is_upstream: bool,
+) {
+    if !document
+        .document_core()
+        .active_editing_host()
+        .is_some_and(|host| host.is_ancestor_of(node))
+    {
+        return;
+    }
+    let selection = get_selection(document).expect("a document with an input events target has a selection");
+    let Some(anchor) = selection.anchor_point(main_thread) else {
+        return;
+    };
+    selection
+        .set_base_and_extent(main_thread, anchor, (node, offset))
+        .unwrap_or_else(|_| panic!("the focus is a valid boundary point"));
+    selection.set_focus_affinity(u8::from(affinity_is_upstream));
+    document.document_core().reset_cursor_blink_cycle();
+}
+
+/// The InputEventsTarget of `document` for `for_node`, or for no node, as C++'s Document::active_input_events_target()
+/// gave it.
+pub(crate) fn active_input_events_target(
+    main_thread: &MainThread<'_>,
+    document: NodeRef,
+    for_node: Option<NodeRef>,
+) -> Option<InputEventsTarget> {
+    let focused_area = focused_area(document)?;
+    let is_within_focused_area =
+        for_node.is_none_or(|for_node| is_shadow_including_inclusive_descendant_of(for_node, focused_area));
+    let text_control = InputEventsTarget {
+        kind: InputEventsTargetKind::TextControl,
+        node: focused_area,
+    };
+    // NB: A focused text control edits its own value, even when it is also editable or an editing host (for example
+    //     <input contenteditable> or an <input> inside a contenteditable element). So we check for it first. Inputs
+    //     without a text editing cursor (such as checkboxes) leave editing to the editing host.
+    if is_text_entry_control(focused_area) && is_within_focused_area {
+        return Some(text_control);
+    }
+    if is_editable_or_editing_host(main_thread, focused_area)
+        && for_node.is_none_or(|for_node| {
+            document
+                .document_core()
+                .active_editing_host()
+                .is_some_and(|active| is_shadow_including_inclusive_descendant_of(for_node, active))
+        })
+    {
+        return Some(InputEventsTarget {
+            kind: InputEventsTargetKind::EditingHost,
+            node: document,
+        });
+    }
+    (is_text_control(&focused_area) && is_within_focused_area).then_some(text_control)
+}
+
+/// An edit that C++ makes with an InputEventsTarget.
+#[repr(u8)]
+#[expect(dead_code, reason = "C++ constructs the variants")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum InputEventsTargetCommand {
+    /// Collapses the selection to the node and the offset.
+    SetSelectionAnchor,
+    /// Extends the selection to the node and the offset.
+    SetSelectionFocus,
+    /// Inserts the text with the input type insertCompositionText.
+    InsertCompositionText,
+    SelectAll,
+}
+
+/// The node of the InputEventsTarget of `document` for `for_node`, if not null: the document itself where it edits
+/// its active editing host, or the text control that edits its own value.
+///
+/// # Safety
+///
+/// The document and the node must be live, and the call must be made on the main thread. The caller roots or wraps the
+/// node it gets before it next calls into C++.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_active_input_events_target(
+    document: &NodeCell,
+    for_node: Option<&NodeCell>,
+) -> RawNullableNodeRef {
+    // SAFETY: Guaranteed by the caller.
+    let (main_thread, document) = unsafe { main_thread_and_node(document) };
+    // SAFETY: As above.
+    let for_node = for_node.map(|node| unsafe { NodeRef::from_cell(node, &main_thread) });
+    active_input_events_target(&main_thread, document, for_node)
+        .map(|target| target.node)
+        .into()
+}
+
+/// Makes the edit `command` with the InputEventsTarget whose node is `target`, at (`node`, `offset`) for a selection
+/// boundary, or with the text of `length` Latin-1 code units at `latin1` where it is not null, or else UTF-16 code
+/// units at `utf16`, for an insertion. Runs script.
+///
+/// # Safety
+///
+/// The target and the node must be live, the code units live for the call, and the call must be made on the main
+/// thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_input_events_target_edit(
+    target: &NodeCell,
+    command: InputEventsTargetCommand,
+    node: Option<&NodeCell>,
+    offset: u32,
+    latin1: *const u8,
+    utf16: *const u16,
+    length: usize,
+) {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, target) = unsafe { main_thread_and_node(target) };
+    // SAFETY: As above.
+    let node = node.map(|node| unsafe { NodeRef::from_cell(node, &main_thread) });
+    let target = InputEventsTarget::of_node(target);
+    match command {
+        InputEventsTargetCommand::SetSelectionAnchor => {
+            target.set_selection_anchor(&mut main_thread, node.expect("a boundary has a node"), offset, false);
+        }
+        InputEventsTargetCommand::SetSelectionFocus => {
+            target.set_selection_focus(&mut main_thread, node.expect("a boundary has a node"), offset, false);
+        }
+        InputEventsTargetCommand::InsertCompositionText => {
+            let input_type = hooks::input_type_name(&mut main_thread, InputType::InsertCompositionText);
+            // SAFETY: The name of an input type lives as long as the process.
+            let input_type = unsafe { ak::Utf16FlyString::from_raw_borrowed(input_type) };
+            // SAFETY: Guaranteed by the caller.
+            let units = unsafe { units_of_view(latin1, utf16, length) };
+            match target.kind {
+                InputEventsTargetKind::EditingHost => {
+                    let value = match units {
+                        Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => {
+                            ak::Utf16String::from_latin1(units)
+                        }
+                        Utf16StringUnits::Utf16(units) => ak::Utf16String::from_utf16(units),
+                    };
+                    target.handle_insert(&mut main_thread, &input_type, &value);
+                }
+                InputEventsTargetKind::TextControl => {
+                    text_control_editing::handle_insert_of_units(
+                        &mut main_thread,
+                        target.node,
+                        &input_type,
+                        units,
+                        None,
+                    );
+                }
+            }
+        }
+        InputEventsTargetCommand::SelectAll => target.select_all(&mut main_thread),
+    }
+}
+
+/// Notes that `element` received the focus, where `focused`, or lost it, which makes it the active editing host of its
+/// document, or no longer, where it is a contenteditable element.
+///
+/// # Safety
+///
+/// The element must be a live HTML element, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_editing_host_focus_changed(element: &NodeCell, focused: bool) {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
+    let Some(prefix) = element.html_element_prefix() else {
+        return;
+    };
+    let state = prefix.content_editable_state();
+    if state != CONTENT_EDITABLE_STATE_TRUE && state != CONTENT_EDITABLE_STATE_PLAINTEXT_ONLY {
+        return;
+    }
+    let document = element.document();
+    if !focused {
+        document.document_core().set_active_editing_host(None);
+        return;
+    }
+    document.document_core().set_active_editing_host(Some(element));
+
+    // Don't update the selection if we're already part of the active range.
+    if let Some((start, end)) = get_selection(document).and_then(|selection| selection.points(&main_thread))
+        && (element.is_inclusive_ancestor_of(start.0) || element.is_inclusive_ancestor_of(end.0))
+    {
+        return;
+    }
+
+    // AD-HOC: Place the cursor at the first valid caret position inside the editing host, matching other browsers:
+    //         the start of the first non-whitespace text node, or before the first <br> when there is no text. This
+    //         matters for editor frameworks (e.g. Draft.js) that only reconcile DOM mutations occurring inside their
+    //         rendered leaf elements.
+    let first_text = element.inclusive_descendants().find(|&node| {
+        if !is_text(node) {
+            return false;
+        }
+        let data = node.read(&main_thread).data().units();
+        !(0..data.len()).all(|index| is_ascii_space(data.code_unit_at(index)))
+    });
+    if let Some(first_text) = first_text {
+        set_editing_host_selection_anchor(&mut main_thread, document, first_text, 0, false);
+        return;
+    }
+
+    let first_br = element.inclusive_descendants().find(|&node| is_br(node));
+    if let Some(first_br) = first_br
+        && let Some(parent) = first_br.parent()
+    {
+        let index = first_br.read(&main_thread).index();
+        #[expect(clippy::cast_possible_truncation, reason = "an index fits in an unsigned long")]
+        set_editing_host_selection_anchor(&mut main_thread, document, parent, index as u32, false);
+        return;
+    }
+
+    set_editing_host_selection_anchor(&mut main_thread, document, element, 0, false);
 }
 
 /// How a key scrolls the document, as its default action does where nothing else takes it.
@@ -1177,7 +1730,10 @@ impl KeyInput<'_, '_> {
         let mut target_range = self.target_range_for_input_event(document, input_type);
         if let Some(deletion_range) = deletion_range {
             target_range = TargetRange::none();
-            if !state.focused_area().is_some_and(is_text_control) {
+            if !state
+                .focused_area()
+                .is_some_and(|focused_area| is_text_control(&focused_area))
+            {
                 target_range = deletion_range;
             }
         }
@@ -1248,12 +1804,14 @@ impl KeyInput<'_, '_> {
             }
         }
 
-        if edit == InputEventsTargetEdit::Insert {
-            let services = hooks::editing_services(self.main_thread, target.node.document());
-            target.insert_typed_data(self.main_thread, input_type_name, services, data, typed_code_point);
-        } else {
-            target.edit(self.main_thread, edit, input_type, data, typed_code_point);
-        }
+        target.edit_with_name(
+            self.main_thread,
+            edit,
+            input_type,
+            input_type_name,
+            data,
+            typed_code_point,
+        );
         EventResult::Handled
     }
 
@@ -1297,6 +1855,7 @@ impl KeyInput<'_, '_> {
             code_point: event.code_point,
             repeat: event.repeat,
             physical_key: event.physical_key,
+            unmodified_key: event.unmodified_key,
             has_input_method_key_code: event.has_key_code,
             input_method_key_code: event.key_code,
         };
@@ -1373,6 +1932,17 @@ impl KeyInput<'_, '_> {
         }
     }
 
+    /// Whether the focused text control, or else the document, has a selection that isn't collapsed.
+    fn has_selected_content(&mut self, document: NodeRef) -> bool {
+        match self.state.focused_area().filter(is_text_control) {
+            Some(control) => {
+                let core = text_control_core(&control);
+                core.selection_start() != core.selection_end()
+            }
+            None => get_selection(document).is_some_and(|selection| !selection.is_collapsed_steps(self.main_thread)),
+        }
+    }
+
     fn handle_text_editing_command(&mut self, command: TextEditingCommand) -> EventResult {
         let Some(document) = self.state.active_document() else {
             return EventResult::Dropped;
@@ -1383,10 +1953,7 @@ impl KeyInput<'_, '_> {
         let Some(target) = self.state.input_events_target(self.main_thread) else {
             return EventResult::Accepted;
         };
-        let Some(scope) = target
-            .mouse_selection_scope(self.main_thread)
-            .filter(|scope| scope.is_connected())
-        else {
+        let Some(scope) = target.mouse_selection_scope().filter(|scope| scope.is_connected()) else {
             return EventResult::Handled;
         };
         let collapse = !command.extend_selection;
@@ -1418,29 +1985,31 @@ impl KeyInput<'_, '_> {
             return EventResult::Handled;
         }
 
-        let mut input_type = match command.command_type {
+        let input_type = match command.command_type {
             Type::DeleteForward => InputType::DeleteContentForward,
             Type::DeleteWordBackward => InputType::DeleteWordBackward,
             Type::DeleteWordForward => InputType::DeleteWordForward,
             Type::DeleteToEndOfParagraph => InputType::DeleteHardLineForward,
             _ => InputType::DeleteContentBackward,
         };
+        self.delete_with_input_type(document, target, scope, input_type)
+    }
+
+    fn delete_with_input_type(
+        &mut self,
+        document: NodeRef,
+        target: InputEventsTarget,
+        scope: NodeRef,
+        mut input_type: InputType,
+    ) -> EventResult {
         let Some(range) = target.deletion_target_range(self.main_thread, input_type) else {
             return EventResult::Handled;
         };
-        let selected = match self
-            .state
-            .focused_area()
-            .filter(|focused_area| is_text_control(*focused_area))
-        {
-            Some(control) => {
-                let core = text_control_core(&control);
-                core.selection_start() != core.selection_end()
-            }
-            None => get_selection(document).is_some_and(|selection| !selection.is_collapsed_steps(self.main_thread)),
-        };
-        if selected {
-            input_type = if matches!(command.command_type, Type::DeleteBackward | Type::DeleteWordBackward) {
+        if self.has_selected_content(document) {
+            input_type = if matches!(
+                input_type,
+                InputType::DeleteContentBackward | InputType::DeleteWordBackward | InputType::DeleteSoftLineBackward
+            ) {
                 InputType::DeleteContentBackward
             } else {
                 InputType::DeleteContentForward
@@ -1453,7 +2022,7 @@ impl KeyInput<'_, '_> {
         if !self.state.is_active_and_fully_active(document)
             || self.state.input_events_target(self.main_thread) != Some(target)
             || !scope.is_connected()
-            || target.mouse_selection_scope(self.main_thread) != Some(scope)
+            || target.mouse_selection_scope() != Some(scope)
         {
             return EventResult::Handled;
         }
@@ -1466,10 +2035,23 @@ impl KeyInput<'_, '_> {
 
     fn handle_delete_key(&mut self, target: InputEventsTarget, input: &KeyDown) -> Option<EventResult> {
         let key = input.key;
+        let input_type = input_type_for_delete_key(key)?;
+        if cfg!(target_os = "macos") && input.modifiers & (MOD_SUPER | MOD_ALT | MOD_CTRL) == MOD_SUPER {
+            if is_key(key, KeyCode::Key_Delete) {
+                return Some(EventResult::Handled);
+            }
+            let Some(scope) = target.mouse_selection_scope().filter(|scope| scope.is_connected()) else {
+                return Some(EventResult::Handled);
+            };
+            return Some(self.delete_with_input_type(
+                scope.document(),
+                target,
+                scope,
+                InputType::DeleteSoftLineBackward,
+            ));
+        }
         // Backspace and Delete with the platform's word modifier delete a word.
-        if input.modifiers & MOD_PLATFORM_WORD_JUMP != 0
-            && (is_key(key, KeyCode::Key_Backspace) || is_key(key, KeyCode::Key_Delete))
-        {
+        if input.modifiers & MOD_PLATFORM_WORD_JUMP != 0 {
             let command_type = if is_key(key, KeyCode::Key_Backspace) {
                 TextEditingCommandType::DeleteWordBackward
             } else {
@@ -1480,8 +2062,6 @@ impl KeyInput<'_, '_> {
                 extend_selection: false,
             }));
         }
-
-        let input_type = input_type_for_delete_key(key)?;
 
         let beforeinput_result =
             self.fire_beforeinput_event(self.handler, input_type, InputData::code_point(input.code_point), None);
@@ -1504,6 +2084,7 @@ impl KeyInput<'_, '_> {
             code_point: input.code_point,
             key_code: key_code.unwrap_or(0),
             physical_key: input.physical_key,
+            unmodified_key: input.unmodified_key,
         }
     }
 
@@ -1641,9 +2222,9 @@ impl KeyInput<'_, '_> {
             // NB: A read-only text control and a target without a connected scope keep what is selected in them, which
             //     the hook only finds out about.
             let read_only = self.state.focused_area().is_some_and(|focused_area| {
-                is_text_control(focused_area) && !is_mutable(self.main_thread, focused_area)
+                is_text_control(&focused_area) && !is_mutable(self.main_thread, focused_area)
             });
-            let scope = target.mouse_selection_scope(self.main_thread);
+            let scope = target.mouse_selection_scope();
             let scope_is_gone = trigger == ClipboardActionTrigger::User && !scope.is_some_and(NodeRef::is_connected);
 
             // 1. Copy the selected contents, if any, to the clipboard. Implementations should create alternate
@@ -1674,7 +2255,7 @@ impl KeyInput<'_, '_> {
                 };
                 if current_target.node != target.node
                     || !scope.is_some_and(NodeRef::is_connected)
-                    || current_target.mouse_selection_scope(self.main_thread) != scope
+                    || current_target.mouse_selection_scope() != scope
                 {
                     return false;
                 }
@@ -1732,7 +2313,7 @@ impl KeyInput<'_, '_> {
                 input_state::facts(input_state::type_state(input_element)),
             )
         {
-            hooks::show_the_picker_if_applicable(self.main_thread, input_element);
+            input_activation::show_the_picker_if_applicable(self.main_thread, input_element);
             return Some(EventResult::Handled);
         }
 
@@ -1752,7 +2333,7 @@ impl KeyInput<'_, '_> {
         if is_key(key, KeyCode::Key_Tab)
             && modifiers & (MOD_ALT | MOD_CTRL | MOD_SHIFT | MOD_SUPER) == 0
             && editing_follows_caret(document)
-            && writing_suggestions::can_accept(self.main_thread, document)
+            && writing_suggestions::caret_is_at_showing_suggestion(self.main_thread, document)
         {
             let Some(target) = self.state.input_events_target(self.main_thread) else {
                 return EventResult::Handled;
@@ -1928,7 +2509,7 @@ impl KeyInput<'_, '_> {
             // A space that continues a type-ahead search is part of the search.
             let opens_the_picker = (is_key(key, KeyCode::Key_Space)
                 && dropdown_modifiers == 0
-                && !hooks::select_step(self.main_thread, select, SelectStep::TypeAheadIsSearching, None, false))
+                && !hooks::select_step(self.main_thread, select, SelectStep::TypeAheadIsSearching, None))
                 || (is_vertical_arrow && dropdown_modifiers == MOD_ALT)
                 || (cfg!(target_os = "macos") && is_vertical_arrow && dropdown_modifiers == 0);
             let dropdown_key = match key {
@@ -1975,6 +2556,25 @@ impl KeyInput<'_, '_> {
                     types_a_character,
                     code_point,
                 )
+            {
+                return EventResult::Handled;
+            }
+        }
+
+        if let Some(element) = is_input(focused_area)
+            && Some(element) == focused_area_before_keydown
+        {
+            let step = match modifiers & !MOD_KEYPAD {
+                MOD_ALT if is_key(key, KeyCode::Key_Down) => Some(InputStep::ShowDataListSuggestions),
+                0 if is_key(key, KeyCode::Key_Down) || is_key(key, KeyCode::Key_Up) => {
+                    Some(InputStep::MoveDataListHighlight)
+                }
+                0 if is_key(key, KeyCode::Key_Return) => Some(InputStep::AcceptDataListSuggestion),
+                0 if is_key(key, KeyCode::Key_Escape) => Some(InputStep::CloseDataListSuggestions),
+                _ => None,
+            };
+            if let Some(step) = step
+                && hooks::input_step(self.main_thread, element, step, is_key(key, KeyCode::Key_Down))
             {
                 return EventResult::Handled;
             }
@@ -2130,6 +2730,27 @@ impl KeyInput<'_, '_> {
                 return EventResult::Handled;
             }
         }
+        // AD-HOC: Nor are the clipboard shortcuts of the Insert and Delete keys, or the keyboard's own Copy, Cut, and Paste
+        //         keys. Shift+Delete cuts only what is selected, and deletes forward otherwise.
+        let held = modifiers & (MOD_ALT | MOD_CTRL | MOD_SHIFT | MOD_SUPER);
+        if (is_key(key, KeyCode::Key_Insert) && held == MOD_SHIFT) || (is_key(key, KeyCode::Key_Paste) && held == 0) {
+            return event_handler_step(self.main_thread, self.handler, EventHandlerStep::Paste, None, 0);
+        }
+        let copies =
+            (is_key(key, KeyCode::Key_Insert) && held == MOD_CTRL) || (is_key(key, KeyCode::Key_Copy) && held == 0);
+        let cuts = (is_key(key, KeyCode::Key_Delete) && held == MOD_SHIFT && self.has_selected_content(document))
+            || (is_key(key, KeyCode::Key_Cut) && held == 0);
+        if copies || cuts {
+            if self.state.active_document().is_none() || !self.state.fully_active {
+                return EventResult::Dropped;
+            }
+            if copies {
+                self.perform_copy_action(ClipboardActionTrigger::User);
+            } else {
+                self.perform_cut_action(ClipboardActionTrigger::User);
+            }
+            return EventResult::Handled;
+        }
         if modifiers & MOD_PLATFORM_CTRL != 0 && modifiers & MOD_SHIFT != 0 && is_key(key, KeyCode::Key_V) {
             // INTEROP: On macOS the system-wide Paste and Match Style shortcut also holds Option. Gecko accepts it with and
             //          without Option, and Blink accepts it with Option.
@@ -2228,13 +2849,35 @@ impl KeyInput<'_, '_> {
         let modifiers = *modifiers;
 
         if is_key(key, KeyCode::Key_Left) || is_key(key, KeyCode::Key_Right) {
-            let movement = match (modifiers & MOD_PLATFORM_WORD_JUMP == 0, is_key(key, KeyCode::Key_Left)) {
-                (true, true) => Movement::PreviousCharacter,
-                (true, false) => Movement::NextCharacter,
-                (false, true) => Movement::PreviousWord,
-                (false, false) => Movement::NextWord,
+            let left = is_key(key, KeyCode::Key_Left);
+            let by_word = modifiers & MOD_PLATFORM_WORD_JUMP != 0;
+            let collapse = collapse_unless_shift(modifiers);
+            let rtl = focused_area.is_some_and(|element| {
+                hooks::resolved_keyword(self.main_thread, element, property_id::DIRECTION) == Some(keyword::RTL)
+            });
+            let mut forward = left == rtl;
+            if collapse
+                && !by_word
+                && let Some(step) = target.character_arrow_step(self.main_thread, rtl, forward)
+            {
+                match step {
+                    CharacterArrowStep::Reverse => forward = !forward,
+                    CharacterArrowStep::Position { node, offset, upstream } => {
+                        target.set_selection_anchor(self.main_thread, node, offset, upstream);
+                        if !target.is_text_control() {
+                            hooks::selection_moved_by_user(self.main_thread, document, false);
+                        }
+                        return EventResult::Handled;
+                    }
+                }
+            }
+            let movement = match (by_word, forward) {
+                (false, false) => Movement::PreviousCharacter,
+                (false, true) => Movement::NextCharacter,
+                (true, false) => Movement::PreviousWord,
+                (true, true) => Movement::NextWord,
             };
-            target.move_cursor(self.main_thread, movement, collapse_unless_shift(modifiers));
+            target.move_cursor(self.main_thread, movement, collapse);
             return EventResult::Handled;
         }
 
@@ -2294,13 +2937,7 @@ impl KeyInput<'_, '_> {
                     } else {
                         Movement::EndOfCurrentLine
                     };
-                    hooks::input_events_target_move(
-                        self.main_thread,
-                        textarea,
-                        InputEventsTargetKind::TextControl,
-                        movement,
-                        collapse,
-                    );
+                    text_control_editing::move_cursor_for_user(self.main_thread, textarea, movement, collapse);
                 }
                 return EventResult::Handled;
             } else if modifiers_without_shift_or_keypad == MOD_CTRL {
@@ -2374,7 +3011,7 @@ impl KeyInput<'_, '_> {
         let focused_area = if !is_key(key, KeyCode::Key_Space) || self.state.active_document() == Some(document) {
             self.state.focused_area()
         } else {
-            focused_area(self.main_thread, document)
+            focused_area(document)
         };
         let Some(scroll) = key_scroll(key, modifiers, focused_area) else {
             return EventResult::Accepted;
@@ -2502,6 +3139,7 @@ pub unsafe extern "C" fn rust_html_handle_keyup(
     modifiers: u32,
     code_point: u32,
     physical_key: u32,
+    unmodified_key: u32,
 ) -> EventResult {
     // SAFETY: Guaranteed by the caller.
     let mut main_thread = unsafe { main_thread() };
@@ -2520,6 +3158,7 @@ pub unsafe extern "C" fn rust_html_handle_keyup(
         code_point,
         key_code: 0,
         physical_key,
+        unmodified_key,
     };
     key_input.fire_keyboard_event(handler, &event)
 }

@@ -31,6 +31,9 @@ enum class ContainerRelativeAxis {
     Height,
 };
 
+static double ratio_between_font_relative_unit_and_px(LengthUnit, Length::FontMetrics const& font_metrics, Length::FontMetrics const& root_font_metrics);
+static double ratio_between_viewport_relative_unit_and_px(LengthUnit, CSSPixelRect const& viewport_rect, bool inline_axis_is_horizontal);
+
 static bool inline_axis_is_horizontal(WritingMode writing_mode)
 {
     return writing_mode == WritingMode::HorizontalTb;
@@ -48,7 +51,7 @@ static bool query_container_is_eligible_for_axis(DOM::Element const& container, 
     auto style = container.computed_style();
     if (!style)
         return false;
-    auto box_kind = box_kind_for_layout(container);
+    auto box_kind = static_cast<ElementBoxKind>(StyleEngineFFI::style_engine_element_box_kind(&container));
     if (box_kind == ElementBoxKind::NoBox)
         return false;
     // NB: Containment does not apply to the boxes SVG lays out inside an svg element, foreignObject included.
@@ -282,7 +285,7 @@ void Length::serialize(StringBuilder& builder, SerializationMode serialization_m
         return;
     }
     serialize_a_number(builder, m_value);
-    builder.append(unit_name());
+    builder.append(CSS::to_string(m_unit));
 }
 
 void Length::serialize(Utf16StringBuilder& builder, SerializationMode serialization_mode) const
@@ -300,7 +303,7 @@ void Length::serialize(Utf16StringBuilder& builder, SerializationMode serializat
         return;
     }
     serialize_a_number(builder, m_value);
-    builder.append(unit_name());
+    builder.append(CSS::to_string(m_unit));
 }
 
 Length Length::from_style_value(NonnullRefPtr<StyleValue const> const& style_value, Optional<Length> percentage_basis)
@@ -308,15 +311,8 @@ Length Length::from_style_value(NonnullRefPtr<StyleValue const> const& style_val
     if (style_value->is_length())
         return style_value->as_length().length();
 
-    if (style_value->is_calculated()) {
-        CalculationResolutionContext::PercentageBasis resolved_percentage_basis;
-
-        if (percentage_basis.has_value()) {
-            resolved_percentage_basis = percentage_basis.value();
-        }
-
-        return style_value->as_calculated().resolve_length({ .percentage_basis = resolved_percentage_basis }).value();
-    }
+    if (style_value->is_calculated())
+        return style_value->as_calculated().resolve_length({ .percentage_basis = percentage_basis }).value();
 
     if (style_value->is_percentage()) {
         VERIFY(percentage_basis.has_value());
@@ -327,7 +323,7 @@ Length Length::from_style_value(NonnullRefPtr<StyleValue const> const& style_val
     VERIFY_NOT_REACHED();
 }
 
-double ratio_between_font_relative_unit_and_px(LengthUnit font_relative_unit, Length::FontMetrics const& font_metrics, Length::FontMetrics const& root_font_metrics)
+static double ratio_between_font_relative_unit_and_px(LengthUnit font_relative_unit, Length::FontMetrics const& font_metrics, Length::FontMetrics const& root_font_metrics)
 {
     switch (font_relative_unit) {
     case LengthUnit::Em:
@@ -363,7 +359,7 @@ double ratio_between_font_relative_unit_and_px(LengthUnit font_relative_unit, Le
     VERIFY_NOT_REACHED();
 }
 
-double ratio_between_viewport_relative_unit_and_px(LengthUnit viewport_relative_unit, CSSPixelRect const& viewport_rect, bool inline_axis_is_horizontal)
+static double ratio_between_viewport_relative_unit_and_px(LengthUnit viewport_relative_unit, CSSPixelRect const& viewport_rect, bool inline_axis_is_horizontal)
 {
     switch (viewport_relative_unit) {
     case LengthUnit::Vw:

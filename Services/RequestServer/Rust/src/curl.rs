@@ -180,6 +180,23 @@ impl Easy {
         unsafe { curl_easy_setopt(self.as_ptr(), option.number(), string.as_ptr()) }
     }
 
+    /// Sets an option to a string that is a secret, and zeroes the copy that it makes for libcurl.
+    pub fn set_secret_string(&self, option: StringOption, string: &[u8]) -> c_int {
+        if string.contains(&0) {
+            return CURLE_BAD_FUNCTION_ARGUMENT;
+        }
+        let mut terminated = Vec::with_capacity(string.len() + 1);
+        terminated.extend_from_slice(string);
+        terminated.push(0);
+        // SAFETY: The handle is alive, and the option takes a string, which libcurl copies.
+        let result = unsafe { curl_easy_setopt(self.as_ptr(), option.number(), terminated.as_ptr()) };
+        for byte in &mut terminated {
+            // SAFETY: The byte is valid to write.
+            unsafe { std::ptr::write_volatile(byte, 0) };
+        }
+        result
+    }
+
     /// Sets an option to a list, which the handle keeps for as long as it lives. An empty list sets nothing.
     pub fn set_list(&self, option: ListOption, list: StringList) -> c_int {
         if list.is_empty() {
@@ -276,6 +293,17 @@ impl Easy {
         // SAFETY: The handle is alive, and the info is written as a curl_off_t.
         let result = unsafe { curl_easy_getinfo(self.as_ptr(), info.number(), &raw mut value) };
         (result == CURLE_OK).then_some(value)
+    }
+
+    pub fn string_info(&self, info: StringInfo) -> Option<Vec<u8>> {
+        let mut value: *mut core::ffi::c_char = std::ptr::null_mut();
+        // SAFETY: The handle is alive, and the info is written as a pointer to a string that libcurl owns.
+        let result = unsafe { curl_easy_getinfo(self.as_ptr(), info.number(), &raw mut value) };
+        if result != CURLE_OK || value.is_null() {
+            return None;
+        }
+        // SAFETY: The string is NUL-terminated and copied before the handle is used again.
+        Some(unsafe { std::ffi::CStr::from_ptr(value) }.to_bytes().to_vec())
     }
 
     /// Makes another socket for what the handle is connected to, which stays open however long libcurl keeps its own

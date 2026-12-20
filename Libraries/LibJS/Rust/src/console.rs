@@ -7,6 +7,7 @@
 //! The console namespace of https://console.spec.whatwg.org, and the client a host gives it to print with.
 
 use core::cell::{Cell, RefCell};
+use liballocator::Vector;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -22,6 +23,7 @@ use crate::layout::realm::Realm;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::{call, length_of_array_like};
 use crate::runtime::array::Array;
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Throw, ThrowCompletionOr};
 use crate::runtime::error_data::{ErrorData, ErrorDataCell};
 use crate::runtime::object::ShouldThrowExceptions;
@@ -234,6 +236,12 @@ impl Console {
 
         if vm.argument_count() > 0 {
             let tabular_data = vm.argument(0);
+            if tabular_data.is_object() && !client.wants_table() {
+                let args = MarkedVec::new(vm);
+                args.push(tabular_data);
+                return client.printer(vm, LogLevel::Table, PrinterArguments::Values(args));
+            }
+
             let properties_arg = vm.argument(1);
 
             let properties = PropertyKeySet::new(vm);
@@ -329,7 +337,7 @@ impl Console {
                 // 5.2. Set `finalData["rows"]` to `finalRows`
                 final_data.set(
                     vm,
-                    &vm.names.rows,
+                    &NAMES.rows,
                     Value::from_object(table_rows),
                     ShouldThrowExceptions::No,
                 )?;
@@ -337,7 +345,7 @@ impl Console {
                 // 5.3. Set finalData["columns"] to finalColumns
                 final_data.set(
                     vm,
-                    &vm.names.columns,
+                    &NAMES.columns,
                     Value::from_object(table_cols),
                     ShouldThrowExceptions::No,
                 )?;
@@ -763,7 +771,7 @@ impl Console {
     }
 
     fn value_vector_to_string(&self, vm: &Vm, values: &MarkedVec<'_, Value>) -> ThrowCompletionOr<Utf16String> {
-        let mut builder: Vec<u16> = Vec::new();
+        let mut builder: Vector<u16> = Vector::new();
 
         for index in 0..values.len() {
             let item = values.get(index).expect("the index is in bounds");
@@ -902,10 +910,10 @@ fn create_table_row(
     // 5. Otherwise,
     else {
         // 5.1. Set `row["Value"]` to `tabularDataItem`
-        row.set(vm, &vm.names.Value, tabular_data_item, ShouldThrowExceptions::No)?;
+        row.set(vm, &NAMES.Value, tabular_data_item, ShouldThrowExceptions::No)?;
 
         // 5.2. If `finalColumns` does not contain "Value", append "Value" to `finalColumns`
-        add_column(&vm.names.Value);
+        add_column(&NAMES.Value);
     }
 
     // 6. Return row
@@ -1030,6 +1038,7 @@ fn format_with_at_most_three_fraction_digits(mut value: f64) -> String {
 pub struct ConsoleClientMethods {
     // 2.3. Printer(logLevel, args[, options]), https://console.spec.whatwg.org/#printer
     pub printer: for<'vm> fn(&ConsoleClient, &'vm Vm, LogLevel, PrinterArguments<'vm>) -> ThrowCompletionOr<Value>,
+    pub wants_table: fn(&ConsoleClient) -> bool,
     pub add_css_style_to_current_message: fn(&ConsoleClient, Utf16View<'_>),
     pub report_exception: fn(&ConsoleClient, Utf16View<'_>, Utf16View<'_>, &ErrorData, bool),
     pub clear: fn(&ConsoleClient),
@@ -1081,6 +1090,10 @@ impl ConsoleClient {
         // NB: The host sees what every client of its consoles is about to print, whichever client that is.
         (vm.host_console_will_print())(vm, self.console, log_level, &arguments);
         (self.methods.printer)(self, vm, log_level, arguments)
+    }
+
+    fn wants_table(&self) -> bool {
+        (self.methods.wants_table)(self)
     }
 
     pub fn add_css_style_to_current_message(&self, style: Utf16View<'_>) {

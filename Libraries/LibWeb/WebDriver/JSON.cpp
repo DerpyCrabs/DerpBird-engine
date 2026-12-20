@@ -12,13 +12,8 @@
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/Event.h>
-#include <LibWeb/DOM/HTMLCollection.h>
-#include <LibWeb/DOM/NodeList.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/HTML/BrowsingContext.h>
-#include <LibWeb/HTML/HTMLAllCollection.h>
-#include <LibWeb/HTML/HTMLFormControlsCollection.h>
-#include <LibWeb/HTML/HTMLOptionsCollection.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/WindowProxy.h>
 #include <LibWeb/WebDriver/Contexts.h>
@@ -200,6 +195,10 @@ enum class JSONErrorCode : u8 {
     JavascriptError,
     InvalidArgument,
     NoSuchHandle,
+    NoSuchFrame,
+    UnknownError,
+    UnsupportedOperation,
+    InvalidSelector,
 };
 
 extern "C" {
@@ -217,18 +216,6 @@ bool web_webdriver_json_append_window_proxy_reference(JSONBuilder&, Optional<Err
 DOM::Node* web_webdriver_get_known_element(Optional<Error>&, HTML::BrowsingContext const&, ReadonlyBytes reference);
 DOM::Node* web_webdriver_get_known_shadow_root(Optional<Error>&, HTML::BrowsingContext const&, ReadonlyBytes reference);
 HTML::WindowProxy* web_webdriver_deserialize_web_frame_or_window(Optional<Error>&, ReadonlyBytes reference, bool is_window);
-bool web_webdriver_is_platform_collection(Bindings::Wrappable const&);
-}
-
-// NB: Whether the wrappable is an instance of a supported platform collection that LibWeb implements in C++, as a
-//     collection is, https://w3c.github.io/webdriver/#dfn-collection
-bool web_webdriver_is_platform_collection(Bindings::Wrappable const& wrappable)
-{
-    return is<HTML::HTMLAllCollection>(wrappable)
-        || is<DOM::HTMLCollection>(wrappable)
-        || is<HTML::HTMLFormControlsCollection>(wrappable)
-        || is<HTML::HTMLOptionsCollection>(wrappable)
-        || is<DOM::NodeList>(wrappable);
 }
 
 void web_webdriver_json_append(JSONBuilder& builder, JSONPart part, bool boolean, double number, u32 length, ReadonlyBytes string)
@@ -246,6 +233,14 @@ void web_webdriver_set_error(Optional<Error>& error, JSONErrorCode code, Readonl
             return ErrorCode::InvalidArgument;
         case JSONErrorCode::NoSuchHandle:
             return ErrorCode::NoSuchHandle;
+        case JSONErrorCode::NoSuchFrame:
+            return ErrorCode::NoSuchFrame;
+        case JSONErrorCode::UnknownError:
+            return ErrorCode::UnknownError;
+        case JSONErrorCode::UnsupportedOperation:
+            return ErrorCode::UnsupportedOperation;
+        case JSONErrorCode::InvalidSelector:
+            return ErrorCode::InvalidSelector;
         }
         VERIFY_NOT_REACHED();
     }();

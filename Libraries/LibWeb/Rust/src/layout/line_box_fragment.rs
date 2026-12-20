@@ -58,11 +58,19 @@ impl ItemGlyphRun<'_> {
 // shaping added.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct TrailingWhitespace {
-    pub(crate) length_in_code_units: usize,
+    /// NB: A u32, as the UTF-16 text it counts in is; every committed fragment keeps one of these.
+    pub(crate) length_in_code_units: u32,
     pub(crate) inline_size: CssPixels,
     /// The inline size of the ASCII white space at the very end alone, which is what intrinsic sizing takes off: An
     /// ideographic space that hangs at the end of a line still counts toward the intrinsic sizes.
     pub(crate) ascii_inline_size: CssPixels,
+}
+
+const _: () = assert!(size_of::<TrailingWhitespace>() == 12);
+
+/// A count of UTF-16 code units, which fits in a u32 as the length of the text it counts in does.
+pub(crate) fn code_units_u32(length_in_code_units: usize) -> u32 {
+    u32::try_from(length_in_code_units).expect("UTF-16 text lengths fit in a u32")
 }
 
 impl std::ops::AddAssign for TrailingWhitespace {
@@ -97,6 +105,7 @@ pub(crate) struct LineBoxFragmentData {
     pub(crate) has_soft_wrap_opportunity_after: bool,
     /// Shaping boundaries and internal soft wraps needed to shorten text for a standard block ellipsis.
     pub(crate) block_ellipsis_text: Option<Box<BlockEllipsisText>>,
+    pub(super) is_ruby_annotation: bool,
     pub(crate) is_fully_truncated: bool,
     /// Whether the fragment is fully truncated because a text-overflow ellipsis took its place. Such a fragment only
     /// paints nothing: It's still on its line, so it still counts toward the line's height and baseline.
@@ -149,8 +158,8 @@ impl LineBoxFragmentData {
         let record = inline_content::FragmentRecord {
             layout_node,
             style_source: facts.style_source,
-            start,
-            length_in_code_units,
+            start: code_units_u32(start),
+            length_in_code_units: code_units_u32(length_in_code_units),
             inline_offset,
             block_offset,
             relpos_delta: FfiCssPixelPoint::default(),
@@ -193,6 +202,7 @@ impl LineBoxFragmentData {
             has_text_overflow_ellipsis: false,
             has_soft_wrap_opportunity_after: false,
             block_ellipsis_text: None,
+            is_ruby_annotation: false,
             is_fully_truncated: false,
             is_hidden_by_text_overflow: false,
             trailing_whitespace: TrailingWhitespace::default(),
@@ -217,14 +227,14 @@ impl LineBoxFragmentData {
     }
 
     pub(crate) fn text(&self) -> &[u16] {
-        if self.length_in_code_units == 0 || self.is_block_ellipsis || self.is_text_overflow_ellipsis {
+        if self.length_in_code_units() == 0 || self.is_block_ellipsis || self.is_text_overflow_ellipsis {
             return &[];
         }
         assert!(!self.text_utf16.is_null());
-        assert!(self.start + self.length_in_code_units <= self.text_length_in_code_units);
+        assert!(self.start() + self.length_in_code_units() <= self.text_length_in_code_units);
         // SAFETY: The text snapshot owns this buffer for the layout-state
         // lifetime, and the asserted range comes from its chunk snapshot.
-        unsafe { ak::slice_from_raw_parts(self.text_utf16.add(self.start), self.length_in_code_units) }
+        unsafe { ak::slice_from_raw_parts(self.text_utf16.add(self.start()), self.length_in_code_units()) }
     }
 
     pub(super) fn collapsible_trailing_whitespace(&self) -> TrailingWhitespace {
@@ -236,11 +246,11 @@ impl LineBoxFragmentData {
             .text()
             .iter()
             .rev()
-            .take(whitespace.length_in_code_units)
+            .take(whitespace.length_in_code_units as usize)
             .take_while(|&&unit| is_ascii_space(unit))
             .count();
         TrailingWhitespace {
-            length_in_code_units,
+            length_in_code_units: length_in_code_units as u32,
             inline_size: whitespace.ascii_inline_size,
             ascii_inline_size: whitespace.ascii_inline_size,
         }
@@ -250,7 +260,7 @@ impl LineBoxFragmentData {
         self.length_in_code_units -= whitespace.length_in_code_units;
         self.inline_length -= whitespace.inline_size;
         if whitespace.length_in_code_units > 0 {
-            self.remove_glyphs_from(self.length_in_code_units);
+            self.remove_glyphs_from(self.length_in_code_units());
         }
         self.trailing_whitespace.length_in_code_units -= whitespace.length_in_code_units;
         self.trailing_whitespace.inline_size -= whitespace.inline_size;
@@ -265,18 +275,27 @@ impl LineBoxFragmentData {
         let inline_length = self.inline_length.to_double() as f32;
         let Some(glyph_data) = &mut self.glyphs else { return };
         let end = u32::try_from(end).expect("text offset fits a shaping cluster index");
-        let old: Vec<_> = glyph_data.glyphs.placed().collect();
-        if old.iter().all(|placed| placed.cluster_start < end) {
+        let mut glyphs = glyph_data.glyphs.placed().enumerate();
+        let Some((first_removed, first)) = glyphs.find(|(_, placed)| placed.cluster_start >= end) else {
+            return;
+        };
+        glyph_data.width = inline_length;
+        glyph_data.derived_placements_end = None;
+        // OPTIMIZATION: Trimming a left-to-right suffix moves no glyphs. Truncate in place so a run whose
+        //               placements follow from its advances still needs no placement per glyph.
+        if !first.is_rtl && glyphs.all(|(_, placed)| !placed.is_rtl && placed.cluster_start >= end) {
+            glyph_data.glyphs.truncate(first_removed);
             return;
         }
-        let removed_rtl: Vec<_> = old
-            .iter()
+        let removed_rtl: Vec<_> = glyph_data
+            .glyphs
+            .placed()
             .filter(|placed| placed.cluster_start >= end && placed.is_rtl)
             .map(|placed| (placed.x, placed.glyph.advance))
             .collect();
         let mut retained = libgfx_rust::text_layout::GlyphBuffer::default();
-        retained.reserve(old.len());
-        for placed in old.into_iter().filter(|placed| placed.cluster_start < end) {
+        retained.reserve(glyph_data.glyphs.len());
+        for placed in glyph_data.glyphs.placed().filter(|placed| placed.cluster_start < end) {
             let closed_up: f32 = removed_rtl
                 .iter()
                 .filter(|&&(x, _)| x < placed.x)
@@ -287,9 +306,7 @@ impl LineBoxFragmentData {
                 ..placed
             });
         }
-        glyph_data.width = inline_length;
         glyph_data.glyphs = retained;
-        glyph_data.derived_placements_end = None;
     }
 
     pub(crate) fn reshape_prefix_for_block_ellipsis(
@@ -305,7 +322,7 @@ impl LineBoxFragmentData {
             .as_ref()
             .expect("a text prefix has shaping boundaries");
         let mut prefix: Option<Self> = None;
-        let mut start = self.start;
+        let mut start = self.start();
         for &(run_end, text_type) in &text.runs {
             let run_end = run_end.min(end);
             if run_end <= start {
@@ -331,7 +348,7 @@ impl LineBoxFragmentData {
                 is_upright: glyphs.is_upright,
             };
             if let Some(prefix) = &mut prefix {
-                prefix.append_glyph_run(&run, inline_size, start - self.start);
+                prefix.append_glyph_run(&run, inline_size, start - self.start());
             } else {
                 let mut record = self.record.clone();
                 record.inline_length = inline_size;
@@ -366,7 +383,7 @@ impl LineBoxFragmentData {
     }
 
     pub(super) fn is_bidi_inline_edge(&self) -> bool {
-        self.bidi_position.is_some() && self.length_in_code_units == 0 && !self.is_atomic_inline
+        self.bidi_position.is_some() && self.length_in_code_units() == 0 && !self.is_atomic_inline
     }
 
     pub(crate) fn is_justifiable_whitespace(&self) -> bool {

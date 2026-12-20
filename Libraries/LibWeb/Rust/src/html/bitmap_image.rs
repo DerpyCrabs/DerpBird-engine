@@ -518,7 +518,7 @@ impl BitmapImage {
     }
 
     /// The color of the image's one pixel, as a Gfx::Color has it, if it has just the one.
-    fn color_if_single_pixel_bitmap(&self) -> Option<u32> {
+    pub(crate) fn color_if_single_pixel_bitmap(&self) -> Option<u32> {
         if self.natural_size != (1, 1) {
             return None;
         }
@@ -803,16 +803,6 @@ pub unsafe extern "C" fn rust_bitmap_image_default_frame(image: &BitmapImage) ->
     image.default_frame()
 }
 
-/// Sets `color` to the color of the image's one pixel, as a Gfx::Color has it, and answers true, if it has just the one.
-///
-/// # Safety
-///
-/// The image must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_bitmap_image_color_if_single_pixel(image: &BitmapImage, color: &mut u32) -> bool {
-    image.color_if_single_pixel_bitmap().map(|argb| *color = argb).is_some()
-}
-
 /// Ends a decode that web_html_bitmap_image_decode_at_other_size() started at 1/`reduction_denominator` of the natural
 /// size, for the image if it is still alive, with the frame it gave, allocated with new for the image to take over, or
 /// null if it gave none at that size.
@@ -893,12 +883,7 @@ pub unsafe extern "C" fn rust_bitmap_images_timer_fired() {
 
 /// For tests: discards the frame of every image that can be decoded again, in use or not, and answers how many it
 /// discarded.
-///
-/// # Safety
-///
-/// The call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_bitmap_images_discard_all_discardable_frames() -> usize {
+pub fn discard_all_discardable_frames(_: impl crate::stage::OnMainThread) -> usize {
     let images: Vec<_> = with_images(|images| images.discardable_frames.values().filter_map(Weak::upgrade).collect());
     for image in &images {
         image.discard_frame();

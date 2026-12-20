@@ -74,11 +74,10 @@ pub const FUNCTION_ENVIRONMENT_FUNCTION_OBJECT_OFFSET: usize =
 pub const FUNCTION_ENVIRONMENT_THIS_VALUE_OFFSET: usize = core::mem::offset_of!(FunctionEnvironment, this_value);
 
 impl FunctionEnvironment {
-    /// A new environment with room for `binding_capacity` bindings in its cell, if a size class has that much.
     pub fn create(
         vm: &Vm,
         outer_environment: Option<Gc<Environment>>,
-        binding_capacity: usize,
+        shape: Option<Gc<crate::layout::environment::EnvironmentShape>>,
     ) -> Gc<FunctionEnvironment> {
         allocate_environment(
             vm,
@@ -88,7 +87,7 @@ impl FunctionEnvironment {
                 function_object: NullableMember::null(),
                 new_target: NullableMember::null(),
             },
-            binding_capacity,
+            shape,
             &FUNCTION_ENVIRONMENT_CELL_SIZES,
             |environment| &environment.base,
         )
@@ -187,7 +186,8 @@ impl FunctionEnvironment {
         }
 
         // 3. Set envRec.[[ThisValue]] to V.
-        self.this_value.set(this_value);
+        // SAFETY: This is a writable value slot in this environment.
+        unsafe { crate::runtime::value_storage::store(self.this_value.as_ptr(), this_value) };
 
         // 4. Set envRec.[[ThisBindingStatus]] to initialized.
         self.set_this_binding_status(ThisBindingStatus::Initialized);

@@ -22,7 +22,6 @@
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/DOM/EventDispatcher.h>
 #include <LibWeb/DOM/EventTarget.h>
-#include <LibWeb/DOM/IDLEventListener.h>
 #include <LibWeb/DOM/Node.h>
 #include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/FormAssociatedElement.h>
@@ -61,7 +60,7 @@ namespace Web::DOM {
 extern "C" {
 
 // Called by Bindings/Rust/src/dom/event_handler_processing.rs and Bindings/Rust/src/dom/event_handlers.rs.
-WebIDL::CallbackType* web_dom_event_handler_callback_for_event(Event&, WebIDL::CallbackType&, Bindings::RustInterfaceCell** special_error_event, Bindings::RustInterfaceCell** before_unload_event, bool* is_beforeunload);
+WebIDL::CallbackType* web_dom_event_handler_callback_for_event(Event&, WebIDL::CallbackType&, bool* is_special_error_event, bool* is_beforeunload);
 bool web_dom_uncompiled_event_handler(EventTarget&, EventTarget** element, EventTarget** document, EventTarget** form_owner, HTML::EnvironmentSettingsObject** settings_object);
 }
 
@@ -207,7 +206,7 @@ static void notify_page_that_window_listens_for_gamepad_events(HTML::Window& win
 }
 
 // https://dom.spec.whatwg.org/#dom-eventtarget-addeventlistener
-void EventTarget::add_event_listener(Utf16FlyString const& type, GC::Ptr<IDLEventListener> callback, AddEventListenerOptions const& options)
+void EventTarget::add_event_listener(Utf16FlyString const& type, GC::Ptr<WebIDL::CallbackType> callback, AddEventListenerOptions const& options)
 {
     // 1. Let capture, passive, once, and signal be the result of flattening more options.
 
@@ -268,7 +267,7 @@ void EventTarget::add_abort_steps(DOMEventListener& listener)
 }
 
 // https://dom.spec.whatwg.org/#dom-eventtarget-removeeventlistener
-void EventTarget::remove_event_listener(Utf16FlyString const& type, GC::Ptr<IDLEventListener> callback, EventListenerOptions const& options)
+void EventTarget::remove_event_listener(Utf16FlyString const& type, GC::Ptr<WebIDL::CallbackType> callback, EventListenerOptions const& options)
 {
     // 1. Let capture be the result of flattening options.
     bool capture = options.capture;
@@ -360,7 +359,7 @@ void EventTarget::erase_all_event_listeners_and_handlers()
 // Steps 4 and 5 of https://html.spec.whatwg.org/multipage/webappapis.html#the-event-handler-processing-algorithm, given
 // callback, for the Rust bindings, which ran steps 2 and 3, in
 // Libraries/LibWeb/Bindings/Rust/src/dom/event_handler_processing.rs.
-WebIDL::CallbackType* web_dom_event_handler_callback_for_event(Event& event, WebIDL::CallbackType& callback, Bindings::RustInterfaceCell** special_error_event, Bindings::RustInterfaceCell** before_unload_event, bool* is_beforeunload)
+WebIDL::CallbackType* web_dom_event_handler_callback_for_event(Event& event, WebIDL::CallbackType& callback, bool* is_special_error_event, bool* is_beforeunload)
 {
     auto& event_target = *event.current_target();
     auto const& name = event.type();
@@ -372,12 +371,11 @@ WebIDL::CallbackType* web_dom_event_handler_callback_for_event(Event& event, Web
 
     // 5. Let special error event handling be true if event is an ErrorEvent object, event's type is error, and event's currentTarget implements the WindowOrWorkerGlobalScope mixin.
     //    Otherwise, let special error event handling be false.
-    if (name == HTML::EventNames::error && is<HTML::WindowOrWorkerGlobalScopeMixin>(event_target))
-        *special_error_event = event.rust_event_owner(Bindings::InterfaceName::ErrorEvent);
+    // NB: The Rust bindings check whether event is an ErrorEvent object.
+    *is_special_error_event = name == HTML::EventNames::error && is<HTML::WindowOrWorkerGlobalScopeMixin>(event_target);
 
     // NB: Step 7 processes the return value of a BeforeUnloadEvent of type beforeunload.
     *is_beforeunload = name == HTML::EventNames::beforeunload;
-    *before_unload_event = event.rust_event_owner(Bindings::InterfaceName::BeforeUnloadEvent);
 
     return &callback;
 }

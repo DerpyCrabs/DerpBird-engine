@@ -10,6 +10,7 @@
 #include <AK/JsonValue.h>
 #include <LibDatabase/Database.h>
 #include <LibWebView/DownloadStore.h>
+#include <LibWebView/Utilities.h>
 
 namespace WebView {
 
@@ -215,6 +216,8 @@ NonnullOwnPtr<DownloadStore> DownloadStore::create_disabled()
     return adopt_own(*new DownloadStore {});
 }
 
+static Atomic<bool> s_has_warned_of_write_failure { false };
+
 DownloadStore::DownloadStore(Database::Database& database, Statements&& statements)
     : m_database(&database)
     , m_statements(move(statements))
@@ -230,7 +233,7 @@ void DownloadStore::save_download(DownloadRecord const& download, UnixDateTime u
     if (download.id < 0 || download.total_size < 0)
         return;
 
-    m_database->execute_statement(
+    auto result = m_database->try_execute_statement(
         m_statements.upsert_download,
         {},
         download.id,
@@ -249,6 +252,7 @@ void DownloadStore::save_download(DownloadRecord const& download, UnixDateTime u
         download.same_site_context.is_safe_method,
         download.created_time,
         updated_at);
+    warn_of_store_write_failure("download"sv, s_has_warned_of_write_failure, result);
 }
 
 void DownloadStore::remove_download(i64 id)
@@ -256,8 +260,8 @@ void DownloadStore::remove_download(i64 id)
     if (!m_database)
         return;
 
-    m_database->execute_statement(m_statements.delete_download, {}, id);
-    m_database->execute_statement(m_statements.delete_history, {}, id);
+    warn_of_store_delete_failure("download"sv, m_database->try_execute_statement(m_statements.delete_download, {}, id));
+    warn_of_store_delete_failure("download history"sv, m_database->try_execute_statement(m_statements.delete_history, {}, id));
 }
 
 Vector<DownloadRecord> DownloadStore::resumable_downloads()

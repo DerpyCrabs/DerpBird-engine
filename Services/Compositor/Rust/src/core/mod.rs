@@ -7,6 +7,7 @@
 //! Context lifecycle, frame scheduling, and input routing for the compositor.
 
 mod canvas_stillness;
+mod drag_images;
 mod input;
 pub mod messages;
 pub mod presenting;
@@ -24,18 +25,18 @@ use crate::host::{
 };
 use crate::overlays::UIOverlays;
 use crate::prepared_web_content::PreparedWebContentMessage;
-use crate::presenting::ContextPresenting;
+use crate::presenting::{ContextPresenting, RasterCachesOfContexts};
 use crate::raster_host::{FfiDrawnResources, RasterHost};
 use crate::remote_layers::RemoteLayers;
 use crate::surfaces::painting_surface::PaintingSurface;
 use crate::wheel_gesture_routing::WheelGestureIdAllocator;
+use ak::time::{Duration, MonotonicTime};
 use libcompositing_rust::display_list::commands::CanvasId;
 use libcompositing_rust::display_list::summary::DisplayListSummary;
 use libcompositing_rust::ipc_types::Compositing_ContextVisibility as ContextVisibility;
 use libcompositing_rust::scrolling::{CompositorContextId, KeyboardScrollState, ScrollStateSnapshot};
-use libcompositing_rust::time::MonotonicTime;
 use libgfx_rust::{FloatPoint, IntPoint, IntSize};
-use presenting::{GpuBackend, PendingAsyncPresent, PresentationCapabilities};
+use presenting::{PendingAsyncPresent, PresentationCapabilities};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -45,7 +46,8 @@ use std::sync::Arc;
 pub struct CompositorCore {
     host: Rc<Host>,
     raster: RasterHost,
-    gpu: GpuBackend,
+    raster_caches_of_contexts: RasterCachesOfContexts,
+    has_gpu: bool,
     contexts: HashMap<CompositorContextId, RefCell<ContextState>>,
     presenting: HashMap<CompositorContextId, RefCell<ContextPresenting>>,
     presentations: RefCell<HashMap<PresentationId, PresentationCapabilities>>,
@@ -63,6 +65,7 @@ pub struct CompositorCore {
     webgl_contexts: RefCell<crate::webgl::WebGLContexts>,
     canvas_activity: RefCell<crate::canvas_activity::CanvasActivity>,
     canvases_coming_to_rest_timer_is_set: Cell<bool>,
+    snapshots: RefCell<HashMap<WebContentClientId, HashMap<u64, Rc<PaintingSurface>>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,7 +133,6 @@ pub(crate) fn with_drawn_resources(
     let ids = |ids_of: fn(&DisplayListSummary) -> &[u64]| summary.map_or(&[][..], ids_of);
     let previous_ids = |ids_of: fn(&DisplayListSummary) -> &[u64]| previous_summary.map_or(&[][..], ids_of);
     let font_ids = union_of_drawn_ids(ids(|s| &s.font_ids), previous_ids(|s| &s.font_ids));
-    let vector_image_ids = union_of_drawn_ids(ids(|s| &s.vector_image_ids), previous_ids(|s| &s.vector_image_ids));
     image_frame_ids.extend_from_slice(previous_ids(|s| &s.image_frame_ids));
     retain(FfiDrawnResources {
         keep_described_fonts,
@@ -138,7 +140,6 @@ pub(crate) fn with_drawn_resources(
         image_frame_ids: ak::Span::new(&image_frame_ids),
         video_sink_handles: ak::Span::new(ids(|s| &s.video_sink_handles)),
         previous_video_sink_handles: ak::Span::new(previous_ids(|s| &s.video_sink_handles)),
-        vector_image_ids: ak::Span::new(&vector_image_ids),
         clip_path_identities: ak::Span::new(clip_path_identities),
         layer_filter_cache_keys: ak::Span::new(layer_filter_cache_keys),
     });
@@ -154,6 +155,8 @@ impl<'a> Entered<'a> {
 
 impl Drop for Entered<'_> {
     fn drop(&mut self) {
+        // Once for all the surfaces that the call let go of.
+        crate::window_server::give_back_memory_of_released_surfaces();
         self.0.set(false);
     }
 }
@@ -164,7 +167,7 @@ impl CompositorCore {
         host: Rc<Host>,
         raster: RasterHost,
         scrollbars_always_shown: bool,
-        gpu: GpuBackend,
+        has_gpu: bool,
     ) -> Self {
         let worker_count = (std::thread::available_parallelism().map_or(1, usize::from) / 2).clamp(1, 4);
         let client_work_queue_host = Arc::new(work_queue_host);
@@ -177,7 +180,8 @@ impl CompositorCore {
         Self {
             host,
             raster,
-            gpu,
+            raster_caches_of_contexts: RasterCachesOfContexts::default(),
+            has_gpu,
             contexts: HashMap::new(),
             presenting: HashMap::new(),
             presentations: RefCell::new(HashMap::new()),
@@ -195,6 +199,7 @@ impl CompositorCore {
             webgl_contexts: RefCell::default(),
             canvas_activity: RefCell::default(),
             canvases_coming_to_rest_timer_is_set: Cell::new(false),
+            snapshots: RefCell::default(),
         }
     }
 
@@ -253,6 +258,15 @@ impl CompositorCore {
         let _entered = Entered::new(&self.is_entered);
 
         assert!(self.context_if_present(context_id).is_some());
+        if self
+            .presenting_of(context_id)
+            .is_some_and(|presenting| presenting.borrow().worker_display_tick_request.is_requested())
+        {
+            self.context_if_present(context_id)
+                .expect("context exists")
+                .borrow()
+                .post_worker_display_tick_refused();
+        }
         self.cancel_pending_async_presents_for_context(context_id);
         self.clear_parent_context(context_id, now);
         for (&id, possible_child_context) in &self.contexts {
@@ -266,6 +280,7 @@ impl CompositorCore {
         }
         self.contexts.remove(&context_id);
         self.presenting.remove(&context_id);
+        self.raster_caches_of_contexts.forget_context(context_id);
         self.remote_layers.borrow_mut().context_destroyed(context_id);
         self.host
             .destroy_timers(|timer| matches!(timer, Timer::Context(id, _) if *id == context_id));
@@ -423,10 +438,13 @@ impl CompositorCore {
         let _entered = self.enter();
 
         let was_holding_changes = self.remote_layers.borrow().is_holding_changes();
-        let stopped = self.remote_layers.borrow_mut().unregister_presentation(presentation_id);
+        let destroyed = self.remote_layers.borrow_mut().unregister_presentation(presentation_id);
         self.update_synchronized_resize_hold_timer(was_holding_changes);
-        for context_id in stopped {
-            self.stop_showing_context_in_remote_layer(context_id, now);
+        self.host.destroy_timers(
+            |timer| matches!(timer, Timer::RemoteLayerAwaitsFrame(id) if destroyed.remote_layer_ids.contains(id)),
+        );
+        for context_id in destroyed.contexts {
+            self.context_left_remote_layer(context_id, now);
         }
 
         let bound_context_ids: Vec<CompositorContextId> = self
@@ -439,42 +457,6 @@ impl CompositorCore {
             self.unbind_presentation_inner(context_id, now);
         }
         self.presentations.borrow_mut().remove(&presentation_id);
-        self.finish_entry(now);
-    }
-
-    pub fn set_presentation_gpu_capability(
-        &self,
-        presentation_id: PresentationId,
-        supported: bool,
-        adapter_luid: u64,
-        now: MonotonicTime,
-    ) {
-        let _entered = self.enter();
-
-        {
-            let mut presentations = self.presentations.borrow_mut();
-            let Some(capabilities) = presentations.get_mut(&presentation_id) else {
-                return;
-            };
-            let gpu_presentation_adapter_luid = supported.then_some(adapter_luid);
-            if capabilities.gpu_presentation_adapter_luid == gpu_presentation_adapter_luid
-                && capabilities.cannot_present_gpu_images == !supported
-            {
-                return;
-            }
-            capabilities.gpu_presentation_adapter_luid = gpu_presentation_adapter_luid;
-            capabilities.cannot_present_gpu_images = !supported;
-        }
-        // Reallocate the backing stores of the presentation's contexts so they match the new capability.
-        let bound_context_ids: Vec<CompositorContextId> = self
-            .contexts
-            .iter()
-            .filter(|(_, context)| context.borrow().bound_presentation() == Some(presentation_id))
-            .map(|(&context_id, _)| context_id)
-            .collect();
-        for context_id in bound_context_ids {
-            self.invalidate_and_resize_backing_stores(context_id, now);
-        }
         self.finish_entry(now);
     }
 
@@ -623,10 +605,9 @@ impl CompositorCore {
         if presenting.borrow().presents_from_cpu_memory == presents_from_cpu_memory {
             return;
         }
-        let previous_gpu_sharing = self.gpu_sharing_allowed(context_id);
         presenting.borrow_mut().presents_from_cpu_memory = presents_from_cpu_memory;
         // NB: Without a GPU, the backing stores are in CPU memory either way.
-        if !self.gpu.has_gpu || self.gpu_sharing_allowed(context_id) == previous_gpu_sharing {
+        if !self.has_gpu {
             return;
         }
         // NB: Otherwise, the presentation would read every frame back from GPU memory on its main thread.
@@ -816,6 +797,13 @@ impl CompositorCore {
             keep_described_fonts,
             |resources| self.raster.set_drawn_resources(context_id, &resources),
         );
+        self.raster_caches_of_contexts.forget_vector_images_other_than(
+            context_id,
+            &union_of_drawn_ids(
+                summary.map_or(&[][..], |summary| &summary.vector_image_ids[..]),
+                previous_summary.map_or(&[][..], |summary| &summary.vector_image_ids[..]),
+            ),
+        );
     }
 
     // Returns false for a tree that does not fit the installed display list, of which only the scroll state is taken.
@@ -925,6 +913,9 @@ impl CompositorCore {
             Some(Timer::Context(context_id, timer)) => self.context_timer_fired(context_id, timer, now),
             Some(Timer::SynchronizedResizeHold) => self.synchronized_resize_hold_timed_out(),
             Some(Timer::ReleaseContentWindowServerLetGoOf) => self.release_content_window_server_let_go_of(),
+            Some(Timer::RemoteLayerAwaitsFrame(remote_layer_id)) => {
+                self.remote_layer_awaited_frame_too_long(remote_layer_id);
+            }
             Some(Timer::CanvasesComeToRest) => self.canvases_coming_to_rest_timer_fired(now),
             None => {}
         }
@@ -1053,7 +1044,9 @@ impl CompositorCore {
                 let event = context.borrow_mut().take_scroll_fling_step(frame_time);
                 self.dispatch_scroll_fling_step(context_id, context, event, frame_time);
             }
-            let animation_frame = context.borrow_mut().advance_smooth_scroll_animations(frame_time);
+            let (_, display_refresh_rate) = self.display_of(context_id);
+            let next_refresh_time = frame_time + Duration::from_seconds_f64(1.0 / display_refresh_rate);
+            let animation_frame = context.borrow_mut().advance_smooth_scroll_animations(next_refresh_time);
             if animation_frame.is_some() {
                 present_with_this_tick(animation_frame);
             }

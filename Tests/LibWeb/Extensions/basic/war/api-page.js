@@ -30,11 +30,55 @@
     report(`i18n.getMessage("price"): ${browser.i18n.getMessage("price")}`);
     report(`i18n.getMessage("@@extension_id"): ${browser.i18n.getMessage("@@extension_id")}`);
     report(`i18n.getMessage("missing"): "${browser.i18n.getMessage("missing")}"`);
+    const acceptLanguages = await browser.i18n.getAcceptLanguages();
+    report(
+        `i18n.getAcceptLanguages(): ${acceptLanguages.length > 0 && acceptLanguages.join() === navigator.languages.join()}, a copy: ${acceptLanguages !== navigator.languages}`
+    );
+    const systemLanguages = await browser.i18n.getPreferredSystemLanguages();
+    report(
+        `i18n.getPreferredSystemLanguages(): ${JSON.stringify(systemLanguages)}, runtime.getVersion(): ${browser.runtime.getVersion()}`
+    );
+    const chromeLanguages = await new Promise(resolve => chrome.i18n.getAcceptLanguages(resolve));
+    report(`chrome.i18n.getAcceptLanguages(callback): ${chromeLanguages.join() === navigator.languages.join()}`);
 
     const info = await browser.runtime.getPlatformInfo();
     report(`runtime.getPlatformInfo(): ${typeof info.os} ${typeof info.arch}`);
     report(`runtime.getPlatformInfo(1): ${await failure(browser.runtime.getPlatformInfo(1))}`);
-    report(`runtime.getPlatformInfo(function): ${await failure(browser.runtime.getPlatformInfo(() => {}))}`);
+    await new Promise(resolve => {
+        const result = browser.runtime.getPlatformInfo(value => {
+            report(`callback: ${value.arch === info.arch}, lastError: ${browser.runtime.lastError}`);
+            resolve();
+        });
+        report(`callback return: ${typeof result}`);
+    });
+    await new Promise(resolve => {
+        browser.tabs.get(999999999, (...args) => {
+            report(`failed callback: ${args.length}, lastError: ${browser.runtime.lastError.message}`);
+            resolve();
+        });
+    });
+    report(`after callback: ${browser.runtime.lastError}`);
+    for (const args of [[], [{ unknown: true }], [{ z: 1, a: 2 }], [{ openerTabId: 5 }], [() => {}]]) {
+        try {
+            browser.tabs.query(...args);
+            report("accepted query");
+        } catch (error) {
+            report(`invalid query: ${error.name}: ${error.message}`);
+        }
+    }
+    const visible = await browser.tabs.query({ hidden: false, groupId: -1, screen: false });
+    report(`visible tabs: ${visible.length > 0}, hidden tabs: ${(await browser.tabs.query({ hidden: true })).length}`);
+    for (const invoke of [
+        () => browser.runtime.getManifest(() => {}),
+        () => browser.contentScripts.register({}, () => {}),
+    ]) {
+        try {
+            invoke();
+            report("accepted callback");
+        } catch (error) {
+            report(`unexpected callback: ${error.name}`);
+        }
+    }
     report(`runtime.nothing: ${typeof browser.runtime.nothing}`);
     const browserInfo = await browser.runtime.getBrowserInfo();
     report(
@@ -64,6 +108,27 @@
     webFrame.src = decodeURIComponent(location.hash.substring(1));
     document.body.appendChild(webFrame);
     report(await webPage);
+
+    // A filter or options of the wrong shape throw at once, and a listener that the Hub refuses is not added.
+    const onBeforeRequest = browser.webRequest.onBeforeRequest;
+    const listener = () => {};
+    for (const [filter, options] of [[{}], [{ urls: "<all_urls>" }], [{ urls: ["<all_urls>"] }, "blocking"]]) {
+        try {
+            onBeforeRequest.addListener(listener, filter, options);
+            report(`webRequest addListener(${JSON.stringify(filter)}): added`);
+        } catch (error) {
+            report(`webRequest addListener(${JSON.stringify(filter)}, ${options}): ${error.name}`);
+        }
+    }
+    onBeforeRequest.addListener(listener, { urls: ["not a pattern"] });
+    report(`webRequest hasListener() before the Hub refuses: ${onBeforeRequest.hasListener(listener)}`);
+    // NB: The Hub answers in order, so it refused the listener before it answers this.
+    await browser.runtime.sendMessage({ kind: "ping" });
+    report(`webRequest hasListener() after the Hub refuses: ${onBeforeRequest.hasListener(listener)}`);
+
+    report(
+        `background page sees a color scheme change: ${await browser.runtime.sendMessage({ kind: "colorSchemeChange" })}`
+    );
 
     // NB: The API does not use the built-ins of the page, which the page can change.
     delete Array.prototype[Symbol.iterator];

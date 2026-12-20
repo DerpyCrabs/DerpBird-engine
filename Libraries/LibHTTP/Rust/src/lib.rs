@@ -15,6 +15,7 @@ mod rust_demangle;
 #[path = "../../../RustPanic.rs"]
 mod rust_panic;
 
+pub mod authentication;
 pub mod cache;
 pub mod cookie;
 #[cfg(feature = "disk-cache")]
@@ -25,7 +26,8 @@ pub mod header;
 pub mod header_list;
 pub mod hsts;
 pub mod http;
+#[cfg(feature = "link-header")]
+pub mod link_header;
 pub mod port;
 pub mod proxy;
 pub mod status;
-pub mod time;

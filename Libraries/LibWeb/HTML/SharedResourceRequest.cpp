@@ -4,14 +4,13 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibFetch/Fetch/Infrastructure/HTTP/MIME.h>
 #include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibGC/Heap.h>
 #include <LibGC/Weak.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/DecodedImageFrame.h>
+#include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/DOM/Document.h>
-#include <LibWeb/DOM/DocumentLoadEventDelayer.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/Fetch/Infrastructure/FetchAlgorithms.h>
 #include <LibWeb/Fetch/Infrastructure/FetchController.h>
@@ -19,14 +18,17 @@
 #include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
 #include <LibWeb/HTML/DecodedImageData.h>
 #include <LibWeb/HTML/LocalNavigable.h>
+#include <LibWeb/HTML/PotentialCORSRequest.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/SharedResourceRequest.h>
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Page/RenderingStats.h>
+#include <LibWeb/Painting/BoxViews.h>
+#include <LibWeb/Painting/PaintFacts.h>
 #include <LibWeb/Platform/ImageCodecPlugin.h>
 #include <LibWeb/SVG/SVGDecodedImageData.h>
-#include <LibWebCommon/Fetch/Infrastructure/HTTP/Statuses.h>
+#include <LibWebCommon/Fetch/Infrastructure/HTTP/MIME.h>
 #include <LibWebCommon/MimeSniff/Resource.h>
 
 namespace Web::HTML {
@@ -43,8 +45,6 @@ void web_rust_shared_resource_request_did_load(SharedResourceRequest*, DecodedIm
 void web_rust_shared_resource_request_did_fail(SharedResourceRequest*);
 void web_rust_shared_resource_request_did_stop(SharedResourceRequest*);
 
-DOM::DocumentLoadEventDelayer* web_html_shared_resource_request_create_load_event_delayer(DOM::Document&);
-void web_html_shared_resource_request_destroy_load_event_delayer(DOM::DocumentLoadEventDelayer*);
 void web_html_shared_resource_request_destroy_resource(SharedResourceRequest::Resource*);
 void web_html_shared_resource_request_end_rendering_pending_operation(GC::Cell const*);
 void web_html_shared_resource_request_remove_from_document(DOM::Document&, SharedResourceRequest const*);
@@ -185,19 +185,7 @@ void SharedResourceRequest::fetch_resource(NonnullRefPtr<Fetch::Infrastructure::
             self->handle_failed_fetch();
         });
 
-        // Check for failed fetch response
         if (!response->body()) {
-            self->handle_failed_fetch();
-            return;
-        }
-
-        if (!Fetch::Infrastructure::is_ok_status(response->status())) {
-            // NB: Fetch only reports the response's timing once its body has been fully read, so read it without
-            //     holding back the failure.
-            auto ignore_chunk = GC::create_function(GC::Heap::the(), [](ByteBuffer) { });
-            auto ignore_end_of_body = GC::create_function(GC::Heap::the(), [] { });
-            auto ignore_body_error = GC::create_function(GC::Heap::the(), [](Streams::StreamError) { });
-            (void)response->body()->incrementally_read(settings_object, ignore_chunk, ignore_end_of_body, ignore_body_error, GC::Ref { settings_object });
             self->handle_failed_fetch();
             return;
         }
@@ -346,16 +334,6 @@ void SharedResourceRequest::handle_stopped_fetch()
     web_rust_shared_resource_request_did_stop(this);
 }
 
-DOM::DocumentLoadEventDelayer* web_html_shared_resource_request_create_load_event_delayer(DOM::Document& document)
-{
-    return new DOM::DocumentLoadEventDelayer(document);
-}
-
-void web_html_shared_resource_request_destroy_load_event_delayer(DOM::DocumentLoadEventDelayer* delayer)
-{
-    delete delayer;
-}
-
 void web_html_shared_resource_request_destroy_resource(SharedResourceRequest::Resource* resource)
 {
     delete resource;
@@ -376,6 +354,85 @@ void web_html_shared_resource_request_remove_from_document(DOM::Document& docume
 void web_html_shared_resource_request_prune_image_resource_caches(DOM::Document& document)
 {
     document.prune_image_resource_caches();
+}
+
+}
+
+namespace Web::DOM::RustFFI {
+
+// NB: The SVG elements in Rust/src/svg that show an image fetch it with these.
+void* web_html_shared_resource_request_for_url(Node* document, void const* raw_url)
+{
+    URL::URL url;
+    url.set_from_rust(*static_cast<URL::FFI::RustUrl const*>(raw_url));
+    return HTML::SharedResourceRequest::get_or_create(as<Document>(*document), url, HTML::CORSSettingAttribute::NoCORS).ptr();
+}
+
+static void fetch_image_if_needed(HTML::SharedResourceRequest& resource_request, Document& document)
+{
+    if (!resource_request.needs_fetching())
+        return;
+    auto request = HTML::create_potential_CORS_request(resource_request.url(), Fetch::Infrastructure::Request::Destination::Image, HTML::CORSSettingAttribute::NoCORS);
+    request->set_client(document.relevant_settings_object().address());
+    resource_request.fetch_resource(request);
+}
+
+void web_svg_fe_image_element_fetch(Node* fe_image, void* raw_resource_request)
+{
+    auto& resource_request = *static_cast<HTML::SharedResourceRequest*>(raw_resource_request);
+    resource_request.add_callbacks(
+        GC::create_function(GC::Heap::the(), GC::captures(*fe_image), [](Node& fe_image) {
+            auto& document = fe_image.document();
+            document.note_svg_paint_resources_changed();
+            document.schedule_full_accumulated_visual_context_rebuild(Layout::RustFFI::VisualContextUpdateScope::EveryBox);
+            Painting::request_document_repaint(document, InvalidateDisplayList::PaintCommands);
+        }),
+        nullptr);
+    fetch_image_if_needed(resource_request, fe_image->document());
+}
+
+void web_svg_image_element_fetch(Node* image, void* raw_resource_request, u64 fetch_id)
+{
+    CSS::record_element_replaced_content_input(as<Element>(*image));
+
+    auto& resource_request = *static_cast<HTML::SharedResourceRequest*>(raw_resource_request);
+    auto steps_for = [&](ImageElementFetchEnd fetch_end) {
+        return GC::create_function<void()>(GC::Heap::the(), GC::captures(*image, fetch_id, fetch_end), [](Node& image, auto& fetch_id, auto& fetch_end) {
+            rust_svg_image_element_fetch_ended(&image, fetch_id, fetch_end);
+        });
+    };
+    resource_request.add_callbacks(steps_for(ImageElementFetchEnd::Loaded), steps_for(ImageElementFetchEnd::Failed), steps_for(ImageElementFetchEnd::Stopped));
+    fetch_image_if_needed(resource_request, image->document());
+}
+
+void web_svg_image_element_queue_event_task(Node* node, u64 task_id)
+{
+    auto& image = as<Element>(*node);
+    image.queue_an_element_task(HTML::Task::Source::DOMManipulation, GC::create_function<void()>(GC::Heap::the(), GC::captures(image, task_id), [](Element& image, auto& task_id) {
+        rust_svg_image_element_event_task(&image, task_id);
+    }));
+}
+
+void web_svg_image_element_image_changed(Node* image)
+{
+    CSS::record_element_replaced_content_input(as<Element>(*image));
+    web_svg_image_element_push_paint_facts(image);
+    image->set_needs_layout_update(SetNeedsLayoutReason::SVGImageElementFetchTheDocument);
+}
+
+void web_svg_image_element_push_paint_facts(Node* image)
+{
+    Painting::push_replaced_image_paint_facts(as<Element>(*image));
+}
+
+void web_html_register_image_client(Node* element, size_t* registered, void* image_data)
+{
+    HTML::web_rust_image_client_register(as<Element>(element), registered, static_cast<HTML::DecodedImageData*>(image_data));
+}
+
+void web_html_unregister_image_client(Node* element, size_t* registered)
+{
+    HTML::web_rust_image_client_unregister(as<Element>(element), registered);
 }
 
 }

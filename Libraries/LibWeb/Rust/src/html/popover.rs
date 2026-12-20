@@ -19,6 +19,8 @@ use libgc_api::Trace;
 
 use std::collections::{HashMap, HashSet};
 
+use crate::css::style::bridge::FfiStateFact;
+use crate::css::style::dom_inputs::record_element_state_changed;
 use crate::dom::attributes::remove_an_attribute_by_name;
 use crate::dom::attributes::set_an_attribute_value;
 use crate::dom::hooks;
@@ -47,13 +49,12 @@ use crate::html::focus::FocusTrigger;
 use crate::html::focus::RequestedFocusVisibility;
 use crate::html::focus::ScrollIntoViewOnFocus;
 use crate::html::presentational_hints::attribute;
-use crate::html::presentational_hints::equals_ignoring_case;
 use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
-/// The popover attribute, a short string, which is its own interned string.
-const POPOVER: usize = ak::utf16_short_string_raw("popover").expect("popover is a short string");
+/// The raw word of the interned string of the popover attribute.
+const POPOVER: usize = ak::fly_string_raw!("popover");
 
 /// A state of the popover attribute other than the No Popover state.
 /// https://html.spec.whatwg.org/multipage/popover.html#attr-popover
@@ -79,10 +80,10 @@ impl PopoverAttributeState {
 /// is in.
 fn popover_value_to_state(value: Option<Utf16StringUnits<'_>>) -> Option<PopoverAttributeState> {
     let value = value?;
-    if equals_ignoring_case(value, "") || equals_ignoring_case(value, "auto") {
+    if value.eq_ignore_ascii_case("") || value.eq_ignore_ascii_case("auto") {
         return Some(PopoverAttributeState::Auto);
     }
-    if equals_ignoring_case(value, "hint") {
+    if value.eq_ignore_ascii_case("hint") {
         return Some(PopoverAttributeState::Hint);
     }
     Some(PopoverAttributeState::Manual)
@@ -91,7 +92,7 @@ fn popover_value_to_state(value: Option<Utf16StringUnits<'_>>) -> Option<Popover
 /// The state of the popover attribute of `element`, or none for the No Popover state.
 pub fn popover_attribute_state(main_thread: &MainThread<'_>, element: NodeRef) -> Option<PopoverAttributeState> {
     let element = element.read(main_thread).as_element()?;
-    popover_value_to_state(attribute(element, "popover").map(|value| value.units()))
+    popover_value_to_state(attribute(element, ak::fly_string_raw!("popover")).map(|value| value.units()))
 }
 
 /// What a popover was opened as.
@@ -311,19 +312,14 @@ pub(crate) fn trigger_of_showing_popover(element: NodeRef) -> Option<NodeRef> {
 }
 
 /// Sets the popover visibility state of `element` to showing, where `showing` says so, and to hidden otherwise.
-fn set_popover_visibility_state(main_thread: &mut MainThread<'_>, element: NodeRef, showing: bool) {
+fn set_popover_visibility_state(element: NodeRef, showing: bool) {
     let prefix = element.html_element_prefix().expect("a popover is an HTML element");
     if prefix.popover_is_showing() == showing {
         return;
     }
     prefix.set_popover_is_showing(showing);
     // NB: :popover-open is a fact about the element, which the style engine is told.
-    let step = if showing {
-        PopoverStep::VisibilityStateChangedToShowing
-    } else {
-        PopoverStep::VisibilityStateChangedToHidden
-    };
-    hooks::popover_step(main_thread, element, step, None);
+    record_element_state_changed(element, FfiStateFact::PopoverOpen, showing);
 }
 
 /// The popover showing or hiding flag of `element`.
@@ -683,7 +679,7 @@ pub(crate) fn show_popover(
 
     // 17. Let originallyFocusedElement be document's focused area of the document's DOM anchor.
     // NB: A null focused area represents viewport focus.
-    let originally_focused_element = focus::focused_area(main_thread, document).unwrap_or(document);
+    let originally_focused_element = focus::focused_area(document).unwrap_or(document);
 
     // 18. Add an element to the top layer given element.
     top_layer::add_an_element_to_the_top_layer(main_thread, element);
@@ -700,7 +696,7 @@ pub(crate) fn show_popover(
     }
 
     // 20. Set element's popover visibility state to showing.
-    set_popover_visibility_state(main_thread, element, true);
+    set_popover_visibility_state(element, true);
 
     // 21. Set element's popover trigger to source.
     extras.trigger.set(source.map(NodeRef::pointer));
@@ -962,7 +958,7 @@ pub(crate) fn hide_popover(
     extras.opened_in_popover_mode.set(None);
 
     // 16. Set element's popover visibility state to hidden.
-    set_popover_visibility_state(main_thread, element, false);
+    set_popover_visibility_state(element, false);
 
     // 17. If element is document's hint stack parent, or document's showing hint popover list is empty, then set
     //     document's hint stack parent to null.
@@ -987,7 +983,7 @@ pub(crate) fn hide_popover(
         // 2. If focusPreviousElement is true and document's focused area of the document's DOM anchor is a
         //    shadow-including inclusive descendant of element, then run the focusing steps for
         //    previouslyFocusedElement; the viewport should not be scrolled by doing this step.
-        let focused_element = focus::focused_area(main_thread, document);
+        let focused_element = focus::focused_area(document);
         if focus_previous_element == FocusPreviousElement::Yes
             && focused_element.is_some_and(|focused| is_shadow_including_inclusive_descendant_of(focused, element))
         {
@@ -1014,7 +1010,7 @@ pub(crate) fn hide_popover(
 
 /// https://html.spec.whatwg.org/multipage/popover.html#dom-togglepopover
 /// https://whatpr.org/html/9457/popover.html#dom-togglepopover
-fn toggle_popover(
+pub(crate) fn toggle_popover(
     main_thread: &mut MainThread<'_>,
     this: NodeRef,
     force: Option<bool>,
@@ -1556,9 +1552,7 @@ pub(crate) fn hide_popovers_until_topmost_popover_ancestor(main_thread: &mut Mai
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_popover_attribute_changed(element: &NodeCell, old_value: usize, value: usize) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
     // SAFETY: The strings are live for the call.
     let (old_value, value) = unsafe {
         (
@@ -1601,9 +1595,7 @@ pub unsafe extern "C" fn rust_html_popover_attribute_changed(element: &NodeCell,
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_popover_removing_steps(removed_node: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let removed_node = unsafe { NodeRef::from_cell(removed_node, &main_thread) };
+    let (mut main_thread, removed_node) = unsafe { main_thread_and_node(removed_node) };
 
     // 5. If removedNode's popover attribute is not in the No Popover state, then run the hide popover algorithm given
     //    removedNode, false, false, false, true, and null.
@@ -1647,9 +1639,7 @@ pub(crate) fn close_watcher_close_action(main_thread: &mut MainThread<'_>, eleme
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_toggle_task_ran(element: &NodeCell, tracker: ToggleTaskTracker) {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (_, element) = unsafe { main_thread_and_node(element) };
     match tracker {
         ToggleTaskTracker::Details => details::toggle_task_ran(element),
         ToggleTaskTracker::Dialog => dialog::toggle_task_ran(element),
@@ -1750,14 +1740,4 @@ pub(crate) fn hide_popover_method(main_thread: &mut MainThread<'_>, this: NodeRe
         IgnoreDomState::No,
         None,
     )
-}
-
-/// https://html.spec.whatwg.org/multipage/popover.html#dom-togglepopover
-pub(crate) fn toggle_popover_method(
-    main_thread: &mut MainThread<'_>,
-    this: NodeRef,
-    force: Option<bool>,
-    source: Option<NodeRef>,
-) -> Result<bool, PopoverException> {
-    toggle_popover(main_thread, this, force, source)
 }

@@ -25,6 +25,31 @@ pub(crate) fn first_child_paintable_of_kind(
     arena.paintable_row_is_populated(node).then_some(node)
 }
 
+/// The masking area of `mask_box`, the box of a mask that a mask layer of `target`, a CSS box, names, in absolute layout
+/// pixels.
+pub(crate) fn css_box_mask_area(
+    arena: &impl PaintRead,
+    target: NodeSlotId,
+    mask_box: NodeSlotId,
+) -> Option<CssPixelRect> {
+    let area = paintable_geometry::committed_svg_mask_area_in_target_user_space(arena, mask_box)?;
+    // A CSS box's user space has its origin at the top left of its border box.
+    let origin = paintable_geometry::absolute_border_box_rect(arena, target).location();
+    Some(css_pixel_rect_of(area).translated_by(origin))
+}
+
+/// The box of the mask that the mask layer at `index` of `target`, a CSS box with more than one mask layer, names.
+pub(crate) fn css_mask_layer_box(arena: &impl PaintRead, target: NodeSlotId, index: usize) -> Option<NodeSlotId> {
+    if index >= u32::BITS as usize {
+        return None;
+    }
+    arena.children(target).find(|&node| {
+        arena.node_kind_if_live(node) == Some(NodeKind::SVGMaskBox)
+            && arena.paintable_row_is_populated(node)
+            && paintable_geometry::committed_svg_css_mask_layers(arena, node) & (1 << index) != 0
+    })
+}
+
 /// The transform from objectBoundingBox content units of `resource_box`, a mask, clip path or pattern box, to the user
 /// space of the element it was laid out for.
 pub(crate) fn object_bounding_box_content_units_transform(
@@ -49,12 +74,6 @@ pub(crate) fn object_bounding_box_content_units_transform(
 /// The masking area of the mask that `target` references, in the target's user space, as layout resolved it. A mask
 /// layer with an empty area clips the target away entirely.
 pub(crate) fn mask_area(arena: &impl PaintRead, target: NodeSlotId) -> Option<CssPixelRect> {
-    if !arena
-        .node_kind_if_live(target)
-        .is_some_and(node_painting::supports_svg_masking)
-    {
-        return None;
-    }
     let mask_box = first_child_paintable_of_kind(arena, target, NodeKind::SVGMaskBox)?;
     paintable_geometry::committed_svg_mask_area_in_target_user_space(arena, mask_box).map(css_pixel_rect_of)
 }
@@ -111,11 +130,6 @@ fn svg_clip_path_geometry_bounds(
         return None;
     }
     let kind = arena.node_kind_if_live(node)?;
-    if node_painting::is_svg_path(kind) {
-        let path = paintable_geometry::committed_svg_path(arena, node)?;
-        let [x, y, width, height] = path.copy_transformed(additional_transform.values).bounding_box();
-        return Some(css_pixel_rect_of(FloatRect::new(x, y, width, height)));
-    }
     let mut bounding_box = ClipPathBoundingBox {
         min_x: CssPixels::default(),
         min_y: CssPixels::default(),
@@ -123,6 +137,23 @@ fn svg_clip_path_geometry_bounds(
         max_y: CssPixels::default(),
         has_points: false,
     };
+    if node_painting::is_svg_path(kind) {
+        let path = paintable_geometry::committed_svg_path(arena, node);
+        let bounds = |path: &libgfx_rust::path::Path| {
+            let [x, y, width, height] = path.copy_transformed(additional_transform.values).bounding_box();
+            css_pixel_rect_of(FloatRect::new(x, y, width, height))
+        };
+        if kind == NodeKind::SVGGeometryBox {
+            return Some(bounds(&path?.path));
+        }
+        // NB: The path of a text content element holds its own glyphs. Those of its child elements, like a tspan, are
+        //     in their own paths.
+        if let Some(path) = path.filter(|path| !path.is_empty()) {
+            let bounds = bounds(&path.path);
+            bounding_box.add_point(bounds.x, bounds.y);
+            bounding_box.add_point(bounds.right(), bounds.bottom());
+        }
+    }
     for child_node in arena.children(node) {
         let Some(child_kind) = arena.node_kind_if_live(child_node) else {
             continue;
@@ -241,9 +272,26 @@ pub(crate) fn css_box_clip_path_mask_area(arena: &impl PaintRead, target: NodeSl
 
 pub(crate) fn mask_kind(arena: &impl PaintRead, target: NodeSlotId) -> MaskKind {
     use crate::css::css_enums::keyword;
+    if let Some(style) = arena.node_style_if_live(target)
+        && let Some(mode) = style_queries::handle_value(&style.mask().mask_mode)
+        && let Some(crate::css::style_value::StyleValueData::Keyword { keyword }) =
+            style_queries::comma_items(mode).first()
+    {
+        match *keyword {
+            keyword::ALPHA => return MaskKind::Alpha,
+            keyword::LUMINANCE => return MaskKind::Luminance,
+            _ => {}
+        }
+    }
     let Some(mask_box) = first_child_paintable_of_kind(arena, target, NodeKind::SVGMaskBox) else {
         return MaskKind::Alpha;
     };
+    mask_type_kind(arena, mask_box)
+}
+
+/// What the mask of `mask_box` masks by as its mask-type gives it.
+pub(crate) fn mask_type_kind(arena: &impl PaintRead, mask_box: NodeSlotId) -> MaskKind {
+    use crate::css::css_enums::keyword;
     let Some(style) = arena.node_style_if_live(mask_box) else {
         return MaskKind::Alpha;
     };

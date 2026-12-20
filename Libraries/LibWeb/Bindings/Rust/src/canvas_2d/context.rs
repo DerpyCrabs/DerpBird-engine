@@ -818,7 +818,9 @@ impl ContextState {
     pub(crate) fn compositing(state: &DrawingState) -> Compositing<'_> {
         Compositing {
             filter: state.filter.as_deref(),
-            filter_in_bitmap_space: false,
+            // https://html.spec.whatwg.org/multipage/canvas.html#filters
+            // Filter coordinates are not affected by the current transformation matrix.
+            filter_in_bitmap_space: state.filter.is_some() && !state.transform.is_identity(),
             global_alpha: state.global_alpha,
             compositing_and_blending_operator: state.current_compositing_and_blending_operator,
             shadow: Self::shadow_of(state),
@@ -959,7 +961,7 @@ pub(crate) fn multiply_transforms(transform: AffineTransform, other: AffineTrans
     )
 }
 
-/// The transform rotated by the angle in radians, as Gfx::AffineTransform::rotate_radians().
+/// The transform rotated by the angle in radians.
 pub(crate) fn rotated(transform: AffineTransform, radians: f32) -> AffineTransform {
     let (sin, cos) = math::sincos(radians);
     multiply_transforms(transform, AffineTransform::new(cos, sin, -sin, cos, 0.0, 0.0))

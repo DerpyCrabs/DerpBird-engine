@@ -10,7 +10,6 @@
 #include <LibGC/Root.h>
 #include <LibJS/HostClassBuilder.h>
 #include <LibJS/Script.h>
-#include <LibJS/Runtime/GlobalEnvironment.h>
 #include <LibWeb/Page/DerpBirdScriptBindings.h>
 #include <LibWeb/Bindings/HostDefined.h>
 #include <LibJS/Runtime/Realm.h>
@@ -82,7 +81,7 @@ public:
         VERIFY(!m_closed && m_document->is_fully_active());
         auto& principal = *derpbird_realm_for_window(*m_document->window(), nullptr);
         m_realm->global_object().define_direct_property("unsafeWindow"_utf16_fly_string,
-            &principal.global_environment().global_this_value(), JS::Attribute::Enumerable);
+            derpbird_js_global_this(principal), JS::Attribute::Enumerable);
     }
 
     ErrorOr<void> expose_url_changes(bool raw = false)
@@ -103,7 +102,7 @@ public:
             });
         })())JS"sv;
         auto result = TRY(raw ? run_raw(setup) : run(setup));
-        if (result.is_abrupt()) return Error::from_string_literal("Cannot install URL change events");
+        if (result.type() != JS::Completion::Type::Normal) return Error::from_string_literal("Cannot install URL change events");
         m_observer->set_observes_derpbird_url_changes(true);
         return {};
     }
@@ -117,7 +116,7 @@ public:
             [world = GC::Root { world }, document = m_document] {
                 return !world->is_detached() && document->is_fully_active();
             });
-        auto gm = JS::Object::create(api_realm, api_realm.intrinsics().object_prototype());
+        auto gm = JS::Object::create(api_realm, derpbird_js_object_prototype(api_realm));
         m_values->install(*gm, grants);
         m_values->install_legacy(grants, &m_realm->global_object());
         m_realm->global_object().define_direct_property("GM"_utf16_fly_string, gm, JS::default_attributes);
@@ -144,22 +143,20 @@ public:
         auto configure = JS::NativeFunction::create(realm,
             GC::create_function(GC::Heap::the(), GC::captures(world, m_document, elements, styles, authority), [](auto& world, auto& document, auto& elements, auto& styles, auto& authority, JS::VM& vm) -> JS::ThrowCompletionOr<JS::Value> {
                 if (world->is_detached() || !authority->active())
-                    return vm.throw_completion<JS::TypeError>("Userscript was revoked"_utf16);
+                    return derpbird_throw_type_error(*derpbird_js_current_realm(), "Userscript was revoked"_utf16);
                 if (!vm.argument(0).is_object() || !vm.argument(1).is_string() || !vm.argument(2).is_string())
-                    return vm.throw_completion<JS::TypeError>("Invalid userscript element configuration"_utf16);
+                    return derpbird_throw_type_error(*derpbird_js_current_realm(), "Invalid userscript element configuration"_utf16);
                 auto* element = static_cast<DOM::Element*>(derpbird_node_of_wrapper(vm.argument(0).as_object(), true));
                 if (!element || &element->document() != document.ptr() || element->parent() || element->is_connected()
                     || (!elements && !(styles && element->namespace_uri() == Namespace::HTML && element->local_name() == u"style"sv)))
-                    return vm.throw_completion<JS::TypeError>("Userscript configuration is outside its grant or document"_utf16);
-                auto const& name = vm.argument(1).as_string().utf16_string();
-                auto const& value = vm.argument(2).as_string().utf16_string();
+                    return derpbird_throw_type_error(*derpbird_js_current_realm(), "Userscript configuration is outside its grant or document"_utf16);
+                auto name = TRY(vm.argument(1).to_utf16_string(vm));
+                auto value = TRY(vm.argument(2).to_utf16_string(vm));
                 if (name == u"textContent"sv) {
-                    if (auto* script = as_if<HTML::HTMLScriptElement>(element))
-                        script->set_string_text(value.utf16_view());
-                    element->string_replace_all(value);
+                    derpbird_set_element_trusted_text(*derpbird_js_current_realm(), *element, is<HTML::HTMLScriptElement>(*element), value.raw_identity());
                 } else {
                     if (!DOM::is_valid_attribute_local_name(name.utf16_view()))
-                        return vm.throw_completion<JS::TypeError>("Invalid userscript attribute name"_utf16);
+                        return derpbird_throw_type_error(*derpbird_js_current_realm(), "Invalid userscript attribute name"_utf16);
                     auto qualified_name = Utf16FlyString::from_utf16(name.utf16_view());
                     if (element->namespace_uri() == Namespace::HTML && document->document_type() == DOM::Document::Type::HTML)
                         qualified_name = qualified_name.to_ascii_lowercase();
@@ -171,15 +168,15 @@ public:
         auto function = JS::NativeFunction::create(realm,
             GC::create_function(GC::Heap::the(), GC::captures(world, m_document, elements, styles, authority), [](auto& world, auto& document, auto& elements, auto& styles, auto& authority, JS::VM& vm) -> JS::ThrowCompletionOr<JS::Value> {
                 if (world->is_detached() || !authority->active())
-                    return vm.throw_completion<JS::TypeError>("Userscript was revoked"_utf16);
+                    return derpbird_throw_type_error(*derpbird_js_current_realm(), "Userscript was revoked"_utf16);
                 if (!vm.argument(0).is_object() || !vm.argument(1).is_object())
-                    return vm.throw_completion<JS::TypeError>("Invalid userscript insertion"_utf16);
+                    return derpbird_throw_type_error(*derpbird_js_current_realm(), "Invalid userscript insertion"_utf16);
                 auto* element = static_cast<DOM::Element*>(derpbird_node_of_wrapper(vm.argument(0).as_object(), true));
                 auto* parent = derpbird_node_of_wrapper(vm.argument(1).as_object(), false);
                 if (!element || !parent || &element->document() != document.ptr() || &parent->document() != document.ptr()
                     || element->parent() || element->is_connected()
                     || (!elements && !(styles && element->namespace_uri() == Namespace::HTML && element->local_name() == u"style"sv)))
-                    return vm.throw_completion<JS::TypeError>("Userscript insertion is outside its grant or document"_utf16);
+                    return derpbird_throw_type_error(*derpbird_js_current_realm(), "Userscript insertion is outside its grant or document"_utf16);
                 auto previous = element->derpbird_userscript_insertion_active();
                 auto previous_authority = element->derpbird_insertion_authority();
                 auto insertion_authority = DerpBirdInsertionAuthority::create([authority] { return authority->active(); });
@@ -193,7 +190,7 @@ public:
                 };
                 auto result = parent->append_child(*element);
                 if (result.is_exception())
-                    return vm.throw_completion<JS::TypeError>("Unable to insert userscript element"_utf16);
+                    return derpbird_throw_type_error(*derpbird_js_current_realm(), "Unable to insert userscript element"_utf16);
                 // Setting src before insertion queued an unprivileged image
                 // update. Replace that generation while this operation's
                 // authority is available; its microtask snapshots the token.
@@ -218,16 +215,16 @@ public:
         auto& realm = raw ? *derpbird_realm_for_window(*m_document->window(), nullptr) : *m_realm;
         auto function = JS::NativeFunction::create(realm,
             GC::create_function(GC::Heap::the(), GC::captures(registration.make_weak_ptr(), GC::Root { &realm }), [](auto& owner, auto& realm, JS::VM& vm) -> JS::ThrowCompletionOr<JS::Value> {
-                if (!owner || !owner->active()) return vm.throw_completion<JS::TypeError>("webRequest registration revoked"_utf16);
-                if (!vm.argument(0).is_string() || (!vm.argument(1).is_undefined() && !vm.argument(1).is_function()))
-                    return vm.throw_completion<JS::TypeError>("Invalid webRequest registration"_utf16);
-                auto text = vm.argument(0).as_string().utf16_string().to_utf8();
-                if (text.bytes().size() > 65536) return vm.throw_completion<JS::TypeError>("webRequest registration exceeds quota"_utf16);
+                if (!owner || !owner->active()) return derpbird_throw_type_error(*derpbird_js_current_realm(), "webRequest registration revoked"_utf16);
+                if (!vm.argument(0).is_string() || (!vm.argument(1).is_undefined() && !derpbird_value_is_function(vm.argument(1))))
+                    return derpbird_throw_type_error(*derpbird_js_current_realm(), "Invalid webRequest registration"_utf16);
+                auto text = TRY(vm.argument(0).to_utf16_string(vm)).to_utf8();
+                if (text.bytes().size() > 65536) return derpbird_throw_type_error(*derpbird_js_current_realm(), "webRequest registration exceeds quota"_utf16);
                 auto rules = JsonValue::from_string(text);
                 if (rules.is_error() || owner->replace(rules.value()).is_error())
-                    return vm.throw_completion<JS::TypeError>("Invalid webRequest rules"_utf16);
+                    return derpbird_throw_type_error(*derpbird_js_current_realm(), "Invalid webRequest rules"_utf16);
                 owner->on_event = nullptr;
-                if (vm.argument(1).is_function()) {
+                if (derpbird_value_is_function(vm.argument(1))) {
                     auto revision = owner->revision;
                     owner->on_event = [owner, realm, revision, callback = GC::Root { &vm.argument(1).as_object() }](JsonObject event) {
                         if (!owner || !owner->active() || owner->pending_events >= 32) return;
@@ -239,8 +236,8 @@ public:
                                 --owner->pending_events;
                                 if (!owner->active() || owner->revision != revision) return;
                                 HTML::TemporaryExecutionContext context(derpbird_settings_for_realm(*realm));
-                                auto& vm = realm->vm();
-                                auto result = JS::call(vm, JS::Value(callback.ptr()), JS::js_undefined(), JS::PrimitiveString::create(vm, Utf16String::from_utf8(text)));
+                                auto argument = derpbird_make_js_string(Utf16String::from_utf8(text));
+                                auto result = derpbird_call_js(JS::Value(callback.ptr()), JS::js_undefined(), { &argument, 1 });
                                 if (result.is_error()) derpbird_report_exception(realm.ptr(), JS::HostABI::value_to_abi(result.release_error().value()));
                             }));
                     };
@@ -266,7 +263,7 @@ public:
         auto gm = m_realm->global_object().get("GM"_utf16_fly_string);
         if (gm.is_error()) return gm.release_error();
         auto gm_value = gm.release_value();
-        if (gm_value.is_undefined()) gm_value = JS::Object::create(principal, principal.intrinsics().object_prototype());
+        if (gm_value.is_undefined()) gm_value = JS::Object::create(principal, derpbird_js_object_prototype(principal));
         arguments.append(gm_value);
         for (auto name : { "GM_getValue"sv, "GM_setValue"sv, "GM_deleteValue"sv, "GM_listValues"sv,
                  "GM_getValues"sv, "GM_setValues"sv, "GM_deleteValues"sv, "GM_addValueChangeListener"sv,
@@ -284,12 +281,12 @@ public:
         auto script = JS::Script::parse(factory.view(), principal);
         if (script.is_error()) {
             for (auto const& error : script.error())
-                warnln("Raw userscript syntax error: {}", error.to_utf16_string().to_utf8());
+                warnln("Raw userscript syntax error: {}", error.message.to_utf8());
             return Error::from_string_literal("Invalid raw userscript");
         }
         auto callable = vm.run(script.value());
         if (callable.is_error()) return callable.release_error();
-        auto result = JS::call(vm, callable.release_value(), &principal.global_environment().global_this_value(), arguments.span());
+        auto result = derpbird_call_js(callable.release_value(), derpbird_js_global_this(principal), arguments.span());
         if (result.is_error()) return result.release_error();
         return JS::Completion { result.release_value() };
     }
@@ -301,13 +298,16 @@ public:
         auto script = JS::Script::parse(source, *m_realm);
         if (script.is_error()) {
             for (auto const& error : script.error())
-                warnln("Isolated userscript syntax error: {}", error.to_utf16_string().to_utf8());
+                warnln("Isolated userscript syntax error: {}", error.message.to_utf8());
             return Error::from_string_literal("Unable to parse userscript");
         }
         auto& vm = m_realm->vm();
         Bindings::push_realm_execution_context(*m_execution);
         ScopeGuard pop_context = [&] { vm.pop_execution_context(); };
-        return vm.run(script.value());
+        auto result = vm.run(script.value());
+        if (result.is_error())
+            return result.release_error();
+        return JS::Completion { result.release_value() };
     }
 
 private:

@@ -456,20 +456,21 @@ unsafe fn destroy_slots<T: NodeObject>(object: &T) {
     }
 }
 
-/// Allocates a node of `T` in the heap of `document`, whose value `make` makes from its node pointer, with `allocator`,
+/// Allocates a node of `T` in the heap of `context`, whose value `make` makes from its node pointer, with `allocator`,
 /// which must be one of objects of `T`. Can collect garbage, which `make` cannot.
 #[inline(always)]
 pub(super) fn allocate<T: RustCell>(
     _main_thread: &mut MainThread<'_>,
-    document: NodeRef,
+    context: NodeRef,
     allocator: &Allocator,
     make: impl FnOnce(NodePointer) -> T,
 ) -> NodeRef {
     // OPTIMIZATION: The document keeps the address of its heap, so that making a node asks LibGC for it no more.
     // NB: The heap of the document is that of the main thread, whose token the caller holds.
-    let heap = document.document_core().heap();
-    // SAFETY: The allocator is one of objects of T. The document, which the caller holds on the stack, outlives a
-    //         collection the allocation runs, and `make` neither allocates nor reads the cell.
+    let heap = context.document_core().heap();
+    // SAFETY: The allocator is one of objects of T. The caller holds the context node on the stack, keeping
+    //         its document alive across any collection the allocation runs. `make` neither allocates nor reads
+    //         the cell.
     let object = unsafe {
         cell::allocate_with(heap, allocator, |cell: NonNull<T>| {
             // SAFETY: A NodeCell has no size, so the uninitialized storage is one.
@@ -768,11 +769,13 @@ fn text_prefix(
     })
 }
 
-/// A new Text node with the node document `document` and the data `data`.
-pub(crate) fn create_text(main_thread: &mut MainThread<'_>, document: NodeRef, data: ak::Utf16String) -> NodeRef {
+/// A new Text node with the data `data` in the node document of `context`.
+pub(crate) fn create_text(main_thread: &mut MainThread<'_>, context: NodeRef, data: ak::Utf16String) -> NodeRef {
     let objects = node_objects();
-    let document_pointer = document.pointer();
-    allocate(main_thread, document, &objects.text, |node| TextObject {
+    // OPTIMIZATION: The node document is already a compressed pointer, even for
+    //               the document itself. Use it as is when initializing a new node.
+    let document_pointer = context.core().document();
+    allocate(main_thread, context, &objects.text, |node| TextObject {
         text: text_prefix(
             objects.words(objects.hooks.text_vtable),
             NodeClassId::Text,
@@ -791,7 +794,7 @@ pub(crate) fn create_cdata_section(
     data: ak::Utf16String,
 ) -> NodeRef {
     let objects = node_objects();
-    let document_pointer = document.pointer();
+    let document_pointer = document.core().document();
     allocate(main_thread, document, &objects.cdata_section, |node| {
         CDATASectionObject {
             text: text_prefix(
@@ -810,7 +813,7 @@ pub(crate) fn create_cdata_section(
 pub(crate) fn create_comment(main_thread: &mut MainThread<'_>, document: NodeRef, data: ak::Utf16String) -> NodeRef {
     let objects = node_objects();
     let words = objects.words(objects.hooks.comment_vtable);
-    let document_pointer = document.pointer();
+    let document_pointer = document.core().document();
     allocate(main_thread, document, &objects.comment, |node| CommentObject {
         character_data: CharacterDataPrefix {
             node: NodePrefix::new(
@@ -834,7 +837,7 @@ pub(crate) fn create_processing_instruction(
 ) -> NodeRef {
     let objects = node_objects();
     let words = objects.words(objects.hooks.processing_instruction_vtable);
-    let document_pointer = document.pointer();
+    let document_pointer = document.core().document();
     allocate(main_thread, document, &objects.processing_instruction, |node| {
         ProcessingInstructionObject {
             character_data: CharacterDataPrefix {
@@ -852,10 +855,6 @@ pub(crate) fn create_processing_instruction(
     })
 }
 
-/// Where a DOM::DOMImplementation keeps the pointer to its associated document, in bytes from the start of its cell,
-/// which DOMImplementation.cpp asserts.
-pub const DOM_IMPLEMENTATION_DOCUMENT_OFFSET: usize = 24;
-
 /// A new DocumentType node with the node document `document`, and the name, public ID and system ID given.
 pub(crate) fn create_document_type(
     main_thread: &mut MainThread<'_>,
@@ -866,7 +865,7 @@ pub(crate) fn create_document_type(
 ) -> NodeRef {
     let objects = node_objects();
     let words = objects.words(objects.hooks.document_type_vtable);
-    let document_pointer = document.pointer();
+    let document_pointer = document.core().document();
     allocate(main_thread, document, &objects.document_type, |node| {
         DocumentTypeObject {
             node: NodePrefix::new(
@@ -892,7 +891,7 @@ pub(super) fn create_attr(
 ) -> NodeRef {
     let objects = node_objects();
     let words = objects.words(objects.hooks.attr_vtable);
-    let document_pointer = document.pointer();
+    let document_pointer = document.core().document();
     allocate(main_thread, document, &objects.attr, |node| AttrObject {
         attr: AttrPrefix {
             node: NodePrefix::new(
@@ -911,7 +910,7 @@ pub(super) fn create_attr(
 pub(crate) fn create_document_fragment(main_thread: &mut MainThread<'_>, document: NodeRef) -> NodeRef {
     let objects = node_objects();
     let words = objects.words(objects.hooks.document_fragment_vtable);
-    let document_pointer = document.pointer();
+    let document_pointer = document.core().document();
     allocate(main_thread, document, &objects.document_fragment, |node| {
         DocumentFragmentObject {
             document_fragment: DocumentFragmentPrefix {
@@ -940,7 +939,7 @@ pub(super) fn create_shadow_root(
     let objects = node_objects();
     // NB: The constructor of DOM::ShadowRoot writes the vtable pointer.
     let words = objects.words(core::ptr::null());
-    let document_pointer = document.pointer();
+    let document_pointer = document.core().document();
     let host_pointer = host.pointer();
     allocate(main_thread, document, &objects.shadow_root, |node| {
         let node_prefix = NodePrefix::new(
@@ -1108,9 +1107,7 @@ pub unsafe extern "C" fn rust_dom_create_processing_instruction(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_create_document_type(document: &NodeCell) -> NonNull<NodeCell> {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The document is live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
     let node = create_document_type(
         &mut main_thread,
         document,
@@ -1159,9 +1156,7 @@ pub unsafe extern "C" fn rust_dom_create_attr(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_create_document_fragment(document: &NodeCell) -> NonNull<NodeCell> {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The document is live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
     let node = create_document_fragment(&mut main_thread, document);
     NonNull::from(node.cell())
 }
@@ -1219,5 +1214,5 @@ const _: () =
 const _: () = assert!(size_of::<DocumentTypeObject>() == 120 && align_of::<DocumentTypeObject>() == 8);
 const _: () = assert!(size_of::<AttrObject>() == 120 && align_of::<AttrObject>() == 8);
 const _: () = assert!(size_of::<DocumentFragmentObject>() == 120 && align_of::<DocumentFragmentObject>() == 8);
-const _: () = assert!(size_of::<ShadowRootObject>() == 168 && align_of::<ShadowRootObject>() == 8);
+const _: () = assert!(size_of::<ShadowRootObject>() == 176 && align_of::<ShadowRootObject>() == 8);
 const _: () = assert!(size_of::<DocumentObject>() == size_of::<DocumentPrefix>() && align_of::<DocumentObject>() == 8);

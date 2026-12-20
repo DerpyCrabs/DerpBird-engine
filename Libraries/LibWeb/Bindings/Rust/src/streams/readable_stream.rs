@@ -10,6 +10,7 @@
 use core::cell::Cell;
 use core::ffi::c_void;
 
+use libjs_rust::api::NAMES;
 use libjs_rust::api::{
     Array, Gc, IteratorHint, IteratorRecord, MarkedVec, Object, Realm, Trace, Value, Vm, call, get_iterator,
     iterator_complete, iterator_next, iterator_value,
@@ -18,6 +19,7 @@ use libjs_rust::api::{
 use crate::bindings::async_iterable::{AsyncIterable, END_OF_ITERATION};
 use crate::bindings::conversions::{ArrayBufferView, BufferSource, FromJs};
 use crate::bindings::interface::{Ref, Wrappable, allocate, with_temporary_execution_context_and_callbacks};
+use crate::bindings::promise::exception_value;
 use crate::bindings::structured_data::{TransferDataReader, TransferDataWriter, Transferable};
 use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise, StoredValue};
@@ -741,6 +743,22 @@ impl ReadableStream {
         ))
     }
 
+    /// ReadableByteStreamControllerEnqueue on the controller of the stream, a ReadableByteStreamController, with a
+    /// chunk of the bytes, and if that throws, errors the stream with the exception and returns false.
+    pub(crate) fn enqueue_native_bytes_or_error(this: Ref<Self>, vm: &Vm, bytes: &[u8]) -> bool {
+        this.with_context(vm, |cx| {
+            let Some(ReadableStreamController::ReadableByteStreamController(controller)) = this.controller() else {
+                panic!("bytes are enqueued into a stream with a ReadableByteStreamController");
+            };
+            let Err(exception) = readable_byte_stream_controller_enqueue_native_bytes(cx, controller, bytes) else {
+                return true;
+            };
+            let error = exception_value(vm, this.realm(), exception);
+            Self::error(this, vm, error);
+            false
+        })
+    }
+
     // https://streams.spec.whatwg.org/#readablestream-enqueue
     pub(crate) fn enqueue(this: Ref<Self>, vm: &Vm, chunk: Value) -> WebIdlResult<()> {
         this.with_context(vm, |cx| {
@@ -1145,7 +1163,7 @@ pub(crate) fn readable_stream_from_iterable_cancel_algorithm(
     let iterator = iterator_record.iterator();
 
     // 2. Let returnMethod be GetMethod(iterator, "return").
-    let return_method = Value::from_object(iterator).get_method(vm, &vm.names.return_);
+    let return_method = Value::from_object(iterator).get_method(vm, &NAMES.return_);
 
     // 3. If returnMethod is an abrupt completion, return a promise rejected with returnMethod.[[Value]].
     let return_method = match return_method {

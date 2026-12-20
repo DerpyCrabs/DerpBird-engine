@@ -189,6 +189,8 @@ ErrorOr<void> Application::load_test_extensions()
         TestExtension { "basic"sv, "basic@extensions.tests.ladybird.org"sv, "c0ffee00-0000-4000-8000-000000000001"sv },
         TestExtension { "packed.xpi"sv, "packed@extensions.tests.ladybird.org"sv, "c0ffee00-0000-4000-8000-000000000002"sv },
         TestExtension { "outside-popup"sv, "outside-popup@extensions.tests.ladybird.org"sv, "c0ffee00-0000-4000-8000-000000000003"sv },
+        TestExtension { "manifest-v3"sv, "manifest-v3@extensions.tests.ladybird.org"sv, "c0ffee00-0000-4000-8000-000000000004"sv },
+        TestExtension { "native-messaging"sv, "native-messaging@extensions.tests.ladybird.org"sv, "c0ffee00-0000-4000-8000-000000000005"sv },
     };
 
     for (auto const& test_extension : test_extensions) {
@@ -201,7 +203,7 @@ ErrorOr<void> Application::load_test_extensions()
             warnln("Unable to pin the UUID of the test extension {}: {}", test_extension.id, result.error());
             return Error::from_string_literal("Unable to pin the UUID of a test extension");
         }
-        auto extension = load_extension(path);
+        auto extension = load_extension_with_new_id_for_testing(path);
         if (extension.is_error()) {
             warnln("Unable to load the test extension in {}: {}", path, extension.error());
             return Error::from_string_literal("Unable to load a test extension");
@@ -212,7 +214,28 @@ ErrorOr<void> Application::load_test_extensions()
     return {};
 }
 
-ErrorOr<void> Application::wait_for_test_extensions()
+Optional<ByteString> Application::test_extension_directory(StringView name) const
+{
+    // NB: A test names the extension, so only a plain name is taken, which names a directory in Extensions.
+    if (name.is_empty() || !all_of(name, [](char c) { return is_ascii_lower_alpha(c) || is_ascii_digit(c) || c == '-'; }))
+        return {};
+    auto path = LexicalPath::join(test_root_path, "Extensions"sv, name).string();
+    if (!FileSystem::is_directory(path))
+        return {};
+    return path;
+}
+
+Vector<ByteString> Application::native_messaging_host_directories() const
+{
+    if (!native_messaging_host_directory.has_value())
+        return {};
+    return {
+        LexicalPath::join(*native_messaging_host_directory, "first"sv).string(),
+        LexicalPath::join(*native_messaging_host_directory, "second"sv).string(),
+    };
+}
+
+ErrorOr<void> Application::wait_for_test_extensions(Function<bool()> const& should_stop)
 {
     // NB: The tests start once the background pages of the test extensions have loaded and added their listeners, so
     //     that no test sends them a message before they can answer it. Nothing else bounds this wait, so it gets the
@@ -228,9 +251,9 @@ ErrorOr<void> Application::wait_for_test_extensions()
         timed_out = true;
     });
     timer->start();
-    Core::EventLoop::current().spin_until([&] { return background_pages_loaded() || timed_out; });
+    Core::EventLoop::current().spin_until([&] { return background_pages_loaded() || timed_out || should_stop(); });
     timer->stop();
-    if (!background_pages_loaded())
+    if (!background_pages_loaded() && !should_stop())
         return Error::from_string_literal("Timed out waiting for the background pages of the test extensions to load");
     return {};
 }

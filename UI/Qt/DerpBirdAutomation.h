@@ -1,9 +1,10 @@
 #pragma once
 
 #include <AK/JsonArray.h>
-#include <UI/Qt/DerpBirdAutomationBackend.h>
-#if defined(LADYBIRD_HUB_IN_OWN_PROCESS)
+#if !defined(DERPBIRD_AUTOMATION_IN_PROCESS)
 #    include <UI/Qt/HubConnection.h>
+#else
+#    include <UI/Qt/DerpBirdAutomationBackend.h>
 #endif
 #include <LibWebView/ViewImplementation.h>
 #include <UI/Qt/StringUtils.h>
@@ -56,17 +57,19 @@ public:
     ErrorOr<void> enable()
     {
         if (enabled()) return {};
-        if (WebView::WebDriverBiDi::the())
-            return Error::from_string_literal("This browser already has a WebDriver session");
         auto path = qEnvironmentVariable("DERPBIRD_AUTOMATION_SOCKET");
         if (path.isEmpty())
             path = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation) + QString("/derpbird-automation-%1.sock").arg(QCoreApplication::applicationPid());
         m_server.setSocketOptions(QLocalServer::UserAccessOption);
         if (!m_server.listen(path)) { auto message = ak_string_from_qstring(m_server.errorString()); return Error::from_string_view(message.bytes_as_string_view()); }
-#if defined(LADYBIRD_HUB_IN_OWN_PROCESS)
+#if !defined(DERPBIRD_AUTOMATION_IN_PROCESS)
         auto started = HubConnection::the().request_derpbird_sync(0, "automation.enable"_string);
         if (started.is_error()) { m_server.close(); return started.release_error(); }
 #else
+        if (WebView::WebDriverBiDi::the()) {
+            m_server.close();
+            return Error::from_string_literal("This browser already has a WebDriver session");
+        }
         m_backend = std::make_unique<DerpBirdAutomationBackend>(this, [this](JsonValue packet) { publish_event(AK::move(packet)); });
 #endif
         notify_windows();
@@ -84,7 +87,7 @@ public:
         m_server.close();
         for (auto* socket : m_clients.keys()) socket->abort();
         m_pending.clear();
-#if defined(LADYBIRD_HUB_IN_OWN_PROCESS)
+#if !defined(DERPBIRD_AUTOMATION_IN_PROCESS)
         if (auto* hub = HubConnection::the_if_connected()) hub->request_derpbird(0, "automation.disable"_string, {}, [](auto) {});
 #else
         m_backend.reset();
@@ -194,7 +197,7 @@ private:
                 self->finish(id, {}, qstring_from_ak_string(object.get_string("error"sv).value()), qstring_from_ak_string(object.get_string("message"sv).value()));
             else self->finish(id, object.get("result"sv).value_or(JsonValue {}));
         };
-#if defined(LADYBIRD_HUB_IN_OWN_PROCESS)
+#if !defined(DERPBIRD_AUTOMATION_IN_PROCESS)
         JsonObject command; command.set("method"sv, *method); command.set("params"sv, JsonValue { *params });
         HubConnection::the().request_derpbird(0, "automation.command"_string, AK::move(command), [self = QPointer(this), id, complete = AK::move(complete)](auto result) {
             if (!self) return;
@@ -212,7 +215,9 @@ private:
     QHash<QLocalSocket*, QByteArray> m_clients;
     QHash<u64, Pending> m_pending;
     QHash<QString, std::shared_ptr<Window>> m_windows;
+#if defined(DERPBIRD_AUTOMATION_IN_PROCESS)
     std::unique_ptr<DerpBirdAutomationBackend> m_backend;
+#endif
     u64 m_next_id { 0 };
 };
 

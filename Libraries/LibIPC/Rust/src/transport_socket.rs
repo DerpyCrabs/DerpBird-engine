@@ -24,14 +24,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
+use ak::time::MonotonicTime;
+
 use crate::attachment::Attachment;
 use crate::poller::{Event, Poller};
 pub use crate::receive_queue::{PayloadBytes, ReceivedMessage};
 use crate::socket::{self, MAX_TRANSFER_FDS};
 use crate::transport::{
     ArrivalListener, AtomicIoThreadState, AttentionList, IDLE_MEMORY_RELEASE_DELAY_IN_MILLISECONDS, Inbox, Incoming,
-    IncomingMessageObserver, IoThreadMembership, IoThreadState, MonotonicDeadline, OutgoingPayload, OwnedPayload,
-    SharesIoThread, is_shared_io_thread, lock, release_unused_allocator_memory, start_shared_io_thread, wait_for,
+    IncomingMessageObserver, IoThreadMembership, IoThreadState, OutgoingPayload, OwnedPayload, SharesIoThread,
+    is_shared_io_thread, lock, release_unused_allocator_memory, start_shared_io_thread, wait_for,
 };
 use crate::{MAX_MESSAGE_ATTACHMENT_COUNT, MAX_MESSAGE_PAYLOAD_SIZE};
 
@@ -994,13 +996,6 @@ impl TransportSocket {
         })
     }
 
-    /// Sends a message, or queues it behind earlier ones that wait for room in the socket. Refuses it once a stop is
-    /// asked for or a send has failed, and refuses one with more attachments than a peer takes.
-    pub fn post_message(&self, bytes: Vec<u8>, attachments: Vec<Attachment>) -> io::Result<()> {
-        crate::validate_message_size(bytes.len(), attachments.len())?;
-        self.post_message_with_any_number_of_attachments(OutgoingPayload::Owned(bytes), attachments)
-    }
-
     /// As `post_message()`, but leaves it to the peer to refuse a message with too many attachments, as
     /// `IPC::Transport` does. Lent bytes are only handed over if the message has to wait behind others.
     pub fn post_message_with_any_number_of_attachments(
@@ -1097,8 +1092,24 @@ impl TransportSocket {
     }
 
     /// Waits until there is a message to take, the peer is gone, the wait is interrupted, or the deadline passes.
-    pub fn wait_until_readable(&self, deadline: Option<MonotonicDeadline>) {
+    pub fn wait_until_readable(&self, deadline: Option<MonotonicTime>) {
         self.shared.inbox.wait_until_readable(deadline);
+    }
+
+    pub(crate) fn take_first_incoming_matching(
+        &self,
+        matches: impl FnMut(&[u8]) -> bool,
+        deadline: Option<MonotonicTime>,
+    ) -> Result<ReceivedMessage, crate::response_router::WaitError> {
+        self.shared.inbox.take_first_matching(matches, deadline)
+    }
+
+    pub(crate) fn has_incoming_messages(&self) -> bool {
+        self.shared.inbox.has_messages()
+    }
+
+    pub(crate) fn has_incoming_waiters(&self) -> bool {
+        self.shared.inbox.has_waiters()
     }
 
     /// Makes `wait_until_readable()` return, even with nothing to read, now or if none is under way, the next time.
@@ -1147,6 +1158,10 @@ impl TransportSocket {
     /// runs while the IO thread holds a lock, so it should only pass on what it hears.
     pub fn set_arrival_listener(&self, listener: ArrivalListener) {
         self.shared.inbox.set_arrival_listener(listener);
+    }
+
+    pub(crate) fn set_response_router(&self, response_router: Arc<crate::response_router::ResponseRouter>) {
+        self.shared.inbox.set_response_router(response_router);
     }
 
     /// Sets what the IO thread shows every message that arrives, before the owner gets to see it, and empty bytes once
@@ -1800,8 +1815,7 @@ mod tests {
     #[test]
     fn a_failed_send_wakes_an_owner_that_already_waits() {
         let (transport, peer) = with_raw_peer();
-        let deadline =
-            MonotonicDeadline::from_nanoseconds(crate::transport::clock_monotonic_nanoseconds() + 30 * 1_000_000_000);
+        let deadline = MonotonicTime::now() + ak::time::Duration::from_seconds(30);
         std::thread::scope(|scope| {
             let waiter = scope.spawn(|| transport.wait_until_readable(Some(deadline)));
             until(|| transport.shared.inbox.has_waiters().then_some(()));

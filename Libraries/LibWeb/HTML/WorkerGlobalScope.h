@@ -17,8 +17,6 @@
 #include <LibWeb/Forward.h>
 #include <LibWeb/HTML/Scripting/Fetching.h>
 #include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
-#include <LibWeb/HTML/WorkerLocation.h>
-#include <LibWeb/HTML/WorkerNavigator.h>
 #include <LibWeb/WebIDL/ExceptionOr.h>
 #include <LibWebCommon/ContentSecurityPolicy/Directives/Directive.h>
 #include <LibWebCommon/HTML/Scripting/SerializedEnvironmentSettingsObject.h>
@@ -66,14 +64,10 @@ public:
 
     virtual Optional<URL::Origin> extract_an_origin() const override { return window_or_worker_global_scope_extract_an_origin(); }
 
-    GC::Ref<WorkerLocation> location() const;
-    GC::Ref<WorkerNavigator> navigator() const;
     // NB: The Rust bindings run each classic script with rethrow errors set to true. run_classic_script returns false if
     //     the script rethrew an exception, which aborts these steps and which the bindings then rethrow.
     WebIDL::ExceptionOr<void> import_scripts(Vector<Utf16String> const& urls, Function<bool(ClassicScript&)> const& run_classic_script, PerformTheFetchHook = nullptr);
     virtual PerformTheFetchHook import_scripts_perform_the_fetch_hook() { return nullptr; }
-
-    GC::Ref<CSS::FontFaceSet> fonts();
 
     // Non-IDL public methods
 
@@ -91,10 +85,6 @@ public:
 
     WorkerType type() const { return m_type; }
     void set_type(WorkerType type) { m_type = type; }
-
-    // Spec note: While the WorkerLocation object is created after the WorkerGlobalScope object,
-    //            this is not problematic as it cannot be observed from script.
-    void set_location(GC::Ref<WorkerLocation> loc) { m_location = move(loc); }
 
     void set_internal_port(GC::Ref<MessagePort> port);
 
@@ -121,18 +111,13 @@ protected:
 
     virtual void visit_edges(Cell::Visitor&) override;
 
-    virtual void initialize_web_interfaces_impl();
+    virtual void initialize_web_interfaces_impl() { }
 
     void close_a_worker();
-
-    virtual void finalize() override;
 
     GC::Ptr<MessagePort> m_internal_port;
 
 private:
-    GC::Ptr<WorkerLocation> m_location;
-    GC::Ptr<WorkerNavigator> m_navigator;
-
     GC::Ref<Web::Page> m_page;
 
     // https://html.spec.whatwg.org/multipage/workers.html#concept-WorkerGlobalScope-owner-set
@@ -173,7 +158,6 @@ private:
     bool m_closing { false };
 
     // https://drafts.csswg.org/css-font-loading/#font-source
-    GC::Ptr<CSS::FontFaceSet> m_fonts;
 
     GC::Ptr<CSS::FontComputer> m_font_computer;
 

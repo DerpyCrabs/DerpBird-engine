@@ -132,7 +132,13 @@ impl<O: Observer> PaintRecorder<'_, O> {
     fn record_scope_preamble(&mut self, owner: NodeSlotId) {
         let context = self.own_context(owner);
         self.recorder.set_accumulated_visual_context(context);
-        if let Some(svg_filter_bounds) = self.source.committed_side_data(owner).svg_filter_bounds {
+        if let Some(svg_filter_bounds) = self
+            .source
+            .committed_side_data(owner)
+            .svg_filter_bounds
+            .as_deref()
+            .copied()
+        {
             let device_rect = self
                 .converter
                 .enclosing_device_rect(CssPixelRect::from(svg_filter_bounds));
@@ -525,6 +531,7 @@ impl<O: Observer> AssemblyHost for PaintRecorder<'_, O> {
         self.source
             .node_style_if_live(owner)
             .is_some_and(|style| style.overflow_x() != overflow::VISIBLE || style.overflow_y() != overflow::VISIBLE)
+            || crate::painting::style_queries::is_svg_document_element(self.source, owner)
     }
 
     // SVG content is recorded by its root.

@@ -3,11 +3,11 @@
 #include <AK/ByteBuffer.h>
 #include <AK/RefCounted.h>
 #include <AK/Utf16StringBuilder.h>
-#include <LibJS/Runtime/PrimitiveString.h>
 #include <LibWeb/TrustedTypes/TrustedHTML.h>
 #include <LibTextCodec/Decoder.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibFetch/Fetch/Infrastructure/HTTP/Responses.h>
+#include <LibWebCommon/Fetch/Infrastructure/HTTP/MIME.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
 #include <LibWeb/HTML/HTMLLinkElement.h>
 #include <LibWeb/HTML/Parser/HTMLEncodingDetection.h>
@@ -28,6 +28,7 @@ public:
         auto rules = ContentBlocker::the().html_filter_rules(document->url());
         if (rules.is_empty()) return false;
         auto state = adopt_ref(*new DerpBirdHTMLFiltering(document, container, response.header_list(), move(rules)));
+        document->set_navigation_parser_is_pending(true);
         auto& settings = document->relevant_settings_object();
         response.body()->incrementally_read(settings,
             GC::create_function(GC::Heap::the(), GC::captures(state), [](auto& state, ByteBuffer bytes) {
@@ -64,9 +65,12 @@ private:
         script.append(m_rules);
         script.append_ascii(");"sv);
         auto result = TRY(world->run(script.view()));
-        if (result.is_abrupt() || !result.value().is_string())
+        if (result.type() != JS::Completion::Type::Normal || !result.value().is_string())
             return Error::from_string_literal("HTML response filtering failed");
-        return result.value().as_string().utf16_string();
+        auto output = result.value().to_utf16_string(realm.vm());
+        if (output.is_error())
+            return Error::from_string_literal("HTML response filtering failed");
+        return output.release_value();
     }
 
     void finish()
@@ -76,16 +80,39 @@ private:
         auto state = NonnullRefPtr { *this };
         auto parse = GC::create_function(GC::Heap::the(), GC::captures(state), [](auto& state) {
             auto& document = *state->m_document;
+            document.set_navigation_parser_is_pending(false);
             if (!document.is_fully_active()) return;
             Utf16String source = "<!doctype html><title>Page unavailable</title><h1>Unable to load this page</h1><p>HTML response filtering failed or the response exceeded its size limit.</p>"_utf16;
             if (!state->m_failed) {
                 auto mime = Fetch::Infrastructure::extract_mime_type(state->m_headers);
-                auto encoding = HTML::run_encoding_sniffing_algorithm(document, state->m_bytes, mime, state->m_container.ptr());
-                auto decoder = TextCodec::decoder_for(encoding.encoding);
+                ByteString transport_charset;
+                if (mime.has_value()) {
+                    if (auto charset = mime->parameters().get("charset"sv); charset.has_value())
+                        transport_charset = charset->to_byte_string();
+                }
+                ByteString container_encoding;
+                GC::Ptr<DOM::Document> container_document = state->m_container ? state->m_container : document.container_document();
+                if (container_document && container_document->origin().is_same_origin(document.origin()))
+                    container_encoding = container_document->character_set().to_byte_string();
+                ByteString domain;
+                if (auto const& host = document.url().host(); host.has_value() && host->is_domain())
+                    domain = host->serialize().to_byte_string();
+                u8 const* sniffed_encoding_data = nullptr;
+                size_t sniffed_encoding_length = 0;
+                derpbird_sniff_html_encoding(
+                    state->m_bytes.data(), state->m_bytes.size(),
+                    transport_charset.bytes().data(), transport_charset.bytes().size(),
+                    document.is_scripting_enabled(),
+                    container_encoding.bytes().data(), container_encoding.bytes().size(),
+                    domain.bytes().data(), domain.bytes().size(),
+                    document.url().scheme() == "file"sv,
+                    &sniffed_encoding_data, &sniffed_encoding_length);
+                StringView sniffed_encoding { sniffed_encoding_data, sniffed_encoding_length };
+                auto decoder = TextCodec::decoder_for(sniffed_encoding);
                 if (decoder.has_value()) {
                     auto decoded = TextCodec::decode_to_utf16(state->m_bytes, *decoder);
                     if (!decoded.is_error()) {
-                        document.set_encoding(Utf16String::from_utf8(encoding.encoding.view()));
+                        document.set_encoding(Utf16String::from_utf8(sniffed_encoding));
                         auto filtered = state->filter(decoded.release_value());
                         if (!filtered.is_error()) source = filtered.release_value();
                     }
@@ -96,7 +123,7 @@ private:
             auto source_encoding = document.encoding().value_or("UTF-8"_utf16);
             auto parser = HTML::HTMLParser::create_for_decoded_string(document, source.utf16_view(), HTML::ParserScriptingMode::Normal, source_encoding.utf16_view());
             parser->set_allow_declarative_shadow_roots(HTML::HTMLParser::AllowDeclarativeShadowRoots::Yes);
-            parser->run(document.url());
+            parser->run_and_record_source();
             HTML::HTMLLinkElement::process_link_headers(document, state->m_headers, document.url(), HTML::HTMLLinkElement::LinkHeaderPhase::Media);
         });
         if (m_document->ready_to_run_scripts()) parse->function()();

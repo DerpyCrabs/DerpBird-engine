@@ -19,7 +19,7 @@ use crate::animations::keyframes::{KeyframeSet, ResourceContext};
 use crate::css::declaration_block::SharedDeclarationBlock;
 use crate::css::ffi_support::OwnedBox;
 use crate::css::retained_fly_string::RetainedUtf16FlyString;
-use crate::css::rule::read::NativeRuleView;
+use crate::css::rule::read::{NativeRuleView, RuleRef};
 use crate::css::rule::{CompiledFunction, FfiRuleTraversalOrder, NativeRuleType};
 use crate::css::style_sheet::NativeStyleSheet;
 use crate::render_state::{BegunRead, DocumentHost};
@@ -43,6 +43,7 @@ pub struct StyleRuleCache {
     position_try: HashMap<Box<[u16]>, Vec<CachedPositionTry>>,
     functions: Vec<CachedFunction>,
     has_starting_style_rules: bool,
+    has_size_dependent_starting_style: bool,
 }
 
 #[derive(Clone)]
@@ -103,13 +104,31 @@ struct CachedFunction {
 
 impl StyleRuleCache {
     /// Takes in what the effective rules of a later sheet define: its keyframes and position options replace those of
-    /// the same name.
-    fn add_rules_from_sheet(&mut self, sheet: &NativeStyleSheet, origin: u8, resource_context: &ResourceContext) {
+    /// the same name. The sheet's cascade origin has the precedence `origin`, and its resources resolve against
+    /// `base_url`.
+    pub(super) fn add_rules_from_sheet(
+        &mut self,
+        sheet: &NativeStyleSheet,
+        origin: u8,
+        base_url: &[u8],
+        origin_clean: bool,
+        derpbird_authority_id: u64,
+    ) {
+        let resource_context = ResourceContext {
+            derpbird_authority_id,
+            base_url: base_url.into(),
+            origin_clean,
+        };
+        let sheet = &sheet.rule_sheet();
         let preorder = FfiRuleTraversalOrder::Preorder;
         sheet.visit_effective_rule_data(preorder, &[], &mut |rule, layer_prefix, containers| {
             let name = || Box::from(rule.definition_name().expect("the rule has a name").units());
             match rule.rule_type() {
-                NativeRuleType::StartingStyle => self.has_starting_style_rules = true,
+                NativeRuleType::StartingStyle => {
+                    self.has_starting_style_rules = true;
+                    self.has_size_dependent_starting_style |=
+                        containers.iter().any(|query| query.contains_size_feature()) || contains_size_query(rule);
+                }
                 NativeRuleType::Function => self.functions.push(CachedFunction {
                     function: Arc::new(CompiledFunction::compile(&NativeRuleView { rule, containers })),
                     qualified_layer_name: layer_prefix.into(),
@@ -146,7 +165,7 @@ impl StyleRuleCache {
     }
 
     /// Takes in what another cache collected, as if from a later sheet.
-    fn add_rules_from_cache(&mut self, other: &Self) {
+    pub(super) fn add_rules_from_cache(&mut self, other: &Self) {
         for (name, rules) in &other.keyframes {
             let held = self.keyframes.entry(name.clone()).or_default();
             for (key, set) in rules.iter() {
@@ -161,12 +180,20 @@ impl StyleRuleCache {
         }
         self.functions.extend_from_slice(&other.functions);
         self.has_starting_style_rules |= other.has_starting_style_rules;
+        self.has_size_dependent_starting_style |= other.has_size_dependent_starting_style;
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_rule_cache_create() -> *mut StyleRuleCache {
-    Box::into_raw(Box::default())
+fn contains_size_query(rule: RuleRef<'_>) -> bool {
+    use std::ops::ControlFlow;
+    rule.visit_children(&mut |child| {
+        if child.container().is_some_and(|query| query.contains_size_feature()) || contains_size_query(child) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .is_break()
 }
 
 #[unsafe(no_mangle)]
@@ -174,38 +201,19 @@ pub extern "C" fn style_engine_rule_cache_release(cache: OwnedBox<StyleRuleCache
     drop(cache);
 }
 
-/// Takes in the rules of `sheet`, whose cascade origin has the precedence `origin` and whose resources resolve against
-/// `base_url`.
 #[unsafe(no_mangle)]
-pub extern "C" fn style_engine_rule_cache_add_rules_from_sheet(
-    cache: &mut StyleRuleCache,
-    sheet: &NativeStyleSheet,
-    origin: u8,
-    base_url: ak::Span<'_, u8>,
-    origin_clean: bool,
-    derpbird_authority_id: u64,
-) {
-    let resource_context = ResourceContext {
-        derpbird_authority_id,
-        base_url: base_url.as_slice().into(),
-        origin_clean,
-    };
-    cache.add_rules_from_sheet(sheet, origin, &resource_context);
+pub extern "C" fn style_engine_rule_cache_has_functions(cache: Option<&StyleRuleCache>) -> bool {
+    cache.is_some_and(|cache| !cache.functions.is_empty())
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn style_engine_rule_cache_add_rules_from_cache(cache: &mut StyleRuleCache, other: &StyleRuleCache) {
-    cache.add_rules_from_cache(other);
+pub extern "C" fn style_engine_rule_cache_has_starting_style_rules(cache: Option<&StyleRuleCache>) -> bool {
+    cache.is_some_and(|cache| cache.has_starting_style_rules)
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn style_engine_rule_cache_has_functions(cache: &StyleRuleCache) -> bool {
-    !cache.functions.is_empty()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_rule_cache_has_starting_style_rules(cache: &StyleRuleCache) -> bool {
-    cache.has_starting_style_rules
+pub extern "C" fn style_engine_rule_cache_has_size_dependent_starting_style(cache: Option<&StyleRuleCache>) -> bool {
+    cache.is_some_and(|cache| cache.has_size_dependent_starting_style)
 }
 
 fn queue_animation_keyframes(host: &DocumentHost, tree_scope: u32, row: KeyframesRow) {
@@ -222,8 +230,7 @@ fn queue_position_try_rules(host: &DocumentHost, tree_scope: u32, row: PositionT
 /// `published_before`, and answers whether it defines any. The style computation resolves an animation's keyframes from
 /// these, so it never builds a rule cache itself. They are written as the host's other writes are, ahead of the next
 /// job, which is the first that resolves keyframes from them.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_rule_cache_publish_animation_keyframes(
+pub(super) fn publish_animation_keyframes(
     cache: &StyleRuleCache,
     host: &DocumentHost,
     tree_scope: u32,
@@ -248,15 +255,14 @@ pub extern "C" fn style_engine_rule_cache_publish_animation_keyframes(
 pub struct PublishedPositionTryRules(HashMap<Box<[u16]>, Vec<CachedPositionTry>>);
 
 /// Publishes the `@position-try` rules the scope `tree_scope` defines, where they are not the ones of `published`, what
-/// it published last, or null for nothing. Answers what is published now: `published` itself where nothing moved. The
-/// position options of an absolutely positioned box are made from these.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_rule_cache_publish_position_try_rules(
+/// it published last, or none for nothing. Answers what is published now, or none where that is `published` itself,
+/// as nothing moved. The position options of an absolutely positioned box are made from these.
+pub(super) fn publish_position_try_rules(
     cache: &StyleRuleCache,
     host: &DocumentHost,
     tree_scope: u32,
     published: Option<&PublishedPositionTryRules>,
-) -> *mut PublishedPositionTryRules {
+) -> Option<Option<Box<PublishedPositionTryRules>>> {
     let is_published = match published {
         None => cache.position_try.is_empty(),
         Some(PublishedPositionTryRules(published)) => {
@@ -273,9 +279,7 @@ pub extern "C" fn style_engine_rule_cache_publish_position_try_rules(
         }
     };
     if is_published {
-        return published.map_or(std::ptr::null_mut(), |published| {
-            std::ptr::from_ref(published).cast_mut()
-        });
+        return None;
     }
     let rules = cache.position_try.iter();
     let row = rules.map(|(name, rules)| {
@@ -287,14 +291,9 @@ pub extern "C" fn style_engine_rule_cache_publish_position_try_rules(
     });
     queue_position_try_rules(host, tree_scope, row.collect());
     if cache.position_try.is_empty() {
-        return std::ptr::null_mut();
+        return Some(None);
     }
-    Box::into_raw(Box::new(PublishedPositionTryRules(cache.position_try.clone())))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_published_position_try_rules_release(rules: OwnedBox<PublishedPositionTryRules>) {
-    drop(rules);
+    Some(Some(Box::new(PublishedPositionTryRules(cache.position_try.clone()))))
 }
 
 /// Gives up the keyframes the scope `tree_scope` published.
@@ -329,11 +328,12 @@ pub extern "C" fn style_engine_lent_custom_functions_release(functions: OwnedBox
 pub extern "C" fn style_engine_lent_custom_functions_add_scope(
     functions: &mut LentCustomFunctions,
     host: &DocumentHost,
-    cache: &StyleRuleCache,
+    cache: Option<&StyleRuleCache>,
     scope: usize,
     parent_scope: usize,
     tree_scope: u32,
 ) {
+    let functions_of_scope = cache.map_or(&[][..], |cache| &cache.functions);
     let scope_without_functions = FfiCustomFunctionEntry {
         function: std::ptr::null(),
         scope,
@@ -342,10 +342,10 @@ pub extern "C" fn style_engine_lent_custom_functions_add_scope(
         layer: 0,
         origin: 0,
     };
-    if cache.functions.is_empty() {
+    if functions_of_scope.is_empty() {
         functions.0.push(scope_without_functions);
     }
-    let entries = cache.functions.iter().map(|cached| FfiCustomFunctionEntry {
+    let entries = functions_of_scope.iter().map(|cached| FfiCustomFunctionEntry {
         function: Arc::as_ptr(&cached.function).cast(),
         layer: intern_layer(host, &cached.qualified_layer_name).0,
         origin: cached.origin,

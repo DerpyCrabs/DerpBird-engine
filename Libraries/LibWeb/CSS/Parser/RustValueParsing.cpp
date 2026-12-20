@@ -53,7 +53,8 @@ Parser::ParseContextStorage::ParseContextStorage(Parser& parser, ParseContextMod
         .is_svg_presentation_attribute = parser.is_parsing_svg_presentation_attribute(),
         .is_substituted_value = false,
         .contains_attr_tainted_values = false,
-        .is_ua_style_sheet = mode == ParseContextMode::Syntax && parser.m_is_ua_style_sheet == IsUAStyleSheet::Yes,
+        // NB: The user agent style sheets are parsed as LibWeb is built, and never here.
+        .is_ua_style_sheet = false,
         .value_contexts = context.value_contexts,
         .declared_namespaces = mode == ParseContextMode::Syntax ? parser.m_declared_namespaces.handle() : nullptr,
         .document_url = document_url.bytes(),
@@ -114,16 +115,6 @@ Parser::ParseErrorOr<NonnullRefPtr<StyleValue const>> Parser::parse_css_value_fr
 
     VERIFY(parsed_value);
     return StyleValue::adopt_rust_style_value_data(static_cast<StyleValueFFI::StyleValueData const*>(parsed_value));
-}
-
-RefPtr<StyleValue const> Parser::parse_primitive_value_from_source(ValueType value_type, Utf16View source, NumericRange const& accepted_range)
-{
-    auto context = make_parse_context(ParseContextMode::Value);
-    auto const* parsed = ValueParserFFI::rust_parse_entire_css_primitive_from_source(
-        &context.context, to_underlying(value_type), ffi_utf16_view(source), accepted_range.min, accepted_range.max);
-    if (!parsed)
-        return nullptr;
-    return StyleValue::adopt_rust_style_value_data(static_cast<StyleValueFFI::StyleValueData const*>(parsed));
 }
 
 }

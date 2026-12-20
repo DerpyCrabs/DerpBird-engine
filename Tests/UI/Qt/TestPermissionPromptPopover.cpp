@@ -14,6 +14,7 @@
 #include <QElapsedTimer>
 #include <QKeyEvent>
 #include <QLabel>
+#include <QPointer>
 #include <QPushButton>
 
 using Ladybird::PermissionPromptPopover;
@@ -276,6 +277,46 @@ TEST_CASE(a_prompt_closed_as_its_window_goes_inactive_waits)
     EXPECT(recorder.outcomes == Vector { PromptOutcome::AllowOnce });
 }
 
+TEST_CASE(a_prompt_closed_for_another_window_waits)
+{
+    PermissionPromptPopover popover(nullptr, request_for("https://maps.example.com/"sv));
+    Recorder recorder;
+    recorder.attach(popover);
+    popover.show();
+
+    popover.close_for_other_window();
+    EXPECT(!popover.isVisible());
+    let_time_pass();
+    EXPECT(recorder.outcomes.is_empty());
+
+    popover.resume();
+    EXPECT(popover.isVisible());
+    child<QPushButton>(popover, "LadybirdPermissionPromptAllowOnce").click();
+    EXPECT(recorder.outcomes == Vector { PromptOutcome::AllowOnce });
+}
+
+TEST_CASE(a_prompt_closed_for_another_window_comes_back_if_that_window_is_not_activated)
+{
+    QWidget window;
+    window.show();
+    window.activateWindow();
+    wait_until([&] { return window.isActiveWindow(); });
+
+    PermissionPromptPopover popover(&window, request_for("https://maps.example.com/"sv));
+    Recorder recorder;
+    recorder.attach(popover);
+    popover.show();
+    popover.close_for_other_window();
+    EXPECT(!popover.isVisible());
+
+    // The offscreen platform does not give the focus back to the window as a popup closes.
+    window.activateWindow();
+    wait_until([&] { return popover.isVisible(); });
+    EXPECT(popover.isVisible());
+    EXPECT(recorder.outcomes.is_empty());
+    popover.ignore();
+}
+
 TEST_CASE(queued_requests_show_one_at_a_time)
 {
     PermissionPromptQueue queue;
@@ -341,10 +382,10 @@ TEST_CASE(a_suspended_queue_shows_its_notice_once_resumed)
     queue.ignore_all();
 }
 
-TEST_CASE(cancelling_a_queued_request_drops_it_silently)
+TEST_CASE(cancelling_prompts_drops_the_current_and_queued_requests_silently)
 {
     PermissionPromptQueue queue;
-    Vector<PermissionPromptPopover*> shown;
+    Vector<QPointer<PermissionPromptPopover>> shown;
     queue.create_popover = [&](WebView::PermissionPromptRequest const& request) {
         auto* popover = new PermissionPromptPopover(nullptr, request);
         shown.append(popover);
@@ -352,10 +393,20 @@ TEST_CASE(cancelling_a_queued_request_drops_it_silently)
     };
 
     Vector<PromptOutcome> outcomes;
-    auto first = request_for("https://maps.example.com/"sv);
+    auto first = request_for("https://maps.example.com/"sv, PermissionName::Geolocation);
+    auto second = request_for("https://maps.example.com/"sv, PermissionName::Microphone);
     queue.enqueue(first, [&](PromptOutcome outcome) { outcomes.append(outcome); });
+    queue.enqueue(second, [&](PromptOutcome outcome) { outcomes.append(outcome); });
+    VERIFY(shown.size() == 1);
+    queue.cancel(second);
+    EXPECT(queue.current() == shown[0]);
     queue.cancel(first);
-    wait_until([&] { return !shown[0]->isVisible(); });
+    wait_until([&] { return !shown[0] || !shown[0]->isVisible(); });
+    EXPECT(!shown[0] || !shown[0]->isVisible());
+    EXPECT(!queue.current());
+    EXPECT_EQ(shown.size(), 1u);
+
+    // Ignoring any requests left in the queue would answer them.
+    queue.ignore_all();
     EXPECT(outcomes.is_empty());
-    EXPECT(!shown[0]->isVisible());
 }

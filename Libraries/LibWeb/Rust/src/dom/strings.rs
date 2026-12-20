@@ -11,8 +11,9 @@
 
 use ak::Utf16StringUnits;
 use core::cell::UnsafeCell;
+use core::marker::PhantomData;
 
-super::trace::fields_without_cells!(FlyStringField, OptionalFlyStringField, StringField);
+super::trace::fields_without_cells!(FlyStringField, OptionalFlyStringField, OptionalStringField, StringField);
 
 /// A field that holds an interned string, laid out as C++'s AK::Utf16FlyString, which is what C++ sees it as. Two
 /// interned strings are equal exactly when their raw identities are.
@@ -118,6 +119,14 @@ impl OptionalFlyStringField {
 #[repr(transparent)]
 pub struct StringField(UnsafeCell<usize>);
 
+impl PartialEq<ak::Utf16String> for StringField {
+    #[inline]
+    fn eq(&self, other: &ak::Utf16String) -> bool {
+        // SAFETY: Both strings are live and the comparison cannot change the field.
+        unsafe { raw_strings_equal(self.raw(), other.raw_identity()) }
+    }
+}
+
 impl StringField {
     /// The size of the memory outside the heap that the string holds, as JS::utf16_string_external_memory_size()
     /// measures it: that of its code units, where it keeps them in an allocation of its own.
@@ -166,7 +175,7 @@ impl StringField {
 impl StringField {
     /// A field that holds `value`, whose reference passes to it.
     #[inline(always)]
-    pub(super) fn from_owned(value: ak::Utf16String) -> Self {
+    pub(crate) fn from_owned(value: ak::Utf16String) -> Self {
         Self(UnsafeCell::new(value.into_raw()))
     }
 
@@ -177,7 +186,7 @@ impl StringField {
     ///
     /// The field must hold a live AK::Utf16String, which nothing reads after this.
     #[inline(always)]
-    pub(super) unsafe fn take(&self) -> ak::Utf16String {
+    pub(crate) unsafe fn take(&self) -> ak::Utf16String {
         // SAFETY: Guaranteed by the caller.
         unsafe { ak::Utf16String::from_raw_owned(*self.0.get()) }
     }
@@ -202,20 +211,93 @@ impl StringField {
     }
 }
 
-/// A string C++ lends for a call, named by its raw word, as AK::Utf16String::raw_identity() and
+/// A field that holds a string or none, laid out as C++'s AK::Optional<AK::Utf16String>, which is what C++ sees it as:
+/// the string's raw word, or 0 for none.
+#[repr(transparent)]
+pub struct OptionalStringField(UnsafeCell<usize>);
+
+impl OptionalStringField {
+    #[inline(always)]
+    pub(super) const fn none() -> Self {
+        Self(UnsafeCell::new(0))
+    }
+
+    #[inline(always)]
+    pub fn get(&self) -> Option<&StringField> {
+        // SAFETY: C++ does not write the field while Rust borrows it.
+        let raw = unsafe { *self.0.get() };
+        // SAFETY: A field that holds a string has the layout of a StringField.
+        (raw != 0).then(|| unsafe { &*(self as *const Self).cast::<StringField>() })
+    }
+
+    /// Puts the string `value`, or none, in the field, and answers what it held.
+    ///
+    /// # Safety
+    ///
+    /// The field must be one that holds a live AK::Optional<AK::Utf16String>, and nothing may borrow its code units.
+    #[inline(always)]
+    pub(super) unsafe fn replace(&self, value: Option<ak::Utf16String>) -> Option<ak::Utf16String> {
+        let raw = value.map_or(0, ak::Utf16String::into_raw);
+        // SAFETY: Guaranteed by the caller: the field holds a reference to a live string or none, which passes to the
+        //         caller, and takes over the reference of `value`.
+        let old_raw = unsafe { core::ptr::replace(self.0.get(), raw) };
+        // SAFETY: As above.
+        (old_raw != 0).then(|| unsafe { ak::Utf16String::from_raw_owned(old_raw) })
+    }
+}
+
+/// A string lent for `'a`, named by its raw word, as AK::Utf16String::raw_identity() and
 /// AK::Utf16FlyString::raw_identity() name theirs alike.
 #[derive(Clone, Copy)]
 #[repr(transparent)]
-pub struct BorrowedString(usize);
+pub struct BorrowedString<'a>(usize, PhantomData<&'a ()>);
 
-impl BorrowedString {
+/// A string whose raw word names it for as long as it is borrowed.
+///
+/// # Safety
+///
+/// `raw_identity()` must give the raw word of a live string, which stays live for as long as the value is borrowed.
+pub unsafe trait RawString {
+    fn raw_identity(&self) -> usize;
+}
+
+// SAFETY: The value holds a reference to the string its raw word names.
+unsafe impl RawString for ak::Utf16String {
+    #[inline(always)]
+    fn raw_identity(&self) -> usize {
+        ak::Utf16String::raw_identity(self)
+    }
+}
+
+// SAFETY: The value holds a reference to the string its raw word names.
+unsafe impl RawString for ak::Utf16FlyString {
+    #[inline(always)]
+    fn raw_identity(&self) -> usize {
+        ak::Utf16FlyString::raw_identity(self)
+    }
+}
+
+// SAFETY: The value holds a reference to the string its raw word names.
+unsafe impl RawString for FlyStringField {
+    #[inline(always)]
+    fn raw_identity(&self) -> usize {
+        FlyStringField::raw_identity(self)
+    }
+}
+
+impl<'a> BorrowedString<'a> {
     /// # Safety
     ///
-    /// `raw` must be the raw word of a live AK::Utf16String or AK::Utf16FlyString, which lives for as long as the
-    /// borrowed string is used.
+    /// `raw` must be the raw word of a live AK::Utf16String or AK::Utf16FlyString, which lives for `'a`.
     #[inline(always)]
     pub unsafe fn from_raw(raw: usize) -> Self {
-        Self(raw)
+        Self(raw, PhantomData)
+    }
+
+    /// The string `string` lends for as long as it is borrowed.
+    #[inline(always)]
+    pub fn of(string: &'a impl RawString) -> Self {
+        Self(string.raw_identity(), PhantomData)
     }
 
     #[inline(always)]
@@ -242,6 +324,14 @@ impl BorrowedString {
 /// raw words are.
 #[inline(always)]
 pub fn is_short_raw(raw: usize) -> bool {
+    ak::has_short_ascii_storage(raw)
+}
+
+/// Whether the raw word of a string is all there is of it: a string kept in place, or a static string, which AK keeps
+/// in a table that it builds with the engine. No other word holds the same code units as such a word, so two of them
+/// are equal exactly when the words are.
+#[inline(always)]
+pub fn is_unique_raw(raw: usize) -> bool {
     raw & ak::SHORT_STRING_FLAG != 0
 }
 
@@ -256,8 +346,9 @@ pub unsafe fn raw_strings_equal(a: usize, b: usize) -> bool {
         return true;
     }
     // NB: A string of fewer than 8 ASCII code units that is not kept in place can only be one that AK made from wider
-    //     storage, so only two strings kept in place compare by their raw words alone.
-    if is_short_raw(a) && is_short_raw(b) {
+    //     storage, so only two strings kept in place, or in AK's table of static strings, compare by their raw words
+    //     alone.
+    if is_unique_raw(a) && is_unique_raw(b) {
         return false;
     }
     // SAFETY: Both words name live strings, see the safety section.
@@ -365,7 +456,7 @@ pub fn ascii_lowercase_short_raw(raw: usize) -> usize {
 ///
 /// `raw` must be the raw word of a live string, which lives for the call.
 pub unsafe fn string_hash(raw: usize) -> u32 {
-    if raw != 0 && !is_short_raw(raw) {
+    if raw != 0 && !is_unique_raw(raw) {
         // SAFETY: The string is live, see the safety section, and its storage starts with its header.
         let header = unsafe { &*core::ptr::with_exposed_provenance::<ak::Utf16StringDataHeader>(raw) };
         let hash = header.hash.load(core::sync::atomic::Ordering::Relaxed);
@@ -402,6 +493,17 @@ pub fn units_hash(units: &Utf16StringUnits<'_>) -> u32 {
     hash = hash.wrapping_add(hash << 3);
     hash ^= hash >> 11;
     hash.wrapping_add(hash << 15)
+}
+
+/// Appends `units` to `output`.
+#[inline(always)]
+pub(crate) fn push_units(output: &mut Vec<u16>, units: Utf16StringUnits<'_>) {
+    match units {
+        Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => {
+            output.extend(units.iter().map(|&unit| u16::from(unit)));
+        }
+        Utf16StringUnits::Utf16(units) => output.extend_from_slice(units),
+    }
 }
 
 /// The number of code units of a string, and the code units.

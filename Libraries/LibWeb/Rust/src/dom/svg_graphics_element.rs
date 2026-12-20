@@ -8,6 +8,7 @@
 //! map their coordinate systems.
 //! https://svgwg.org/svg2-draft/types.html#InterfaceSVGGraphicsElement
 
+use crate::stage::OnMainThread;
 use libgfx_rust::{AffineTransform, FloatRect, multiply_affine, scale_matrix};
 
 use crate::dom::cssom_view::{forced_read, host_of, layout_node};
@@ -16,10 +17,11 @@ use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
 use crate::layout::node_data::NodeKind;
-use crate::layout::svg_formatting_context::FfiAffineTransform;
+pub use crate::layout::svg_formatting_context::FfiSvgTextCharacterCell;
 use crate::painting::paint_read::GeometryRead as _;
 use crate::painting::paintable_geometry::{
-    absolute_rect_or_default, committed_svg_geometry, committed_svg_viewport_transform,
+    absolute_rect_or_default, committed_svg_geometry, committed_svg_text_character_cells,
+    committed_svg_viewport_transform,
 };
 use crate::painting::viewport_mapping::{ViewportSpace, resolved_viewport_mapping};
 use crate::stage::MainThread;
@@ -39,7 +41,7 @@ fn parent_or_shadow_host_element(node: NodeRef) -> Option<NodeRef> {
 }
 
 /// https://svgwg.org/svg2-draft/types.html#__svg__SVGElement__ownerSVGElement
-fn owner_svg_element(element: NodeRef) -> Option<NodeRef> {
+pub(crate) fn owner_svg_element(element: NodeRef) -> Option<NodeRef> {
     // The ownerSVGElement IDL attribute represents the nearest ancestor ‘svg’ element.
     // On getting ownerSVGElement, the nearest ancestor ‘svg’ element is returned;
     // if the current element is the outermost svg element, then null is returned.
@@ -67,8 +69,21 @@ fn owner_svg_element(element: NodeRef) -> Option<NodeRef> {
     .find(|element| element.class_id().is_a(NodeClassId::SVGSVGElement))
 }
 
+/// The nearest ancestor svg element of the SVG element `element`, see owner_svg_element(), for C++.
+///
+/// # Safety
+///
+/// The element must be live, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_svg_owner_svg_element(element: &NodeCell) -> Option<&NodeCell> {
+    // SAFETY: Guaranteed by the caller.
+    let (_, element) = unsafe { main_thread_and_node(element) };
+    // SAFETY: The ancestor is live as long as the element is.
+    owner_svg_element(element).map(|owner| unsafe { &*core::ptr::from_ref(owner.cell()) })
+}
+
 /// https://svgwg.org/svg2-draft/struct.html#TermOutermostSVGElement
-fn outermost_svg_element(element: NodeRef) -> Option<NodeRef> {
+pub(crate) fn outermost_svg_element(element: NodeRef) -> Option<NodeRef> {
     // The furthest ‘svg’ ancestor element that remains in the current SVG document fragment.
     let this = element.class_id().is_a(NodeClassId::SVGSVGElement).then_some(element);
     core::iter::successors(owner_svg_element(element), |&ancestor| owner_svg_element(ancestor))
@@ -77,15 +92,8 @@ fn outermost_svg_element(element: NodeRef) -> Option<NodeRef> {
 }
 
 /// https://svgwg.org/svg2-draft/types.html#__svg__SVGElement__viewportElement
-fn viewport_element(element: NodeRef) -> Option<NodeRef> {
-    let parent_or_shadow_host = |node: NodeRef| {
-        if node.is_shadow_root() {
-            node.host()
-        } else {
-            node.parent()
-        }
-    };
-    core::iter::successors(element.parent(), |&node| parent_or_shadow_host(node)).find(|node| {
+pub(crate) fn viewport_element(element: NodeRef) -> Option<NodeRef> {
+    core::iter::successors(element.parent(), |&node| node.parent_or_shadow_host()).find(|node| {
         // https://svgwg.org/svg2-draft/coords.html#EstablishingANewSVGViewport
         // The following elements establish new SVG viewports:
         // - The ‘svg’ element
@@ -199,8 +207,7 @@ fn screen_ctm(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<Affi
     //     their transform property is included exactly once.
     let device_scale = facts.device_pixels_per_css_pixel as f32;
     let read = host.begun_read_of_script_call(forced_read());
-    // SAFETY: The host is the live host of the element's document, and the call is made on its thread.
-    let viewport_mapping = unsafe { resolved_viewport_mapping(host, read, device_scale) };
+    let viewport_mapping = resolved_viewport_mapping(main_thread, host, read, device_scale);
     let spatial = host.read_rows(forced_read(), false, |rows| {
         if !rows.paintable_row_is_populated(slot) {
             return None;
@@ -231,7 +238,7 @@ fn screen_ctm(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<Affi
 }
 
 /// https://svgwg.org/svg2-draft/types.html#__svg__SVGGraphicsElement__getCTM
-fn ctm(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<AffineTransform> {
+pub(crate) fn ctm(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<AffineTransform> {
     // 1. If the current element is not in the document, then return null.
     if !element.is_connected() {
         return None;
@@ -308,55 +315,43 @@ fn ctm(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<AffineTrans
 }
 
 /// The bounding box that getBBox() answers for `element`.
-///
-/// # Safety
-///
-/// The element must be a live SVG graphics element, and the call must be made on the main thread.
-pub unsafe fn svg_graphics_element_get_b_box(element: &NodeCell) -> BoundingBox {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: Guaranteed by the caller.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+pub fn svg_graphics_element_get_b_box(cx: impl OnMainThread, element: &NodeCell) -> BoundingBox {
+    let (mut main_thread, element) = crate::dom::bindings::main_thread_and_node(cx, element);
     bounding_box(&mut main_thread, element)
 }
 
 /// The matrix that getScreenCTM() answers for `element`, if it answers one.
-///
-/// # Safety
-///
-/// The element must be a live SVG graphics element, and the call must be made on the main thread.
-pub unsafe fn svg_graphics_element_get_screen_ctm(element: &NodeCell) -> Option<AffineTransform> {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: Guaranteed by the caller.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+pub fn svg_graphics_element_get_screen_ctm(cx: impl OnMainThread, element: &NodeCell) -> Option<AffineTransform> {
+    let (mut main_thread, element) = crate::dom::bindings::main_thread_and_node(cx, element);
     screen_ctm(&mut main_thread, element)
 }
 
 /// The matrix that getCTM() answers for `element`, if it answers one.
-///
-/// # Safety
-///
-/// The element must be a live SVG graphics element, and the call must be made on the main thread.
-pub unsafe fn svg_graphics_element_get_ctm(element: &NodeCell) -> Option<AffineTransform> {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: Guaranteed by the caller.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+pub fn svg_graphics_element_get_ctm(cx: impl OnMainThread, element: &NodeCell) -> Option<AffineTransform> {
+    let (mut main_thread, element) = crate::dom::bindings::main_thread_and_node(cx, element);
     ctm(&mut main_thread, element)
 }
 
-/// Writes the matrix that getCTM() answers for `element` to `out`, for C++, if it answers one.
-///
-/// # Safety
-///
-/// The element must be a live SVG graphics element, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_svg_graphics_element_get_ctm(element: &NodeCell, out: &mut FfiAffineTransform) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let Some(ctm) = (unsafe { svg_graphics_element_get_ctm(element) }) else {
-        return false;
+/// The glyph cell of every addressable character within the text content element `element`, one per code unit of the
+/// character data in its subtree, in document order, as layout committed them. An element that isn't rendered has no
+/// committed box, and so no cells at all.
+/// https://svgwg.org/svg2-draft/text.html#TermAddressableCharacter
+pub fn svg_text_content_element_character_cells(
+    cx: impl OnMainThread,
+    element: &NodeCell,
+) -> Vec<FfiSvgTextCharacterCell> {
+    let (mut main_thread, element) = crate::dom::bindings::main_thread_and_node(cx, element);
+    hooks::prepare_geometry_read(&mut main_thread, element, GeometryRead::SVGTextContentElementTextQuery);
+    let Some(host) = host_of(&main_thread, element) else {
+        return Vec::new();
     };
-    *out = ctm.into();
-    true
+    let Some(slot) = layout_node(&main_thread, host, element) else {
+        return Vec::new();
+    };
+    host.read_rows(forced_read(), false, |rows| {
+        rows.paintable_row_is_populated(slot)
+            .then(|| committed_svg_text_character_cells(rows, slot))
+            .flatten()
+            .map_or_else(Vec::new, |cells| cells.to_vec())
+    })
 }

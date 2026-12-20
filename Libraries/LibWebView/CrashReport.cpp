@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/AllOf.h>
 #include <AK/CharacterTypes.h>
 #include <AK/Hex.h>
 #include <AK/StringBuilder.h>
@@ -14,6 +15,11 @@
 #include <LibWebView/BuildInformation.h>
 #include <LibWebView/CrashReport.h>
 #include <LibWebView/CrashReportStore.h>
+#if defined(AK_OS_LINUX)
+#    include <AK/AnyOf.h>
+#    include <LibCore/CrashReportDataLinux.h>
+#    include <LibWebView/CrashSymbolizerClient.h>
+#endif
 #include <LibWebView/ProcessManager.h>
 #include <LibWebView/SystemDescription.h>
 
@@ -41,10 +47,7 @@ void CrashReport::set_sandbox_is_disabled(DisableSandbox disable_sandbox)
     s_disable_sandbox = disable_sandbox;
 }
 
-// A record keeps a description of the build that wrote it after its last frame, where the crash handler never writes,
-// as its length followed by its text.
-static constexpr u64 build_description_offset = sizeof(ReportHeader) + maximum_frames * sizeof(ReportFrame);
-static constexpr size_t maximum_build_description_length = 16 * KiB;
+static_assert(sizeof(VulkanDescription) + sizeof(WebGLDescription) <= maximum_build_description_length);
 
 #if defined(AK_OS_WINDOWS)
 
@@ -127,9 +130,11 @@ static StringView exception_name(u32 code)
     }
 }
 
-static bool is_crash(int exit_status)
+static bool is_crash(int exit_status, FailureKind recorded_failure)
 {
-    return exit_status != 0 && exit_status != 1 && static_cast<u32>(exit_status) != static_cast<u32>(STATUS_CONTROL_C_EXIT);
+    if (exit_status == 1)
+        return recorded_failure == FailureKind::MainReturnedError;
+    return exit_status != 0 && static_cast<u32>(exit_status) != static_cast<u32>(STATUS_CONTROL_C_EXIT);
 }
 
 static void append_termination(StringBuilder& builder, int exit_status)
@@ -169,7 +174,7 @@ Optional<int> CrashReport::exit_status_of_recorded_crash(ReportHeader const& hea
         return Core::CrashHandler::abort_exit_code;
     if (header.signal)
         return header.signal;
-    if (header.assertion.kind == 3)
+    if (header.assertion.kind == FailureKind::RustPanic)
         return static_cast<int>(STATUS_STACK_BUFFER_OVERRUN);
     return {};
 }
@@ -179,9 +184,7 @@ Optional<int> CrashReport::exit_status_of_recorded_crash(ReportHeader const& hea
 ErrorOr<NonnullOwnPtr<CrashReport>> CrashReport::create(ProcessType process_type)
 {
 #    if defined(AK_OS_LINUX)
-    // NB: The record has room for the frames and a build description, so it never needs to change size. Like the
-    //     temporary file on other platforms, only its owner can read and write it.
-    auto fd = TRY(Core::System::anon_create(build_description_offset + sizeof(u32) + maximum_build_description_length, O_CLOEXEC, Core::System::AllowSealing::Yes));
+    auto fd = TRY(Core::System::anon_create(record_size, O_CLOEXEC, Core::System::AllowSealing::Yes));
     auto file = TRY(Core::File::adopt_fd(fd, Core::File::OpenMode::ReadWrite));
     TRY(Core::System::fchmod(fd, 0600));
     TRY(Core::System::fcntl(fd, F_ADD_SEALS, static_cast<uintptr_t>(F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL)));
@@ -225,10 +228,12 @@ static StringView signal_name(int signal)
 }
 
 // A process that was interrupted, asked to stop or killed did not crash.
-static bool is_crash(int wait_status)
+static bool is_crash(int wait_status, FailureKind recorded_failure)
 {
     if (WIFEXITED(wait_status) && WEXITSTATUS(wait_status) == 0)
         return false;
+    if (WIFEXITED(wait_status) && WEXITSTATUS(wait_status) == 1)
+        return recorded_failure == FailureKind::MainReturnedError;
     return !WIFSIGNALED(wait_status) || (WTERMSIG(wait_status) != SIGINT && WTERMSIG(wait_status) != SIGTERM && WTERMSIG(wait_status) != SIGKILL);
 }
 
@@ -277,6 +282,121 @@ static bool read_record(Core::File& file, void* data, size_t size, u64 offset)
     return !file.read_until_filled({ data, size }).is_error();
 }
 
+#if defined(AK_OS_LINUX)
+static Vector<ModuleFile> read_module_files(Core::File& file)
+{
+    u64 count = 0;
+    if (!read_record(file, &count, sizeof(count), module_file_count_offset) || count == 0 || count > maximum_module_files)
+        return {};
+    Vector<ModuleFile> module_files;
+    module_files.resize(count);
+    if (!read_record(file, module_files.data(), count * sizeof(ModuleFile), module_files_offset))
+        return {};
+    for (auto& module_file : module_files) {
+        module_file.path.last() = '\0';
+        if (module_file.binary.size > module_file.binary.bytes.size())
+            module_file.binary.size = 0;
+    }
+    return module_files;
+}
+
+static ModuleFile const* module_file_for(ReadonlySpan<ModuleFile> module_files, BinaryID const& binary)
+{
+    for (auto const& module_file : module_files) {
+        if (module_file.binary.size && module_file.binary.size == binary.size && module_file.binary.bytes == binary.bytes)
+            return &module_file;
+    }
+    return nullptr;
+}
+
+// Only the file's name goes into the report, never the directories it is installed in.
+static Optional<StringView> module_file_name(ModuleFile const& module_file)
+{
+    StringView path { module_file.path.data(), strlen(module_file.path.data()) };
+    auto name = path.substring_view(path.find_last('/').map([](size_t slash) { return slash + 1; }).value_or(0));
+    if (name.is_empty() || name.length() > 128 || name.contains('\\') || !all_of(name, is_ascii_printable))
+        return {};
+    return name;
+}
+#endif
+
+static bool frame_fits_its_record(ReportFrame const& frame)
+{
+    return frame.binary.size <= frame.binary.bytes.size() && frame.description_length <= frame.description.size();
+}
+
+#if defined(AK_OS_LINUX)
+static Vector<BinaryID> binaries_loaded_in_this_process()
+{
+    Vector<BinaryID> binaries;
+    dl_iterate_phdr([](dl_phdr_info* info, size_t, void* data) {
+        auto binary = image_from_phdr_info(*info).binary;
+        if (binary.size)
+            static_cast<Vector<BinaryID>*>(data)->append(binary);
+        return 0;
+    },
+        &binaries);
+    return binaries;
+}
+
+// The symbolizer reads the symbols of the binaries that only the crashed process loaded, such as codecs and drivers, from
+// the files that it recorded. A file that was replaced since has another build ID and names nothing.
+static void name_frames_with_module_files(Span<ReportFrame> frames, ReadonlySpan<ModuleFile> module_files)
+{
+    auto loaded_binaries = binaries_loaded_in_this_process();
+    Vector<CrashSymbolizerRequest> requests;
+    Vector<ReportFrame*> requested_frames;
+    for (auto& frame : frames) {
+        if (!frame_fits_its_record(frame) || frame.description_length || !frame.binary.size)
+            continue;
+        auto is_loaded = any_of(loaded_binaries, [&](auto const& binary) {
+            return binary.size == frame.binary.size && binary.bytes == frame.binary.bytes;
+        });
+        if (is_loaded)
+            continue;
+        auto const* module_file = module_file_for(module_files, frame.binary);
+        if (!module_file)
+            continue;
+        StringView path { module_file->path.data(), strlen(module_file->path.data()) };
+        // A request is one line of text, so a path must be printable to be one.
+        if (!path.starts_with('/') || !all_of(path, is_ascii_printable))
+            continue;
+        requests.append({ path, frame.binary, frame.address });
+        requested_frames.append(&frame);
+    }
+
+    auto names = name_frames_with_symbolizer(requests);
+    for (size_t i = 0; i < requested_frames.size(); ++i) {
+        if (names[i].has_value())
+            describe_backtrace_frame(*requested_frames[i], { 0, names[i].value(), {}, 0, 0, false });
+    }
+}
+#endif
+
+static void append_compositor_devices(StringBuilder& builder, Core::File& file)
+{
+    auto append_field = [&](StringView label, ReadonlySpan<char> value) {
+        if (!value[0])
+            return;
+        builder.append(label);
+        for (auto ch : value) {
+            if (!ch)
+                break;
+            builder.append(is_ascii_printable(ch) ? ch : '?');
+        }
+        builder.append('\n');
+    };
+
+    VulkanDescription vulkan;
+    if (read_record(file, &vulkan, sizeof(vulkan), process_description_offset))
+        append_field("Compositor Vulkan device: "sv, vulkan.device);
+    WebGLDescription webgl;
+    if (read_record(file, &webgl, sizeof(webgl), process_description_offset + sizeof(VulkanDescription))) {
+        append_field("WebGL EGL render node: "sv, webgl.render_node);
+        append_field("WebGL GL_RENDERER: "sv, webgl.renderer);
+    }
+}
+
 ErrorOr<void> CrashReport::record_build_description(StringView description)
 {
     if (description.length() > maximum_build_description_length)
@@ -307,11 +427,34 @@ static Optional<ByteString> recorded_build_description(Core::File& file)
     return ByteString::copy(buffer.value());
 }
 
+static Optional<StringView> assertion_prefix(FailureKind kind)
+{
+    switch (kind) {
+    case FailureKind::None:
+        return {};
+    case FailureKind::Verification:
+        return "Verification failed: "sv;
+    case FailureKind::Assertion:
+        return "Assertion failed: "sv;
+    case FailureKind::RustPanic:
+        return "Rust panic: "sv;
+    case FailureKind::SandboxViolation:
+        return "Sandbox violation: "sv;
+    case FailureKind::MainReturnedError:
+        return "Main returned error: "sv;
+    case FailureKind::UnexpectedError:
+        return "Unexpected error: "sv;
+    }
+    return {};
+}
+
 // A recovered browser crash passes the time it actually crashed, which can be long before the
 // launch that formats and stores it.
 ErrorOr<void> CrashReport::save(int exit_status, ByteString const& path, Optional<UnixDateTime> crashed_at)
 {
-    if (!is_crash(exit_status))
+    ReportHeader header;
+    auto has_header = read_record(*m_file, &header, sizeof(header), 0) && header.magic == report_magic;
+    if (!is_crash(exit_status, has_header ? header.assertion.kind : FailureKind::None))
         return {};
 
     auto crashed_time = crashed_at.value_or(UnixDateTime::now());
@@ -338,16 +481,73 @@ ErrorOr<void> CrashReport::save(int exit_status, ByteString const& path, Optiona
         builder.append("Platform features: []\n"sv);
     else
         builder.append(m_platform_features_description);
+    if (m_process_type == ProcessType::Compositor)
+        append_compositor_devices(builder, *m_file);
     append_termination(builder, exit_status);
 
-    ReportHeader header;
-    auto has_header = read_record(*m_file, &header, sizeof(header), 0) && header.magic == report_magic;
+#if !defined(AK_OS_WINDOWS)
+    SignalContext context;
+    auto has_signal_context = has_header && header.signal && read_record(*m_file, &context, sizeof(context), signal_context_offset);
+#endif
+    Vector<ReportFrame> frames;
+    size_t first_stack_frame = 0;
+#if !defined(AK_OS_WINDOWS)
+    if (has_signal_context) {
+        frames.append({ .binary = context.program_counter.binary, .address = context.program_counter.address });
+        frames.append({ .binary = context.return_address.binary, .address = context.return_address.address });
+        first_stack_frame = frames.size();
+    }
+#endif
+    if (has_header) {
+        for (size_t i = 0; i < min(header.frame_count, maximum_frames); ++i) {
+            ReportFrame frame;
+            if (!read_record(*m_file, &frame, sizeof(frame), sizeof(header) + i * sizeof(frame)))
+                break;
+            frames.append(frame);
+        }
+    }
+    for (auto& frame : frames) {
+        if (frame_fits_its_record(frame) && !frame.description_length && frame.binary.size)
+            symbolicate_frame(frame);
+    }
+#if defined(AK_OS_LINUX)
+    auto module_files = read_module_files(*m_file);
+    name_frames_with_module_files(frames, module_files);
+#endif
+
+    auto append_frame = [&](ReportFrame const& frame) {
+        if (!frame_fits_its_record(frame)) {
+            builder.append("unavailable\n"sv);
+            return;
+        }
+        if (frame.binary.size)
+            builder.appendff("{} {:#x}", encode_hex(frame.binary.bytes.span().trim(frame.binary.size)), frame.address);
+        else
+            builder.append("unavailable"sv);
+        if (frame.description_length) {
+            builder.append(' ');
+            for (u32 i = 0; i < frame.description_length; ++i)
+                builder.append(is_ascii_printable(frame.description[i]) ? frame.description[i] : '?');
+        }
+        builder.append('\n');
+    };
+
     if (has_header) {
         append_captured_reason(builder, header);
+#if !defined(AK_OS_WINDOWS)
+        if (has_signal_context) {
+            if (context.has_fault_address && (header.signal == SIGSEGV || header.signal == SIGBUS))
+                builder.appendff("Fault address: {:#x}\n", context.fault_address);
+            builder.append("Program counter: "sv);
+            append_frame(frames[0]);
+            builder.append(context.return_address_is_candidate ? "Return address candidate: "sv : "Return address: "sv);
+            append_frame(frames[1]);
+        }
+#endif
         auto const& assertion = header.assertion;
-        if (assertion.kind >= 1 && assertion.kind <= 5 && assertion.length <= assertion.message.size()) {
-            static constexpr StringView prefixes[] = { "Verification failed: "sv, "Assertion failed: "sv, "Rust panic: "sv, "Sandbox violation: "sv, "Main returned error: "sv };
-            builder.append(prefixes[assertion.kind - 1]);
+        auto prefix = assertion_prefix(assertion.kind);
+        if (prefix.has_value() && assertion.length <= assertion.message.size()) {
+            builder.append(*prefix);
             for (u32 i = 0; i < assertion.length; ++i) {
                 auto ch = assertion.message[i];
                 builder.append(is_ascii_printable(ch) ? ch : '?');
@@ -360,32 +560,30 @@ ErrorOr<void> CrashReport::save(int exit_status, ByteString const& path, Optiona
             builder.appendff("Executable build ID: {}\n", encode_hex(header.executable.bytes.span().trim(header.executable.size)));
     }
     builder.append("\nNative stack (binary build ID, object address):\n"sv);
-    size_t frame_count = 0;
-    if (has_header) {
-        for (; frame_count < min(header.frame_count, maximum_frames); ++frame_count) {
-            ReportFrame frame;
-            if (!read_record(*m_file, &frame, sizeof(frame), sizeof(header) + frame_count * sizeof(frame)))
-                break;
-            if (frame.binary.size > frame.binary.bytes.size() || frame.description_length > frame.description.size()) {
-                builder.appendff("#{} unavailable\n", frame_count);
-                continue;
-            }
-            if (!frame.description_length && frame.binary.size)
-                symbolicate_frame(frame);
-            if (frame.binary.size)
-                builder.appendff("#{} {} {:#x}", frame_count, encode_hex(frame.binary.bytes.span().trim(frame.binary.size)), frame.address);
-            else
-                builder.appendff("#{} unavailable", frame_count);
-            if (frame.description_length) {
-                builder.append(' ');
-                for (u32 i = 0; i < frame.description_length; ++i)
-                    builder.append(is_ascii_printable(frame.description[i]) ? frame.description[i] : '?');
-            }
-            builder.append('\n');
+    auto stack_frames = frames.span().slice(first_stack_frame);
+    for (size_t i = 0; i < stack_frames.size(); ++i) {
+        builder.appendff("#{} ", i);
+        append_frame(stack_frames[i]);
+    }
+    if (stack_frames.is_empty())
+        builder.append("Unavailable: the process exited without a captured native stack.\n"sv);
+
+#if defined(AK_OS_LINUX)
+    Vector<ModuleFile const*> modules_of_frames;
+    for (auto const& frame : frames) {
+        if (!frame_fits_its_record(frame))
+            continue;
+        if (auto const* module_file = module_file_for(module_files, frame.binary); module_file && !modules_of_frames.contains_slow(module_file))
+            modules_of_frames.append(module_file);
+    }
+    if (!modules_of_frames.is_empty()) {
+        builder.append("\nModules (binary build ID, file name):\n"sv);
+        for (auto const* module_file : modules_of_frames) {
+            auto binary = module_file->binary.bytes.span().trim(module_file->binary.size);
+            builder.appendff("{} {}\n", encode_hex(binary), module_file_name(*module_file).value_or("unavailable"sv));
         }
     }
-    if (!frame_count)
-        builder.append("Unavailable: the process exited without a captured native stack.\n"sv);
+#endif
     builder.append("\nStacks may be partial.\n"sv);
 
     m_saved_name = TRY(CrashReportStore { path }.store_report(m_process_type, builder.string_view(), crashed_time));

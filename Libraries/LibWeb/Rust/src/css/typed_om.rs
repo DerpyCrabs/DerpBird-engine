@@ -25,21 +25,22 @@ use crate::css::dimension_units::{
 use crate::css::ffi_support::FfiUtf16View;
 use crate::css::parser::arbitrary_substitution::SubstitutionFunctionsPresence;
 use crate::css::parser::arbitrary_substitution::collect_arbitrary_substitution_function_presence;
+use crate::css::parser::descriptor_parser::parse_descriptor_text;
 use crate::css::parser::query_parser::{parse_supports_condition_handle, supports_query_matches};
 use crate::css::parser::syntax::{SyntaxNode, rust_parse_syntax, rust_syntax_is_universal};
 use crate::css::parser::value_parser::{
-    FfiParseStatus, FfiValueParsingContext, FfiValueParsingContextKind, ParseContext, RandomFunctionIndex,
-    component_values_from_source, is_css_wide_keyword, round_to_nearest_integer, rust_parse_css_value,
-    rust_parse_entire_css_primitive_from_source,
+    ParseContext, RandomFunctionIndex, component_values_from_source, is_css_wide_keyword,
+    parse_entire_css_primitive_from_source, parse_standalone_property_value, round_to_nearest_integer,
 };
 pub use crate::css::property_metadata::property_is_shorthand;
 use crate::css::property_metadata::{
-    is_custom_property_name, property_accepted_value_types, property_id, property_id_from_name, property_name,
-    property_numeric_ranges, property_percentages_resolve_to,
+    is_custom_property_name, property_accepted_value_types, property_id, property_id_from_name,
+    property_is_positional_value_list_shorthand, property_name, property_numeric_ranges,
+    property_percentages_resolve_to,
 };
 use crate::css::serialize::{SerializationMode, TextSink, serialize_style_value};
 use crate::css::style_compute::{
-    LENGTH_UNIT_CANONICAL_PX_RATIOS, LENGTH_UNIT_NAMES, rust_style_value_is_computationally_independent,
+    LENGTH_UNIT_CANONICAL_PX_RATIOS, LENGTH_UNIT_NAMES, value_is_computationally_independent,
 };
 use crate::css::style_value::style_value_create_grid_track_size_list;
 use crate::css::style_value::{
@@ -322,6 +323,13 @@ impl NumericValue {
 pub fn serialize_a_number(s: &mut String, value: f64) {
     let mut sink = TextSink::new();
     crate::css::serialize::serialize_a_number(&mut sink, value, SerializationMode::Normal);
+    s.push_str(&String::from_utf16_lossy(&sink.into_utf16()));
+}
+
+/// A number serialized with six fraction digits, for an attribute that is parsed back into the value it reflects.
+pub fn serialize_a_number_with_six_fraction_digits(s: &mut String, value: f64) {
+    let mut sink = TextSink::new();
+    crate::css::serialize::serialize_a_number_with_six_fraction_digits(&mut sink, value);
     s.push_str(&String::from_utf16_lossy(&sink.into_utf16()));
 }
 
@@ -907,33 +915,16 @@ pub fn calculated_style_value(
 
 /// The value of the text for the property, with no document to parse it for.
 pub fn parse_value_for_property(property_id: u16, css_text: &ak::Utf16String) -> Option<RetainedStyleValue> {
-    if css_text.is_empty() {
-        return None;
-    }
-    let value_context = FfiValueParsingContext {
-        kind: FfiValueParsingContextKind::Property,
-        value: property_id,
-        secondary_value: 0,
-        name: FfiUtf16View::default(),
-    };
-    let random_function_index = RandomFunctionIndex::new(0);
-    let context = ParseContext {
-        value_contexts: ak::Span::new(core::slice::from_ref(&value_context)),
-        random_function_index: Some(&random_function_index),
-        ..Default::default()
-    };
-    let mut status = FfiParseStatus::NotHandled;
-    // SAFETY: The context and the text are live through the call.
-    let value = unsafe {
-        rust_parse_css_value(
-            Some(&context),
-            property_id,
-            FfiUtf16View::from_input(css_text.as_units().into()),
-            Some(&mut status),
-        )
-    };
-    // SAFETY: A parsed value comes with a strong reference.
-    (!value.is_null()).then(|| unsafe { RetainedStyleValue::from_raw(value) })
+    parse_declaration_value(property_id, css_text, false)
+}
+
+pub fn parse_declaration_value(
+    property_id: u16,
+    css_text: &ak::Utf16String,
+    in_quirks_mode: bool,
+) -> Option<RetainedStyleValue> {
+    parse_standalone_property_value(in_quirks_mode, false, property_id, css_text.as_units().into())
+        .map(RetainedStyleValue::from_arc)
 }
 
 // https://drafts.css-houdini.org/css-typed-om-1/#create-an-internal-representation
@@ -1017,19 +1008,38 @@ pub fn parse_a_numeric_value(css_text: &ak::Utf16String) -> Option<RetainedStyle
     ]
     .into_iter()
     .find_map(|value_type| {
-        // SAFETY: The context and the text are live through the call.
-        let value = unsafe {
-            rust_parse_entire_css_primitive_from_source(
-                Some(&context),
-                value_type,
-                FfiUtf16View::from_input(css_text.as_units().into()),
-                f32::MIN as f64,
-                f32::MAX as f64,
-            )
-        };
-        // SAFETY: A parsed value comes with a strong reference.
-        (!value.is_null()).then(|| unsafe { RetainedStyleValue::from_raw(value) })
+        parse_entire_css_primitive_from_source(
+            &context,
+            value_type,
+            css_text.as_units().into(),
+            f64::from(f32::MIN),
+            f64::from(f32::MAX),
+        )
+        .map(RetainedStyleValue::from_arc)
     })
+}
+
+/// Whether a StylePropertyMap refuses the value for the property, although its types are ones the property accepts.
+// FIXME: This should have been rejected earlier, but the types a property accepts are too basic for what we need.
+pub fn property_map_rejects_value(property_id: u16, value: &RetainedStyleValue) -> bool {
+    if property_is_positional_value_list_shorthand(property_id) {
+        return !(value.is_shorthand()
+            || value.is_unresolved()
+            || value.is_pending_substitution()
+            || value.is_guaranteed_invalid()
+            || value.is_css_wide_keyword());
+    }
+    // A non-empty space-separated list of filter functions and url() references.
+    let StyleValueData::ValueList { separator, values, .. } = value.data() else {
+        return false;
+    };
+    let is_filter_value_list = !values.as_slice().is_empty()
+        && *separator == 0
+        && values
+            .as_slice()
+            .iter()
+            .all(|value| matches!(value.data(), StyleValueData::Filter { .. } | StyleValueData::Url(_)));
+    matches!(property_id, property_id::BACKDROP_FILTER | property_id::FILTER) && !is_filter_value_list
 }
 
 /// The canonical name and the id of the property with the name, if there is one.
@@ -1093,8 +1103,18 @@ impl Drop for RegisteredSyntax {
 impl RetainedStyleValue {
     /// https://drafts.css-houdini.org/css-properties-values-api/#computationally-independent
     pub fn is_computationally_independent(&self) -> bool {
-        rust_style_value_is_computationally_independent(self.data())
+        value_is_computationally_independent(self.data())
+            .expect("computational independence requested for an unsupported value")
     }
+}
+
+/// The value of the text for the descriptor of the at-rule, with no document to parse it for.
+pub fn parse_value_for_descriptor(at_rule: u8, name: &str, css_text: &ak::Utf16String) -> Option<RetainedStyleValue> {
+    if css_text.is_empty() {
+        return None;
+    }
+    let name: Vec<u16> = name.encode_utf16().collect();
+    parse_descriptor_text(at_rule, &name, &css_text.to_utf16()).map(RetainedStyleValue::from_arc)
 }
 
 /// The non-generic font families of a value of the font property, or None if it does not parse as one.

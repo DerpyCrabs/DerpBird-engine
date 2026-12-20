@@ -10,16 +10,17 @@ use ak::Utf16StringUnits;
 
 use super::presentational_hints::attribute;
 use super::presentational_hints::attribute_in_no_namespace;
-use super::presentational_hints::equals_ignoring_case;
+use crate::css::style::language_inputs;
+use crate::dom::cssom_view::document_element;
+use crate::dom::element::as_element;
 use crate::dom::hooks;
 use crate::dom::hooks::IsSubtreeRoot;
 use crate::dom::node_class::NodeClassId;
-use crate::dom::node_core::NodeType;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::strings::BorrowedString;
 use crate::dom::strings::StringField;
-use crate::dom::strings::units_equal_ascii;
+use crate::html::base::is_in_a_document_tree;
 use crate::stage::MainThread;
 use libwebcommon_rust::infra::character_types::is_ascii_whitespace;
 
@@ -34,11 +35,11 @@ enum MetadataName {
 
 impl MetadataName {
     fn from_units(name: Utf16StringUnits<'_>) -> Option<Self> {
-        if equals_ignoring_case(name, "theme-color") {
+        if name.eq_ignore_ascii_case("theme-color") {
             Some(Self::ThemeColor)
-        } else if equals_ignoring_case(name, "color-scheme") {
+        } else if name.eq_ignore_ascii_case("color-scheme") {
             Some(Self::ColorScheme)
-        } else if equals_ignoring_case(name, "referrer") {
+        } else if name.eq_ignore_ascii_case("referrer") {
             Some(Self::Referrer)
         } else {
             None
@@ -70,22 +71,16 @@ impl HttpEquivAttributeState {
             ("content-security-policy", Self::ContentSecurityPolicy),
         ]
         .into_iter()
-        .find(|(keyword, _)| equals_ignoring_case(value, keyword))
+        .find(|(keyword, _)| value.eq_ignore_ascii_case(keyword))
         .map(|(_, state)| state)
     }
 }
 
-fn is_in_a_document_tree(element: NodeRef) -> bool {
-    element.root().node_type() == NodeType::DOCUMENT_NODE
-}
-
 /// The metadata name of `element`, the value of its name attribute, where it is one the element acts on.
 fn metadata_name(main_thread: &MainThread<'_>, element: NodeRef) -> Option<MetadataName> {
-    let element = element
-        .read(main_thread)
-        .as_element()
-        .expect("a meta element is an element");
-    attribute_in_no_namespace(element, "name").and_then(|name| MetadataName::from_units(name.units()))
+    let element = as_element(main_thread, element);
+    attribute_in_no_namespace(element, ak::fly_string_raw!("name"))
+        .and_then(|name| MetadataName::from_units(name.units()))
 }
 
 /// Has the document of `element` take in the metadata the element gives with its name, which `old_name`, the name it
@@ -119,11 +114,8 @@ fn update_referrer_policy(main_thread: &mut MainThread<'_>, element: NodeRef) {
 
     // 3. If element does not have a content attribute, or that attribute's value is the empty string, then return.
     let content = {
-        let element = element
-            .read(main_thread)
-            .as_element()
-            .expect("a meta element is an element");
-        match attribute_in_no_namespace(element, "content") {
+        let element = as_element(main_thread, element);
+        match attribute_in_no_namespace(element, ak::fly_string_raw!("content")) {
             Some(content) if !content.is_empty() => content.to_utf16_string(),
             _ => return,
         }
@@ -135,11 +127,8 @@ fn update_referrer_policy(main_thread: &mut MainThread<'_>, element: NodeRef) {
 
 /// The value of the content attribute of `element`, as getting an attribute by name finds it, if it has one.
 fn content_attribute(main_thread: &MainThread<'_>, element: NodeRef) -> Option<ak::Utf16String> {
-    let element = element
-        .read(main_thread)
-        .as_element()
-        .expect("a meta element is an element");
-    attribute(element, "content").map(StringField::to_utf16_string)
+    let element = as_element(main_thread, element);
+    attribute(element, ak::fly_string_raw!("content")).map(StringField::to_utf16_string)
 }
 
 /// The candidate of the Content language state, the first run of code units of `input` that are not ASCII whitespace
@@ -184,11 +173,8 @@ pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, inserted_node: N
     }
 
     let http_equiv = {
-        let element = inserted_node
-            .read(main_thread)
-            .as_element()
-            .expect("a meta element is an element");
-        attribute_in_no_namespace(element, "http-equiv")
+        let element = as_element(main_thread, inserted_node);
+        attribute_in_no_namespace(element, ak::fly_string_raw!("http-equiv"))
             .and_then(|http_equiv| HttpEquivAttributeState::from_units(http_equiv.units()))
     };
     let Some(http_equiv) = http_equiv else {
@@ -249,7 +235,10 @@ pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, inserted_node: N
             };
 
             // 9. Set the pragma-set default language to candidate.
-            hooks::set_pragma_set_default_language(main_thread, inserted_node.document(), &candidate);
+            let document = inserted_node.document();
+            document.document_core().set_pragma_set_default_language(candidate);
+            let document_element = document_element(document).expect("the meta element is in the document tree");
+            language_inputs::invalidate_style_after_language_change(main_thread, document_element);
         }
         HttpEquivAttributeState::ContentSecurityPolicy => {
             // https://html.spec.whatwg.org/multipage/semantics.html#attr-meta-http-equiv-content-security-policy
@@ -300,6 +289,6 @@ pub(crate) fn attribute_change_steps(
         return;
     }
     // NB: A change to the name can take the element out of the metadata its old name gave.
-    let old_name = old_value.filter(|_| units_equal_ascii(name.local_name().units(), "name"));
+    let old_name = old_value.filter(|_| name.local_name().raw_identity() == ak::fly_string_raw!("name"));
     update_metadata(main_thread, element, old_name);
 }

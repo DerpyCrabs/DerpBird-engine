@@ -5,14 +5,13 @@
 # SPDX-License-Identifier: BSD-2-Clause
 #
 
-"""Runs the IR tests in Tests/LibJS/JIT/ir: JavaScript programs that compile functions with the jit object, whose IR
-after building and after each pass (LIBJS_JIT=dump-passes) must match the CHECK lines in their comments, in the
-manner of LLVM's FileCheck.
+"""Runs the IR tests in Tests/LibJS/JIT/ir: JavaScript programs (.mjs files as modules) that compile functions with the
+jit object, whose IR after building and after each pass (LIBJS_JIT=dump-passes) must match the CHECK lines in their
+comments, in the manner of LLVM's FileCheck.
 
 Directives, in // comments:
   OPTIONS: <LIBJS_JIT options>  added to "on,sync,dump-passes,verify-ir"
   REQUIRES: inline-allocation   skip the test in builds whose JIT code cannot allocate cells itself (AddressSanitizer)
-  REQUIRES: native-calls        skip the test where JIT code leaves calls of native functions to the runtime
   CHECK-FUNCTION: <name>        the checks below are about the last code compiled for the function of that name
   CHECK-PASS: <pass>[#N]        ...in its IR after that pass (the Nth time it ran; "graph building" is before any)
   CHECK: <pattern>              a line matches, after the line the previous check matched
@@ -28,7 +27,6 @@ Usage: irtest.py [--build Build/release] [-f FILTER] [--dump]
 
 import argparse
 import os
-import platform
 import re
 import subprocess
 import sys
@@ -76,7 +74,7 @@ def parse_test(path: Path) -> Tuple[str, List[Section]]:
         if kind == "OPTIONS":
             options = argument
         elif kind == "REQUIRES":
-            if argument not in ("inline-allocation", "native-calls"):
+            if argument != "inline-allocation":
                 raise ValueError(f"{path}:{number}: unknown requirement {argument}")
         elif kind == "CHECK-FUNCTION":
             function = argument
@@ -103,14 +101,6 @@ def has_inline_allocation(build: Path) -> bool:
     except OSError:
         return True
     return re.search(r"^ENABLE_ADDRESS_SANITIZER:BOOL=ON$", cache, re.MULTILINE) is None
-
-
-def has_native_calls() -> bool:
-    """Whether JIT code calls native functions itself: it does where they return their completion in two registers,
-    see RAW_NATIVE_FUNCTIONS_RETURN_IN_REGISTERS in Libraries/LibJS/Rust/src/jit/runtime_info.rs."""
-    if sys.platform == "win32":
-        return False
-    return not (sys.platform == "darwin" and platform.machine() == "x86_64")
 
 
 def compile_pattern(pattern: str, variables: Dict[str, str]) -> Tuple[re.Pattern, List[str]]:
@@ -221,6 +211,13 @@ def run_checks(lines: List[str], section: Section, path: Path, variables: Dict[s
     return failures
 
 
+def js_command(js: Path, path: Path) -> List[str]:
+    """The js command line that runs the test at `path` from its directory, as a module if it is a .mjs file. js only
+    splits paths at slashes, so given the absolute path of a module on Windows, it would not find what that imports."""
+    module = ["--as-module"] if path.suffix == ".mjs" else []
+    return [str(js), "--expose-jit-testing", *module, path.name]
+
+
 def run_test(js: Path, path: Path) -> List[str]:
     options, sections = parse_test(path)
     environment = dict(os.environ)
@@ -228,7 +225,8 @@ def run_test(js: Path, path: Path) -> List[str]:
     environment["LIBJS_JIT"] = f"{jit},{options}" if options else jit
     try:
         process = subprocess.run(
-            [str(js), "--expose-jit-testing", str(path)],
+            js_command(js, path),
+            cwd=path.parent,
             env=environment,
             capture_output=True,
             timeout=120,
@@ -263,27 +261,24 @@ def main() -> int:
     parser.add_argument("-f", "--filter", default="", help="only tests whose path contains this")
     parser.add_argument("--dump", action="store_true", help="print the IR of the tests' functions")
     arguments = parser.parse_args()
-    js = arguments.build / "bin/js"
+    js = arguments.build.resolve() / "bin/js"
 
-    tests = sorted(path for path in TESTS_DIR.glob("*.js") if arguments.filter in str(path))
+    tests = sorted(
+        path for pattern in ("*.js", "*.mjs") for path in TESTS_DIR.glob(pattern) if arguments.filter in str(path)
+    )
     failed = 0
     skipped = 0
     inline_allocation = has_inline_allocation(arguments.build)
-    native_calls = has_native_calls()
     for path in tests:
         if not inline_allocation and requires(path, "inline-allocation"):
             print(f"SKIP {path.relative_to(SOURCE_DIR)}: JIT code of this build cannot allocate cells")
-            skipped += 1
-            continue
-        if not native_calls and requires(path, "native-calls"):
-            print(f"SKIP {path.relative_to(SOURCE_DIR)}: JIT code of this build does not call native functions")
             skipped += 1
             continue
         if arguments.dump:
             environment = dict(os.environ)
             options, _ = parse_test(path)
             environment["LIBJS_JIT"] = "on,sync,dump-passes" + (f",{options}" if options else "")
-            subprocess.run([str(js), "--expose-jit-testing", str(path)], env=environment, check=False)
+            subprocess.run(js_command(js, path), cwd=path.parent, env=environment, check=False)
             continue
         failures = run_test(js, path)
         if failures:

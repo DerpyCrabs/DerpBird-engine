@@ -11,12 +11,18 @@
 #include <LibGC/WeakInlines.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/ImageFormats/ImageDecoder.h>
+#include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentObserver.h>
 #include <LibWeb/HTML/DecodedImageData.h>
+#include <LibWeb/HTML/HTMLEmbedElement.h>
+#include <LibWeb/HTML/HTMLObjectElement.h>
+#include <LibWeb/Layout/LayoutRustFFI.h>
+#include <LibWeb/Layout/Node.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Painting/ImagePaint.h>
+#include <LibWeb/Painting/PaintFacts.h>
 #include <LibWeb/Platform/ImageCodecPlugin.h>
 #include <LibWeb/SVG/SVGSVGElement.h>
 
@@ -31,12 +37,9 @@ struct AnimatedImageCompositorHost {
 
 extern "C" {
 void web_rust_decoded_image_data_set_is_cors_cross_origin(DecodedImageData*, bool);
-void web_rust_decoded_image_data_register_client(DecodedImageData*, DecodedImageData::Client*);
-void web_rust_decoded_image_data_unregister_client(DecodedImageData*, DecodedImageData::Client*);
 void web_rust_decoded_image_data_restart_animation(DecodedImageData*);
 void web_rust_decoded_image_data_document_state_changed(DecodedImageData*, DOM::RustFFI::DocumentStateChange);
 Gfx::DecodedImageFrame const* web_rust_decoded_image_data_animated_default_frame(DecodedImageData const*);
-void web_rust_decoded_image_data_vector_natural_size(DecodedImageData const*, DOM::RustFFI::VectorNaturalSize*);
 Gfx::DecodedImageFrame const* web_rust_decoded_image_data_vector_frame(DecodedImageData const*, i32 width, i32 height);
 bool web_rust_decoded_image_data_vector_image_paint(DecodedImageData const*, float dest_width, float dest_height, float accumulated_scale_x, float accumulated_scale_y, u8 color_scheme, DOM::RustFFI::VectorImagePaint*);
 Layout::RustFFI::DocumentHost const* web_rust_decoded_image_data_render_at_scale(DecodedImageData const*, i32 css_width, i32 css_height, float raster_scale, u8 color_scheme, bool classifies_for_force_dark);
@@ -46,30 +49,70 @@ DecodedImageData* web_rust_decoded_image_data_create_bitmap(DOM::Document&, Gfx:
 DecodedImageData* web_rust_decoded_image_data_create_animated_bitmap(DOM::Document&, i64 session_id, u32 frame_count, u32 loop_count, Gfx::DecodedImageFrame* first_frame, Gfx::DecodedImageFrame* default_frame, u64 image_decoder_client_generation, AnimatedImageCompositorHost*);
 
 DOM::DocumentObserver* web_html_decoded_image_data_observe_document(DOM::Document&, DecodedImageData*);
+void web_rust_css_image_resources_image_data_did_update(void* client);
 bool web_html_decoded_image_data_document_is_fully_active_and_visible(DOM::DocumentObserver&);
 void web_html_animated_image_start(AnimatedImageCompositorHost const&, u64 frame_id);
 void web_html_animated_image_stop(AnimatedImageCompositorHost const&, u64 frame_id);
 void web_html_animated_image_destroy(AnimatedImageCompositorHost*, u64 frame_id, i64 session_id, u64 image_decoder_client_generation);
 }
 
-void DecodedImageData::Client::register_with_decoded_image_data_if_needed()
+static CSS::SizeWithAspectRatio natural_size_from(Layout::RustFFI::FfiNaturalSize const& natural_size)
 {
-    auto const& image_data = decoded_image_data();
-
-    if (!image_data)
-        return;
-
-    m_registered_image_data = image_data;
-    web_rust_decoded_image_data_register_client(image_data.ptr(), this);
+    CSS::SizeWithAspectRatio result { natural_size.width, natural_size.height, {} };
+    if (natural_size.has_aspect_ratio)
+        result.aspect_ratio = CSSPixelFraction { natural_size.aspect_ratio_numerator, natural_size.aspect_ratio_denominator };
+    return result;
 }
 
-// Clients unregister from their finalizers and destructors, when what leads to their current image data may already
-// have been collected. So unregister from the image data we registered with, if it is still alive.
-void DecodedImageData::Client::unregister_with_decoded_image_data_if_needed()
+static Optional<ShownImage> shown_image_from(void* data, Layout::RustFFI::FfiNaturalSize const& natural_size, bool shows_image)
 {
-    if (auto image_data = m_registered_image_data.ptr())
-        web_rust_decoded_image_data_unregister_client(image_data.ptr(), this);
-    m_registered_image_data = nullptr;
+    if (!shows_image)
+        return {};
+    return ShownImage { static_cast<DecodedImageData*>(data), natural_size_from(natural_size) };
+}
+
+Optional<ShownImage> shown_image_of(DOM::Element const& element)
+{
+    Layout::RustFFI::FfiNaturalSize natural_size {};
+    bool shows_image = false;
+    auto* data = Layout::RustFFI::rust_html_element_shown_image(&element, &natural_size, &shows_image);
+    return shown_image_from(data, natural_size, shows_image);
+}
+
+Optional<ShownImage> shown_image_of_box(Layout::Node const& image_box)
+{
+    VERIFY(image_box.kind() == Layout::RustFFI::NodeKind::ImageBox);
+    Layout::RustFFI::FfiNaturalSize natural_size {};
+    bool shows_image = false;
+    auto* data = Layout::RustFFI::rust_layout_box_shown_image(image_box.document_host(), Layout::Node::slot_id(&image_box), as_if<DOM::Element>(image_box.dom_node()), &natural_size, &shows_image);
+    return shown_image_from(data, natural_size, shows_image);
+}
+
+// The size to draw an image at that its caller does not size: its natural size, or nothing where it has none.
+static Gfx::IntSize natural_frame_size(CSS::SizeWithAspectRatio const& natural_size)
+{
+    if (!natural_size.width.has_value() || !natural_size.height.has_value())
+        return {};
+    return CSSPixelSize { *natural_size.width, *natural_size.height }.to_type<int>();
+}
+
+Optional<Gfx::DecodedImageFrame> ShownImage::current_frame(Optional<Gfx::IntSize> size) const
+{
+    if (!data)
+        return {};
+    return data->current_frame(size.value_or(natural_frame_size(natural_size)));
+}
+
+Optional<Gfx::DecodedImageFrame> ShownImage::default_frame(Optional<Gfx::IntSize> size) const
+{
+    if (!data)
+        return {};
+    return data->default_frame(size.value_or(natural_frame_size(natural_size)));
+}
+
+GC::Ptr<DecodedImageData> shown_image_data_of(DOM::Element const& element)
+{
+    return static_cast<DecodedImageData*>(DOM::RustFFI::rust_html_element_shown_image_data(&element));
 }
 
 void DecodedImageData::set_is_cors_cross_origin(bool value)
@@ -141,53 +184,11 @@ void DecodedImageData::restart_animation()
     web_rust_decoded_image_data_restart_animation(this);
 }
 
-static DOM::RustFFI::VectorNaturalSize vector_natural_size(DecodedImageData const& image_data)
+CSS::SizeWithAspectRatio DecodedImageData::natural_size() const
 {
-    DOM::RustFFI::VectorNaturalSize natural_size {};
-    web_rust_decoded_image_data_vector_natural_size(&image_data, &natural_size);
-    return natural_size;
-}
-
-Optional<CSSPixels> DecodedImageData::intrinsic_width() const
-{
-    if (!is_vector())
-        return facts().natural_width;
-    auto natural_size = vector_natural_size(*this);
-    if (!natural_size.has_width)
-        return {};
-    return CSSPixels::from_raw(natural_size.width);
-}
-
-Optional<CSSPixels> DecodedImageData::intrinsic_height() const
-{
-    if (!is_vector())
-        return facts().natural_height;
-    auto natural_size = vector_natural_size(*this);
-    if (!natural_size.has_height)
-        return {};
-    return CSSPixels::from_raw(natural_size.height);
-}
-
-Optional<CSSPixelFraction> DecodedImageData::intrinsic_aspect_ratio() const
-{
-    if (!is_vector())
-        return CSSPixels(facts().natural_width) / CSSPixels(facts().natural_height);
-    auto natural_size = vector_natural_size(*this);
-    if (!natural_size.has_aspect_ratio)
-        return {};
-    return CSSPixelFraction { CSSPixels::from_raw(natural_size.aspect_ratio_numerator), CSSPixels::from_raw(natural_size.aspect_ratio_denominator) };
-}
-
-Optional<Gfx::Color> DecodedImageData::color_if_single_pixel_bitmap() const
-{
-    // NB: The compositor moves through the frames of an animated image, so its first frame's color says nothing about the
-    //     others.
-    if (kind() != Kind::Bitmap)
-        return {};
-    u32 color = 0;
-    if (!DOM::RustFFI::rust_bitmap_image_color_if_single_pixel(static_cast<DOM::RustFFI::BitmapImage const*>(facts().content), &color))
-        return {};
-    return Gfx::Color::from_bgra(color);
+    Layout::RustFFI::FfiNaturalSize natural_size {};
+    Layout::RustFFI::rust_image_data_natural_size(const_cast<DecodedImageData*>(this), 0, &natural_size);
+    return natural_size_from(natural_size);
 }
 
 Optional<Painting::ImagePaint> DecodedImageData::image_paint(Painting::ImagePaintRequest const& request) const
@@ -225,11 +226,6 @@ SVG::SVGSVGElement& DecodedImageData::svg_root_element() const
 DOM::Document& DecodedImageData::svg_document() const
 {
     return svg_root_element().document();
-}
-
-bool DecodedImageData::has_active_view_box() const
-{
-    return svg_root_element().active_view_box().has_value();
 }
 
 Layout::RustFFI::DocumentHost const* DecodedImageData::render_at_scale(Painting::VectorImageKey const& key, ClassifiesForForceDark classifies_for_force_dark) const
@@ -371,19 +367,45 @@ static Optional<Gfx::IntSize> ideal_size_for_reduction(Gfx::IntSize natural_size
 
 namespace Web::DOM::RustFFI {
 
+// NB: A slot whose address has the lowest bit set names a CSS image resource of Bindings/Rust/src/css/image_resources.rs
+//     rather than a Client.
+static bool is_css_image_resource_slot(void* slot)
+{
+    return bit_cast<size_t>(slot) & 1;
+}
+
 void web_html_decoded_image_data_notify_clients(void* const* slots, size_t count)
 {
     // NB: A client told before may unregister one after it, which then leaves a null slot.
     for (size_t i = 0; i < count; ++i) {
-        if (auto* client = static_cast<DecodedImageData::Client*>(slots[i]))
-            client->decoded_image_data_did_update();
+        auto* slot = slots[i];
+        if (!slot)
+            continue;
+        if (is_css_image_resource_slot(slot)) {
+            HTML::web_rust_css_image_resources_image_data_did_update(slot);
+            continue;
+        }
+        // NB: Any other slot names an element that shows the image data in its image box. An SVG image works out its
+        //     natural size again after it redraws itself or changes color scheme.
+        auto& element = *static_cast<DOM::Element*>(slot);
+        CSS::record_element_replaced_content_input(element);
+        Painting::push_replaced_image_paint_facts(element);
     }
 }
 
 bool web_html_decoded_image_data_have_clients_that_may_render(void* const* slots, size_t count)
 {
     for (size_t i = 0; i < count; ++i) {
-        if (auto* client = static_cast<DecodedImageData::Client*>(slots[i]); client && client->decoded_image_data_may_be_rendered())
+        auto* slot = slots[i];
+        if (!slot)
+            continue;
+        // NB: A CSS image resource has clients that may paint its image.
+        if (is_css_image_resource_slot(slot))
+            return true;
+        // NB: An object or embed element whose box is not an image box shows its document or its fallback content
+        //     instead of its image.
+        auto const& element = *static_cast<DOM::Element const*>(slot);
+        if (element.has_layout_box() && (!(is<HTML::HTMLObjectElement>(element) || is<HTML::HTMLEmbedElement>(element)) || static_cast<CSS::ElementBoxKind>(CSS::StyleEngineFFI::style_engine_element_box_kind(&element)) == CSS::ElementBoxKind::Image))
             return true;
     }
     return false;
@@ -468,6 +490,19 @@ void web_html_bitmap_images_start_timer(i64 delay_in_milliseconds)
     // NB: Rust only asks for a deadline that is earlier than the one the timer has, and start() leaves an active
     //     timer alone.
     timer->restart(AK::Duration::from_milliseconds(delay_in_milliseconds));
+}
+
+}
+
+namespace Web::Layout::RustFFI {
+
+// NB: The filter graph that Rust builds draws the image of an feImage with this, see Rust/src/svg/filter.rs.
+void* web_html_decoded_image_data_frame(void* image_data, i32 width, i32 height)
+{
+    auto frame = static_cast<HTML::DecodedImageData const*>(image_data)->default_frame({ width, height });
+    if (!frame.has_value())
+        return nullptr;
+    return new Gfx::DecodedImageFrame { frame.release_value() };
 }
 
 }

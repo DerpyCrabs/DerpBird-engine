@@ -25,7 +25,7 @@
 #include <LibWeb/HTML/WindowProxy.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Infra/SerializedURL.h>
-#include <LibWeb/Layout/Box.h>
+#include <LibWeb/Layout/Node.h>
 #include <LibWeb/Namespace.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/WebExtensions/ExtensionAPI.h>
@@ -36,7 +36,7 @@ namespace Web::HTML {
 GC_DEFINE_ALLOCATOR(BrowsingContext);
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-auxiliary-browsing-context
-BrowsingContext::BrowsingContextAndDocument BrowsingContext::create_a_new_auxiliary_browsing_context_and_document(GC::Ref<Page> page, GC::Ref<HTML::BrowsingContext> opener, Optional<CrossProcessId> document_id, Optional<EnvironmentId> environment_id)
+BrowsingContext::BrowsingContextAndDocument BrowsingContext::create_a_new_auxiliary_browsing_context_and_document(GC::Ref<Page> page, GC::Ref<HTML::BrowsingContext> opener, Optional<URL::Origin> determined_origin, Optional<CrossProcessId> document_id, Optional<EnvironmentId> environment_id, SandboxingFlagSet popup_sandboxing_flags)
 {
     // 1. Let openerTopLevelBrowsingContext be opener's top-level traversable's active browsing context.
     // 2. Let group be openerTopLevelBrowsingContext's group.
@@ -44,7 +44,7 @@ BrowsingContext::BrowsingContextAndDocument BrowsingContext::create_a_new_auxili
     // NB: The UI process holds the group.
 
     // 4. Set browsingContext and document be the result of creating a new browsing context and document with opener's active document, null, and group.
-    auto [browsing_context, document] = create_a_new_browsing_context_and_document(page, opener->active_document(), nullptr, {}, {}, document_id, move(environment_id));
+    auto [browsing_context, document] = create_a_new_browsing_context_and_document(page, opener->active_document(), nullptr, {}, move(determined_origin), document_id, move(environment_id), popup_sandboxing_flags);
 
     // 5. Set browsingContext's is auxiliary to true.
     browsing_context->m_is_auxiliary = true;
@@ -74,10 +74,13 @@ static void populate_with_html_head_body(GC::Ref<DOM::Document> document)
 }
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-browsing-context
-BrowsingContext::BrowsingContextAndDocument BrowsingContext::create_a_new_browsing_context_and_document(GC::Ref<Page> page, GC::Ptr<DOM::Document> creator, GC::Ptr<DOM::Element> embedder, GC::Ptr<WindowProxy> existing_window_proxy, Optional<URL::Origin> determined_origin, Optional<CrossProcessId> document_id, Optional<EnvironmentId> environment_id)
+BrowsingContext::BrowsingContextAndDocument BrowsingContext::create_a_new_browsing_context_and_document(GC::Ref<Page> page, GC::Ptr<DOM::Document> creator, GC::Ptr<DOM::Element> embedder, GC::Ptr<WindowProxy> existing_window_proxy, Optional<URL::Origin> determined_origin, Optional<CrossProcessId> document_id, Optional<EnvironmentId> environment_id, SandboxingFlagSet popup_sandboxing_flags)
 {
     // 1. Let browsingContext be a new browsing context.
     GC::Ref<BrowsingContext> browsing_context = *GC::Heap::the().allocate<BrowsingContext>(page);
+
+    // AD-HOC: Set before the sandboxing flags below are determined. See https://github.com/whatwg/html/issues/13334
+    browsing_context->set_popup_sandboxing_flag_set(popup_sandboxing_flags);
 
     // 2. Let unsafeContextCreationTime be the unsafe shared current time.
     [[maybe_unused]] auto unsafe_context_creation_time = HighResolutionTime::unsafe_shared_current_time();
@@ -470,10 +473,8 @@ SandboxingFlagSet determine_the_creation_sandboxing_flags(BrowsingContext const&
         sandboxing_flags |= browsing_context.popup_sandboxing_flag_set();
     } else {
         // - If embedder is an element, then: the flags set on embedder's iframe sandboxing flag set.
-        if (is<HTMLIFrameElement>(embedder.ptr())) {
-            auto const& iframe_element = static_cast<HTMLIFrameElement const&>(*embedder);
-            sandboxing_flags |= iframe_element.iframe_sandboxing_flag_set();
-        }
+        if (auto const* iframe = as_if<HTMLIFrameElement>(*embedder))
+            sandboxing_flags |= iframe_sandboxing_flag_set(*iframe);
 
         // - If embedder is an element, then: the flags set on embedder's node document's active sandboxing flag set.
         sandboxing_flags |= embedder->document().active_sandboxing_flag_set();

@@ -29,7 +29,8 @@ async fn handle_control_message(service: &mut TestService, network_usage: &mut V
                 request_type: retrieve.request_type,
                 cookie_request_id: retrieve.cookie_request_id,
                 cookie: "".into(),
-                authorization: "".into(),
+                authorization: None,
+                authentication_entry_id: None,
                 required_challenge: "".into(),
             });
         }
@@ -160,6 +161,10 @@ fn websocket_traffic_is_reported_as_it_crosses_the_socket() {
                 is_safe_method: false,
             },
             include_credentials: HTTP_Cookie_IncludeCredentials::Yes,
+            web_request_type: ByteString(Vec::new()),
+            web_request_document_url: None,
+            web_request_document_namespace_id: None,
+            web_request_document_local_id: None,
             query_canonical_policy: 0,
         });
 

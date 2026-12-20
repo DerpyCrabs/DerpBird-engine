@@ -10,6 +10,7 @@
 //! the root class of its kind for a table without a parent of its kind, so that Class::is_subclass_of() follows the
 //! chain of tables. Its name is the table's, and its internal methods come from the table's hooks.
 
+use libjs_abi::direct_getter::DirectIndexedGetter;
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
@@ -48,6 +49,7 @@ struct CachedAllocator {
 /// The classes of a VM, by the address of their JSHostClass.
 pub struct HostClassRegistry {
     classes: HashMap<usize, RegisteredHostClass, foldhash::fast::RandomState>,
+    direct_indexed_getter: Option<&'static DirectIndexedGetter>,
     /// OPTIMIZATION: Each host object, such as each new wrapper of a DOM object, needs the runtime class and the
     ///               allocator of its table, which this direct-mapped cache gives without hashing the address of the
     ///               table and probing the map. It is boxed, so that the Vm stays within VM_SIZE.
@@ -58,12 +60,23 @@ impl Default for HostClassRegistry {
     fn default() -> Self {
         Self {
             classes: HashMap::default(),
+            direct_indexed_getter: None,
             allocator_cache: Box::new([None; 1 << ALLOCATOR_CACHE_INDEX_BITS]),
         }
     }
 }
 
 impl HostClassRegistry {
+    /// The embedder registers the layout before the VM runs script.
+    pub fn set_direct_indexed_getter(&mut self, getter: &'static DirectIndexedGetter) {
+        assert!(self.direct_indexed_getter.is_none() && !getter.classes.is_empty());
+        self.direct_indexed_getter = Some(getter);
+    }
+
+    pub(crate) fn direct_indexed_getter(&self) -> Option<&'static DirectIndexedGetter> {
+        self.direct_indexed_getter
+    }
+
     fn allocator_cache_index(identity: usize) -> usize {
         ((identity as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - ALLOCATOR_CACHE_INDEX_BITS)) as usize
     }

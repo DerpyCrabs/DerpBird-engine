@@ -18,16 +18,6 @@
 
 namespace Web::ServiceWorker {
 
-// https://w3c.github.io/ServiceWorker/#serviceworkercontainer-interface
-// ServiceWorkerContainer is implemented in Bindings/Rust/src/service_worker/service_worker_container.rs.
-class ServiceWorkerContainer final : public Bindings::RustInterfaceCell {
-    WEB_RUST_INTERFACE(ServiceWorkerContainer, service_worker_container)
-
-public:
-    // The ServiceWorkerContainer whose service worker client is the environment settings object.
-    [[nodiscard]] static GC::Ref<ServiceWorkerContainer> of_service_worker_client(HTML::EnvironmentSettingsObject&);
-};
-
 WEB_API void service_worker_job_settled(ServiceWorkerRequestId, ServiceWorkerJobResult);
 WEB_API void service_worker_registration_lookup_finished(ServiceWorkerRequestId, Vector<ServiceWorkerRegistrationSnapshot>);
 WEB_API void service_worker_registration_state_changed(ServiceWorkerRegistrationId, ServiceWorkerRegistrationSlot target, Optional<ServiceWorkerDescriptor> source);
@@ -57,7 +47,6 @@ WEB_API void time_out_extended_event(u64 event_id);
 WEB_API void set_on_extended_event_left_set(void* ctx, void (*on_extended_event_left_set)(void*, u64 event_id));
 
 WEB_API ServiceWorkerId service_worker_id(ServiceWorker const&);
-WEB_API GC::Ref<Clients> create_clients(HTML::EnvironmentSettingsObject&);
 WEB_API void service_worker_clients_matched(ServiceWorkerRequestId, Vector<ServiceWorkerClientSnapshot> const&);
 WEB_API void service_worker_claim_finished(ServiceWorkerRequestId, bool succeeded);
 WEB_API Vector<ServiceWorkerClientSnapshot> service_worker_client_snapshots(Vector<HTML::EnvironmentId> const&);

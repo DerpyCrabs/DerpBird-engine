@@ -11,11 +11,12 @@
 
 use crate::css::calc;
 use crate::css::computed_value_types::{
-    AlignmentValues, AnchorValues, BackgroundValues, BorderLayoutFacts, BorderValues, BoxValues, ComputedAspectRatio,
-    ComputedGap, ComputedLengthPercentageOrAuto, ComputedSize, ComputedSizeKind, ComputedStyleValueHandle,
-    ContentValues, EffectsValues, FontValues, GridValues, InheritedListTableValues, InheritedSVGValues,
-    InheritedTextLayoutFacts, InheritedTextValues, InheritedUIValues, MaskValues, MiscInteractionValues,
-    MiscLayoutValues, SVGResetValues, SizingValues, SurroundValues, TextResetValues, TransformValues,
+    AlignmentValues, AnchorValues, AnimationValues, BackgroundValues, BorderLayoutFacts, BorderValues, BoxValues,
+    ComputedAspectRatio, ComputedGap, ComputedLengthPercentageOrAuto, ComputedSize, ComputedSizeKind,
+    ComputedStyleValueHandle, ContentValues, EffectsValues, FontValues, GridValues, InheritedListTableValues,
+    InheritedSVGValues, InheritedTextLayoutFacts, InheritedTextValues, InheritedUIValues, MaskValues,
+    MiscInteractionValues, MiscLayoutValues, SVGResetValues, SizingValues, SurroundValues, TextResetValues,
+    TransformValues,
 };
 use crate::css::computed_values::StyleBitField;
 use crate::css::css_enums::{direction, writing_mode};
@@ -707,6 +708,8 @@ scalar_accessors! {
         align_items_is_last_baseline: bool => align_items_is_last_baseline,
         align_self_is_last_baseline: bool => align_self_is_last_baseline,
         align_content_is_last_baseline: bool => align_content_is_last_baseline,
+        justify_items_is_last_baseline: bool => justify_items_is_last_baseline,
+        justify_self_is_last_baseline: bool => justify_self_is_last_baseline,
         align_content: u8 => align_content,
         justify_content: u8 => justify_content,
         justify_items: u8 => justify_items,
@@ -1021,7 +1024,7 @@ impl<'a> ComputedValuesView<'a> {
     }
 
     #[inline]
-    fn inherited_table(self) -> &'a InheritedListTableValues {
+    fn inherited_list_table(self) -> &'a InheritedListTableValues {
         self.native_group(group_index::INHERITED_LIST_TABLE)
     }
 
@@ -1306,6 +1309,11 @@ impl<'a> ComputedValuesView<'a> {
     }
 
     #[inline]
+    pub(crate) fn animation(self) -> &'a AnimationValues {
+        self.native_group(group_index::ANIMATION)
+    }
+
+    #[inline]
     fn inherited_text_facts(self) -> &'a InheritedTextLayoutFacts {
         self.native_group(group_index::INHERITED_TEXT)
     }
@@ -1497,6 +1505,14 @@ impl<'a> ComputedValuesView<'a> {
         self.inherited_text().overflow_wrap
     }
 
+    pub(crate) fn ruby_align(self) -> u8 {
+        self.inherited_list_table().ruby_align
+    }
+
+    pub(crate) fn ruby_position(self) -> u8 {
+        self.inherited_list_table().ruby_position
+    }
+
     pub(crate) fn text_wrap_style(self) -> u8 {
         self.inherited_text().text_wrap_style
     }
@@ -1564,14 +1580,6 @@ impl<'a> ComputedValuesView<'a> {
             .expect("layout read a font group that never received a frozen font list")
     }
 
-    /// A counted reference to the frozen cascade, for a render row that outlives this payload.
-    pub(crate) fn frozen_font_list_ref(self) -> std::sync::Arc<libgfx_rust::font::FrozenFontList> {
-        self.font()
-            .frozen_font_list
-            .to_arc()
-            .expect("layout read a font group that never received a frozen font list")
-    }
-
     pub(crate) fn box_sizing_for_aspect_ratio(self) -> u8 {
         let values = self.box_values();
         if values.aspect_ratio.use_natural_aspect_ratio_if_available {
@@ -1586,11 +1594,11 @@ impl<'a> ComputedValuesView<'a> {
     }
 
     pub(crate) fn border_spacing_horizontal(self) -> CssPixels {
-        CssPixels::from_raw(self.inherited_table().border_spacing_horizontal)
+        CssPixels::from_raw(self.inherited_list_table().border_spacing_horizontal)
     }
 
     pub(crate) fn border_spacing_vertical(self) -> CssPixels {
-        CssPixels::from_raw(self.inherited_table().border_spacing_vertical)
+        CssPixels::from_raw(self.inherited_list_table().border_spacing_vertical)
     }
 
     pub(crate) fn flex_basis(self) -> &'a ComputedSize {

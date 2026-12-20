@@ -11,6 +11,8 @@
 #include <LibWebView/CanonicalBrowsingContextGroup.h>
 #include <LibWebView/CanonicalDocument.h>
 #include <LibWebView/CanonicalWindow.h>
+#include <LibWebView/Extension.h>
+#include <LibWebView/PartitionedRequestServerClient.h>
 #include <LibWebView/WebContentClient.h>
 #include <LibWebView/WebContentPage.h>
 #include <LibWebView/WebUI.h>
@@ -43,6 +45,7 @@ CanonicalDocument::CanonicalDocument(Web::HTML::CrossProcessId id, URL::URL crea
     , m_relevant_global_object(move(relevant_global_object))
     , m_active_sandboxing_flag_set(active_sandboxing_flag_set)
     , m_is_initial_about_blank(is_initial_about_blank)
+    , m_extension_load_serial(Extension::last_load_serial())
 {
     if (m_creation_url.scheme() == "about"sv && m_creation_url.path_segment_count() == 1) {
         if (auto page = WebUI::page_for_host(m_creation_url.path_segments().first()); page.has_value() && page->type != WebUI::PageType::Static)
@@ -100,7 +103,14 @@ void CanonicalDocument::set_host(RefPtr<WebContentPage> host)
         if (auto site = URL::Site::serialize_for_partitioning(m_origin); site.has_value())
             m_host->client().did_host_document_of_site(site.release_value());
         m_host->client().note_hosted_document(*this);
+    } else {
+        m_navigation_client = nullptr;
     }
+}
+
+void CanonicalDocument::set_navigation_client(RefPtr<PartitionedRequestServerClient> client)
+{
+    m_navigation_client = move(client);
 }
 
 // NB: Only a navigation the UI process admitted to a file: URL creates a document from one.
@@ -113,6 +123,12 @@ void CanonicalDocument::determine_whether_it_is_local_file_content(BlobURLStore 
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#make-active
+void CanonicalDocument::did_get_content_scripts(HashTable<u64> extensions_with_content_scripts)
+{
+    m_extension_load_serial = Extension::last_load_serial();
+    m_extensions_with_content_scripts = move(extensions_with_content_scripts);
+}
+
 void CanonicalDocument::make_active()
 {
     // 1. Let window be document's relevant global object.

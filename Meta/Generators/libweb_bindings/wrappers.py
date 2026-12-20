@@ -140,8 +140,6 @@ def wrapper_host_class_flags(context: GenerationContext, interface: Interface) -
     if is_location:
         flags.append("JS_HOST_CLASS_MAY_INTERFERE_WITH_INDEXED_PROPERTY_ACCESS")
         flags.append("JS_HOST_CLASS_NOT_CACHEABLE_ACROSS_REALMS")
-    if any(interface_in_chain.name == "HTMLAllCollection" for interface_in_chain in interfaces):
-        flags.append("JS_HOST_CLASS_IS_HTMLDDA")
     if is_global:
         flags.append("JS_HOST_CLASS_IS_GLOBAL_OBJECT")
     if is_global:
@@ -188,10 +186,8 @@ def wrapper_is_only_created_with_kept_shape(context: GenerationContext, interfac
     """Whether the function that creates a new wrapper of the interface does nothing beyond creating it with the shape
     that its realm keeps for the wrappers of the interface, once the realm keeps one: so that the Rust bindings may
     create the wrapper themselves then."""
-    return (
-        wrapper_keeps_shape(context, interface)
-        and not interfaces_defining_unforgeable_members_on_wrapper(context, interface)
-        and interface.name != "Location"
+    return wrapper_keeps_shape(context, interface) and not interfaces_defining_unforgeable_members_on_wrapper(
+        context, interface
     )
 
 
@@ -204,9 +200,6 @@ LOCATION_WRAPPER_HOOKS = "web_html_location_wrapper_hooks"
 def wrapper_host_class_hooks(context: GenerationContext, interface: Interface) -> str:
     if interface.name == "Location":
         return LOCATION_WRAPPER_HOOKS
-    interfaces = interface_and_inherited_interfaces(context, interface)
-    if any(interface_in_chain.name == "DOMException" for interface_in_chain in interfaces):
-        return "web_bindings_dom_exception_wrapper_hooks"
     legacy_platform_object_info_fields_of_wrapper = legacy_platform_object_info_fields(context, interface)
     if legacy_platform_object_info_fields_of_wrapper is None:
         return "web_bindings_platform_object_hooks"

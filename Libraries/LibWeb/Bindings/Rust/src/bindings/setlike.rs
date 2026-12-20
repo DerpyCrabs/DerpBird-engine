@@ -61,6 +61,16 @@ impl<T> WorldEntries<T> {
         entries
     }
 
+    /// Sets the collection of the wrapper world of the call, or forgets it.
+    pub(crate) fn set(&self, cx: &BrandedCallContext<'_>, entries: Option<Gc<T>>) {
+        let wrapper_world = wrapper_world_of(cx.vm(), cx.realm());
+        let mut worlds = self.entries.borrow_mut();
+        worlds.retain(|(world, _)| *world != wrapper_world);
+        if let Some(entries) = entries {
+            worlds.push((wrapper_world, GcWeak::new(cx.vm().heap(), entries)));
+        }
+    }
+
     /// Forgets the collection of each world.
     pub(crate) fn clear(&self) {
         self.entries.borrow_mut().clear();
@@ -128,7 +138,7 @@ pub(crate) fn define_setlike_properties(
     prototype.define_direct_property(
         vm,
         &PropertyKey::from(vm.well_known_symbols().iterator),
-        prototype.get_without_side_effects(vm, &PropertyKey::from_utf8("values")),
+        prototype.get_without_side_effects(vm, const { &PropertyKey::from_constant_string("values") }),
         PropertyAttributes::new(Attribute::CONFIGURABLE | Attribute::WRITABLE),
     );
     define_operation(vm, realm, prototype, "forEach", for_each, 1);

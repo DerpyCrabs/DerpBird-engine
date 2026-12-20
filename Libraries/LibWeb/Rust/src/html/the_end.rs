@@ -19,22 +19,22 @@ use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
 use std::rc::Rc;
-use std::sync::LazyLock;
 
+use libgc_api::Trace;
 use libgc_api::Visitor;
-use libgc_api::capi::GCVisitor;
 
 use crate::dom::dispatch;
 use crate::dom::dispatch::EVENT_INIT_BUBBLES;
+use crate::dom::document_load_event_delayer::{DocumentLoadEventDelayer, anything_is_delaying_the_load_event};
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
+use crate::dom::node_core::DocumentLoadingFlag;
+use crate::dom::node_core::DocumentReadyState;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::rooted_nodes::with_rooted_node_list;
 use crate::html::parser::HtmlParser;
+use crate::html::script;
 use crate::stage::MainThread;
-
-/// A C++ HTML::HTMLParser, or null for none.
-type ParserHost = *mut c_void;
 
 /// The phases of the steps that spin the event loop.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -58,37 +58,34 @@ enum Phase {
 #[derive(Clone, Copy)]
 enum Query {
     IsFullyActive,
-    HasAStyleSheetThatIsBlockingScripts,
-    HasABrowsingContext,
-    AnythingIsDelayingTheLoadEvent,
-    HasScriptsToExecuteAsSoonAsPossible,
     ForceLoadAtTop,
     HasPendingTextDirectives,
     PendingTextDirectiveScrollAllowed,
     HasTextFragmentRanges,
-    IsInitialAboutBlank,
-    PageShowing,
-    PrintWhenLoaded,
 }
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
-/// The interned string "DOMContentLoaded", which is too long to be a short string. Only the main thread reads it.
-static DOM_CONTENT_LOADED: LazyLock<ak::Utf16FlyString> =
-    LazyLock::new(|| ak::Utf16FlyString::from_utf8("DOMContentLoaded"));
+/// The raw word of the interned string "DOMContentLoaded".
+const DOM_CONTENT_LOADED: usize = ak::fly_string_raw!("DOMContentLoaded");
+
+/// The raw word of the interned string "readystatechange".
+const READY_STATE_CHANGE: usize = ak::fly_string_raw!("readystatechange");
 
 /// The operations C++ runs on the Document, see web_html_the_end_run().
 /// NB: Laid out as C++'s TheEndOperation.
 #[repr(u8)]
 #[derive(Clone, Copy)]
 enum Operation {
-    UpdateReadinessToInteractive,
-    UpdateReadinessToComplete,
+    UpdateRenderingForReadiness,
+    SetDOMInteractiveTimeIfZero,
+    SetDOMCompleteTimeIfZero,
+    ReportFinishedLoading,
+    NotifyOfReadiness,
     DiscardSpeculativePreloads,
     UpdateLayoutIfContainerIsRendered,
     ScrollToTheFragment,
     ScrollToTheFragmentAllowingTextDirectiveScroll,
-    RemoveFirstScriptToExecuteWhenParsingHasFinished,
     SetDOMContentLoadedEventStartTime,
     LogDOMContentLoadedStatsEvent,
     RunDerpBirdDocumentEnd,
@@ -98,7 +95,6 @@ enum Operation {
     EnableClientMessageQueue,
     InvokeWebDriverBiDiDOMContentLoaded,
     SetReadyForPostLoadTasks,
-    DetachParser,
     SetLoadEventStartTime,
     LogLoadStatsEvent,
     FireLoadEventAtWindow,
@@ -126,31 +122,13 @@ pub enum Task {
 }
 
 unsafe extern "C" {
-    /// The Document's parser end state, or null.
-    fn web_html_the_end_document_state(document: &NodeCell) -> *const c_void;
-    /// Sets the Document's parser end state to `state`, which takes over a reference, or to none if it is null, and
-    /// releases the reference to the one it had.
-    fn web_html_the_end_set_document_state(document: &NodeCell, state: *const c_void);
-    /// The Document's parser, and in `*parser_generation`, the generation that changes whenever a parser is associated
-    /// with it.
-    fn web_html_the_end_document_parser(document: &NodeCell, parser_generation: &mut u64) -> ParserHost;
     fn web_html_the_end_query(document: &NodeCell, query: Query) -> bool;
     /// NB: Can run script.
     fn web_html_the_end_run(document: &NodeCell, operation: Operation);
     /// The element that is the indicated part of the Document, or null.
     fn web_html_the_end_indicated_element(document: &NodeCell) -> Option<NonNull<NodeCell>>;
-    /// The first script in the list of scripts that will execute when the Document has finished parsing, or none, and
-    /// in `*is_ready`, whether its "ready to be parser-executed" flag is set.
-    fn web_html_the_end_first_script_to_execute_when_parsing_has_finished(
-        document: &NodeCell,
-        is_ready: &mut bool,
-    ) -> Option<NonNull<NodeCell>>;
-    /// Executes the script element `script`. NB: Runs script.
-    fn web_html_the_end_execute_script(script: NonNull<NodeCell>);
     /// Fires an event named load at the svg element `svg`. NB: Runs script.
     fn web_html_the_end_fire_load_event_at_svg_element(svg: &NodeCell);
-    /// Runs rust_html_the_end_finish_loading() with `state` while something delays the load event of the Document.
-    fn web_html_the_end_finish_loading_while_delaying_the_load_event(document: &NodeCell, state: *const c_void);
     /// Queues a global task on the DOM manipulation task source given the Document's relevant global object, which runs
     /// rust_html_the_end_run_task() with `timer` and `task`, and keeps `timer` alive until then.
     fn web_html_the_end_queue_task(document: &NodeCell, timer: NonNull<c_void>, task: Task);
@@ -172,12 +150,69 @@ pub struct EndState {
     /// The element that is the indicated part of the Document, which is scrolled to once the Document has no style
     /// sheet that is blocking scripts.
     fragment_target_awaiting_style_sheets: Cell<Option<NonNull<NodeCell>>>,
-    /// The parser that stopped parsing the Document, or null if the user agent acts as if it had.
-    parser: ParserHost,
+    /// The parser that stopped parsing the Document, or none if the user agent acts as if it had.
+    parser: Option<NonNull<HtmlParser>>,
     parser_generation: u64,
     /// The Platform::Timer that reports the steps as stuck. NB: It also tells this state apart from the others, which
     ///     tasks and deferred invocations name it by. They keep it alive, so no other state can have it meanwhile.
     timeout: NonNull<c_void>,
+}
+
+/// The field of a document's core that holds its parser end state, laid out as the pointer C++ sees it as.
+#[repr(transparent)]
+pub struct EndStateField(Cell<*const c_void>);
+
+impl EndStateField {
+    pub(crate) const fn null() -> Self {
+        Self(Cell::new(core::ptr::null()))
+    }
+
+    /// A reference to the state, if the document has one.
+    fn get(&self) -> Option<Rc<EndState>> {
+        let state = self.0.get().cast::<EndState>();
+        if state.is_null() {
+            return None;
+        }
+        // SAFETY: The field holds a reference to its state, which this adds another to.
+        Some(unsafe {
+            Rc::increment_strong_count(state);
+            Rc::from_raw(state)
+        })
+    }
+
+    /// Makes the field hold `state`, and gives the state it held.
+    fn replace(&self, state: Option<Rc<EndState>>) -> Option<Rc<EndState>> {
+        let old_state = self
+            .0
+            .replace(state.map_or(core::ptr::null(), Rc::into_raw).cast())
+            .cast::<EndState>();
+        // SAFETY: The field held a reference to the state, which passes to the caller.
+        (!old_state.is_null()).then(|| unsafe { Rc::from_raw(old_state) })
+    }
+
+    pub(crate) fn set(&self, state: Option<Rc<EndState>>) {
+        drop(self.replace(state));
+    }
+}
+
+// SAFETY: Visits the parser, the timer and the fragment target of the state, which are live cells that it keeps alive.
+unsafe impl Trace for EndStateField {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
+        // SAFETY: The document keeps its state alive while its edges are visited.
+        let Some(state) = (unsafe { self.0.get().cast::<EndState>().as_ref() }) else {
+            return;
+        };
+        // SAFETY: See above.
+        unsafe {
+            if let Some(parser) = state.parser {
+                visitor.visit_foreign_cell(parser.cast());
+            }
+            visitor.visit_foreign_cell(state.timeout);
+            if let Some(target) = state.fragment_target_awaiting_style_sheets.get() {
+                visitor.visit_foreign_cell(target.cast());
+            }
+        }
+    }
 }
 
 fn query(document: &NodeCell, query: Query) -> bool {
@@ -190,23 +225,80 @@ fn run(document: &NodeCell, operation: Operation) {
     unsafe { web_html_the_end_run(document, operation) }
 }
 
-/// The readiness the steps update the current document readiness to.
-#[derive(Clone, Copy)]
-pub(crate) enum DocumentReadyState {
-    Interactive,
-    Complete,
+fn node_of(document: &NodeCell) -> NodeRef {
+    // SAFETY: The document is live, and its caller keeps it alive.
+    unsafe { NodeRef::from_cell_unchecked(NonNull::from(document)) }
+}
+
+/// Whether `flag` of `document` is set.
+fn has_loading_flag(document: &NodeCell, flag: DocumentLoadingFlag) -> bool {
+    node_of(document).document_core().has_loading_flag(flag)
+}
+
+fn has_browsing_context(document: &NodeCell) -> bool {
+    node_of(document).document_core().has_browsing_context()
 }
 
 /// https://html.spec.whatwg.org/multipage/dom.html#update-the-current-document-readiness
 /// NB: Can run script.
 pub(crate) fn update_the_current_document_readiness(document: &NodeCell, readiness: DocumentReadyState) {
-    run(
-        document,
+    // SAFETY: The document is live, and its readiness is only updated on the main thread.
+    let (mut main_thread, document_ref) = unsafe { main_thread_and_node(document) };
+
+    // 1. If document's current document readiness equals readinessValue, then return.
+    if document_ref.document_core().readiness() == readiness {
+        return;
+    }
+
+    if readiness == DocumentReadyState::Complete {
+        document_ref
+            .document_core()
+            .set_loading_flag(DocumentLoadingFlag::XmlParserActive, false);
+    }
+
+    // 2. Set document's current document readiness to readinessValue.
+    document_ref.document_core().set_readiness(readiness);
+
+    // NB: The expect links of a document only block its rendering while it is loading, see link.rs. Whatever stops the
+    //     parser before it pops its stack of open elements leaves them blocking otherwise.
+    crate::html::link::process_internal_resource_links(&mut main_thread, document_ref);
+
+    run(document, Operation::UpdateRenderingForReadiness);
+
+    // 3. If document is associated with an HTML parser:
+    if node_of(document).document_core().parser().is_some() {
+        // 1. Let now be the current high resolution time given document's relevant global object.
+        // NB: The operations below take the time.
         match readiness {
-            DocumentReadyState::Interactive => Operation::UpdateReadinessToInteractive,
-            DocumentReadyState::Complete => Operation::UpdateReadinessToComplete,
-        },
-    );
+            // 2. If readinessValue is "complete", and document's load timing info's DOM complete time is 0, then set
+            //    document's load timing info's DOM complete time to now.
+            DocumentReadyState::Complete => run(document, Operation::SetDOMCompleteTimeIfZero),
+            // 3. Otherwise, if readinessValue is "interactive", and document's load timing info's DOM interactive time
+            //    is 0, then set document's load timing info's DOM interactive time to now.
+            DocumentReadyState::Interactive => run(document, Operation::SetDOMInteractiveTimeIfZero),
+            DocumentReadyState::Loading => {}
+        }
+    }
+
+    // 4. Fire an event named readystatechange at document.
+    dispatch::fire_an_event(&mut main_thread, document_ref, READY_STATE_CHANGE, 0);
+
+    if readiness == DocumentReadyState::Complete {
+        run(document, Operation::ReportFinishedLoading);
+    }
+
+    // NB: A readystatechange listener can have updated the readiness again, and this tells of the current one.
+    if node_of(document).document_core().readiness() == DocumentReadyState::Interactive {
+        crate::svg::use_element::document_became_interactive(&mut main_thread, node_of(document));
+    }
+    run(document, Operation::NotifyOfReadiness);
+}
+
+/// https://html.spec.whatwg.org/multipage/dom.html#update-the-current-document-readiness
+/// NB: Can run script.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_html_update_the_current_document_readiness(document: &NodeCell, readiness: DocumentReadyState) {
+    update_the_current_document_readiness(document, readiness);
 }
 
 /// Discards the fetches the speculative HTML parser of the Document's parser started.
@@ -234,8 +326,7 @@ fn fire_load_event_at_svg_elements(document: &NodeCell, generation: u64) {
     };
     let parent = |node: NodeRef| shadow_root_host(node).or_else(|| node.parent());
 
-    // SAFETY: The document is live, and its caller keeps it alive.
-    let document = unsafe { NodeRef::from_cell_unchecked(NonNull::from(document)) };
+    let document = node_of(document);
     // SAFETY: "The end" runs on the main thread.
     unsafe {
         with_rooted_node_list(|svg_elements| {
@@ -264,9 +355,7 @@ fn fire_load_event_at_svg_elements(document: &NodeCell, generation: u64) {
                 // NB: A load listener can take an svg element out of the document, or the document out of its browsing
                 //     context.
                 let svg = svg_elements.get(index);
-                if svg.document() != document
-                    || !svg.is_connected()
-                    || !query(document.cell(), Query::HasABrowsingContext)
+                if svg.document() != document || !svg.is_connected() || !document.document_core().has_browsing_context()
                 {
                     continue;
                 }
@@ -277,17 +366,15 @@ fn fire_load_event_at_svg_elements(document: &NodeCell, generation: u64) {
 }
 
 fn parser_generation(document: &NodeCell) -> u64 {
-    let mut generation = 0;
-    // SAFETY: The document is live.
-    unsafe { web_html_the_end_document_parser(document, &mut generation) };
-    generation
+    node_of(document).document_core().parser_generation()
 }
 
-fn parser_was_replaced(document: &NodeCell, parser: ParserHost, generation: u64) -> bool {
-    let mut current_generation = 0;
-    // SAFETY: The document is live.
-    let current_parser = unsafe { web_html_the_end_document_parser(document, &mut current_generation) };
-    current_generation != generation || current_parser != parser
+fn parser_was_replaced_or_aborted(document: &NodeCell, parser: Option<NonNull<HtmlParser>>, generation: u64) -> bool {
+    let document = node_of(document);
+    let core = document.document_core();
+    core.parser_generation() != generation
+        || core.parser() != parser
+        || core.has_loading_flag(DocumentLoadingFlag::ActiveParserWasAborted)
 }
 
 fn scroll_to_the_pending_text_directive(document: &NodeCell) {
@@ -301,17 +388,11 @@ fn scroll_to_the_pending_text_directive(document: &NodeCell) {
 /// The Document's parser end state if it is the one with the timer `timeout`, which the caller then keeps a reference
 /// to.
 fn state_with_timeout(document: &NodeCell, timeout: NonNull<c_void>) -> Option<Rc<EndState>> {
-    // SAFETY: The document is live.
-    let state = unsafe { web_html_the_end_document_state(document) }.cast::<EndState>();
-    if state.is_null() {
-        return None;
-    }
-    // SAFETY: The Document keeps a reference to its state, which this adds another to.
-    let state = unsafe {
-        Rc::increment_strong_count(state);
-        Rc::from_raw(state)
-    };
-    (state.timeout == timeout).then_some(state)
+    node_of(document)
+        .document_core()
+        .parser_end_state()
+        .get()
+        .filter(|state| state.timeout == timeout)
 }
 
 impl EndState {
@@ -347,8 +428,11 @@ impl EndState {
             return;
         }
 
+        // SAFETY: The document is live, and the steps run on the main thread.
+        let (mut main_thread, document_ref) = unsafe { main_thread_and_node(document) };
+
         if let Some(target) = self.fragment_target_awaiting_style_sheets.get()
-            && !query(document, Query::HasAStyleSheetThatIsBlockingScripts)
+            && !script::has_a_style_sheet_that_is_blocking_scripts(document_ref)
         {
             self.fragment_target_awaiting_style_sheets.set(None);
             // SAFETY: The document is live.
@@ -363,26 +447,19 @@ impl EndState {
         match self.phase.get() {
             Phase::WaitingForDeferredScripts => {
                 // 5. While the list of scripts that will execute when the document has finished parsing is not empty:
-                loop {
-                    let mut is_ready = false;
-                    // SAFETY: The document is live.
-                    let Some(first_script) = (unsafe {
-                        web_html_the_end_first_script_to_execute_when_parsing_has_finished(document, &mut is_ready)
-                    }) else {
-                        break;
-                    };
-
+                while let Some(first_script) = script::first_script_to_execute_when_parsing_has_finished(document_ref) {
                     // 1. Spin the event loop until the first script in the list of scripts that will execute when the
                     //    document has finished parsing has its "ready to be parser-executed" flag set and the parser's
                     //    Document has no style sheet that is blocking scripts.
-                    if !is_ready || query(document, Query::HasAStyleSheetThatIsBlockingScripts) {
+                    if !script::is_ready_to_be_parser_executed(&mut main_thread, first_script)
+                        || script::has_a_style_sheet_that_is_blocking_scripts(document_ref)
+                    {
                         return;
                     }
 
                     // 2. Execute the first script in the list of scripts that will execute when the document has
                     //    finished parsing.
-                    // SAFETY: The list keeps the script alive.
-                    unsafe { web_html_the_end_execute_script(first_script) };
+                    script::execute_script(&mut main_thread, first_script);
 
                     // INTEROP: The script may have called document.open(), cancelling this parser's completion and
                     //          clearing its list of deferred scripts. Blink, WebKit, and Gecko detach or terminate the
@@ -393,7 +470,7 @@ impl EndState {
 
                     // 3. Remove the first script element from the list of scripts that will execute when the document
                     //    has finished parsing (i.e. shift out the first entry in the list).
-                    run(document, Operation::RemoveFirstScriptToExecuteWhenParsingHasFinished);
+                    script::remove_first_script_to_execute_when_parsing_has_finished(document_ref);
                 }
 
                 self.advance_to_dom_content_loaded_phase(document);
@@ -403,9 +480,15 @@ impl EndState {
             }
             Phase::WaitingForASAPScripts | Phase::WaitingForLoadEventDelay | Phase::Completed => {
                 if self.phase.get() == Phase::WaitingForASAPScripts {
+                    // NB: The parser and the scripts that execute when parsing has finished are done.
+                    script::execute_scripts_waiting_for_parsing(&mut main_thread, document_ref);
+                    if self.is_cancelled() {
+                        return;
+                    }
+
                     // 7. Spin the event loop until the set of scripts that will execute as soon as possible and the
                     //    list of scripts that will execute in order as soon as possible are empty.
-                    if query(document, Query::HasScriptsToExecuteAsSoonAsPossible) {
+                    if script::has_scripts_to_execute_as_soon_as_possible(document_ref) {
                         return;
                     }
 
@@ -418,7 +501,7 @@ impl EndState {
 
                 if self.phase.get() == Phase::WaitingForLoadEventDelay {
                     // 8. Spin the event loop until there is nothing that delays the load event in the Document.
-                    if query(document, Query::AnythingIsDelayingTheLoadEvent) {
+                    if anything_is_delaying_the_load_event(node_of(document)) {
                         return;
                     }
                 }
@@ -443,7 +526,9 @@ impl EndState {
                 // SAFETY: The document is live.
                 let indicated_element = unsafe { web_html_the_end_indicated_element(document) };
                 if let Some(indicated_element) = indicated_element {
-                    if query(document, Query::HasAStyleSheetThatIsBlockingScripts) {
+                    // SAFETY: The document is live, and the steps run on the main thread.
+                    let (_, document_ref) = unsafe { main_thread_and_node(document) };
+                    if script::has_a_style_sheet_that_is_blocking_scripts(document_ref) {
                         self.fragment_target_awaiting_style_sheets.set(Some(indicated_element));
                     } else {
                         run(document, Operation::ScrollToTheFragment);
@@ -477,12 +562,7 @@ impl EndState {
         //    true.
         // SAFETY: The document is live.
         let document_ref = unsafe { NodeRef::from_cell(document, main_thread) };
-        dispatch::fire_an_event(
-            main_thread,
-            document_ref,
-            DOM_CONTENT_LOADED.raw_identity(),
-            EVENT_INIT_BUBBLES,
-        );
+        dispatch::fire_an_event(main_thread, document_ref, DOM_CONTENT_LOADED, EVENT_INIT_BUBBLES);
         run(document, Operation::QueueDerpBirdDocumentIdle);
 
         // https://wicg.github.io/scroll-to-text-fragment/#invoking-text-directives
@@ -506,7 +586,7 @@ impl EndState {
         // AD-HOC: Not for an initial about:blank document, whose window and client a navigation can reuse. The
         //         document that replaces it enables the queue.
         //         https://github.com/w3c/ServiceWorker/issues/1091
-        if !query(document, Query::IsInitialAboutBlank) {
+        if !has_loading_flag(document, DocumentLoadingFlag::IsInitialAboutBlank) {
             run(document, Operation::EnableClientMessageQueue);
         }
 
@@ -514,7 +594,7 @@ impl EndState {
         //    navigation status whose id is the Document object's during-loading navigation ID for WebDriver BiDi,
         //    status is "pending", and url is the Document object's URL.
         // NB: The initial about:blank document of a navigable is not loaded by a navigation.
-        if !query(document, Query::IsInitialAboutBlank) {
+        if !has_loading_flag(document, DocumentLoadingFlag::IsInitialAboutBlank) {
             run(document, Operation::InvokeWebDriverBiDiDOMContentLoaded);
         }
 
@@ -547,7 +627,7 @@ impl EndState {
         // document.open() can replace the parser after this completion task
         // was queued but before it gets a chance to run. Do not let the old
         // parser mark the replacement document ready for post-load tasks.
-        if parser_was_replaced(document, self.parser, self.parser_generation) {
+        if parser_was_replaced_or_aborted(document, self.parser, self.parser_generation) {
             return;
         }
         // NB: Step 8 can stop spinning and queue this task before an already-queued task reopens a descendant document.
@@ -561,7 +641,7 @@ impl EndState {
         if query(document, Query::IsFullyActive) {
             run(document, Operation::UpdateLayoutIfContainerIsRendered);
         }
-        if query(document, Query::IsFullyActive) && query(document, Query::AnythingIsDelayingTheLoadEvent) {
+        if query(document, Query::IsFullyActive) && anything_is_delaying_the_load_event(node_of(document)) {
             self.phase.set(Phase::WaitingForLoadEventDelay);
             self.schedule_progress_check(document);
             return;
@@ -569,20 +649,19 @@ impl EndState {
 
         // SAFETY: The state keeps the timer alive.
         unsafe { web_html_the_end_stop_timeout(self.timeout) };
-        // SAFETY: The document is live.
-        unsafe { web_html_the_end_set_document_state(document, core::ptr::null()) };
+        // NB: The caller keeps the state alive.
+        node_of(document).document_core().parser_end_state().set(None);
 
-        // Becoming ready reports this document's state to a container in another process, so delay the load event
-        // first, until the load event handlers below have started any resources of their own.
-        // SAFETY: The document is live, and the caller keeps the state alive.
-        unsafe {
-            web_html_the_end_finish_loading_while_delaying_the_load_event(document, core::ptr::from_ref(self).cast());
-        }
+        self.finish_loading(document);
     }
 
     // NB: The steps of the task of step 9 that run while the load event is delayed.
     fn finish_loading(&self, document: &NodeCell) {
         let (parser, generation) = (self.parser, self.parser_generation);
+
+        // Becoming ready reports this document's state to a container in another process, so delay the load event
+        // first, until the load event handlers below have started any resources of their own.
+        let _load_event_delayer = DocumentLoadEventDelayer::new(node_of(document));
 
         // 11. The Document is now ready for post-load tasks.
         // NB: The spec sets this synchronously after queueing this task, and relies on "spin the event loop"
@@ -598,18 +677,22 @@ impl EndState {
 
         // INTEROP: Step 1 can run a readystatechange event handler which calls document.open(), so recheck after it
         //          returns.
-        if parser_was_replaced(document, parser, generation) {
+        if parser_was_replaced_or_aborted(document, parser, generation) {
             return;
         }
 
         // AD-HOC: We need to wait until the document ready state is complete before detaching the parser, otherwise the
         //         DOM complete time will not be set correctly.
-        if !parser.is_null() {
-            run(document, Operation::DetachParser);
+        if parser.is_some() {
+            node_of(document).document_core().detach_parser();
+        }
+
+        if self.is_cancelled() {
+            return;
         }
 
         // 2. If the Document object's browsing context is null, then abort these steps.
-        if !query(document, Query::HasABrowsingContext) {
+        if !has_browsing_context(document) {
             return;
         }
 
@@ -686,7 +769,7 @@ impl EndState {
         //    navigation status whose id is the Document object's during-loading navigation ID for WebDriver BiDi,
         //    status is "complete", and url is the Document object's URL.
         // NB: The initial about:blank document of a navigable is not loaded by a navigation.
-        if !query(document, Query::IsInitialAboutBlank) {
+        if !has_loading_flag(document, DocumentLoadingFlag::IsInitialAboutBlank) {
             run(document, Operation::InvokeWebDriverBiDiLoadComplete);
         }
 
@@ -698,7 +781,7 @@ impl EndState {
         run(document, Operation::SetLoadEventEndTime);
 
         // 9. Assert: Document's page showing is false.
-        assert!(!query(document, Query::PageShowing));
+        assert!(!has_loading_flag(document, DocumentLoadingFlag::PageShowing));
 
         // 10. Set the Document's page showing to true.
         run(document, Operation::SetPageShowing);
@@ -720,7 +803,7 @@ impl EndState {
 
         // 10. If the Document's print when loaded flag is set, then run the printing steps.
         // NB: This runs inside the task queued above, like step 11; see there.
-        if query(document, Query::PrintWhenLoaded) {
+        if has_loading_flag(document, DocumentLoadingFlag::PrintWhenLoaded) {
             run(document, Operation::RunThePrintingSteps);
         }
     }
@@ -752,12 +835,12 @@ fn the_end(document: &NodeCell, parser: Option<&HtmlParser>, parser_generation: 
         return;
     }
 
-    let parser_host = parser.map_or(core::ptr::null_mut(), HtmlParser::host);
+    let document_parser = parser.map(NonNull::from);
 
     // INTEROP: Blink and WebKit keep a parser object associated with media documents, so parser identity prevents stale
     //          completion after document.open(). Ladybird's media documents are parserless, so also compare a generation
     //          that changes whenever a replacement parser is associated with the Document.
-    if parser_was_replaced(document, parser_host, parser_generation) {
+    if parser_was_replaced_or_aborted(document, document_parser, parser_generation) {
         return;
     }
 
@@ -782,7 +865,7 @@ fn the_end(document: &NodeCell, parser: Option<&HtmlParser>, parser_generation: 
     update_the_current_document_readiness(document, DocumentReadyState::Interactive);
 
     // INTEROP: Step 3 can run a readystatechange event handler which calls document.open(), so recheck after it returns.
-    if parser_was_replaced(document, parser_host, parser_generation) {
+    if parser_was_replaced_or_aborted(document, document_parser, parser_generation) {
         return;
     }
 
@@ -795,7 +878,7 @@ fn the_end(document: &NodeCell, parser: Option<&HtmlParser>, parser_generation: 
     // AD-HOC: Skip remaining steps when there's no browsing context.
     // This happens when parsing HTML via DOMParser or similar mechanisms.
     // Note: This diverges from the spec, which expects more steps to follow.
-    if !query(document, Query::HasABrowsingContext) {
+    if !has_browsing_context(document) {
         // Parsed via DOMParser, no need to wait for load events.
         update_the_current_document_readiness(document, DocumentReadyState::Complete);
         return;
@@ -806,13 +889,15 @@ fn the_end(document: &NodeCell, parser: Option<&HtmlParser>, parser_generation: 
         phase: Cell::new(Phase::WaitingForDeferredScripts),
         check_pending: Cell::new(false),
         fragment_target_awaiting_style_sheets: Cell::new(None),
-        parser: parser_host,
+        parser: document_parser,
         parser_generation,
         // SAFETY: The document is live.
         timeout: unsafe { web_html_the_end_start_timeout(document) },
     });
-    // SAFETY: The document is live, and takes over a reference to the state.
-    unsafe { web_html_the_end_set_document_state(document, Rc::into_raw(Rc::clone(&state)).cast()) };
+    node_of(document)
+        .document_core()
+        .parser_end_state()
+        .set(Some(Rc::clone(&state)));
     state.schedule_progress_check(document);
 }
 
@@ -831,9 +916,12 @@ pub(crate) fn run_the_end_without_an_html_parser(document: &NodeCell) {
 ///
 /// # Safety
 ///
-/// `parser` must be null or the live parser of the C++ HTMLParser that parsed `document`. Called on the main thread.
+/// `parser` must be null or live. Called on the main thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_the_end(document: &NodeCell, parser: Option<&HtmlParser>, parser_generation: u64) {
+    if let Some(parser) = parser {
+        assert!(parser.document() == node_of(document));
+    }
     the_end(document, parser, parser_generation);
 }
 
@@ -870,75 +958,63 @@ pub unsafe extern "C" fn rust_html_the_end_run_task(document: &NodeCell, timer: 
     }
 }
 
-/// The steps of the task of step 9 that web_html_the_end_finish_loading_while_delaying_the_load_event() runs.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_the_end_finish_loading(document: &NodeCell, state: &EndState) {
-    state.finish_loading(document);
-}
-
 /// Reports the steps of the Document's parser end state as stuck, if they are.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_html_the_end_timed_out(document: &NodeCell) {
-    // SAFETY: The document is live.
-    let state = unsafe { web_html_the_end_document_state(document) }.cast::<EndState>();
-    // SAFETY: The Document keeps its state alive, and nothing here calls into C++.
-    if let Some(state) = unsafe { state.as_ref() }
+    if let Some(state) = node_of(document).document_core().parser_end_state().get()
         && !matches!(state.phase.get(), Phase::Completed | Phase::Cancelled)
     {
         ak::dbgln!("HTMLParserEndState: timed out in phase {}", state.phase.get() as u8);
     }
 }
 
-/// Checks the progress of the parser end state `state` of `document` once the current task is done.
-///
-/// # Safety
-///
-/// `state` must be the parser end state of `document`. Called on the main thread.
+/// Checks the progress of the parser end state of `document`, if it has one, once the current task is done.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_the_end_schedule_progress_check(document: &NodeCell, state: &EndState) {
-    state.schedule_progress_check(document);
-}
-
-/// Cancels the parser end state `state`, and releases the Document's reference to it.
-///
-/// # Safety
-///
-/// `state` must be a reference that a Document took over from rust_html_the_end(), which is not used again.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_the_end_cancel(state: *const EndState) {
-    // SAFETY: Guaranteed by the caller.
-    let state = unsafe { Rc::from_raw(state) };
-    state.cancel();
-}
-
-/// Releases the Document's reference to its parser end state `state`.
-///
-/// # Safety
-///
-/// As for rust_html_the_end_cancel().
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_the_end_release(state: *const EndState) {
-    // SAFETY: Guaranteed by the caller.
-    drop(unsafe { Rc::from_raw(state) });
-}
-
-/// Visits the cells the parser end state `state` keeps alive with the GC::Cell::Visitor `visitor`.
-///
-/// # Safety
-///
-/// `visitor` must be a live visitor.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_the_end_visit_edges(state: &EndState, visitor: *mut c_void) {
-    // SAFETY: Guaranteed by the caller. The state keeps its parser, its timer and its fragment target alive, which are
-    //         live cells.
-    unsafe {
-        let mut visitor = Visitor::from_raw(visitor.cast::<GCVisitor>());
-        if let Some(parser) = NonNull::new(state.parser) {
-            visitor.visit_foreign_cell(parser);
-        }
-        visitor.visit_foreign_cell(state.timeout);
-        if let Some(target) = state.fragment_target_awaiting_style_sheets.get() {
-            visitor.visit_foreign_cell(target.cast());
-        }
+pub extern "C" fn rust_html_the_end_schedule_progress_check(document: &NodeCell) {
+    if let Some(state) = node_of(document).document_core().parser_end_state().get() {
+        state.schedule_progress_check(document);
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_html_the_end_has_dispatched_dom_content_loaded(document: &NodeCell) -> bool {
+    let document = node_of(document);
+    let core = document.document_core();
+    core.parser_end_state().get().is_some_and(|state| {
+        state.parser_generation == core.parser_generation()
+            && matches!(
+                state.phase.get(),
+                Phase::WaitingForASAPScripts | Phase::WaitingForLoadEventDelay | Phase::Completed
+            )
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_html_stop_loading_after_parsing(document: &NodeCell) {
+    if let Some(state) = node_of(document).document_core().parser_end_state().get() {
+        abort(document);
+        release_service_worker_jobs(document);
+        state.finish_loading(document);
+    }
+}
+
+pub(crate) fn abort(document: &NodeCell) {
+    cancel(document);
+    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
+    script::discard_pending_parser_scripts(&mut main_thread, document);
+}
+
+/// Cancels the parser end state of `document`, if it has one, which the Document then no longer has.
+pub(crate) fn cancel(document: &NodeCell) {
+    let document = node_of(document);
+    let core = document.document_core();
+    core.set_loading_flag(DocumentLoadingFlag::XmlParserActive, false);
+    if let Some(state) = core.parser_end_state().replace(None) {
+        state.cancel();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_html_the_end_cancel(document: &NodeCell) {
+    cancel(document);
 }

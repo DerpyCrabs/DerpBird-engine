@@ -159,8 +159,25 @@ pub struct RecordedDisplayList {
 
 impl RecordedDisplayList {
     /// The tape that holds `chunks` one after another, cut into them.
-    pub fn of_chunks<'a>(chunks: impl IntoIterator<Item = &'a Chunk>) -> Self {
-        let mut list = Self::default();
+    pub fn of_chunks<'a, I>(chunks: I) -> Self
+    where
+        I: IntoIterator<Item = &'a Chunk>,
+        I::IntoIter: Clone,
+    {
+        let chunks = chunks.into_iter();
+        // NB: The tape lives as long as its recording does, so it is allocated at its exact size rather than grown by
+        //     doubling, which would leave up to as much slack again in it.
+        let (byte_count, run_count, chunk_count) = chunks
+            .clone()
+            .filter(|chunk| !chunk.records.is_empty())
+            .fold((0, 0, 0), |(bytes, runs, count), chunk| {
+                (bytes + chunk.records.len(), runs + chunk.runs.len(), count + 1)
+            });
+        let mut list = Self {
+            bytes: Vec::with_capacity(byte_count),
+            command_runs: Vec::with_capacity(run_count),
+            chunks: Vec::with_capacity(chunk_count),
+        };
         for chunk in chunks {
             if chunk.records.is_empty() {
                 continue;
@@ -269,7 +286,12 @@ impl DisplayListBuilder {
             self.chunks.is_empty(),
             "a builder cuts its tape into chunks or takes them out, not both"
         );
-        Chunk::named(std::mem::take(&mut self.bytes), std::mem::take(&mut self.runs))
+        // NB: The chunk outlives the builder's tape, which would carry the slack of growing by doubling into it. So the
+        //     chunk gets an exact copy, and the tape keeps its capacity for the next chunk instead of growing anew.
+        let chunk = Chunk::named(self.bytes.as_slice().to_vec(), self.runs.as_slice().to_vec());
+        self.bytes.clear();
+        self.runs.clear();
+        chunk
     }
 
     /// Ends a chunk with what was appended since the last one ended, if anything was. What is appended next starts

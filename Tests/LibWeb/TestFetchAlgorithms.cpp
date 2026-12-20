@@ -54,8 +54,9 @@
 #include <LibWeb/Fetch/Infrastructure/Task.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
+#include <LibWeb/HTML/HTMLLinkElement.h>
 #include <LibWeb/HTML/NavigationParams.h>
-#include <LibWeb/HTML/PreloadEntry.h>
+#include <LibWeb/HTML/PotentialCORSRequest.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
@@ -385,6 +386,7 @@ TEST_CASE(each_stop_of_a_started_fetch_reaches_the_engine_for_its_fetch_id)
     Web::Fetch::Engine::FetchExecutorServices services {
         .event_loop = Core::EventLoop::current_weak(),
         .known_hsts_host_provider = Web::HTML::surrounding_agent().fetch_executor->known_hsts_host_provider(),
+        .authentication_entries = Web::HTML::surrounding_agent().fetch_executor->authentication_entries(),
         .preflight_cache = Web::HTML::surrounding_agent().fetch_executor->preflight_cache(),
     };
     auto fetch_executor = Web::Fetch::Engine::InlineFetchExecutor::create(move(services), make<CommandRecordingEngine>(reached));
@@ -908,6 +910,7 @@ public:
         Web::Fetch::Engine::FetchExecutorServices services {
             .event_loop = Core::EventLoop::current_weak(),
             .known_hsts_host_provider = agent.fetch_executor->known_hsts_host_provider(),
+            .authentication_entries = agent.fetch_executor->authentication_entries(),
             .preflight_cache = agent.fetch_executor->preflight_cache(),
         };
         auto recording_engine = make<CommandRecordingEngine>(commands, m_posted_commands);
@@ -942,10 +945,17 @@ public:
         }));
     }
 
+    // Sends RequestFinished as RequestServer, and runs the agent's tasks until the body's request has received it.
     void finish_request()
     {
         auto request_id = handle().request_id().value();
-        receive(MUST(Messages::RequestClient::RequestFinished::static_encode(request_id, 0, Requests::RequestTimingInfo {}, Optional<Requests::NetworkError> {})));
+        m_request_server.send(MUST(Messages::RequestClient::RequestFinished::static_encode(request_id, 0, Requests::RequestTimingInfo {}, Optional<Requests::NetworkError> {})));
+
+        auto weak_handle = handle().make_weak_ptr<NetworkTransportHandle>();
+        m_harness.run_tasks_until(GC::create_function(GC::Heap::the(), GC::captures(weak_handle), [](auto& weak_handle) {
+            auto handle = weak_handle.strong_ref();
+            return !handle || handle->request()->is_finished();
+        }));
     }
 
     // Hands the commands posted so far to a fetch engine, and runs them.
@@ -1234,6 +1244,75 @@ TEST_CASE(a_fetch_stopped_while_it_looks_up_a_known_hsts_host_is_stopped_once_it
     EXPECT_EQ(request_server.messages(), (Vector<ByteString> { "start 0 GET /looked-up", "stop 0" }));
 }
 
+TEST_CASE(a_fetch_that_stops_while_it_looks_up_an_authentication_entry_does_not_go_on)
+{
+    Core::EventLoop event_loop;
+    install_font_plugin();
+    FetchHarness harness;
+    auto commands = harness.record_commands();
+    StandInRequestServer request_server { harness };
+    request_server.hold_authentication_entry_lookups();
+
+    auto record = make_ref_counted<AlgorithmCalls>();
+    auto request = harness.create_request_for("http://127.0.0.1:8000/needs-credentials"sv);
+    request->set_credentials_mode(Request::CredentialsMode::Include);
+    auto controller = GC::make_root(harness.fetch(request, recording_responses(GC::Heap::the(), record)));
+    auto request_id = request_server.wait_for_request("GET"sv);
+    request_server.send_headers(request_id, 401, { { "WWW-Authenticate"sv, "Basic realm=\"test\""sv } });
+    request_server.wait_for_authentication_entry_lookup();
+
+    controller->stop_fetch();
+    harness.run_until_step(commands, "stop 1"sv);
+    request_server.answer_authentication_entry_lookups();
+    harness.run_until_step(commands, "end of fetch 1"sv);
+    harness.settle();
+
+    EXPECT(commands->steps.contains_slow("end of fetch 1"sv));
+    EXPECT(record->responses.is_empty());
+    for (auto const& message : request_server.messages())
+        EXPECT(!message.contains("PromptForCredentials"sv));
+}
+
+TEST_CASE(credentials_of_a_url_are_only_stored_once_the_server_accepts_them)
+{
+    Core::EventLoop event_loop;
+    install_font_plugin();
+    FetchHarness harness;
+    StandInRequestServer request_server { harness };
+    auto& heap = GC::Heap::the();
+
+    // Fetches a URL with credentials, whose server asks for them and then responds with the status.
+    auto fetch = [&](u32 status) {
+        auto record = make_ref_counted<AlgorithmCalls>();
+        auto request = harness.create_request_for("http://user:pass@127.0.0.1:8000/needs-credentials"sv);
+        request->set_credentials_mode(Request::CredentialsMode::Include);
+        (void)harness.fetch(request, recording_responses(heap, record));
+        auto request_id = request_server.wait_for_request("GET"sv);
+        request_server.send_headers(request_id, 401, { { "WWW-Authenticate"sv, "Basic realm=\"test\""sv } });
+        request_server.send_finished(request_id);
+
+        // NB: A 421 is fetched again on a new connection, by the fetch for the challenge and then by the first fetch.
+        auto request_count = status == 421 ? 3 : 1;
+        for (auto index = 0; index < request_count; ++index) {
+            request_id = request_server.wait_for_request("GET"sv);
+            request_server.send_headers(request_id, status);
+            request_server.send_finished(request_id);
+        }
+        harness.run_tasks_until(GC::create_function(heap, GC::captures(request), [](auto& request) { return request->done(); }));
+        harness.settle();
+    };
+    auto stores_the_credentials = [&] {
+        return any_of(request_server.messages(), [](auto const& message) { return message.contains("StoreUrlCredentials"sv); });
+    };
+
+    fetch(407);
+    EXPECT(!stores_the_credentials());
+    fetch(421);
+    EXPECT(!stores_the_credentials());
+    fetch(200);
+    EXPECT(stores_the_credentials());
+}
+
 TEST_CASE(a_redirect_whose_fetch_stops_while_it_looks_up_a_known_hsts_host_is_not_fetched)
 {
     Core::EventLoop event_loop;
@@ -1438,6 +1517,7 @@ TEST_CASE(cors_preflight_cache_entries_are_used_and_cleared_only_in_their_sessio
         Web::Fetch::Engine::FetchExecutorServices services {
             .event_loop = Core::EventLoop::current_weak(),
             .known_hsts_host_provider = agent.fetch_executor->known_hsts_host_provider(),
+            .authentication_entries = agent.fetch_executor->authentication_entries(),
             .preflight_cache = move(cache),
         };
         return Web::Fetch::Engine::InlineFetchExecutor::create(move(services), make<Web::Fetch::Fetching::FetchEngine>(agent.network_activity_observers, make<Web::Fetch::Engine::FetchEngineRecords::Agent>()));
@@ -1531,53 +1611,22 @@ TEST_CASE(a_fetch_stopped_or_aborted_before_its_response_ends_without_a_handover
     EXPECT(!is_rooted(aborted->token()));
 }
 
-namespace {
-
-// A fetch that waits for a preload, which a test names once it has started, and each time the preload resolved it.
-struct WaitingFetch : RefCounted<WaitingFetch> {
-    GC_HOLDS_NO_CELL_EDGES;
-
-    Optional<Web::Fetch::Infrastructure::FetchControllerToken> token;
-    Vector<ByteString> resolutions;
-};
-
+// Starts a preload of the URL, as a Link header does.
+static NEVER_INLINE Web::Fetch::Infrastructure::FetchControllerToken start_preload(FetchHarness const& harness, StringView url)
+{
+    auto headers = HTTP::HeaderList::create({ { "Link"sv, ByteString::formatted("<{}>; rel=preload; as=fetch", url) } });
+    harness.with_execution_context([&] {
+        Web::HTML::HTMLLinkElement::process_link_headers(*harness.document, move(headers), harness.document->url(), Web::HTML::HTMLLinkElement::LinkHeaderPhase::PreMedia);
+    });
+    return harness.settings->fetch_group().last()->fetch_controller()->token();
 }
 
-// A preload of the URL, as HTMLLinkElement::preload makes one: once its body has been read, its entry keeps the
-// response, or gives it to the fetch waiting on the entry. Stopping it cancels its entry.
-static NEVER_INLINE Web::Fetch::Infrastructure::FetchControllerToken start_preload(FetchHarness const& harness, StringView url, NonnullRefPtr<WaitingFetch> const& waiting_fetch)
+// A request that a preload of the URL gives its response to.
+static NonnullRefPtr<Request> create_request_for_preload(FetchHarness const& harness, StringView url)
 {
-    auto entry = Web::HTML::PreloadEntry::create();
-    auto request = harness.create_request_for(url);
-    FetchAlgorithms::Input input { Web::Fetch::Engine::BodyIntent::ConsumeForCallback };
-    input.process_response_consume_body = GC::create_function(GC::Heap::the(), GC::captures(entry, waiting_fetch), [](auto& entry, auto& waiting_fetch, GC::Ref<ResponseView> response_view, FetchAlgorithms::BodyBytes body_bytes) {
-        auto response = response_view->record()->clone();
-        if (auto* byte_sequence = body_bytes.get_pointer<Core::ImmutableBytes>())
-            response->unsafe_response()->set_body(Web::Fetch::Infrastructure::ResponseBody::from_bytes(*byte_sequence));
-        else
-            response = Response::network_error("Expected preload response to contain a body"_string);
-
-        if (!entry->on_response_available) {
-            if (!entry->cancelled)
-                entry->response = response;
-            return;
-        }
-        auto on_response_available = entry->on_response_available;
-        entry->on_response_available = nullptr;
-        on_response_available->function()(response);
-        auto waiting_fetch_is_rooted = waiting_fetch->token.has_value() && is_rooted(*waiting_fetch->token);
-        waiting_fetch->resolutions.append(ByteString::formatted("resolved by the preload's response, rooted: {}", waiting_fetch_is_rooted));
-    });
-    auto controller = harness.fetch(request, move(input));
-    entry->controller = controller;
-    controller->set_stop_steps(GC::create_function(GC::Heap::the(), GC::captures(entry, waiting_fetch), [](auto& entry, auto& waiting_fetch) {
-        auto has_a_waiting_fetch = entry->on_response_available && !entry->response;
-        entry->cancel();
-        if (has_a_waiting_fetch)
-            waiting_fetch->resolutions.append("resolved by a cancelled preload");
-    }));
-    harness.document->map_of_preloaded_resources().set(Web::HTML::create_a_preload_key(*request), entry);
-    return controller->token();
+    auto request = Web::HTML::create_potential_CORS_request(URL::Parser::basic_parse(url).release_value(), {}, Web::HTML::CORSSettingAttribute::NoCORS);
+    request->set_client(harness.settings->address());
+    return request;
 }
 
 static void run_until_handed_over(FetchHarness const& harness, Web::Fetch::Infrastructure::FetchControllerToken token)
@@ -1601,14 +1650,12 @@ TEST_CASE(a_fetch_waiting_for_a_preload_is_resumed_by_its_engine)
     auto commands = harness.record_commands();
     StandInRequestServer request_server { harness };
 
-    auto waiting_fetch = make_ref_counted<WaitingFetch>();
-    (void)start_preload(harness, "http://127.0.0.1:8000/preloaded"sv, waiting_fetch);
+    (void)start_preload(harness, "http://127.0.0.1:8000/preloaded"sv);
     auto preload_id = request_server.wait_for_request("GET"sv);
 
     auto record = make_ref_counted<AlgorithmCalls>();
-    auto request = harness.create_request_for("http://127.0.0.1:8000/preloaded"sv);
+    auto request = create_request_for_preload(harness, "http://127.0.0.1:8000/preloaded"sv);
     auto controller = GC::make_root(harness.fetch(request, recording_responses(GC::Heap::the(), record)));
-    waiting_fetch->token = controller->token();
     run_until_waiting_for_preload(harness, commands);
     EXPECT(is_rooted(controller->token()));
 
@@ -1616,7 +1663,6 @@ TEST_CASE(a_fetch_waiting_for_a_preload_is_resumed_by_its_engine)
     request_server.send_headers(preload_id, 200);
     request_server.send_finished(preload_id);
     harness.run_until_responses(record, 1);
-    EXPECT_EQ(waiting_fetch->resolutions, (Vector<ByteString> { "resolved by the preload's response, rooted: true" }));
     EXPECT(!record->responses[0]->is_network_error());
     harness.run_until_step(commands, "end of fetch 2"sv);
     EXPECT(commands->steps.contains_slow("preload response resolved 2"sv));
@@ -1700,14 +1746,12 @@ TEST_CASE(a_fetch_aborted_while_it_waits_for_a_preload_ends_there)
     auto commands = harness.record_commands();
     StandInRequestServer request_server { harness };
 
-    auto waiting_fetch = make_ref_counted<WaitingFetch>();
-    (void)start_preload(harness, "http://127.0.0.1:8000/preloaded"sv, waiting_fetch);
+    (void)start_preload(harness, "http://127.0.0.1:8000/preloaded"sv);
     auto preload_id = request_server.wait_for_request("GET"sv);
 
     auto record = make_ref_counted<AlgorithmCalls>();
-    auto request = harness.create_request_for("http://127.0.0.1:8000/preloaded"sv);
+    auto request = create_request_for_preload(harness, "http://127.0.0.1:8000/preloaded"sv);
     auto controller = GC::make_root(harness.fetch(request, recording_responses(GC::Heap::the(), record)));
-    waiting_fetch->token = controller->token();
     run_until_waiting_for_preload(harness, commands);
     harness.with_execution_context([&] { controller->abort(*harness.settings); });
     harness.run_until_step(commands, "end of fetch 2"sv);
@@ -1718,7 +1762,7 @@ TEST_CASE(a_fetch_aborted_while_it_waits_for_a_preload_ends_there)
     request_server.send_finished(preload_id);
     harness.run_until_step(commands, "end of fetch 1"sv);
     harness.settle();
-    EXPECT_EQ(waiting_fetch->resolutions, (Vector<ByteString> { "resolved by the preload's response, rooted: false" }));
+    EXPECT(commands->steps.contains_slow("preload response resolved 2"sv));
     EXPECT(record->responses.is_empty());
 }
 
@@ -1731,7 +1775,7 @@ struct HeldWaitingFetch {
 // abort stops them. It runs away from the test's own stack frame, so a conservative scan of it finds no controller.
 static NEVER_INLINE HeldWaitingFetch wait_for_a_preload_then_stop_both(FetchHarness const& harness, NonnullRefPtr<ReachedSteps> const& commands, StringView url, Web::Fetch::Infrastructure::FetchControllerToken preload_token, NonnullRefPtr<AlgorithmCalls> const& record)
 {
-    auto request = harness.create_request_for(url);
+    auto request = create_request_for_preload(harness, url);
     auto controller = harness.fetch(request, recording_responses(GC::Heap::the(), record));
     run_until_waiting_for_preload(harness, commands);
     harness.with_execution_context([&] {
@@ -1752,8 +1796,7 @@ static void stop_a_fetch_waiting_for_a_preload_and_the_preload(bool preload_body
     StandInRequestServer request_server { harness };
     auto& heap = GC::Heap::the();
 
-    auto waiting_fetch = make_ref_counted<WaitingFetch>();
-    auto preload_token = start_preload(harness, "http://127.0.0.1:8000/preloaded"sv, waiting_fetch);
+    auto preload_token = start_preload(harness, "http://127.0.0.1:8000/preloaded"sv);
     auto preload_id = request_server.wait_for_request("GET"sv);
     if (preload_body_in_flight) {
         request_server.send_headers(preload_id, 200);
@@ -1769,7 +1812,6 @@ static void stop_a_fetch_waiting_for_a_preload_and_the_preload(bool preload_body
     harness.settle();
     EXPECT_EQ(commands->steps, (Vector<ByteString> { "start fetch 1", "start fetch 2", "stop 1", "preload response resolved 2", "stop 2", "end of fetch 1", "end of fetch 2" }));
     EXPECT_EQ(request_server.messages(), (Vector<ByteString> { "start 0 GET /preloaded", "stop 0" }));
-    EXPECT_EQ(waiting_fetch->resolutions, (Vector<ByteString> { "resolved by a cancelled preload" }));
     EXPECT(record->responses.is_empty());
     EXPECT(!is_rooted(waiting.token));
 
@@ -1802,17 +1844,15 @@ TEST_CASE(a_fetch_whose_main_fetch_never_waits_for_its_preload_ignores_the_prelo
     auto commands = harness.record_commands();
     StandInRequestServer request_server { harness };
 
-    auto waiting_fetch = make_ref_counted<WaitingFetch>();
-    auto preload_token = start_preload(harness, "http://127.0.0.1:8000/preloaded"sv, waiting_fetch);
+    auto preload_token = start_preload(harness, "http://127.0.0.1:8000/preloaded"sv);
     (void)request_server.wait_for_request("GET"sv);
 
     // The fetch's start and the preload's cancellation reach the engine before main fetch hands over its network error.
     auto record = make_ref_counted<AlgorithmCalls>();
-    auto request = harness.create_request_for("http://127.0.0.1:8000/preloaded"sv);
+    auto request = create_request_for_preload(harness, "http://127.0.0.1:8000/preloaded"sv);
     request->set_local_urls_only(true);
     harness.with_execution_context([&] {
-        auto controller = harness.fetch(request, recording_responses(GC::Heap::the(), record));
-        waiting_fetch->token = controller->token();
+        (void)harness.fetch(request, recording_responses(GC::Heap::the(), record));
         find_controller(preload_token)->stop_fetch();
     });
 
@@ -1820,7 +1860,7 @@ TEST_CASE(a_fetch_whose_main_fetch_never_waits_for_its_preload_ignores_the_prelo
     EXPECT(record->responses[0]->is_network_error());
     harness.run_until_step(commands, "end of fetch 2"sv);
     harness.settle();
-    EXPECT_EQ(waiting_fetch->resolutions, (Vector<ByteString> { "resolved by a cancelled preload" }));
+    EXPECT(commands->steps.contains_slow("preload response resolved 2"sv));
     EXPECT_EQ(request_server.messages(), (Vector<ByteString> { "start 0 GET /preloaded", "stop 0" }));
 }
 
@@ -1832,8 +1872,7 @@ static void stop_the_preload_a_fetch_waits_for(bool preload_body_in_flight)
     auto commands = harness.record_commands();
     StandInRequestServer request_server { harness };
 
-    auto waiting_fetch = make_ref_counted<WaitingFetch>();
-    auto preload_token = start_preload(harness, "http://127.0.0.1:8000/preloaded"sv, waiting_fetch);
+    auto preload_token = start_preload(harness, "http://127.0.0.1:8000/preloaded"sv);
     auto preload_id = request_server.wait_for_request("GET"sv);
     if (preload_body_in_flight) {
         request_server.send_headers(preload_id, 200);
@@ -1841,9 +1880,8 @@ static void stop_the_preload_a_fetch_waits_for(bool preload_body_in_flight)
     }
 
     auto record = make_ref_counted<AlgorithmCalls>();
-    auto request = harness.create_request_for("http://127.0.0.1:8000/preloaded"sv);
+    auto request = create_request_for_preload(harness, "http://127.0.0.1:8000/preloaded"sv);
     auto controller = GC::make_root(harness.fetch(request, recording_responses(GC::Heap::the(), record)));
-    waiting_fetch->token = controller->token();
     run_until_waiting_for_preload(harness, commands);
 
     // The preload's stop cancels its entry, and the waiting fetch fetches on its own, and reports its own timing.
@@ -1853,7 +1891,7 @@ static void stop_the_preload_a_fetch_waits_for(bool preload_body_in_flight)
     request_server.send_headers(own_id, 200);
     request_server.send_finished(own_id);
     harness.run_until_responses(record, 1);
-    EXPECT_EQ(waiting_fetch->resolutions, (Vector<ByteString> { "resolved by a cancelled preload" }));
+    EXPECT(commands->steps.contains_slow("preload response resolved 2"sv));
     EXPECT(!record->responses[0]->is_network_error());
     harness.run_until_step(commands, "end of fetch 2"sv);
     EXPECT(!is_rooted(controller->token()));
@@ -2392,6 +2430,7 @@ TEST_CASE(a_webdriver_bidi_answer_with_credentials_fetches_the_request_again_wit
     auto controller = GC::make_root(harness.fetch(request, recording_responses(GC::Heap::the(), record)));
     auto first_request_id = request_server.wait_for_request("GET"sv);
     request_server.send_headers(first_request_id, 401, { { "WWW-Authenticate"sv, "Basic realm=\"test\""sv } });
+    request_server.wait_for_authentication_entry_lookup();
     auto intercepted = run_until_intercepted(harness, reported, controller->token());
 
     auto params = MUST(JsonValue::from_string(R"({"credentials":{"type":"password","username":"user","password":"pass"},"headers":[{"name":"X-Overridden","value":{"type":"string","value":"1"}}]})"sv)).as_object();
@@ -2474,6 +2513,88 @@ TEST_CASE(a_request_s_http_cache_keeps_a_memory_cache_only_once_it_stores_a_resp
 
     fetch("http://127.0.0.1:8000/stored"sv, "max-age=3600"sv);
     EXPECT_EQ(Web::Fetch::Fetching::http_memory_cache_partition_count_for_testing(), 1u);
+}
+
+TEST_CASE(a_response_that_varies_on_authorization_is_only_stored_for_a_request_with_the_header)
+{
+    Core::EventLoop event_loop;
+    install_font_plugin();
+    FetchHarness harness;
+    StandInRequestServer request_server { harness };
+    auto& heap = GC::Heap::the();
+    auto memory_cache_was_enabled = Web::Fetch::Fetching::http_memory_cache_enabled();
+    Web::Fetch::Fetching::set_http_memory_cache_enabled(true);
+    ScopeGuard restore_memory_cache = [&] {
+        Web::Fetch::Fetching::clear_http_memory_cache_entries();
+        Web::Fetch::Fetching::set_http_memory_cache_enabled(memory_cache_was_enabled);
+    };
+    Web::Fetch::Fetching::clear_http_memory_cache_entries();
+
+    auto origin = URL::Parser::basic_parse("http://127.0.0.1:8000/"sv)->origin();
+    harness.document->set_origin(origin);
+    harness.document->relevant_settings_object().top_level_origin = origin;
+
+    auto fetch = [&](StringView url, Optional<StringView> authorization) {
+        auto record = make_ref_counted<AlgorithmCalls>();
+        auto request = harness.create_request_for(url);
+        if (authorization.has_value())
+            request->header_list()->set({ "Authorization"sv, *authorization });
+        (void)harness.fetch(request, recording_responses(heap, record));
+        auto request_id = request_server.wait_for_request("GET"sv);
+        request_server.send_headers(request_id, 200, { { "Cache-Control"sv, "max-age=3600"sv }, { "Vary"sv, "Authorization"sv } });
+        request_server.send_finished(request_id);
+        harness.run_tasks_until(GC::create_function(heap, GC::captures(request), [](auto& request) { return request->done(); }));
+        harness.settle();
+    };
+
+    fetch("http://127.0.0.1:8000/varies"sv, {});
+    EXPECT_EQ(Web::Fetch::Fetching::http_memory_cache_partition_count_for_testing(), 0u);
+
+    fetch("http://127.0.0.1:8000/varies"sv, "Bearer token"sv);
+    EXPECT_EQ(Web::Fetch::Fetching::http_memory_cache_partition_count_for_testing(), 1u);
+}
+
+TEST_CASE(a_response_that_varies_on_authorization_replaces_the_stored_response_of_a_request_without_the_header)
+{
+    Core::EventLoop event_loop;
+    install_font_plugin();
+    FetchHarness harness;
+    StandInRequestServer request_server { harness };
+    auto& heap = GC::Heap::the();
+    auto memory_cache_was_enabled = Web::Fetch::Fetching::http_memory_cache_enabled();
+    Web::Fetch::Fetching::set_http_memory_cache_enabled(true);
+    ScopeGuard restore_memory_cache = [&] {
+        Web::Fetch::Fetching::clear_http_memory_cache_entries();
+        Web::Fetch::Fetching::set_http_memory_cache_enabled(memory_cache_was_enabled);
+    };
+    Web::Fetch::Fetching::clear_http_memory_cache_entries();
+
+    auto origin = URL::Parser::basic_parse("http://127.0.0.1:8000/"sv)->origin();
+    harness.document->set_origin(origin);
+    harness.document->relevant_settings_object().top_level_origin = origin;
+
+    // Fetches the URL, whose response has the headers if it is from the network. Returns whether it is a stored one.
+    auto fetch = [&](HTTP::CacheMode cache_mode, Optional<Vector<HTTP::Header>> network_response_headers) {
+        auto record = make_ref_counted<AlgorithmCalls>();
+        auto request = harness.create_request_for("http://127.0.0.1:8000/replaced"sv);
+        request->set_cache_mode(cache_mode);
+        (void)harness.fetch(request, recording_responses(heap, record));
+        if (network_response_headers.has_value()) {
+            auto request_id = request_server.wait_for_request("GET"sv);
+            request_server.send_headers(request_id, 200, network_response_headers.release_value());
+            request_server.send_finished(request_id);
+        }
+        harness.run_until_responses(record, 1);
+        harness.run_tasks_until(GC::create_function(heap, GC::captures(request), [](auto& request) { return request->done(); }));
+        harness.settle();
+        return record->responses[0]->record()->unsafe_response()->cache_state() == Response::CacheState::Local;
+    };
+
+    EXPECT(!fetch(HTTP::CacheMode::Default, Vector<HTTP::Header> { { "Cache-Control"sv, "max-age=3600"sv } }));
+    EXPECT(fetch(HTTP::CacheMode::Default, {}));
+
+    EXPECT(!fetch(HTTP::CacheMode::Reload, Vector<HTTP::Header> { { "Cache-Control"sv, "max-age=3600"sv }, { "Vary"sv, "Authorization"sv } }));
+    EXPECT(!fetch(HTTP::CacheMode::Default, Vector<HTTP::Header> {}));
 }
 
 TEST_CASE(a_stored_response_keeps_the_body_bytes_that_arrived_before_its_headers)

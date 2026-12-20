@@ -59,7 +59,6 @@ decltype(auto) invoke_first_available_static(FirstCall&& first_call, SecondCall&
 // Libraries/LibWeb/Bindings/Rust/src/bindings/wrapper.rs.
 extern "C" {
 void* web_bindings_main_world_wrapper_settings_object(Wrappable const*);
-void web_bindings_invalidate_property_lookup_caches_of_main_world_wrapper(Wrappable*);
 void web_bindings_clear_cached_accessor_value_of_main_world_wrapper(Wrappable*, u8 const* name, size_t name_length);
 void web_bindings_preserve_main_world_wrapper_of_node(DOM::Node*);
 // Sets up the web interfaces of a global in the realm of its wrapper in the main world, whose global object that
@@ -212,7 +211,7 @@ protected:
 private:
     // NB: The flag of the embedder flags of the cell that says that the wrapper in the main world is preserved, which
     //     the Rust bindings set (Libraries/LibWeb/Bindings/Rust/src/bindings/wrapper.rs), and which this reads to visit
-    //     the wrapper. DOM::EventTarget keeps one more flag there, RustFFI::WRAPPABLE_IS_EVENT_TARGET_THAT_IS_NO_NODE.
+    //     the wrapper. DOM::EventTarget also keeps a flag there.
     static constexpr u8 main_world_wrapper_is_preserved_flag = 1 << 0;
 
     bool main_world_wrapper_is_preserved() const { return embedder_flags() & main_world_wrapper_is_preserved_flag; }

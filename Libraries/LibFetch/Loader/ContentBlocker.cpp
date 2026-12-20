@@ -324,11 +324,59 @@ bool ContentBlocker::is_filtered(URL::URL const& url, URL::URL const& source_url
     return check(url, source_url, resource_type, method).blocked;
 }
 
+static ByteString take_rust_string(ContentBlocking::FFI::ContentBlockerString string)
+{
+    if (!string.data)
+        return {};
+    ByteString result { reinterpret_cast<char const*>(string.data), string.length };
+    ContentBlocking::FFI::rust_content_blocker_free_string(string.data, string.length);
+    return result;
+}
+
 static ByteString serialized_top_context(URL::URL const& url, URL::URL const& source, ContentBlocker::ResourceType type, Optional<URL::URL> const& top)
 {
     // A top-level navigation establishes its own context, including redirects.
     auto context = type == ContentBlocker::ResourceType::Document ? url : top.value_or(source);
     return serialized_url_for_matching(ContentBlocker::source_url_for_matching(context));
+}
+
+ByteString ContentBlocker::csp_directives(URL::URL const& url, URL::URL const& source_url, ResourceType resource_type, StringView method) const
+{
+    if (!has_rules() || (resource_type != ResourceType::Document && resource_type != ResourceType::Subdocument))
+        return {};
+
+    auto url_string = serialized_url_for_matching(url);
+    auto source_url_string = serialized_url_for_matching(source_url_for_matching(source_url));
+    auto request_type = resource_type_to_adblock_request_type(resource_type);
+
+    MutexLocker locker(m_mutex);
+    return take_rust_string(ContentBlocking::FFI::rust_content_blocker_csp_directives(m_engine.load(), url_string.bytes(), source_url_string.bytes(), request_type.bytes(), method.bytes()));
+}
+
+ContentBlocker::Result ContentBlocker::check_request(URL::URL const& url, URL::URL const& source_url, ResourceType resource_type, StringView method) const
+{
+    if (!has_rules() || url.scheme() == "data"sv)
+        return {};
+
+    auto url_string = serialized_url_for_matching(url);
+    auto source_url_string = serialized_url_for_matching(source_url_for_matching(source_url));
+    auto request_type = resource_type_to_adblock_request_type(resource_type);
+    auto top_context = serialized_top_context(url, source_url, resource_type, {});
+
+    auto result = [&] {
+        MutexLocker locker(m_mutex);
+        return ContentBlocking::FFI::rust_content_blocker_check(m_engine.load(), url_string.bytes(), source_url_string.bytes(), request_type.bytes(), method.bytes(), top_context.bytes(), {});
+    }();
+
+    ContentBlocking::FFI::rust_content_blocker_free_string(result.matched_rule.data, result.matched_rule.length);
+    auto take_url = [](ContentBlocking::FFI::ContentBlockerString string) -> Optional<URL::URL> {
+        if (!string.data)
+            return {};
+        auto parsed = URL::Parser::basic_parse(StringView { reinterpret_cast<char const*>(string.data), string.length });
+        ContentBlocking::FFI::rust_content_blocker_free_string(string.data, string.length);
+        return parsed;
+    };
+    return { result.blocked, take_url(result.rewritten_url), take_url(result.redirect_data_url) };
 }
 
 ContentBlocker::Decision ContentBlocker::check(URL::URL const& url, URL::URL const& source_url, ResourceType resource_type, StringView method, Optional<URL::URL> const& top_url, StringView ip_addresses) const
@@ -340,8 +388,7 @@ ContentBlocker::Decision ContentBlocker::check(URL::URL const& url, URL::URL con
         return {};
 
     auto url_string = serialized_url_for_matching(url);
-    auto normalized_source_url = source_url_for_matching(source_url);
-    auto source_url_string = serialized_url_for_matching(normalized_source_url);
+    auto source_url_string = serialized_url_for_matching(source_url_for_matching(source_url));
     auto request_type = resource_type_to_adblock_request_type(resource_type);
 
     auto top_context = serialized_top_context(url, source_url, resource_type, top_url);
@@ -853,6 +900,38 @@ ContentBlocker::ResourceType ContentBlocker::resource_type_from_fetch_metadata(O
     }
 
     return ResourceType::Other;
+}
+
+// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/webRequest/ResourceType
+StringView ContentBlocker::web_request_type_from_fetch_metadata(Optional<Fetch::Infrastructure::Request::Destination> const& destination, Optional<Fetch::Infrastructure::Request::InitiatorType> const& initiator_type, Fetch::Infrastructure::Request::Mode mode)
+{
+    using Fetch::Infrastructure::Request;
+    // NB: The webRequest API tells apart some types that the content blocker does not.
+    if (destination.has_value()) {
+        switch (*destination) {
+        case Request::Destination::Manifest:
+            return "web_manifest"sv;
+        case Request::Destination::Report:
+            return "csp_report"sv;
+        case Request::Destination::XSLT:
+            return "xslt"sv;
+        default:
+            break;
+        }
+    } else if (initiator_type == Request::InitiatorType::Beacon) {
+        return "beacon"sv;
+    }
+
+    auto type = resource_type_from_fetch_metadata(destination, initiator_type, mode);
+    switch (type) {
+    case ResourceType::Document:
+        return "main_frame"sv;
+    case ResourceType::Subdocument:
+        return "sub_frame"sv;
+    default:
+        // NB: The other types have the names that the content blocker gives them.
+        return resource_type_to_adblock_request_type(type);
+    }
 }
 
 URL::URL ContentBlocker::source_url_for_matching(URL::URL const& source_url)

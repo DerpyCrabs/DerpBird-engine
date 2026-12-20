@@ -13,7 +13,7 @@ use super::bridge::{
     FfiDocumentStyleComputationInputs, FfiStyleDelta, FfiStyleInvalidationField, element_adjustment_fact,
 };
 use super::fast_hash::FastMap as HashMap;
-use super::input_types::STYLE_REACTION_RECOMPUTE_STYLE;
+
 use super::layout_style::DerivedStyleRecord;
 use super::tree::StyleNodeID;
 use crate::css::computed_value_views::ComputedValuesView;
@@ -422,24 +422,7 @@ impl HoverWave {
     /// Each element row of the wave with the rows of its pseudo-elements, but those of elements the engine answered as
     /// hidden, which need no style until a read or a reveal asks.
     pub(crate) fn element_rows(&self) -> impl Iterator<Item = (FfiStyleDelta, &[FfiStyleDelta])> + '_ {
-        let rows = &self.rows;
-        let mut index = 0;
-        std::iter::from_fn(move || {
-            while index < rows.len() {
-                let row = rows[index];
-                let pseudo_elements = rows[index + 1..]
-                    .iter()
-                    .take_while(|pseudo| pseudo.style_node == row.style_node && pseudo.pseudo_kind != u8::MAX)
-                    .count();
-                let pseudo_rows = &rows[index + 1..index + 1 + pseudo_elements];
-                index += 1 + pseudo_elements;
-                if row.pseudo_kind != u8::MAX {
-                    continue;
-                }
-                return Some((row, pseudo_rows));
-            }
-            None
-        })
+        FfiStyleDelta::element_groups(&self.rows).map(|group| (group[0], &group[1..]))
     }
 }
 
@@ -522,7 +505,7 @@ impl StyleEngine {
         // SAFETY: Guaranteed by the caller.
         let output = unsafe { super::bridge::run_style_update(self, root, inputs) };
         self.defer_atom_sweep(false);
-        let mut rows = output.answers().to_vec();
+        let mut rows = output.rows;
         self.answer_hover_row_damage(&mut rows);
         // The host runs the transition step of an element that runs transitions as it installs a record that moves it,
         // whatever the row owes: a step toward a style that declares none still ends them. So does the render owner,
@@ -543,7 +526,7 @@ impl StyleEngine {
             }
         }
         let mut installable =
-            output.reclaimed_style_atoms().is_empty() && rows.iter().all(|row| self.hover_row_refusal(row).is_none());
+            output.reclaimed_style_atoms.is_empty() && rows.iter().all(|row| self.hover_row_refusal(row).is_none());
         let mut refusal = None;
         // A scroll container that snaps snaps again as the content the host lays out moves, which the render owner
         // leaves to the host.
@@ -745,6 +728,9 @@ impl StyleEngine {
         if self.hover_row_moves_images(row) {
             return Some("images the host loads");
         }
+        if self.is_in_svg_resource(node, super::bridge::element_construction_fact::IS_SVG_MARKER_ELEMENT) {
+            return Some("marker content the host restyles under every reference");
+        }
         if self.hover_row_moves_svg_references(row) {
             return Some("SVG references the host publishes");
         }
@@ -752,7 +738,7 @@ impl StyleEngine {
     }
 
     /// Whether `row` may move what the host publishes of the SVG resources its element's style names: its mask, clip
-    /// path, fill and stroke. Only a paint server or a mask or clip path names one.
+    /// path, fill, stroke and markers.
     fn hover_row_moves_svg_references(&self, row: &FfiStyleDelta) -> bool {
         use crate::css::computed_value_types::SVG_PAINT_URL;
         use crate::css::computed_value_views::ComputedValuesView;
@@ -763,19 +749,20 @@ impl StyleEngine {
         let Some(new) = view(row.new_style_record) else {
             return true;
         };
+        let markers_changed = |old: ComputedValuesView<'_>| {
+            let old = old.inherited_svg();
+            let new = new.inherited_svg();
+            old.marker_start != new.marker_start || old.marker_mid != new.marker_mid || old.marker_end != new.marker_end
+        };
         // A first style, below an element the host did not display, publishes what the new record names alone.
         if row.old_style_record == 0 {
-            use crate::css::computed_values::GroupPayloadRef;
-            use crate::css::table_group_builder::group_index;
-            // SAFETY: The mask payload is the record's, which stays live while the row is read.
-            let masks = unsafe { GroupPayloadRef::new(group_index::MASK, std::ptr::from_ref(new.mask()).cast()) }
-                .is_none_or(|mask| !mask.holds_the_defaults());
-            return paints_a_server(new) || masks;
+            let initial = ComputedValuesView::of(self.default_groups().groups());
+            return paints_a_server(new) || markers_changed(initial) || initial.mask() != new.mask();
         }
         let Some(old) = view(row.old_style_record) else {
             return true;
         };
-        paints_a_server(old) || paints_a_server(new) || !std::ptr::eq(old.mask(), new.mask())
+        paints_a_server(old) || paints_a_server(new) || markers_changed(old) || !std::ptr::eq(old.mask(), new.mask())
     }
 
     /// Whether `row` moves its element to a record that holds other images than the one it held, which the host loads
@@ -792,8 +779,7 @@ impl StyleEngine {
         ) else {
             return true;
         };
-        // SAFETY: Published style-group payloads stay live while their records do.
-        unsafe { crate::css::computed_values::style_group_payloads_move_image_values(&old.pointers(), &new.pointers()) }
+        new.image_values_differ_from(Some(old))
     }
 
     /// Whether `record` makes its element a list item, which generates a marker.
@@ -860,27 +846,13 @@ impl StyleEngine {
         let mut installs = Vec::new();
         for (row, pseudo_rows) in wave.element_rows() {
             let node = StyleNodeID::from_raw(row.style_node).expect("an installable row names a style node");
+            // The row answers the element's pending input even when the box keeps its composition.
+            self.consume_element_style_input(node);
             if hover_row_keeps_a_composed_record(&row) && pseudo_rows.is_empty() {
-                // As the host installs such a row: the record answers what the element owes. The composition stands as
-                // the host made it.
-                self.absorb_element_style_input(node, row.reaction, row.inherited_style_groups);
-                self.consume_element_style_input(node);
                 continue;
             }
-            let (mut reaction, mut inherited_style_groups) = (row.reaction, row.inherited_style_groups);
-            // A reaction a row before this one derived for the element joins the element's own, as it covers it.
-            let absorbed = self.absorb_element_style_input(node, reaction, inherited_style_groups);
-            if absorbed != 0 {
-                reaction = absorbed as u8;
-                inherited_style_groups = (absorbed >> 8) as u8;
-            }
-            self.consume_element_style_input(node);
             let install = HoverInstall {
-                element: FfiStyleDelta {
-                    reaction,
-                    inherited_style_groups,
-                    ..row
-                },
+                element: row,
                 pseudo_elements: pseudo_rows.iter().copied().collect(),
             };
             for record in install.records() {
@@ -900,11 +872,7 @@ impl StyleEngine {
         let _ = self.discard_style_update_outputs();
         for (row, _) in wave.element_rows() {
             if let Some(node) = StyleNodeID::from_raw(row.style_node) {
-                self.record_derived_element_style_input(
-                    node,
-                    row.reaction | STYLE_REACTION_RECOMPUTE_STYLE,
-                    row.inherited_style_groups,
-                );
+                self.record_derived_element_style_input(node, row.reaction(), 0);
             }
         }
     }

@@ -1,0 +1,29 @@
+<!doctype html>
+<script src="../include.js"></script>
+<script src="auth-required-helpers.js"></script>
+<script>
+    // Credentials answer a request that includes credentials and that the user could be asked to sign in for, also a
+    // cross-origin one. They answer no image of another origin than that of the page, no keepalive request, and no
+    // request whose body cannot be sent again.
+    promiseTest(async () => {
+        await runAuthRequiredTest(["auth-required"], {
+            omitted: { init: { credentials: "omit" } },
+            crossinclude: {
+                host: "other",
+                init: { credentials: "include" },
+                options: ({ pageOrigin }) => ({
+                    headers: {
+                        "Access-Control-Allow-Origin": pageOrigin.origin,
+                        "Access-Control-Allow-Credentials": "true",
+                    },
+                }),
+            },
+            frame: { kind: "frame" },
+            crossframe: { host: "other", kind: "frame" },
+            crossimage: { host: "other", kind: "image" },
+            crossnocors: { host: "other", init: { mode: "no-cors", credentials: "include" } },
+            "right-keepalive": { init: { keepalive: true } },
+            "right-stream": { method: "POST", kind: "stream" },
+        });
+    });
+</script>

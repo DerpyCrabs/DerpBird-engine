@@ -27,6 +27,7 @@ mod shorthand;
 
 use crate::css::css_enums::keyword;
 use crate::css::css_tokenizer::TokenizerInput;
+use crate::css::display::FfiDisplay;
 use crate::css::parser::component_value::{ComponentSerializationMode, serialize_component_values_into};
 pub(crate) use declarations::{serialize_a_css_declaration_block, shorthand_value_of_longhands};
 
@@ -42,6 +43,8 @@ pub(crate) enum SerializationMode {
     Normal,
     ResolvedValue,
     ResolvedValueForReparse,
+    /// Normal serialization whose numbers keep their exact value, for text parsed back into the value it came from.
+    NormalForReparse,
 }
 
 impl SerializationMode {
@@ -50,16 +53,17 @@ impl SerializationMode {
             0 => Self::Normal,
             1 => Self::ResolvedValue,
             2 => Self::ResolvedValueForReparse,
+            3 => Self::NormalForReparse,
             _ => unreachable!("unknown serialization mode"),
         }
     }
 
     fn is_resolved(self) -> bool {
-        self != Self::Normal
+        !matches!(self, Self::Normal | Self::NormalForReparse)
     }
 
     fn preserves_numeric_value(self) -> bool {
-        self == Self::ResolvedValueForReparse
+        matches!(self, Self::ResolvedValueForReparse | Self::NormalForReparse)
     }
 }
 
@@ -731,6 +735,20 @@ pub(crate) fn serialize_a_number(sink: &mut TextSink, value: f64, mode: Serializ
         return;
     }
     // FIXME: Prevent scientific notation for large values. (Matches the C++ FIXME.)
+    // INTEROP: Other engines serialize six significant digits, so a number past 1 keeps fewer fraction digits.
+    let integer_digits = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5]
+        .iter()
+        .filter(|&&power| value.abs() >= power)
+        .count();
+    format_double_with_precision(sink, value, 6 - integer_digits, false);
+}
+
+/// A number serialized with six fraction digits, for text that is parsed back into the value it came from.
+pub(crate) fn serialize_a_number_with_six_fraction_digits(sink: &mut TextSink, value: f64) {
+    if value.abs() < 0.000_000_5 {
+        sink.push_ascii("0");
+        return;
+    }
     format_double_with_precision_6(sink, value, false);
 }
 
@@ -974,7 +992,7 @@ pub(crate) fn serialize_style_value(sink: &mut TextSink, value: &StyleValueData,
         }
         StyleValueData::Calculated { .. } => serialize_calculated(sink, value, mode),
         StyleValueData::Display { raw } => {
-            serialize_display(sink, *raw);
+            serialize_display(sink, FfiDisplay::from_raw(*raw));
         }
         StyleValueData::ColorScheme(color_scheme_payload) => {
             let ColorSchemePayload {
@@ -2117,16 +2135,34 @@ pub(crate) fn serialize_style_value(sink: &mut TextSink, value: &StyleValueData,
                         else {
                             unreachable!("Transformation style values must have valid value graphs");
                         };
-                        if x > 0.0 && y == 0.0 && z == 0.0 {
-                            sink.push_ascii("x ");
-                            return serialize_style_value(sink, angle, mode);
-                        }
-                        if x == 0.0 && y > 0.0 && z == 0.0 {
-                            sink.push_ascii("y ");
-                            return serialize_style_value(sink, angle, mode);
-                        }
-                        if x == 0.0 && y == 0.0 && z > 0.0 {
-                            return serialize_style_value(sink, angle, mode);
+                        // https://drafts.csswg.org/css-transforms-2/#individual-transforms
+                        // If the axis is parallel with the x or y axes, it must serialize as the appropriate keyword.
+                        // If a rotation about the z axis (that is, in 2D) is specified, the property must serialize as
+                        // just an <angle>.
+                        // NB: An axis that points the other way negates the angle, as in other engines. A calculated
+                        //     angle keeps the axis instead.
+                        let keyword = match (x != 0.0, y != 0.0, z != 0.0) {
+                            (true, false, false) => Some(("x ", x)),
+                            (false, true, false) => Some(("y ", y)),
+                            (false, false, true) => Some(("", z)),
+                            _ => None,
+                        };
+                        if let Some((keyword, component)) = keyword {
+                            if component > 0.0 {
+                                sink.push_ascii(keyword);
+                                return serialize_style_value(sink, angle, mode);
+                            }
+                            if let StyleValueData::Angle { value, unit } = angle {
+                                sink.push_ascii(keyword);
+                                return serialize_style_value(
+                                    sink,
+                                    &StyleValueData::Angle {
+                                        value: -value,
+                                        unit: *unit,
+                                    },
+                                    mode,
+                                );
+                            }
                         }
                         for value in [x, y, z] {
                             serialize_a_number(sink, value, mode);
@@ -3000,7 +3036,7 @@ fn serialize_color_component(
         sink.push_ascii("none");
         return;
     }
-    if matches!(value, StyleValueData::Calculated { .. }) && mode == SerializationMode::Normal {
+    if matches!(value, StyleValueData::Calculated { .. }) && !mode.is_resolved() {
         return serialize_style_value(sink, value, mode);
     }
     match resolve_with_reference_value(value, one_hundred_percent, &EMPTY_INPUT) {
@@ -3010,6 +3046,18 @@ fn serialize_color_component(
             }
             if let Some(clamp_max) = clamp_max {
                 resolved = resolved.min(clamp_max);
+            }
+            // https://drafts.csswg.org/css-values-4/#calc-serialize
+            // NB: Calculations clamp an infinite result to the range of a float, so a calculated component at either
+            //     end of that range was infinite, and serializes as such.
+            let is_calculated = matches!(value, StyleValueData::Calculated { .. });
+            if is_calculated && resolved >= f64::from(f32::MAX) {
+                sink.push_ascii("calc(infinity)");
+                return;
+            }
+            if is_calculated && resolved <= f64::from(f32::MIN) {
+                sink.push_ascii("calc(-infinity)");
+                return;
             }
             serialize_a_number(sink, resolved, mode);
         }
@@ -3024,7 +3072,7 @@ fn serialize_alpha_component(sink: &mut TextSink, value: &StyleValueData, mode: 
         sink.push_ascii("none");
         return;
     }
-    if matches!(value, StyleValueData::Calculated { .. }) && mode == SerializationMode::Normal {
+    if matches!(value, StyleValueData::Calculated { .. }) && !mode.is_resolved() {
         return serialize_style_value(sink, value, mode);
     }
     match resolve_alpha(value, &EMPTY_INPUT) {
@@ -3043,7 +3091,7 @@ fn serialize_hue_component(sink: &mut TextSink, value: &StyleValueData, mode: Se
         sink.push_ascii("none");
         return;
     }
-    if matches!(value, StyleValueData::Calculated { .. }) && mode == SerializationMode::Normal {
+    if matches!(value, StyleValueData::Calculated { .. }) && !mode.is_resolved() {
         return serialize_style_value(sink, value, mode);
     }
     match resolve_hue(value, &EMPTY_INPUT) {
@@ -3245,12 +3293,18 @@ fn push_escaped_for_json(sink: &mut TextSink, units: &StringUnits) {
     }
 }
 
-/// Port of Web::CSS::Display::to_string, including to_keyword's short-form precedence.
-fn serialize_display(sink: &mut TextSink, raw: u32) {
-    use crate::css::css_enums::{display_box, display_inside, display_internal, display_outside};
-    use crate::css::display::{DISPLAY_TAG_BOX, DISPLAY_TAG_INTERNAL, FfiDisplay};
+/// `display` serialized, as getComputedStyle() serializes it.
+pub(crate) fn display_to_string(display: FfiDisplay) -> ak::Utf16String {
+    let mut sink = TextSink::new();
+    serialize_display(&mut sink, display);
+    sink.into_utf16_string()
+}
 
-    let display = FfiDisplay::from_raw(raw);
+/// Port of Web::CSS::Display::to_string, including to_keyword's short-form precedence.
+fn serialize_display(sink: &mut TextSink, display: FfiDisplay) {
+    use crate::css::css_enums::{display_box, display_inside, display_internal, display_outside};
+    use crate::css::display::{DISPLAY_TAG_BOX, DISPLAY_TAG_INTERNAL};
+
     match display.tag {
         DISPLAY_TAG_BOX => sink.push_ascii(display_box::NAMES[display.box_value as usize]),
         DISPLAY_TAG_INTERNAL => sink.push_ascii(display_internal::NAMES[display.internal as usize]),
@@ -3388,6 +3442,9 @@ fn serialize_shorthand(
         let first_value = entries.first().expect("Shorthand style values contain values").data();
         if entries.iter().all(|value| value.data() == first_value) {
             return serialize_style_value(sink, first_value, mode);
+        }
+        if shorthand_property == property_id::MARKER {
+            return;
         }
         let mut first = true;
         for (index, value) in entries.iter().enumerate() {
@@ -4174,7 +4231,7 @@ mod tests {
     }
 
     #[test]
-    fn number_serialization_matches_ak_format() {
+    fn number_serialization_keeps_six_significant_digits() {
         assert_eq!(number_to_string(0.0), "0");
         assert_eq!(number_to_string(1.0), "1");
         assert_eq!(number_to_string(-1.0), "-1");
@@ -4184,8 +4241,11 @@ mod tests {
         assert_eq!(number_to_string(0.0000004), "0");
         assert_eq!(number_to_string(100.0), "100");
         assert_eq!(number_to_string(0.1), "0.1");
-        assert_eq!(number_to_string(16.0 / 9.0), "1.777778");
+        assert_eq!(number_to_string(16.0 / 9.0), "1.77778");
         assert_eq!(number_to_string(1.0 / 3.0), "0.333333");
+        assert_eq!(number_to_string(124.975_303_851), "124.975");
+        assert_eq!(number_to_string(19_753.086), "19753.1");
+        assert_eq!(number_to_string(123_456.7), "123457");
     }
 
     #[test]

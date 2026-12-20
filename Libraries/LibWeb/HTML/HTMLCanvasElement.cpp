@@ -13,7 +13,6 @@
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/CSS/PropertyID.h>
 #include <LibWeb/CSS/StyleComputer.h>
-#include <LibWeb/CSS/StyleValues/DisplayStyleValue.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/CanvasRenderingContext2D.h>
 #include <LibWeb/HTML/HTMLCanvasElement.h>
@@ -22,7 +21,7 @@
 #include <LibWeb/HTML/Numbers.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
-#include <LibWeb/Layout/Box.h>
+#include <LibWeb/Layout/Node.h>
 #include <LibWeb/MediaCapture/CanvasCaptureMediaStreamTrack.h>
 #include <LibWeb/MediaCapture/MediaStream.h>
 #include <LibWeb/Page/Page.h>
@@ -347,8 +346,8 @@ void HTMLCanvasElement::set_context(RenderingContext context)
     VERIFY(m_context.has<Empty>());
     VERIFY(!m_is_placeholder);
     m_context = context;
-    if (m_context.has<GC::Ref<ImageBitmapRenderingContext>>())
-        Painting::push_canvas_paint_facts(*this);
+    // NB: Paint timing reads from the facts whether the canvas has a context.
+    Painting::push_canvas_paint_facts(*this);
 }
 
 Gfx::IntSize HTMLCanvasElement::bitmap_size_for_canvas() const

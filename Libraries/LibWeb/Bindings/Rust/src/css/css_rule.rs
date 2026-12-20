@@ -51,9 +51,7 @@ use crate::bindings::world::BrandedCallContext;
 
 unsafe extern "C" {
     fn web_css_rule_create_declarations(rule: *mut c_void) -> *mut c_void;
-    fn web_css_declarations_serialized(declarations: *mut c_void) -> usize;
     fn web_css_declaration_owner(declaration: *mut c_void) -> *mut c_void;
-    fn web_css_style_sheet_native_rules(sheet: *mut c_void) -> *const c_void;
     fn web_css_selector_list_text(selectors: *const c_void, sheet: *mut c_void) -> usize;
 }
 
@@ -75,10 +73,18 @@ pub(crate) fn selector_list_text(selectors: *const c_void, sheet: Option<&CppCel
 
 /// The native rules of the sheet, whose cell is that of a CSSStyleSheet.
 pub(crate) fn native_rules_of_sheet(sheet: &CppCell) -> Rc<NativeRuleList> {
+    css_style_sheet(sheet).native_rules()
+}
+
+pub(crate) fn css_style_sheet(sheet: &CppCell) -> Ref<CSSStyleSheet> {
     // SAFETY: The cell is that of a live CSSStyleSheet.
-    let rules = unsafe { web_css_style_sheet_native_rules(sheet.as_ptr()) };
-    // SAFETY: LibWeb returns the live list of the sheet.
-    unsafe { NativeRuleList::retained_from_raw(rules.cast()) }
+    unsafe { cell_from_abi(sheet.as_ptr()) }
+}
+
+/// Proof that the bindings run on the main thread, for the paths that hold no context of a call.
+pub(crate) fn on_main_thread() -> libweb_rust::dom::bindings::OnMainThreadByContract {
+    // SAFETY: The bindings run on the main thread.
+    unsafe { libweb_rust::dom::bindings::OnMainThreadByContract::new() }
 }
 
 /// What an interface that inherits from CSSRule says about the memory of its objects outside the heap, which is that
@@ -170,13 +176,21 @@ impl CSSRule {
         declarations
     }
 
+    /// The object of the descriptors of the rule, which the first call creates.
+    pub(crate) fn descriptors_object<T: Interface>(&self, vm: &Vm, create: fn(&Vm, AnyCSSRule) -> Ref<T>) -> Ref<T> {
+        if let Some(descriptors) = self.declarations.borrow().as_ref() {
+            // SAFETY: The cell is that of the object that an earlier call created.
+            return unsafe { cell_from_abi(descriptors.as_ptr()) };
+        }
+        let descriptors = create(vm, self.object());
+        // SAFETY: The cell is live.
+        *self.declarations.borrow_mut(vm) = Some(unsafe { CppCell::from_raw(cell_into_abi(descriptors)) });
+        descriptors
+    }
+
     /// The text of the declarations of the rule, which is what the CSSStyleDeclaration of the rule serializes to.
-    pub(crate) fn serialized_declarations(&self, vm: &Vm) -> Utf16String {
-        let declarations = self.declarations(vm);
-        // SAFETY: The cell is that of a live CSSStyleDeclaration.
-        let text = unsafe { web_css_declarations_serialized(declarations.as_ptr()) };
-        // SAFETY: LibWeb hands over the string.
-        unsafe { Utf16String::from_raw_owned(text) }
+    pub(crate) fn serialized_declarations(&self) -> Utf16String {
+        self.native_rule().serialized_declarations()
     }
 
     /// The object of an interface implemented in Rust that owns the CSSStyleDeclaration of the rule, which the `style`

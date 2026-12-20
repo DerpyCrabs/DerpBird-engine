@@ -35,6 +35,12 @@ pub(crate) const LIST_ITEM_COUNTER_NAME: [u16; 9] = [
     b'm' as u16,
 ];
 
+pub(super) fn list_item_counter_name() -> &'static CssString {
+    static NAME: std::sync::LazyLock<CssString> =
+        std::sync::LazyLock::new(|| CssString::from_utf16(&LIST_ITEM_COUNTER_NAME));
+    &NAME
+}
+
 pub(crate) fn is_list_item_counter_name(name: &[u16]) -> bool {
     name == LIST_ITEM_COUNTER_NAME
 }
@@ -152,9 +158,12 @@ pub(crate) fn sibling_counter_is_shadowed<'a>(
     parent_counters.any(|(parent_name, parent_creator)| parent_name == name && (!scoped || parent_creator == creator))
 }
 
+// A list item often has just the list-item counter.
+type CounterList = smallvec::SmallVec<[Counter; 1]>;
+
 // https://drafts.csswg.org/css-lists-3/#css-counters-set
 // NB: Most elements inherit their parent's set unchanged, so a set is shared until it is written.
-pub(crate) type CountersSet = Arc<Vec<Counter>>;
+pub(crate) type CountersSet = Arc<CounterList>;
 
 /// The counters set of every owner whose set is not the set of its parent element in the flat tree, keyed by its
 /// owner. An owner whose set is absent has its parent's set; the set of a root element that is absent is empty.
@@ -168,7 +177,6 @@ pub(crate) struct CountersSets {
     // OPTIMIZATION: A build asks of each owner it places whether the owner holds a set, which the bit answers without a
     //               lookup in the map for the owners that never held one.
     may_hold_sets: Arc<Vec<u64>>,
-    list_item_counter_name: Option<CssString>,
     /// While a build resolves counters in tree order (see [`Self::begin_tree_order_walk`]), the owners it resolved that
     /// are open at the current point of the walk, each the parent of the next, with their sets: the ancestors of the
     /// next owner, and below the nearest, its preceding sibling and that sibling's last descendants.
@@ -202,7 +210,9 @@ impl CountersSets {
     fn set_of(&self, engine: &RetainedState, owner: CounterOwner) -> Option<&CountersSet> {
         let mut owner = owner;
         loop {
-            if let Some(set) = self.sets.get(&owner) {
+            if self.may_hold_set(owner.element)
+                && let Some(set) = self.sets.get(&owner)
+            {
                 return Some(set);
             }
             owner = CounterOwner::element(parent_element(engine, owner)?);
@@ -217,7 +227,7 @@ impl CountersSets {
             _ => false,
         };
         if is_parent_set {
-            if self.sets.contains_key(&owner) {
+            if self.may_hold_set(owner.element) {
                 self.sets.remove(&owner);
             }
         } else {
@@ -230,12 +240,15 @@ impl CountersSets {
 
     /// Whether `owner` has a set of its own, apart from its parent element's.
     pub(crate) fn holds_set_of(&self, owner: CounterOwner) -> bool {
-        let slot = owner.element.element_slot();
-        let may_hold = self
-            .may_hold_sets
+        self.may_hold_set(owner.element) && self.sets.contains_key(&owner)
+    }
+
+    /// Whether the element or one of its pseudo-elements could hold a set.
+    fn may_hold_set(&self, element: StyleNodeID) -> bool {
+        let slot = element.element_slot();
+        self.may_hold_sets
             .get(slot / 64)
-            .is_some_and(|word| word & (1 << (slot % 64)) != 0);
-        may_hold && self.sets.contains_key(&owner)
+            .is_some_and(|word| word & (1 << (slot % 64)) != 0)
     }
 
     /// Gives `owner` the set `set`, see [`Self::may_hold_sets`].
@@ -257,7 +270,7 @@ impl CountersSets {
                 self.insert(owner, set);
             }
             None => {
-                if self.sets.contains_key(&owner) {
+                if self.may_hold_set(owner.element) {
                     self.sets.remove(&owner);
                 }
             }
@@ -278,15 +291,12 @@ impl CountersSets {
 
     /// Drops the sets of an element and its pseudo-elements, once its identity is retired.
     pub(crate) fn forget(&mut self, element: StyleNodeID) {
+        if !self.may_hold_set(element) {
+            return;
+        }
         for owner in CounterOwner::every_owner_of(element) {
             self.sets.remove(&owner);
         }
-    }
-
-    fn list_item_counter_name(&mut self) -> CssString {
-        self.list_item_counter_name
-            .get_or_insert_with(|| CssString::from_utf16(&LIST_ITEM_COUNTER_NAME))
-            .clone()
     }
 
     // https://drafts.csswg.org/css-lists-3/#valdef-counter-set-counter-name-integer
@@ -561,21 +571,6 @@ fn preceding_owner_in_tree_order(
     Some(current)
 }
 
-/// The nearest element above `owner` with style containment, which `owner` is in the sub-tree of.
-pub(crate) fn nearest_style_containment_boundary(engine: &RetainedState, owner: CounterOwner) -> Option<StyleNodeID> {
-    let mut current = parent_element(engine, owner);
-    while let Some(element) = current {
-        if engine
-            .published_style_view(element, None)
-            .is_some_and(style_queries::has_style_containment)
-        {
-            return Some(element);
-        }
-        current = parent_element(engine, CounterOwner::element(element));
-    }
-    None
-}
-
 /// Whether `owner` is in the sub-tree of `element`, and is not `element` itself.
 pub(crate) fn is_in_sub_tree_of(engine: &RetainedState, owner: CounterOwner, element: StyleNodeID) -> bool {
     let mut current = parent_element(engine, owner);
@@ -599,9 +594,28 @@ pub(crate) fn style_containment_scopes_out(
     creator: CounterOwner,
     boundary: &mut Option<Option<StyleNodeID>>,
 ) -> bool {
-    boundary
-        .get_or_insert_with(|| nearest_style_containment_boundary(engine, element))
-        .is_some_and(|boundary| !is_in_sub_tree_of(engine, creator, boundary))
+    if let Some(cached) = *boundary {
+        return cached.is_some_and(|boundary| !is_in_sub_tree_of(engine, creator, boundary));
+    }
+
+    let mut current = parent_element(engine, element);
+    while let Some(ancestor) = current {
+        if engine
+            .published_style_view(ancestor, None)
+            .is_some_and(style_queries::has_style_containment)
+        {
+            *boundary = Some(Some(ancestor));
+            return !is_in_sub_tree_of(engine, creator, ancestor);
+        }
+        // Any boundary farther up the tree contains the creator too. Leave the
+        // boundary unknown for counters with a different creator on this owner.
+        if ancestor == creator.element {
+            return false;
+        }
+        current = parent_element(engine, CounterOwner::element(ancestor));
+    }
+    *boundary = Some(None);
+    false
 }
 
 fn last_counter_with_name<'a>(counters: &'a mut [Counter], name: &CssString) -> Option<&'a mut Counter> {
@@ -611,7 +625,7 @@ fn last_counter_with_name<'a>(counters: &'a mut [Counter], name: &CssString) -> 
 // https://drafts.csswg.org/css-lists-3/#instantiate-counter
 fn instantiate_a_counter<'a>(
     engine: &RetainedState,
-    counters: &'a mut Vec<Counter>,
+    counters: &'a mut CounterList,
     name: CssString,
     element: CounterOwner,
     reversed: bool,
@@ -653,7 +667,7 @@ fn instantiate_a_counter<'a>(
 // https://drafts.csswg.org/css-lists-3/#propdef-counter-set
 fn set_a_counter(
     engine: &RetainedState,
-    counters: &mut Vec<Counter>,
+    counters: &mut CounterList,
     name: &CssString,
     element: CounterOwner,
     value: CounterValue,
@@ -673,7 +687,7 @@ fn set_a_counter(
 // https://drafts.csswg.org/css-lists-3/#propdef-counter-increment
 fn increment_a_counter(
     engine: &RetainedState,
-    counters: &mut Vec<Counter>,
+    counters: &mut CounterList,
     name: &CssString,
     element: CounterOwner,
     amount: CounterValue,
@@ -959,14 +973,14 @@ pub(crate) fn retained_inherited_counters(
     engine: &RetainedState,
     sets: &CountersSets,
     owner: CounterOwner,
-) -> (Vec<Counter>, usize, Option<CountersSet>) {
+) -> (Option<CountersSet>, usize, Option<CountersSet>) {
     let Some(parent) = parent_element(engine, owner) else {
-        return (Vec::new(), 0, None);
+        return (None, 0, None);
     };
     let inherited = inherited_sets_in_tree(arena, engine, sets, owner, parent);
     let parent_set = inherited.parent.clone();
     let parent_count = parent_set.as_ref().map_or(0, |set| set.len());
-    let counters = inherit_counters(inherited).map_or_else(Vec::new, |set| (*set).clone());
+    let counters = inherit_counters(inherited);
     (counters, parent_count, parent_set)
 }
 
@@ -1044,7 +1058,7 @@ fn resolve_counters_into(arena: &LayoutNodeArena, sets: &mut CountersSets, eleme
             // 1. The 'counter-increment' and 'counter-set' properties must be scoped to the element’s sub-tree and create a
             //    new counter.
             let mut containment_boundary = None;
-            let mut scope_to_style_containment = |counters: &mut Vec<Counter>, name: &CssString| {
+            let mut scope_to_style_containment = |counters: &mut CounterList, name: &CssString| {
                 let Some(innermost_counter) = counters.iter().rev().find(|counter| counter.name == *name) else {
                     return;
                 };
@@ -1072,21 +1086,15 @@ fn resolve_counters_into(arena: &LayoutNodeArena, sets: &mut CountersSets, eleme
             }
 
             if style_has_implicit_list_item_increment(style) {
-                let list_item_counter_name = sets.list_item_counter_name();
+                let name = list_item_counter_name();
                 let counters = Arc::make_mut(counters.get_or_insert_with(Default::default));
-                scope_to_style_containment(counters, &list_item_counter_name);
+                scope_to_style_containment(counters, name);
                 let reversed = counters
                     .iter()
                     .rev()
-                    .find(|counter| counter.name == list_item_counter_name)
+                    .find(|counter| &counter.name == name)
                     .is_some_and(|counter| counter.reversed);
-                increment_a_counter(
-                    engine,
-                    counters,
-                    &list_item_counter_name,
-                    element,
-                    if reversed { -1 } else { 1 },
-                );
+                increment_a_counter(engine, counters, name, element, if reversed { -1 } else { 1 });
             }
 
             // 4. Counter values are explicitly set (counter-set).
@@ -1111,4 +1119,32 @@ fn resolve_counters_into(arena: &LayoutNodeArena, sets: &mut CountersSets, eleme
         }
         sets.store(element, counters, parent_set.as_ref());
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forgetting_an_element_drops_each_of_its_counter_sets() {
+        let element = StyleNodeID::element(64);
+        let other = CounterOwner::element(StyleNodeID::element(63));
+        let mut sets = CountersSets::default();
+        sets.store_resolved(other, Some(Arc::default()));
+        sets.forget(element);
+        for owner in CounterOwner::every_owner_of(element) {
+            sets.store_resolved(owner, Some(Arc::default()));
+            assert!(sets.holds_set_of(owner));
+        }
+        let snapshot = sets.clone();
+        sets.forget(element);
+        for owner in CounterOwner::every_owner_of(element) {
+            assert!(!sets.holds_set_of(owner));
+            assert!(snapshot.holds_set_of(owner));
+            sets.store_resolved(owner, None);
+        }
+        assert!(sets.holds_set_of(other));
+        sets.store_resolved(other, None);
+        assert!(sets.is_empty());
+    }
 }

@@ -23,16 +23,18 @@ use liburl_rust::url::ExcludeFragment;
 use libwebcommon_rust::mime_sniff::mime_type::MimeType;
 
 use super::blob::AnyBlob;
-use crate::bindings::conversions::{BufferSource, CppInterface};
-use crate::bindings::event_target::{CppEvent, CppEventTarget, GetTheParent};
+use crate::bindings::conversions::BufferSource;
+use crate::bindings::event_target::{CppEventTarget, GetTheParent};
 use crate::bindings::interface::{Ref, Wrappable, allocate, with_temporary_execution_context_and_callbacks};
 use crate::bindings::promise::{TaskId, TaskSource, currently_running_task, queue_a_global_task, remove_tasks};
 use crate::bindings::setlike::WorldEntries;
 use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise, StoredValue};
 use crate::bindings::{Exception, MustNotThrow as _, WebIdlResult};
+use crate::dom::event::Event;
 use crate::streams::readable_stream::ReadableStream;
 use crate::streams::readable_stream_default_reader::ReadableStreamDefaultReader;
+use crate::webidl::dom_exception::AnyDOMException;
 
 /// The union (DOMString or ArrayBuffer) of FileAPI/FileReader.idl.
 pub(crate) enum DOMStringOrArrayBuffer {
@@ -274,7 +276,7 @@ impl FileReader {
     }
 
     // https://w3c.github.io/FileAPI/#dom-filereader-error
-    pub(crate) fn error(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<CppInterface>> {
+    pub(crate) fn error(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<AnyDOMException>> {
         // A FileReader has an associated error (null or a DOMException). It is initially null.
         // https://w3c.github.io/FileAPI/#filereader-error
         // NB: Nothing sets the error yet, so it stays null.
@@ -282,8 +284,8 @@ impl FileReader {
     }
 
     fn fire_event(&self, event_name: &str) {
-        let event = CppEvent::create(self.realm, event_name, false, false, false);
-        self.event_target.dispatch_event(&event);
+        let event = Event::create(self.realm, event_name, false, false, false);
+        self.event_target.dispatch_event(event);
     }
 
     fn queue_a_task<C: Trace + Copy + 'static>(this: Ref<Self>, vm: &Vm, captures: C, steps: fn(&Vm, C)) {
@@ -436,8 +438,12 @@ impl FileReader {
         assert!(promise_value.is_object());
         let result = promise_value.as_object();
 
-        let value = result.get(vm, &PropertyKey::from_utf8("value")).must();
-        let done = result.get(vm, &PropertyKey::from_utf8("done")).must();
+        let value = result
+            .get(vm, const { &PropertyKey::from_constant_string("value") })
+            .must();
+        let done = result
+            .get(vm, const { &PropertyKey::from_constant_string("done") })
+            .must();
 
         let byte_sequence = if !done.as_bool() && value.is_object() {
             value

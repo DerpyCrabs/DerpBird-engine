@@ -31,12 +31,9 @@ pub(crate) fn can_compute_client_rects_without_visual_context_update(
     let mut exited_svg = false;
     while let Some(row) = arena.node(node) {
         let (kind, flags, parent) = (row.kind(), row.flags(), row.parent());
-        // NB: The content of a mask, a clip path, or a pattern has no visual context of its own place, so its rects are
+        // NB: The content of an SVG resource has no visual context of its own place, so its rects are
         //     what the visual context path gives it.
-        if matches!(
-            kind,
-            NodeKind::SVGForeignObjectBox | NodeKind::SVGClipBox | NodeKind::SVGMaskBox | NodeKind::SVGPatternBox
-        ) {
+        if kind == NodeKind::SVGForeignObjectBox || node_facts::kind_is_svg_resource_box(kind) {
             return false;
         }
         if node_facts::kind_is_svg_box(kind) {
@@ -169,7 +166,7 @@ fn for_each_inline_fragment_border_box_rect(
     let rects_after_clamp = root_side
         .inline_content
         .as_ref()
-        .and_then(|content| content.inline_box_rects_after_clamp.as_deref());
+        .and_then(|content| content.inline_box_rects_after_clamp());
     // NB: An inline box whose content is all past the clamp point has a placeholder piece that isn't on any line.
     let is_on_lines_after_clamp =
         rects_after_clamp.is_some_and(|rects| rects.iter().any(|rect| rect.node == inline_paintable));
@@ -232,7 +229,7 @@ pub(crate) fn border_box_rect_of_fragments(arena: &impl PaintRead, node: NodeSlo
             .committed_side_data(root)
             .inline_content
             .as_ref()
-            .and_then(|content| content.inline_box_rects_after_clamp.as_deref())
+            .and_then(|content| content.inline_box_rects_after_clamp())
             .is_some_and(|rects| rects.iter().any(|rect| rect.node == node))
     });
     if !has_clamped_lines {
@@ -244,6 +241,24 @@ pub(crate) fn border_box_rect_of_fragments(arena: &impl PaintRead, node: NodeSlo
         None => bounds = Some(rect),
     });
     bounds.unwrap_or_default()
+}
+
+pub(crate) fn for_each_interrupting_block_rect(
+    arena: &impl PaintRead,
+    inline: NodeSlotId,
+    mut visit: impl FnMut(CssPixelRect),
+) {
+    let Some(root) = arena.inline_pieces_root(inline) else {
+        return;
+    };
+    with_inline_pieces(arena, inline, |piece| {
+        if piece.is_geometry_only_placeholder
+            && let Some(block) = interrupting_block(arena, root, inline, piece)
+        {
+            visit(block.border_box_rect);
+        }
+        true
+    });
 }
 
 struct InterruptingBlock {

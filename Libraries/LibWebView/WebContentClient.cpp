@@ -18,6 +18,7 @@
 #include <LibIPC/Transport.h>
 #include <LibIPC/TransportHandle.h>
 #include <LibRequests/Request.h>
+#include <LibURL/Parser.h>
 #include <LibURL/Site.h>
 #include <LibWebCommon/HTML/BrowsingContext.h>
 #include <LibWebCommon/Page/InputEvent.h>
@@ -34,8 +35,15 @@
 #include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/CanonicalWindow.h>
 #include <LibWebView/CookieJar.h>
+#include <LibWebView/Extension.h>
+#include <LibWebView/ExtensionActions.h>
+#include <LibWebView/ExtensionBackgroundPage.h>
+#include <LibWebView/ExtensionMenus.h>
+#include <LibWebView/ExtensionPlaces.h>
 #include <LibWebView/ExtensionPopup.h>
 #include <LibWebView/ExtensionRegistry.h>
+#include <LibWebView/ExtensionTabs.h>
+#include <LibWebView/ExtensionWebRequests.h>
 #include <LibWebView/FileSystemStore.h>
 #include <LibWebView/GamepadManager.h>
 #include <LibWebView/HSTSStore.h>
@@ -43,6 +51,7 @@
 #include <LibWebView/ImageDecoderManager.h>
 #include <LibWebView/NavigationLoader.h>
 #include <LibWebView/NotificationManager.h>
+#include <LibWebView/PageHost.h>
 #include <LibWebView/PermissionManager.h>
 #include <LibWebView/PictureInPictureManager.h>
 #include <LibWebView/RecordingNotificationBackend.h>
@@ -358,26 +367,40 @@ void WebContentClient::set_hosted_extension_uuid(String uuid)
         return;
     }
     m_hosted_extension_uuid = move(uuid);
-    // NB: The process builds the API of the extension's pages from this, which it gets before any of them is created.
-    //     Extensions load as the browser starts and stay until it ends, so an extension that is not found now is never
-    //     found, and the bootstrap never changes. Unloading or reloading an extension must end the processes that act
-    //     for it.
-    if (auto extension = hosted_extension())
-        async_set_hosted_extension(*m_hosted_extension_uuid, extension->api_bootstrap_json());
+    // NB: The process builds the API of the extension's pages from this, which it gets before any of them is created,
+    //     so the process acts for the extension as it is now. An extension that loads again, as with a changed manifest,
+    //     gets processes of its own.
+    m_hosted_extension = Application::extension_registry().find_by_uuid(*m_hosted_extension_uuid);
+    if (m_hosted_extension)
+        async_set_hosted_extension(*m_hosted_extension_uuid, m_hosted_extension->api_bootstrap_json(is_private()));
 }
 
 RefPtr<Extension> WebContentClient::hosted_extension() const
 {
-    if (!m_hosted_extension_uuid.has_value())
+    if (!m_hosted_extension || !m_hosted_extension->is_loaded())
         return nullptr;
-    return Application::extension_registry().find_by_uuid(*m_hosted_extension_uuid);
+    return m_hosted_extension;
+}
+
+RefPtr<Extension> WebContentClient::extension_of_hosted_sandboxed_documents() const
+{
+    if (!m_extension_of_hosted_sandboxed_documents || !m_extension_of_hosted_sandboxed_documents->is_loaded())
+        return nullptr;
+    return m_extension_of_hosted_sandboxed_documents;
+}
+
+void WebContentClient::set_extension_of_hosted_sandboxed_documents(Extension& extension)
+{
+    if (!m_extension_of_hosted_sandboxed_documents)
+        m_extension_of_hosted_sandboxed_documents = extension;
 }
 
 RefPtr<WebContentClient> WebContentClient::process_hosting_extension(StringView extension_uuid, IsPrivate is_private)
 {
     RefPtr<WebContentClient> process;
     for_each_client([&](WebContentClient& client) {
-        if (client.is_open() && !client.has_requested_close() && client.is_private() == is_private && client.hosted_extension_uuid() == extension_uuid) {
+        auto hosted_extension = client.hosted_extension();
+        if (client.is_open() && !client.has_requested_close() && client.is_private() == is_private && hosted_extension && hosted_extension->uuid() == extension_uuid) {
             process = client;
             return IterationDecision::Break;
         }
@@ -911,7 +934,8 @@ void WebContentClient::replay_compositor_view_state_after_reconnect(Badge<Applic
             continue;
         auto& view = page->view();
         Application::the().update_compositor_context_scales_frames_to_fit(context_id, view.scales_frames_to_fit());
-        view.recreate_remote_layer_after_compositor_reconnect({});
+        if (auto* page_host = view.page_host())
+            page_host->view_reconnected_to_compositor({}, view);
         Application::the().update_compositor_viewport(context_id, view.viewport_size().to_type<int>(), view.device_pixel_ratio());
         Application::the().update_compositor_display_metadata(context_id, view.display_id(), view.maximum_frames_per_second(), view.high_dynamic_range_headroom());
         Application::the().update_compositor_context_visibility(context_id, view.traversable().system_visibility_state());
@@ -934,6 +958,19 @@ void WebContentClient::did_lose_process()
     RefPtr self = this;
     close_derpbird_value_events();
     forget_webdriver_bidi_observed_fetches();
+    // NB: A new process may already host pages of the extension, and have made items, while an old one exits.
+    if (auto extension = hosted_extension()) {
+        bool is_last_host = true;
+        for_each_client([&](WebContentClient& client) {
+            if (&client != this && client.is_open() && !client.has_requested_close() && client.hosted_extension() == extension) {
+                is_last_host = false;
+                return IterationDecision::Break;
+            }
+            return IterationDecision::Continue;
+        });
+        if (is_last_host)
+            extension->pages_process_lost();
+    }
     // A close request the client made before the loss; one its lost pages' release makes now is not one.
     auto requested_close = m_requested_close;
 
@@ -1102,38 +1139,232 @@ Messages::WebContentClient::DidRequestNotificationsStateForTestingResponse WebCo
     return "{}"_string;
 }
 
-Messages::WebContentClient::DidRequestOpenExtensionPopupForTestingResponse WebContentClient::did_request_open_extension_popup_for_testing(Web::PageId page_id, String extension_id)
+// The answer to a test's request about the popup of its tab, for the page that asked, if it is still open.
+static Function<void(String)> extension_popup_answer_for_testing(WebContentPage& page, u64 request_id)
+{
+    return [page = NonnullRefPtr { page }, request_id](String answer) {
+        if (page->is_open())
+            page->async_did_answer_extension_popup_request_for_testing(request_id, answer);
+    };
+}
+
+void WebContentClient::did_request_open_extension_popup_for_testing(Web::PageId page_id, u64 request_id, String extension_id)
 {
     // NB: Only the user opens the popup of an extension, with a click on its toolbar button.
     if (Application::web_content_options().is_test_mode != IsTestMode::Yes) {
         did_misbehave("did_request_open_extension_popup_for_testing"sv, "not a test"sv);
-        return String {};
+        return;
     }
     auto* page = this->page(page_id);
-    auto* view = page ? page->view_if_exists() : nullptr;
-    if (!view)
-        return "The page has no view"_string;
-    if (auto url = Application::the().extension_popup_url(*view, extension_id); url.is_error())
-        return url.release_error();
+    if (!page)
+        return;
+    auto answer = extension_popup_answer_for_testing(*page, request_id);
+    auto* view = page->view_if_exists();
+    if (!view) {
+        answer("The page has no view"_string);
+        return;
+    }
+    if (auto url = Application::the().extension_popup_url(*view, extension_id); url.is_error()) {
+        answer(url.release_error());
+        return;
+    }
     // NB: The popup's page may go to the process that waits for this answer, so it opens after the answer.
-    Core::deferred_invoke([view_id = view->view_id(), extension_id = move(extension_id)] {
+    Core::deferred_invoke([view_id = view->view_id(), extension_id = move(extension_id), answer = move(answer)] mutable {
         auto view = ViewImplementation::find_view_by_id(view_id);
-        if (!view.has_value())
+        if (!view.has_value()) {
+            answer("The page has no view"_string);
             return;
-        if (auto result = Application::the().open_extension_popup(*view, extension_id); result.is_error())
-            warnln("Unable to open the popup of the extension {}: {}", extension_id, result.error());
+        }
+        if (auto result = Application::the().open_extension_popup(*view, extension_id); result.is_error()) {
+            answer(result.release_error());
+            return;
+        }
+        Application::the().extension_popup_of_tab(view_id)->set_on_load_for_testing(move(answer));
     });
-    return String {};
 }
 
 Messages::WebContentClient::DidRequestExtensionPopupStateForTestingResponse WebContentClient::did_request_extension_popup_state_for_testing(Web::PageId page_id)
 {
     auto* page = this->page(page_id);
     auto* view = page ? page->view_if_exists() : nullptr;
-    auto* popup = view ? Application::the().extension_popup_of_tab(view->view_id()) : nullptr;
-    if (Application::web_content_options().is_test_mode != IsTestMode::Yes || !popup)
+    if (Application::web_content_options().is_test_mode != IsTestMode::Yes || !view)
         return "null"_string;
-    return popup->state_for_testing(*view);
+    return Application::the().extension_popup_state_for_testing(*view);
+}
+
+void WebContentClient::did_request_extension_popup_state_change_for_testing(Web::PageId page_id, u64 request_id, String state)
+{
+    if (Application::web_content_options().is_test_mode != IsTestMode::Yes) {
+        did_misbehave("did_request_extension_popup_state_change_for_testing"sv, "not a test"sv);
+        return;
+    }
+    auto* page = this->page(page_id);
+    if (!page)
+        return;
+    auto answer = extension_popup_answer_for_testing(*page, request_id);
+    auto* view = page->view_if_exists();
+    if (!view) {
+        answer("null"_string);
+        return;
+    }
+    Application::the().when_extension_popup_state_changes_for_testing(*view, move(state), move(answer));
+}
+
+void WebContentClient::did_request_extension_change_for_testing(Web::PageId page_id, u64 request_id, String action, String argument)
+{
+    if (Application::web_content_options().is_test_mode != IsTestMode::Yes) {
+        did_misbehave("did_request_extension_change_for_testing"sv, "not a test"sv);
+        return;
+    }
+    auto* page = this->page(page_id);
+    if (!page)
+        return;
+    auto answer = extension_popup_answer_for_testing(*page, request_id);
+    auto* view = page->view_if_exists();
+    auto view_id = view ? Optional<u64> { view->view_id() } : Optional<u64> {};
+    // NB: An extension that unloads may close pages of this process, so the change happens after this message.
+    Core::deferred_invoke([action = move(action), argument = move(argument), answer = move(answer), view_id] mutable {
+        if (action.is_one_of("click-action"sv, "action-state"sv)) {
+            auto view = view_id.has_value() ? ViewImplementation::find_view_by_id(*view_id) : Optional<ViewImplementation&> {};
+            if (!view.has_value()) {
+                answer("The page has no view"_string);
+                return;
+            }
+            answer(action == "click-action"sv ? ExtensionActions::click_for_testing(*view, argument) : ExtensionActions::state_for_testing(*view, argument));
+            return;
+        }
+        if (action.is_one_of("menu-items"sv, "menu-click"sv)) {
+            auto view = view_id.has_value() ? ViewImplementation::find_view_by_id(*view_id) : Optional<ViewImplementation&> {};
+            if (!view.has_value()) {
+                answer("The page has no view"_string);
+                return;
+            }
+            answer(action == "menu-items"sv ? ExtensionMenus::items_for_testing(*view, argument) : ExtensionMenus::click_for_testing(*view, argument));
+            return;
+        }
+        if (action.is_one_of("window-report"sv, "window-request"sv, "window-request-done"sv, "tab-placement-hold"sv, "tab-placement-release"sv)) {
+            auto view = view_id.has_value() ? ViewImplementation::find_view_by_id(*view_id) : Optional<ViewImplementation&> {};
+            if (!view.has_value()) {
+                answer("The page has no view"_string);
+                return;
+            }
+            ExtensionTabs::play_ui_for_testing(*view, action, argument, move(answer));
+            return;
+        }
+        if (action.is_one_of("history-visit"sv, "history-remove"sv, "bookmarks-set"sv, "sessions-close"sv)) {
+            answer(ExtensionPlaces::play_ui_for_testing(action, argument));
+            return;
+        }
+        if (action == "restart-at-start"sv) {
+            auto result = Application::the().restart_extension_as_at_browser_start_for_testing(argument);
+            answer(result.is_error() ? result.release_error() : String {});
+            return;
+        }
+        if (action == "start-background"sv) {
+            auto result = Application::the().start_extension_background_page_for_testing(argument);
+            answer(result.is_error() ? result.release_error() : String {});
+            return;
+        }
+        if (action == "wait-held"sv) {
+            ExtensionWebRequests::when_request_held_for_testing([answer = move(answer)] { answer(String {}); });
+            return;
+        }
+        if (action == "wait-no-event"sv) {
+            auto url = URL::Parser::basic_parse(argument);
+            if (!url.has_value()) {
+                answer("Invalid URL"_string);
+                return;
+            }
+            ExtensionWebRequests::when_no_event_waits_for_testing(url.release_value(), [answer = move(answer)] { answer(String {}); });
+            return;
+        }
+        if (action == "forget-and-load"sv) {
+            auto extension = Application::the().forget_extension_and_load_again_for_testing(argument);
+            if (extension.is_error()) {
+                answer(extension.release_error());
+                return;
+            }
+            auto* background_page = extension.value()->background_page();
+            if (!background_page) {
+                answer(String {});
+                return;
+            }
+            background_page->when_loaded_for_testing([answer = move(answer)](Optional<String> error) {
+                answer(error.has_value() ? error.release_value() : String {});
+            });
+            return;
+        }
+        if (action.is_one_of("permission-allow"sv, "permission-deny"sv, "permission-hold"sv)) {
+            Application::the().answer_next_extension_permission_prompt_for_testing(argument, action.bytes_as_string_view().substring_view("permission-"sv.length()));
+            answer(String {});
+            return;
+        }
+        if (action == "uninstall-url"sv) {
+            auto extension = Application::extension_registry().find_by_id(argument);
+            answer(extension ? extension->uninstall_url().value_or({}) : "No loaded extension has the ID"_string);
+            return;
+        }
+        if (action == "unload"sv) {
+            auto result = Application::the().unload_extension(argument);
+            answer(result.is_error() ? result.release_error() : String {});
+            return;
+        }
+        if (action.is_one_of("allow-private"sv, "deny-private"sv)) {
+            auto result = Application::the().set_extension_private_browsing_allowed(argument, action == "allow-private"sv);
+            answer(result.is_error() ? result.release_error() : String {});
+            return;
+        }
+        if (action == "beforeunload-hold"sv) {
+            answer(WebContentPage::hold_before_unload_prompts_for_testing(argument));
+            return;
+        }
+        if (action.is_one_of("beforeunload-wait"sv, "beforeunload-accept"sv, "beforeunload-refuse"sv)) {
+            Optional<bool> accepted;
+            if (action != "beforeunload-wait"sv)
+                accepted = action == "beforeunload-accept"sv;
+            WebContentPage::answer_before_unload_prompt_for_testing(argument, accepted, move(answer));
+            return;
+        }
+        if (action == "beforeunload-prompted"sv) {
+            answer(WebContentPage::has_requested_before_unload_prompt_for_testing(argument) ? "true"_string : "false"_string);
+            return;
+        }
+        if (action == "wait"sv) {
+            auto extension = Application::extension_registry().find_by_id(argument);
+            auto* background_page = extension ? extension->background_page() : nullptr;
+            if (!background_page) {
+                answer("No loaded extension with the ID has a background page"_string);
+                return;
+            }
+            background_page->when_loaded_for_testing([answer = move(answer)](Optional<String> error) {
+                answer(error.has_value() ? error.release_value() : String {});
+            });
+            return;
+        }
+        auto directory = action == "load"sv ? Application::the().test_extension_directory(argument) : Optional<ByteString> {};
+        if (!directory.has_value()) {
+            answer("No test extension has that name"_string);
+            return;
+        }
+        auto extension = Application::the().load_extension_with_new_id_for_testing(*directory);
+        if (extension.is_error()) {
+            answer(extension.release_error());
+            return;
+        }
+        JsonObject loaded;
+        loaded.set("id"sv, extension.value()->id());
+        loaded.set("uuid"sv, extension.value()->uuid());
+        auto* background_page = extension.value()->background_page();
+        if (!background_page) {
+            answer(loaded.serialized());
+            return;
+        }
+        if (view_id.has_value())
+            ExtensionTabs::register_extension_for_testing(*view_id, extension.value()->uuid());
+        background_page->when_loaded_for_testing([loaded = loaded.serialized(), answer = move(answer)](Optional<String> error) {
+            answer(error.has_value() ? error.release_value() : loaded);
+        });
+    });
 }
 
 Messages::WebContentClient::DidRequestIsUserVerifyingPlatformAuthenticatorAvailableResponse WebContentClient::did_request_is_user_verifying_platform_authenticator_available(Web::PageId page_id)
@@ -1321,6 +1552,11 @@ void WebContentClient::storage_area_write_refused(Web::StorageAPI::StorageAreaId
     Vector<Utf16String> values;
     split_items(items, keys, values);
     async_storage_area_write_refused(area_id, move(keys), move(values));
+}
+
+void WebContentClient::storage_area_write_failed(Web::StorageAPI::StorageAreaId area_id)
+{
+    async_storage_area_write_failed(area_id);
 }
 
 void WebContentClient::storage_area_reset(Web::StorageAPI::StorageAreaId area_id, Vector<StorageItem> items)

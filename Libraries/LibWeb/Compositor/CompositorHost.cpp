@@ -6,7 +6,6 @@
 
 #include <AK/NonnullOwnPtr.h>
 #include <AK/Optional.h>
-#include <LibMediaCodecs/VideoFrame.h>
 #include <LibWeb/Compositor/CompositorConnection.h>
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/Compositor/RenderClock.h>
@@ -162,6 +161,8 @@ Optional<CompositorHost::Canvas2DTransport> CompositorHost::create_canvas_2d_tra
 {
     auto* connection = compositor_connection();
     if (!connection)
+        connection = wait_for_first_compositor_connection();
+    if (!connection)
         return {};
     connection->ref();
     return Canvas2DTransport { .stream = m_canvas_2d_stream, .connection = connection };
@@ -220,12 +221,27 @@ bool CompositorHost::rasterize_last_recording(Layout::RustFFI::DocumentHost cons
     return connection->rasterize_last_recording(document_host, read, move(target));
 }
 
-bool CompositorHost::rasterize_element(Layout::RustFFI::DocumentHost const& document_host, Layout::BegunRead const& read, Compositing::RustFFI::NodeSlotId viewport, Layout::RustFFI::FfiRecordingInputs const& inputs, Compositing::RustFFI::NodeSlotId element, Layout::RustFFI::FfiRecordingPublishCallbacks const& publish, Optional<CSSPixelSize> maximum_size, Optional<CSSPixelPoint> point_in_viewport, Layout::RustFFI::FfiElementRasterTarget const& target, CSSPixelSize& size, CSSPixelPoint& point_in_raster) const
+Optional<Snapshot> CompositorHost::snapshot_image(Layout::RustFFI::FfiImageRasterization const& image, Gfx::IntSize size) const
 {
     auto* connection = compositor_connection();
     if (!connection)
-        return false;
-    return connection->rasterize_element(document_host, read, viewport, inputs, element, publish, maximum_size, point_in_viewport, target, size, point_in_raster);
+        return {};
+    return connection->snapshot_image(image, size);
+}
+
+Optional<Snapshot> CompositorHost::snapshot_element(DOM::Document const& document, Layout::RustFFI::DocumentHost const& document_host, Layout::BegunRead const& read, Compositing::RustFFI::NodeSlotId viewport, Layout::RustFFI::FfiRecordingInputs const& inputs, ReadonlySpan<GC::Ref<DOM::Range>> text_fragment_ranges, Compositing::RustFFI::NodeSlotId element, Layout::RustFFI::FfiRecordingPublishCallbacks const& publish, Optional<CSSPixelSize> maximum_size, Optional<CSSPixelPoint> point_in_viewport, CSSPixelSize& size, CSSPixelPoint& point_in_raster) const
+{
+    auto* connection = compositor_connection();
+    if (!connection)
+        return {};
+    return connection->snapshot_element(document, document_host, read, viewport, inputs, text_fragment_ranges, element, publish, maximum_size, point_in_viewport, size, point_in_raster);
+}
+
+Optional<Gfx::FloatRect> CompositorHost::drag_image_for_testing(Web::CompositorContextId context_id, Gfx::IntPoint pixel, Optional<Gfx::Color>& pixel_color)
+{
+    if (auto* connection = compositor_connection())
+        return connection->drag_image_for_testing(context_id, pixel, pixel_color);
+    return {};
 }
 
 void CompositorHost::destroy_context(Web::CompositorContextId context_id)
@@ -298,7 +314,7 @@ void CompositorHost::register_animated_images_with_new_compositor()
     }
 }
 
-bool CompositorHost::add_video_sink(Media::VideoSinkHandle video_sink_handle, NonnullRefPtr<Compositing::VideoFramePresentationPage> presentation_page)
+bool CompositorHost::add_video_sink(Compositing::VideoSinkHandle video_sink_handle, NonnullRefPtr<Compositing::VideoFramePresentationPage> presentation_page)
 {
     auto* connection = compositor_connection();
     if (!connection)
@@ -307,13 +323,13 @@ bool CompositorHost::add_video_sink(Media::VideoSinkHandle video_sink_handle, No
     return true;
 }
 
-void CompositorHost::remove_video_sink(Media::VideoSinkHandle video_sink_handle)
+void CompositorHost::remove_video_sink(Compositing::VideoSinkHandle video_sink_handle)
 {
     if (auto* connection = compositor_connection())
         connection->remove_video_sink(video_sink_handle);
 }
 
-void CompositorHost::bring_video_sink_up_to_date(Media::VideoSinkHandle video_sink_handle, Optional<MonotonicTime> deadline)
+void CompositorHost::bring_video_sink_up_to_date(Compositing::VideoSinkHandle video_sink_handle, Optional<MonotonicTime> deadline)
 {
     if (auto* connection = compositor_connection())
         connection->bring_video_sink_up_to_date(video_sink_handle, deadline);
@@ -324,7 +340,7 @@ Compositing::VideoFrameHold::ReleaseThroughCompositor CompositorHost::video_fram
     auto* connection = compositor_connection();
     if (!connection)
         return {};
-    return [weak_connection = connection->make_weak_ptr<CompositorConnection>()](Media::VideoSinkHandle video_sink_handle, u64 generation) {
+    return [weak_connection = connection->make_weak_ptr<CompositorConnection>()](Compositing::VideoSinkHandle video_sink_handle, u64 generation) {
         if (auto connection = weak_connection.strong_ref())
             connection->release_video_frame_hold(video_sink_handle, generation);
     };

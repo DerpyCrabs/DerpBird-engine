@@ -85,7 +85,6 @@ fn expose_shared_abi_types_as_cpp_types(config: &mut cbindgen::Config) {
         ("FillRoundedRectRing", "Compositing::FillRoundedRectRing"),
         ("ReplayClip", "Compositing::ReplayClip"),
         ("ReplayLayer", "Compositing::ReplayLayer"),
-        ("ReplayMask", "Compositing::ReplayMask"),
         ("CanvasId", "Compositing::CanvasId"),
         ("VideoSinkHandle", "Media::VideoSinkHandle"),
         ("Canvas2DPaintKind", "Compositing::Canvas2DPaintKind"),
@@ -147,38 +146,6 @@ fn public_type_names(path: &Path) -> Result<Vec<String>, Box<dyn Error>> {
         }
     }
     Ok(names)
-}
-
-// The variants of DisplayListCommandType in declaration order, which is the order of their discriminants.
-fn display_list_command_type_variants(path: &Path) -> Result<Vec<String>, Box<dyn Error>> {
-    let source = std::fs::read_to_string(path)?;
-    let (_, body) = source
-        .split_once("pub enum DisplayListCommandType {")
-        .ok_or("DisplayListCommandType not found")?;
-    let (body, _) = body.split_once('}').ok_or("unterminated DisplayListCommandType")?;
-    let variants: Vec<String> = body
-        .lines()
-        .map(|line| line.trim().trim_end_matches(','))
-        .filter(|line| !line.is_empty() && !line.starts_with("//"))
-        .map(String::from)
-        .collect();
-    if variants.is_empty() || variants.iter().any(|name| !name.chars().all(|c| c.is_alphanumeric())) {
-        return Err(format!("unparsable DisplayListCommandType variants: {variants:?}").into());
-    }
-    Ok(variants)
-}
-
-fn display_list_payload_alignment(path: &Path) -> Result<String, Box<dyn Error>> {
-    let source = std::fs::read_to_string(path)?;
-    let value = source
-        .lines()
-        .find_map(|line| line.strip_prefix("pub const COMMAND_ALIGNMENT: usize = "))
-        .and_then(|rest| rest.strip_suffix(';'))
-        .ok_or("COMMAND_ALIGNMENT not found")?;
-    if value.is_empty() || !value.chars().all(|c| c.is_ascii_digit()) {
-        return Err(format!("unparsable COMMAND_ALIGNMENT: {value}").into());
-    }
-    Ok(value.to_string())
 }
 
 fn generate_ipc_definitions(manifest_dir: &Path, out_dir: &Path) -> Result<(), Box<dyn Error>> {
@@ -475,53 +442,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     .into_iter()
     .map(String::from)
     .collect();
-    // The commands of the canvas 2D stream go into a list of their own, as only the canvas player plays them.
-    let variants = display_list_command_type_variants(&commands_source)?;
-    let mut after_includes = String::new();
-    // The replay resolves these commands for the frame and hands the painter what they draw, or plays them itself.
-    let commands_the_replay_resolves = [
-        "FillRect",
-        "FillRectWithRoundedCorners",
-        "PaintScrollBar",
-        "DrawCompositedContext",
-        "DeclareMaskContent",
-        "DrawIsolatedGroup",
-        "PaintVectorImage",
-    ];
-    let belongs_to_list = |macro_name: &str, name: &str| {
-        let is_canvas_2d_command = name.starts_with("Canvas2D");
-        match macro_name {
-            "ENUMERATE_CANVAS_2D_COMMANDS" => is_canvas_2d_command,
-            "ENUMERATE_DISPLAY_LIST_COMMANDS_PLAYED_AS_RECORDED" => {
-                !is_canvas_2d_command
-                    && !name.starts_with("Compositor")
-                    && !commands_the_replay_resolves.contains(&name)
-            }
-            _ => !is_canvas_2d_command,
-        }
-    };
-    for macro_name in [
-        "ENUMERATE_DISPLAY_LIST_COMMANDS",
-        "ENUMERATE_DISPLAY_LIST_COMMANDS_PLAYED_AS_RECORDED",
-        "ENUMERATE_CANVAS_2D_COMMANDS",
-    ] {
-        after_includes.push_str(&format!("\n#define {macro_name}(V)"));
-        for name in variants.iter().filter(|name| belongs_to_list(macro_name, name)) {
-            after_includes.push_str(&format!(" \\\n    V({name})"));
-        }
-        after_includes.push('\n');
-    }
-    after_includes.push_str(&format!(
-        "\nnamespace Compositing {{\n\n// Every record and every payload starts at a multiple of this.\nconstexpr size_t display_list_payload_alignment = {};\n\n}}",
-        display_list_payload_alignment(&manifest_dir.join("src/display_list/builder.rs"))?
-    ));
-    commands_config.after_includes = Some(after_includes);
-    for name in &variants {
-        commands_config.export.pre_body.insert(
-            name.clone(),
-            format!("    static constexpr DisplayListCommandType command_type = DisplayListCommandType::{name};"),
-        );
-    }
     generate_ffi_header_strict(
         commands_config,
         &[commands_source, scroll_table_source],

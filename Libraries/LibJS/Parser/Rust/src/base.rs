@@ -22,6 +22,9 @@ use super::columns::*;
 use super::intern::Interner;
 use super::intern::NameTables;
 use super::token::*;
+use super::tree::CapturedName;
+use super::tree::DeclarationKind;
+use super::tree::Name;
 use super::unit::Unit;
 use ak::Zone;
 use ak::ZoneMap;
@@ -33,9 +36,6 @@ use core::fmt::Write as _;
 pub const USE_DEAD: u32 = u32::MAX;
 /// On the function of a use: the use is inside a `with`.
 pub const USE_IN_WITH: u32 = 1 << 31;
-
-/// How many zero code units the lexer needs after the source.
-pub const SOURCE_PADDING: usize = 64;
 
 /// How far the directive prologue of a statement list has got.
 pub(crate) struct Prologue {
@@ -107,13 +107,10 @@ pub mod decl {
     pub const PARAMETER: u32 = 1 << 4;
     pub const FUNCTION_NAME: u32 = 1 << 5;
     pub const ANNEX_B: u32 = 1 << 6;
-    pub const CAPTURED: u32 = 1 << 7;
     /// The inner binding of a class's own name.
     pub const CLASS_NAME: u32 = 1 << 8;
     /// A name bound by a catch parameter pattern, which no `var` may redeclare.
     pub const CATCH_PATTERN: u32 = 1 << 10;
-    /// A `var` of a function body that a parameter expression refers to the name of.
-    pub const REFERENCED_IN_PARAMETERS: u32 = 1 << 11;
     pub const DECLARED_LET: u32 = 1 << 12;
     pub const DECLARED_CONST: u32 = 1 << 13;
     pub const DECLARED_VAR: u32 = 1 << 14;
@@ -121,8 +118,19 @@ pub mod decl {
     pub const HOISTABLE: u32 = 1 << 15;
     /// The name of a function that Annex B.3.3 makes a `var` here.
     pub const ANNEX_B_NAME: u32 = 1 << 16;
-    /// Something in a `with` uses the name, so that the name may mean a property of the object.
-    pub const USED_IN_WITH: u32 = 1 << 17;
+
+    /// How a binding with `flags` was declared, if it was by a `var`, a `let` or a `const`.
+    pub fn kind(flags: u32) -> Option<super::DeclarationKind> {
+        if flags & DECLARED_VAR != 0 {
+            Some(super::DeclarationKind::Var)
+        } else if flags & DECLARED_LET != 0 {
+            Some(super::DeclarationKind::Let)
+        } else if flags & DECLARED_CONST != 0 {
+            Some(super::DeclarationKind::Const)
+        } else {
+            None
+        }
+    }
 }
 
 pub mod scope_flag {
@@ -139,10 +147,6 @@ pub mod scope_flag {
     pub const CLASS_FIELD: u16 = 1 << 9;
     pub const CATCH_BODY: u16 = 1 << 10;
 }
-
-/// Bits of a scope's row in the tree, above its scope flags.
-pub const SCOPE_ROW_EVAL_IN_FUNCTION: u32 = 1 << 16;
-pub const SCOPE_ROW_POISONED: u32 = 1 << 17;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Scope {
@@ -318,8 +322,6 @@ pub struct Parser<'a, 'k, U: Unit> {
     /// The mark of the block being parsed, for the functions it declares, and the function that it declared last.
     pub(crate) block_mark: u32,
     pub(crate) last_function_of_block: u32,
-    /// Whether the list of arguments that was parsed last is evaluated into an array for a sweep.
-    pub(crate) arguments_in_array: bool,
     /// How many arguments a sweep can keep as separate operands before putting them into an array.
     pub inline_argument_limit: usize,
     /// Whether anything uses what scopes declare and what code refers to, which a sweep with a summary does not.
@@ -327,10 +329,7 @@ pub struct Parser<'a, 'k, U: Unit> {
     pub(crate) validate_regex: ValidateRegex,
     /// How many bindings of the function being parsed have a place in its summary.
     pub(crate) summary_ordinal: u32,
-    /// Where the unit at offset 0 of the source is. A parse of a function again may have only a tail of the source,
-    /// which puts this outside of what it can read.
-    pub(crate) src: *const U,
-    pub len: u32,
+    pub(crate) source: &'k [U],
     pub(crate) pos: u32,
     pub(crate) tok: T,
     pub(crate) tok_start: u32,
@@ -390,7 +389,6 @@ pub struct Parser<'a, 'k, U: Unit> {
 
     pub has_top_level_await: bool,
     pub first_token_start: u32,
-    pub(crate) last_pseudo_function_row: u32,
     pub(crate) class_start: u32,
     pub(crate) if_start: u32,
     pub(crate) retain_next_function: bool,
@@ -405,6 +403,10 @@ pub struct Parser<'a, 'k, U: Unit> {
     pub(crate) label_indices: ZoneMap<'a, u32, u32>,
     /// The undeclared names that something in a `with` uses, which are not simply globals.
     pub global_names_used_in_with: ZoneVec<'a, u32>,
+    /// What the top level declares and a function captures.
+    pub captured_names_of_program: ZoneVec<'a, CapturedName>,
+    /// The names of the functions in blocks that the program has a `var` binding for as well.
+    pub annexb_function_names: ZoneVec<'a, Name>,
     pub(crate) hoists: ZoneVec<'a, Hoist>,
     /// The captures in the order they got resolved, as (index row, name).
     pub(crate) pending_captures: ZoneVec<'a, (u32, u32)>,
@@ -466,16 +468,17 @@ pub fn stack_limit_for_budget(bytes: usize) -> usize {
     ak::stack::limit_for_budget(bytes)
 }
 
+const NULLISH: u8 = tag::BINARY_BASE;
+const LOGICAL_AND: u8 = tag::BINARY_BASE + (T::LogAnd as u8 - T::Nullish as u8);
+const LOGICAL_OR: u8 = tag::BINARY_BASE + (T::LogOr as u8 - T::Nullish as u8);
+
 impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
     /// A parser for the first parse of `source`, with its work data in `zone`. `initial_names` are the tables of an
     /// interner with the names that every interner starts with. `vm_stack_limit` is how low a VM lets the stack of this
     /// thread go, if that can be told.
-    ///
-    /// # Safety
-    /// `source` must be followed by at least 64 units of zeros within the same allocation.
-    pub unsafe fn new(
+    pub fn new(
         zone: &'a Zone,
-        source: &'a [U],
+        source: &'k [U],
         module: bool,
         mode: Mode,
         initial_names: &NameTables<'_>,
@@ -500,8 +503,7 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
         let index = FunctionIndexBuilder::with_capacity(zone, estimated_functions);
         let mut parser = Self::with_capacities(
             zone,
-            source.as_ptr(),
-            source.len(),
+            source,
             module,
             mode,
             interner,
@@ -516,7 +518,7 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
         parser.stack_limit = stack_limit_for_budget(DEFAULT_STACK_BUDGET).max(vm_stack_limit.unwrap_or(0));
         parser.pending_captures.reserve(estimated_functions * 2);
         if source.len() >= u32::MAX as usize - 64 {
-            parser.len = 0;
+            parser.source = &[];
             parser.fail(0, "Source too long");
         }
         parser.skip_hashbang();
@@ -527,7 +529,7 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
         if self.at(0) == 0x23 && self.at(1) == 0x21 {
             // Hashbang comment.
             let mut p = 2;
-            while p < self.len as usize && !matches!(self.at(p), 0x0A | 0x0D | 0x2028 | 0x2029) {
+            while p < self.source.len() && !matches!(self.at(p), 0x0A | 0x0D | 0x2028 | 0x2029) {
                 p += 1;
             }
             self.pos = p as u32;
@@ -536,7 +538,7 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
 
     /// A parser that parses one function again, knowing what the first parse of its source found, with its work data in
     /// `zone`. The names of the source with their states come from the reparse context of the source, and the parser
-    /// works with them in place. Its source comes with the function.
+    /// works with them in place.
     #[allow(clippy::too_many_arguments)]
     pub fn for_reparsing(
         zone: &'a Zone,
@@ -545,14 +547,13 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
         names: &'k mut [NameState],
         stamp: u32,
         first_pass_index: FunctionIndexView<'k>,
-        source_length: u32,
+        source: &'k [U],
         estimated_nodes: usize,
         validate_regex: ValidateRegex,
     ) -> Self {
         let mut parser = Self::with_capacities(
             zone,
-            core::ptr::null(),
-            source_length as usize,
+            source,
             module,
             Mode::Lazy,
             interner,
@@ -570,8 +571,7 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
     #[allow(clippy::too_many_arguments)]
     fn with_capacities(
         zone: &'a Zone,
-        source: *const U,
-        length: usize,
+        source: &'k [U],
         module: bool,
         mode: Mode,
         interner: Interner<'k>,
@@ -589,13 +589,11 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
             pseudo_function_flags: 0,
             block_mark: NONE,
             last_function_of_block: 0,
-            arguments_in_array: false,
             inline_argument_limit: 0,
             tracks_scopes: true,
             validate_regex,
             summary_ordinal: 0,
-            src: source,
-            len: length as u32,
+            source,
             pos: 0,
             tok: T::Eof,
             tok_start: 0,
@@ -632,7 +630,7 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
             names,
             uses: ZoneVec::with_capacity_in(estimated_uses, zone),
             decls: ZoneVec::with_capacity_in(estimated_uses / 16, zone),
-            scopes: ZoneVec::with_capacity_in((length / 64 + 1).min(256), zone),
+            scopes: ZoneVec::with_capacity_in((source.len() / 64 + 1).min(256), zone),
             cur_scope: 0,
             cur_func: 0,
             next_scope: 1,
@@ -642,7 +640,6 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
             stamp: 0,
             has_top_level_await: false,
             first_token_start: 0,
-            last_pseudo_function_row: NONE,
             class_start: 0,
             if_start: 0,
             retain_next_function: false,
@@ -653,6 +650,8 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
             free_names_scratch: ZoneVec::new_in(zone),
             label_indices: ZoneMap::new_in(zone),
             global_names_used_in_with: ZoneVec::new_in(zone),
+            captured_names_of_program: ZoneVec::new_in(zone),
+            annexb_function_names: ZoneVec::new_in(zone),
             hoists: ZoneVec::new_in(zone),
             pending_captures: ZoneVec::new_in(zone),
             pending_summaries: ZoneVec::new_in(zone),
@@ -695,15 +694,15 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
         }
         let list = self.finish_list(mark);
         if self.is_reparsing() {
-            let scope_row = self.close_scope();
-            return self.ast.push(tag::PROGRAM, 0, list, scope_row);
+            self.close_scope();
+            return self.ast.push(tag::PROGRAM, 0, list, 0);
         }
         if self.module {
             self.check_exported_locals();
         }
         self.check_unresolved_private_names();
         self.index.program_has_direct_eval = self.scopes.last().unwrap().eval_in_function;
-        let scope_row = self.close_scope();
+        self.close_scope();
         for row in &self.uses {
             if row.name != USE_DEAD && row.func & USE_IN_WITH != 0 {
                 self.global_names_used_in_with.push(row.name);
@@ -711,7 +710,7 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
         }
         self.group_captures();
         self.group_summaries();
-        self.ast.push(tag::PROGRAM, 0, list, scope_row)
+        self.ast.push(tag::PROGRAM, 0, list, 0)
     }
 
     /// Goes through the top level once more with marks for a sweep, past all functions, after a parse that went well.
@@ -960,9 +959,10 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
             self.err = Some(PendingError { pos, message });
         }
         self.tok = T::Eof;
-        self.tok_start = self.len;
-        self.tok_end = self.len;
-        self.pos = self.len;
+        let end = self.source.len() as u32;
+        self.tok_start = end;
+        self.tok_end = end;
+        self.pos = end;
     }
 
     #[cold]
@@ -1143,6 +1143,61 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
             }
         }
         self.ast.push(mark, self.prev_start, a, 0);
+    }
+
+    #[inline(always)]
+    pub(crate) fn note_result_use(&mut self, node: u32, result_use: u32) {
+        let is_noted = matches!(
+            self.ast.tag[node as usize],
+            tag::PAREN
+                | tag::SEQUENCE
+                | tag::CONDITIONAL
+                | tag::PREFIX_UPDATE
+                | tag::POSTFIX_UPDATE
+                | NULLISH
+                | LOGICAL_AND
+                | LOGICAL_OR
+        );
+        if self.marks && is_noted {
+            self.note_result_use_of(node, result_use);
+        }
+    }
+
+    fn note_result_use_of(&mut self, node: u32, result_use: u32) {
+        let row = node as usize;
+        let is_test = matches!(result_use, result_use::TEST | result_use::IF_TEST);
+        match self.ast.tag[row] {
+            tag::PAREN => self.note_result_use(self.ast.a[row], result_use),
+            tag::SEQUENCE => {
+                let last = *self.list(self.ast.a[row]).last().expect("a sequence has expressions");
+                self.note_result_use(last, result_use);
+            }
+            LOGICAL_AND | LOGICAL_OR if is_test => self.note_result_use_of_logical(row, result_use),
+            _ if is_test => {}
+            LOGICAL_AND | LOGICAL_OR | NULLISH => {
+                self.note_result_use_of_logical(row, result_use);
+                self.note_result_use(self.ast.b[row], result_use);
+            }
+            tag::CONDITIONAL => {
+                let mark = self.ast.a[row] as usize + 1;
+                debug_assert!(self.ast.tag[mark] == tag::MARK_CONDITIONAL_TEST);
+                self.ast.b[mark] = result_use;
+                let arms = self.ast.b[row] as usize;
+                self.note_result_use(self.ast.extra[arms], result_use);
+                self.note_result_use(self.ast.extra[arms + 1], result_use);
+            }
+            tag::PREFIX_UPDATE | tag::POSTFIX_UPDATE => self.ast.b[row] |= result_use << result_use::SHIFT,
+            _ => {}
+        }
+    }
+
+    fn note_result_use_of_logical(&mut self, mut row: usize, result_use: u32) {
+        let operator = self.ast.tag[row];
+        while self.ast.tag[row] == operator {
+            row = self.ast.a[row] as usize;
+            debug_assert!(self.ast.tag[row + 1] == tag::MARK_LOGICAL);
+            self.ast.b[row + 1] = result_use;
+        }
     }
 
     /// Marks the reference at the row `node` in place with `mark`, one of those from `MARK_CALLEE` to `MARK_KEY`, if it
@@ -1378,10 +1433,7 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
             let mut is_parameter = flags & decl::PARAMETER != 0;
             if scope.flags & scope_flag::BODY_OF_PARAMETERS != 0 {
                 let outer = self.find_declaration(hoist.name, self.scopes[top - 1].id);
-                if outer != NONE && self.decls[outer as usize].flags & decl::PARAMETER != 0 {
-                    is_parameter = true;
-                    self.decls[outer as usize].flags |= decl::ANNEX_B;
-                }
+                is_parameter |= outer != NONE && self.decls[outer as usize].flags & decl::PARAMETER != 0;
             }
             if row == NONE {
                 if !is_parameter {
@@ -1393,16 +1445,17 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
                 // NB: The name of a function expression is bound outside of the function, which gets a `var` of its own.
                 self.decls[row as usize].flags |= decl::ANNEX_B;
                 self.decls[row as usize].summary_slot = SUMMARY_SLOT_EARLY;
-            } else {
-                self.decls[row as usize].flags |= decl::ANNEX_B;
-                if !is_parameter {
-                    // NB: Evaluating the function stores into the binding, which may come before its declaration.
-                    self.make_binding_early(row, top);
-                }
+            } else if !is_parameter {
+                // NB: Evaluating the function stores into the binding, which may come before its declaration.
+                self.make_binding_early(row, top);
             }
             if !is_parameter {
                 let row = self.find_declaration(hoist.name, scope.id);
-                self.decls[row as usize].flags |= decl::ANNEX_B_NAME;
+                let flags = &mut self.decls[row as usize].flags;
+                if scope.flags & scope_flag::TOP != 0 && *flags & decl::ANNEX_B_NAME == 0 {
+                    self.annexb_function_names.push(Name(hoist.name));
+                }
+                *flags |= decl::ANNEX_B_NAME;
             }
         }
         self.hoists.truncate(kept);
@@ -1427,41 +1480,27 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
         self.decls[d as usize].summary_slot = SUMMARY_SLOT_EARLY;
     }
 
-    /// Resolves the bindings of the innermost scope against the uses in its subtree, and returns its row in the tree.
-    pub(crate) fn close_scope(&mut self) -> u32 {
+    /// Resolves the bindings of the innermost scope against the uses in its subtree.
+    pub(crate) fn close_scope(&mut self) {
         if !self.tracks_scopes {
             self.scopes.pop();
             if let Some(parent) = self.scopes.last() {
                 self.cur_scope = parent.id;
                 self.cur_func = parent.func;
             }
-            return NONE;
+            return;
         }
         let top = self.scopes.len() - 1;
         let current = self.scopes[top];
         self.process_hoists(current, top);
         let scope = self.scopes.pop().unwrap();
-        let mut row = NONE;
-        let keep = self.retain;
-        if keep && (scope.decl_head != NONE || scope.eval_in_function || scope.has_eval) {
-            row = self.ast.scope_flags.len() as u32;
-            self.ast.scope_first_binding.push(self.ast.binding_name.len() as u32);
-            let mut flags = scope.flags as u32;
-            if scope.eval_in_function {
-                flags |= SCOPE_ROW_EVAL_IN_FUNCTION;
-            }
-            if scope.has_eval {
-                flags |= SCOPE_ROW_POISONED;
-            }
-            self.ast.scope_flags.push(flags);
-        }
         let parent_id = self.scopes.last().map_or(NONE, |parent| parent.id);
         let mut d = scope.decl_head;
         while d != NONE {
             // SAFETY: Declaration links stay within the table.
             let declaration = unsafe { *self.decls.get_unchecked(d as usize) };
             let name = declaration.name;
-            let mut flags = declaration.flags;
+            let flags = declaration.flags;
             let state = self.names[name as usize];
             // A function expression's own name resolves through the environment, so its uses stay free.
             let name_only = flags & !(decl::FUNCTION_NAME) == 0;
@@ -1505,26 +1544,22 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
                     && new_scope >= parent_id
                     && flags & decl::VAR != 0
                 {
-                    flags |= decl::REFERENCED_IN_PARAMETERS;
                     self.record_uses_as_captures(name, head, parent_id, scope.func);
                 }
                 let state = &mut self.names[name as usize];
                 state.use_head = head;
                 state.use_scope = new_scope;
-                if captured {
-                    flags |= decl::CAPTURED;
-                }
-                if used_in_with {
-                    flags |= decl::USED_IN_WITH;
+                if captured && scope.flags & scope_flag::TOP != 0 {
+                    self.captured_names_of_program.push(CapturedName {
+                        name: Name(name),
+                        kind: decl::kind(flags),
+                        used_in_with,
+                    });
                 }
                 let summary_slot = self.decls[d as usize].summary_slot;
                 self.note_closed_binding(summary_slot, name, captured || used_in_with, scope);
             }
             self.names[name as usize].decl_head = declaration.next_same_name;
-            if keep {
-                self.ast.binding_name.push(name);
-                self.ast.binding_flags.push(flags);
-            }
             d = declaration.next_in_scope;
         }
         if scope.flags & scope_flag::WITH != 0 {
@@ -1550,7 +1585,6 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
             self.cur_scope = parent.id;
             self.cur_func = parent.func;
         }
-        row
     }
 
     /// Whether `node` is the identifier `arguments`.
@@ -2056,16 +2090,9 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
         self.scopes.last_mut().unwrap().has_eval = eval_in_parameters;
     }
 
-    /// Closes the scopes of a function that scopes are tracked for, and works out what they say about it: its flags, and
-    /// the rows of its scope and of the scope of its body.
-    fn close_scopes_of_function(
-        &mut self,
-        state: &FunctionState,
-        name: u32,
-        is_expression_body: bool,
-    ) -> (u32, u32, u32) {
+    /// Closes the scopes of a function that scopes are tracked for, and works out its flags from them.
+    fn close_scopes_of_function(&mut self, state: &FunctionState, name: u32, is_expression_body: bool) -> u32 {
         let mut flags = state.flags;
-        let mut body_scope_row = NONE;
         let mut name_is_alone_in_its_scopes = true;
         if state.has_body_scope {
             let body_scope = self.scopes.last().unwrap();
@@ -2085,7 +2112,7 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
                 self.process_hoists(current, top);
                 name_is_alone_in_its_scopes = self.find_declaration(name, current.id) == NONE;
             }
-            body_scope_row = self.close_scope();
+            self.close_scope();
         }
         let scope = *self.scopes.last().unwrap();
         if scope.arguments_access {
@@ -2100,7 +2127,7 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
         } else {
             NONE
         };
-        let scope_row = self.close_scope();
+        self.close_scope();
         if self.strict {
             flags |= function_flag::STRICT;
         }
@@ -2119,13 +2146,7 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
             flags |= function_flag::NAME_UNUSED;
         }
         if state.flags & function_flag::ARROW == 0 {
-            let (used, captured) = self.resolve_implicit(N_DOT_THIS, scope.id, scope.func);
-            if used {
-                flags |= function_flag::USES_THIS;
-            }
-            if captured {
-                flags |= function_flag::CAPTURES_THIS;
-            }
+            self.resolve_implicit(N_DOT_THIS, scope.id, scope.func);
             let (used, captured) = self.resolve_implicit(N_ARGUMENTS, scope.id, scope.func);
             if used {
                 flags |= function_flag::USES_ARGUMENTS;
@@ -2162,7 +2183,7 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
         if self.may_write_parameters {
             flags |= function_flag::MAY_WRITE_PARAMETERS;
         }
-        (flags, scope_row, body_scope_row)
+        flags
     }
 
     /// Closes the function: resolves its scopes, collapses its free names, fills in its index row unless it has one
@@ -2182,20 +2203,17 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
     ) -> u32 {
         let retained = self.retain;
         let is_arrow = state.flags & function_flag::ARROW != 0;
-        let (mut flags, scope_row, body_scope_row) = if self.tracks_scopes {
+        let flags = if self.tracks_scopes {
             self.close_scopes_of_function(&state, name, is_expression_body)
         } else {
             if state.has_body_scope {
                 self.close_scope();
             }
             self.close_scope();
-            (state.flags, NONE, NONE)
+            state.flags
         };
         self.summary_ordinal = state.summary_ordinal;
         if !self.is_reparsing() {
-            if self.tok_end as usize + SOURCE_PADDING > self.len as usize {
-                flags |= function_flag::REACHES_SOURCE_END;
-            }
             let row = state.row as usize;
             let index = &mut self.index;
             index.params_start[row] = params_start;
@@ -2234,9 +2252,6 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
             self.ast.extra.extend_from_slice(&[
                 parameters,
                 body,
-                name,
-                scope_row,
-                body_scope_row,
                 state.body_start,
                 is_expression_body as u32,
                 state.first_body_row,
@@ -2263,17 +2278,6 @@ impl<'a: 'k, 'k, U: Unit> Parser<'a, 'k, U> {
     fn first_pass_index(&self) -> FunctionIndexView<'k> {
         self.first_pass_index
             .expect("a parser that parses functions again has their index")
-    }
-
-    /// Reads from `source` from now on, where offset `offset` is at the first unit, and `length` is that of the whole
-    /// source.
-    ///
-    /// # Safety
-    /// What the lexer may read of the source, up to `length` and the padding after it if it gets that far, must stay
-    /// valid for as long as the parser reads it.
-    pub unsafe fn set_reparse_source(&mut self, source: *const U, offset: u32, length: u32) {
-        self.src = source.wrapping_sub(offset as usize);
-        self.len = length;
     }
 
     /// Ends the parse of a function again, whether it went well or not. Gives back the tree, and the stamp for the

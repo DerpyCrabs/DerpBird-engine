@@ -15,7 +15,8 @@ use ak::Utf16StringUnits;
 use crate::css::css_enums::keyword;
 use crate::css::property_metadata::property_id;
 use crate::dom::editability::{editing_host, is_editable, is_editable_or_editing_host, is_editing_host};
-use crate::dom::hooks::{self, ElementCreation};
+use crate::dom::element_factory::create_element_in_html_namespace;
+use crate::dom::hooks;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_objects::create_text;
 use crate::dom::node_ref::NodeRef;
@@ -24,71 +25,34 @@ use crate::dom::range::{RangeCell, StartOrEnd};
 use crate::dom::rooted_nodes::with_rooted_nodes;
 use crate::dom::strings::units_equal_ascii;
 use crate::editing::algorithms::{
-    BoundaryPoint, CanonicalizeWhitespaceMode, NodeOrName, active_range, block_extend_a_range, block_node_of_node,
-    canonicalize_whitespace, child_at_index, editing_ignores_content, first_equivalent_point, has_visible_children,
-    index_of, is_allowed_child_of_node, is_block_node, is_br, is_collapsed_line_break, is_heading, is_html_element,
-    is_in_same_editing_host, is_inline_node, is_prohibited_paragraph_child, is_prohibited_paragraph_child_name,
-    is_single_line_container, is_text, is_whitespace_node, last_equivalent_point, length_of, local_name,
-    rebalance_whitespace_in_text_node, remove_collapsed_spaces_in_text_node_at, resolved_display, resolved_keyword,
-    split_the_parent_of_nodes,
+    BoundaryPoint, CanonicalizeWhitespaceMode, NodeOrName, active_range, ascii, block_extend_a_range,
+    block_node_of_node, canonicalize_whitespace, child_at_index, child_before_offset, create_html_element,
+    editing_ignores_content, first_equivalent_point, first_leaf, has_anchor_ancestor, has_local_name,
+    has_visible_children, index_of, is_allowed_child_of_node, is_anchor, is_block_node, is_br, is_collapsed_line_break,
+    is_heading, is_html_element, is_in_same_editing_host, is_inline_node, is_li_dt_or_dd,
+    is_prohibited_paragraph_child, is_prohibited_paragraph_child_name, is_single_line_container, is_text,
+    is_whitespace_node, last_equivalent_point, last_leaf, length_of, local_name, rebalance_whitespace_in_text_node,
+    remove_collapsed_spaces_in_text_node_at, resolved_display, resolved_keyword, split_the_parent_of_nodes, string,
 };
 use crate::editing::commands::{
-    canonicalize_collapsed_selection_for_editing, default_single_line_container_name, record_current_overrides,
-    restore_overrides_that_add_formatting, restore_states_and_values, unset_link_overrides_of,
+    canonicalize_collapsed_selection_for_editing, collapse_selection_after, default_single_line_container_name,
+    record_current_overrides, restore_overrides_that_add_formatting, restore_states_and_values,
+    unset_link_overrides_of,
 };
 use crate::editing::deletion::{
     DeletionDirection, active_range_points, delete_the_selection, white_space_is_from_default_style,
 };
 use crate::editing::formatting::{
     boundary_points_of, child_count, copy_attributes, element_changes_formatting, fix_disallowed_ancestors_of_node,
-    for_each_contained_node, has_attribute, is_ancestor_of, set_range_boundary, set_the_tag_name, wrap,
+    for_each_contained_node, has_attribute, set_range_boundary, set_the_tag_name, wrap,
 };
 use crate::editing::history;
 use crate::selection::caret_navigation::deep_equivalent_for_editing;
 use crate::selection::core as selection_core;
 use crate::stage::MainThread;
 
-fn is_a(node: NodeRef, class: NodeClassId) -> bool {
-    node.class_id().is_a(class)
-}
-
-fn is_anchor(node: NodeRef) -> bool {
-    is_a(node, NodeClassId::HTMLAnchorElement)
-}
-
-/// Whether `node` is an element whose local name is one of `names`.
-fn is_element_named(node: NodeRef, names: &[&str]) -> bool {
-    local_name(&node).is_some_and(|name| names.iter().any(|candidate| units_equal_ascii(name, candidate)))
-}
-
-/// Whether some ancestor of `node` is an a element.
-fn has_anchor_ancestor(node: NodeRef) -> bool {
-    core::iter::successors(node.parent(), |ancestor| ancestor.parent()).any(is_anchor)
-}
-
-fn ascii(name: &str) -> Utf16StringUnits<'_> {
-    Utf16StringUnits::Ascii(name.as_bytes())
-}
-
-fn create_html_element(main_thread: &mut MainThread<'_>, document: NodeRef, name: &ak::Utf16FlyString) -> NodeRef {
-    hooks::create_element_named(main_thread, document, name, ElementCreation::HtmlNamespace)
-}
-
 fn create_br(main_thread: &mut MainThread<'_>, document: NodeRef) -> NodeRef {
-    create_html_element(main_thread, document, &ak::Utf16FlyString::from_utf8("br"))
-}
-
-/// Calls collapse(`point`) on the selection of `document`, and answers false where it throws.
-fn collapse(main_thread: &mut MainThread<'_>, document: NodeRef, point: BoundaryPoint) -> bool {
-    selection_core::collapse_selection(main_thread, document, point)
-}
-
-/// Collapses the selection of `document` after `node`, at its parent and one plus its index.
-fn collapse_after(main_thread: &mut MainThread<'_>, document: NodeRef, node: NodeRef) {
-    if let Some(parent) = node.parent() {
-        let index = index_of(main_thread, node);
-        collapse(main_thread, document, (parent, index + 1));
-    }
+    create_html_element(main_thread, document, "br")
 }
 
 /// Calls insertNode(`node`) on the active range of `document`, if there is one.
@@ -104,10 +68,6 @@ fn is_in_plaintext_only_editing_host(main_thread: &MainThread<'_>, node: NodeRef
     editing_host(main_thread, node)
         .and_then(|host| host.html_element_prefix().map(|prefix| prefix.content_editable_state()))
         .is_some_and(|state| state == CONTENT_EDITABLE_STATE_PLAINTEXT_ONLY)
-}
-
-fn newline() -> Utf16StringUnits<'static> {
-    Utf16StringUnits::Ascii(b"\n")
 }
 
 /// https://w3c.github.io/editing/docs/execCommand/#the-insertlinebreak-command
@@ -151,14 +111,14 @@ pub(crate) fn insert_linebreak_action(main_thread: &mut MainThread<'_>, document
         && let Some(parent) = start_node.parent()
     {
         let index = index_of(main_thread, start_node);
-        collapse(main_thread, document, (parent, index));
+        selection_core::collapse_selection(main_thread, document, (parent, index));
     }
 
     // 6. If the active range's start node is a Text node and its start offset is the length of its start node, call
     //    collapse() on the context object's selection, with first argument equal to the active range's start node's
     //    parent and second argument equal to one plus the active range's start node's index.
     if is_text(start_node) && start_offset == length_of(main_thread, start_node) {
-        collapse_after(main_thread, document, start_node);
+        collapse_selection_after(main_thread, document, start_node);
     }
 
     // AD-HOC: In preformatted white-space contexts, use newlines instead of <br> for line breaks. This matches
@@ -177,40 +137,40 @@ pub(crate) fn insert_linebreak_action(main_thread: &mut MainThread<'_>, document
     }) && !white_space_is_from_default_style(main_thread, start_node)
     {
         if is_text(start_node) {
-            history::replace_data(main_thread, start_node, start_offset as usize, 0, newline());
-            collapse(main_thread, document, (start_node, start_offset + 1));
+            history::replace_data(main_thread, start_node, start_offset as usize, 0, ascii("\n"));
+            selection_core::collapse_selection(main_thread, document, (start_node, start_offset + 1));
             if active_range_points(main_thread, document)
                 .is_some_and(|(start, _)| start.1 == length_of(main_thread, start_node))
             {
-                collapse_after(main_thread, document, start_node);
+                collapse_selection_after(main_thread, document, start_node);
                 let br = create_br(main_thread, document);
                 insert_node_into_active_range(main_thread, document, br);
 
                 // NB: Inserting the br made the selection span it. Collapse it again after the newline.
                 let length = length_of(main_thread, start_node);
-                collapse(main_thread, document, (start_node, length));
+                selection_core::collapse_selection(main_thread, document, (start_node, length));
             }
             return true;
         }
         if is_in_plaintext_only_editing_host(main_thread, start_node) {
-            let text = create_text(main_thread, document, ak::Utf16String::from_ascii(b"\n"));
+            let text = create_text(main_thread, document, string("\n"));
             insert_node_into_active_range(main_thread, document, text);
-            collapse(main_thread, document, (text, 1));
+            selection_core::collapse_selection(main_thread, document, (text, 1));
             return true;
         }
 
         // INTEROP: At an element boundary, insert the newline in a new Text node. If nothing follows it in its parent,
         //          also insert a <br> after it, so that the new line is visible.
         if start_node.is_element() {
-            let text = create_text(main_thread, document, ak::Utf16String::from_ascii(b"\n"));
+            let text = create_text(main_thread, document, string("\n"));
             // SAFETY: The range is on the stack, where the conservative scan finds it.
             history::insert_node_into_range(main_thread, unsafe { range.as_ref() }, text);
-            collapse_after(main_thread, document, text);
+            collapse_selection_after(main_thread, document, text);
             if text.next_sibling().is_none() {
                 let br = create_br(main_thread, document);
                 insert_node_into_active_range(main_thread, document, br);
             }
-            collapse(main_thread, document, (text, 1));
+            selection_core::collapse_selection(main_thread, document, (text, 1));
             return true;
         }
     }
@@ -225,7 +185,7 @@ pub(crate) fn insert_linebreak_action(main_thread: &mut MainThread<'_>, document
 
     // 9. Call collapse() on the context object's selection, with br's parent as the first argument and one plus br's
     //    index as the second argument.
-    collapse_after(main_thread, document, br);
+    collapse_selection_after(main_thread, document, br);
 
     // 10. If br is a collapsed line break, call createElement("br") on the context object and let extra br be the
     //     result, then call insertNode(extra br) on the active range.
@@ -237,7 +197,7 @@ pub(crate) fn insert_linebreak_action(main_thread: &mut MainThread<'_>, document
         //          between the two line breaks.
         if let Some(parent) = extra_br.parent() {
             let index = index_of(main_thread, extra_br);
-            collapse(main_thread, document, (parent, index));
+            selection_core::collapse_selection(main_thread, document, (parent, index));
         }
     }
 
@@ -257,10 +217,6 @@ fn is_flex_or_grid_item(main_thread: &mut MainThread<'_>, node: NodeRef) -> bool
     };
     let parent_display = resolved_display(main_thread, parent);
     parent_display.has_value && (parent_display.is_flex_inside || parent_display.is_grid_inside)
-}
-
-fn is_li_dt_or_dd(node: NodeRef) -> bool {
-    is_element_named(node, &["li", "dt", "dd"])
 }
 
 /// https://w3c.github.io/editing/docs/execCommand/#the-insertparagraph-command
@@ -304,10 +260,10 @@ fn insert_paragraph_steps(
             && !is_editing_host(main_thread, current)
         {
             if is_html_element(current) {
-                if is_element_named(current, &["td", "th", "caption"]) {
+                if has_local_name(current, &["td", "th", "caption"]) {
                     break;
                 }
-                if is_element_named(current, &["table", "tbody", "thead", "tfoot", "tr", "colgroup", "col"]) {
+                if has_local_name(current, &["table", "tbody", "thead", "tfoot", "tr", "colgroup", "col"]) {
                     element_to_insert_before = Some(current);
                 }
             }
@@ -318,7 +274,7 @@ fn insert_paragraph_steps(
             && is_editable_or_editing_host(main_thread, parent)
         {
             let index = index_of(main_thread, element);
-            collapse(main_thread, document, (parent, index));
+            selection_core::collapse_selection(main_thread, document, (parent, index));
             let Some(range) = active_range(main_thread, document) else {
                 return true;
             };
@@ -358,7 +314,7 @@ fn insert_paragraph_steps(
     }
 
     // 6. If node is a Text or Comment node, set offset to the index of node, then set node to its parent.
-    if (is_text(node) || is_a(node, NodeClassId::Comment))
+    if (is_text(node) || node.class_id().is_a(NodeClassId::Comment))
         && let Some(parent) = node.parent()
     {
         offset = index_of(main_thread, node);
@@ -366,7 +322,7 @@ fn insert_paragraph_steps(
     }
 
     // 7. Call collapse(node, offset) on the context object's selection.
-    collapse(main_thread, document, (node, offset));
+    selection_core::collapse_selection(main_thread, document, (node, offset));
     let Some(range) = active_range(main_thread, document) else {
         return true;
     };
@@ -378,14 +334,12 @@ fn insert_paragraph_steps(
     // 9. While container is not a single-line container, and container's parent is editable and in the same editing
     //    host as node, set container to its parent.
     // NB: See the INTEROP note at is_flex_or_grid_item().
-    while !is_single_line_container(container) && !is_flex_or_grid_item(main_thread, container) {
-        let Some(container_parent) = container.parent() else {
-            break;
-        };
-        if !is_editable(main_thread, container_parent) || !is_in_same_editing_host(main_thread, node, container_parent)
-        {
-            break;
-        }
+    while !is_single_line_container(container)
+        && !is_flex_or_grid_item(main_thread, container)
+        && let Some(container_parent) = container.parent()
+        && is_editable(main_thread, container_parent)
+        && is_in_same_editing_host(main_thread, node, container_parent)
+    {
         container = container_parent;
     }
 
@@ -394,20 +348,17 @@ fn insert_paragraph_steps(
     if is_editable(main_thread, container)
         && is_single_line_container(container)
         && is_in_same_editing_host(main_thread, container, node)
-        && is_element_named(container, &["p", "div"])
+        && has_local_name(container, &["p", "div"])
     {
         // 1. Let outer container equal container.
         let mut outer_container = container;
 
         // 2. While outer container is not a dd or dt or li, and outer container's parent is editable, set outer
         //    container to its parent.
-        while !is_li_dt_or_dd(outer_container) {
-            let Some(outer_container_parent) = outer_container.parent() else {
-                break;
-            };
-            if !is_editable(main_thread, outer_container_parent) {
-                break;
-            }
+        while !is_li_dt_or_dd(outer_container)
+            && let Some(outer_container_parent) = outer_container.parent()
+            && is_editable(main_thread, outer_container_parent)
+        {
             outer_container = outer_container_parent;
         }
 
@@ -497,7 +448,7 @@ fn insert_paragraph_steps(
                 }
 
                 // 2. Set container to the result of calling createElement(tag) on the context object.
-                let container = create_html_element(main_thread, document, tag);
+                let container = create_element_in_html_namespace(main_thread, document, tag);
 
                 // 3. Call insertNode(container) on the active range.
                 // SAFETY: The range is on the stack, where the conservative scan finds it.
@@ -509,7 +460,7 @@ fn insert_paragraph_steps(
                 history::insert_node_before(main_thread, br, container, None);
 
                 // 5. Call collapse(container, 0) on the context object's selection.
-                collapse(main_thread, document, (container, 0));
+                selection_core::collapse_selection(main_thread, document, (container, 0));
 
                 // 6. Return true.
                 return Err(true);
@@ -535,7 +486,7 @@ fn insert_paragraph_steps(
                 main_thread,
                 node_list.as_slice(),
                 |_, _| false,
-                |main_thread| Some(create_html_element(main_thread, document, tag)),
+                |main_thread| Some(create_element_in_html_namespace(main_thread, document, tag)),
                 true,
             ))
         });
@@ -547,7 +498,7 @@ fn insert_paragraph_steps(
     }
 
     // 12. If container's local name is "address", "listing", or "pre":
-    if is_element_named(container, &["address", "listing", "pre"]) {
+    if has_local_name(container, &["address", "listing", "pre"]) {
         // 1. Let br be the result of calling createElement("br") on the context object.
         let br = create_br(main_thread, document);
 
@@ -556,17 +507,11 @@ fn insert_paragraph_steps(
         history::insert_node_into_range(main_thread, unsafe { active.as_ref() }, br);
 
         // 3. Call collapse(node, offset + 1) on the context object's selection.
-        collapse(main_thread, document, (node, offset + 1));
+        selection_core::collapse_selection(main_thread, document, (node, offset + 1));
 
         // 4. If br is the last descendant of container, let br be the result of calling createElement("br") on the
         //    context object, then call insertNode(br) on the active range.
-        let mut last_descendant = container.last_child();
-        while let Some(descendant) = last_descendant
-            && let Some(last_child) = descendant.last_child()
-        {
-            last_descendant = Some(last_child);
-        }
-        if last_descendant == Some(br) {
+        if container.last_child().map(last_leaf) == Some(br) {
             let br = create_br(main_thread, document);
             insert_node_into_active_range(main_thread, document, br);
         }
@@ -595,12 +540,11 @@ fn insert_paragraph_steps(
         // 3. If container is a dd or dt, and it is not an allowed child of any of its ancestors in the same editing
         //    host, set the tag name of container to the default single-line container name and let container be the
         //    result.
-        if is_element_named(container, &["dd", "dt"]) {
-            let allowed_child_of_any_ancestor =
-                core::iter::successors(container.parent(), |ancestor| ancestor.parent()).any(|ancestor| {
-                    is_allowed_child_of_node(main_thread, NodeOrName::Node(container), NodeOrName::Node(ancestor))
-                        && is_in_same_editing_host(main_thread, container, ancestor)
-                });
+        if has_local_name(container, &["dd", "dt"]) {
+            let allowed_child_of_any_ancestor = container.ancestors().any(|ancestor| {
+                is_allowed_child_of_node(main_thread, NodeOrName::Node(container), NodeOrName::Node(ancestor))
+                    && is_in_same_editing_host(main_thread, container, ancestor)
+            });
             if !allowed_child_of_any_ancestor {
                 container = set_the_tag_name(main_thread, container, &default_name);
             }
@@ -614,6 +558,18 @@ fn insert_paragraph_steps(
     }
 
     split_the_paragraph(main_thread, document, active, container, keeps_overrides)
+}
+
+/// Appends the children of `node` from `offset` on to `new_parent`.
+fn append_children_from(main_thread: &mut MainThread<'_>, (node, offset): BoundaryPoint, new_parent: NodeRef) {
+    with_rooted_nodes(main_thread, |main_thread, children| {
+        node.children()
+            .skip(offset as usize)
+            .for_each(|child| children.push(child));
+        for index in 0..children.len() {
+            history::insert_node_before(main_thread, children.get(index), new_parent, None);
+        }
+    });
 }
 
 /// The steps of the insertParagraph command from step 14 on, which split `container` at the active range.
@@ -695,12 +651,12 @@ fn split_the_paragraph(
             // 19. Otherwise, if the local name of container is "dt" and end of line is true, let new container name be
             //     "dd".
             else if name_is("dt") && end_of_line {
-                ak::Utf16FlyString::from_utf8("dd")
+                ak::fly_string!("dd")
             }
             // 20. Otherwise, if the local name of container is "dd" and end of line is true, let new container name be
             //     "dt".
             else if name_is("dd") && end_of_line {
-                ak::Utf16FlyString::from_utf8("dt")
+                ak::fly_string!("dt")
             }
             // 21. Otherwise, let new container name be the local name of container.
             else {
@@ -712,13 +668,13 @@ fn split_the_paragraph(
         }
 
         // 22. Let new container be the result of calling createElement(new container name) on the context object.
-        let mut new_container = create_html_element(main_thread, document, &new_container_name);
+        let mut new_container = create_element_in_html_namespace(main_thread, document, &new_container_name);
 
         // 23. Copy all attributes of container to new container.
         copy_attributes(main_thread, container, new_container);
 
         // 24. If new container has an id attribute, unset it.
-        let id = ak::Utf16FlyString::from_utf8("id");
+        let id = ak::fly_string!("id");
         history::remove_attribute(main_thread, new_container, &id);
 
         // 25. Insert new container into the parent of container immediately after container.
@@ -744,11 +700,11 @@ fn split_the_paragraph(
         //         extractContents() on a backwards range. INTEROP: Match Chromium for this case instead: the new
         //         paragraph becomes an empty block before the line, and the caret stays at the start of the existing
         //         content.
-        if start_node != container && !is_ancestor_of(container, start_node) {
+        if start_node != container && !container.is_ancestor_of(start_node) {
             history::insert_node_before(main_thread, new_container, container_parent, Some(container));
             let br = create_br(main_thread, document);
             history::insert_node_before(main_thread, br, new_container, None);
-            collapse(main_thread, document, (container, 0));
+            selection_core::collapse_selection(main_thread, document, (container, 0));
             return true;
         }
 
@@ -767,37 +723,19 @@ fn split_the_paragraph(
                     history::remove_staging_attribute(main_thread, clone, &id);
                 }
                 history::insert_node_before(main_thread, clone, parent, start_node.next_sibling());
-                with_rooted_nodes(main_thread, |main_thread, children_to_move| {
-                    let mut child = child_at_index(start_node, start_offset as usize);
-                    while let Some(current) = child {
-                        children_to_move.push(current);
-                        child = current.next_sibling();
-                    }
-                    for index in 0..children_to_move.len() {
-                        history::insert_node_before(main_thread, children_to_move.get(index), clone, None);
-                    }
-                });
+                append_children_from(main_thread, (start_node, start_offset), clone);
             }
             start_offset = index + 1;
             start_node = parent;
         }
-        with_rooted_nodes(main_thread, |main_thread, nodes_to_move| {
-            let mut child = child_at_index(container, start_offset as usize);
-            while let Some(current) = child {
-                nodes_to_move.push(current);
-                child = current.next_sibling();
-            }
-            for index in 0..nodes_to_move.len() {
-                history::insert_node_before(main_thread, nodes_to_move.get(index), new_container, None);
-            }
-        });
+        append_children_from(main_thread, (container, start_offset), new_container);
 
         // INTEROP: Splitting an inline-level container does not start a new line. Browsers wrap the new container, and
         //          sometimes also container, in a new div in this case. Do this for both of them.
         let display = resolved_display(main_thread, container);
         if display.has_value && display.is_inline_outside {
             for line in [container, new_container] {
-                let wrapper = create_html_element(main_thread, document, &ak::Utf16FlyString::from_utf8("div"));
+                let wrapper = create_html_element(main_thread, document, "div");
                 if let Some(parent) = line.parent() {
                     history::insert_node_before(main_thread, wrapper, parent, Some(line));
                 }
@@ -814,35 +752,25 @@ fn split_the_paragraph(
                 continue;
             }
             with_rooted_nodes(main_thread, |main_thread, collapsed_white_space| {
-                let mut child = line.first_child();
-                while let Some(current) = child {
-                    if is_whitespace_node(main_thread, current) && is_editable(main_thread, current) {
-                        collapsed_white_space.push(current);
+                for child in line.children() {
+                    if is_whitespace_node(main_thread, child) && is_editable(main_thread, child) {
+                        collapsed_white_space.push(child);
                     }
-                    child = current.next_sibling();
                 }
                 for index in 0..collapsed_white_space.len() {
                     history::remove_node(main_thread, collapsed_white_space.get(index));
                 }
             });
         }
-        let mut last_descendant = container.last_child();
-        while let Some(descendant) = last_descendant
-            && let Some(last_child) = descendant.last_child()
-        {
-            last_descendant = Some(last_child);
-        }
-        if let Some(text) = last_descendant.filter(|&node| is_text(node)) {
+        if let Some(text) = container.last_child().map(last_leaf).filter(|&node| is_text(node)) {
             let length = length_of(main_thread, text) as usize;
             rebalance_whitespace_in_text_node(main_thread, text, length);
         }
-        let mut first_descendant = new_container.first_child();
-        while let Some(descendant) = first_descendant
-            && let Some(first_child) = descendant.first_child()
+        if let Some(text) = new_container
+            .first_child()
+            .map(first_leaf)
+            .filter(|&node| is_text(node))
         {
-            first_descendant = Some(first_child);
-        }
-        if let Some(text) = first_descendant.filter(|&node| is_text(node)) {
             rebalance_whitespace_in_text_node(main_thread, text, 0);
         }
 
@@ -904,7 +832,7 @@ fn split_the_paragraph(
         }
 
         // 34. Call collapse(new container, 0) on the context object's selection.
-        collapse(main_thread, document, (caret_container, 0));
+        selection_core::collapse_selection(main_thread, document, (caret_container, 0));
 
         // 35. Return true
         true
@@ -951,10 +879,10 @@ fn insert_text(
         return true;
     };
     let (start, end) = boundary_points_of(main_thread, range);
-    if is_a(start.0, NodeClassId::HTMLSelectElement)
+    if start.0.class_id().is_a(NodeClassId::HTMLSelectElement)
         && is_editable(main_thread, start.0)
         && start.0 != end.0
-        && !is_ancestor_of(start.0, end.0)
+        && !start.0.is_ancestor_of(end.0)
     {
         let select = start.0;
         // AD-HOC: The spec deletes the selection first. But a replacement starting at a select's edge starts
@@ -1047,9 +975,7 @@ fn insert_text(
 
     // 7. If node has a child whose index is offset − 1, and that child is a Text node, set node to that child, then set
     //    offset to node's length.
-    if let Some(child) = offset
-        .checked_sub(1)
-        .and_then(|index| child_at_index(node, index as usize))
+    if let Some(child) = child_before_offset(node, offset)
         && is_text(child)
     {
         node = child;
@@ -1069,7 +995,7 @@ fn insert_text(
     let mut overrides = record_current_overrides(document);
 
     // 10. Call collapse(node, offset) on the context object's selection.
-    collapse(main_thread, document, (node, offset));
+    selection_core::collapse_selection(main_thread, document, (node, offset));
 
     // 11. Canonicalize whitespace at (node, offset).
     // INTEROP: Inserting a non-space character does not normalize an untouched whitespace run after the caret.
@@ -1083,12 +1009,7 @@ fn insert_text(
         let (previous, next) = if is_text(node) {
             (node.previous_sibling(), node.next_sibling())
         } else {
-            (
-                offset
-                    .checked_sub(1)
-                    .and_then(|index| child_at_index(node, index as usize)),
-                child_at_index(node, offset as usize),
-            )
+            (child_before_offset(node, offset), child_at_index(node, offset as usize))
         };
         previous.is_some_and(is_anchor) || next.is_some_and(is_anchor)
     };
@@ -1115,7 +1036,7 @@ fn insert_text(
     //     typing a space.
     if rebalances_whitespace && is_text(node) && (value_is_space || value_unit == 0x00a0) {
         let offset = remove_collapsed_spaces_in_text_node_at(main_thread, node, offset, None);
-        collapse(main_thread, document, (node, offset));
+        selection_core::collapse_selection(main_thread, document, (node, offset));
     }
 
     // 12. Let (node, offset) be the active range's start.
@@ -1132,7 +1053,7 @@ fn insert_text(
     {
         ancestor = current.parent();
         if !is_anchor(current)
-            || !has_attribute(main_thread, current, &ak::Utf16FlyString::from_utf8("href"))
+            || !has_attribute(main_thread, current, &ak::fly_string!("href"))
             || is_block_node(main_thread, current)
         {
             continue;
@@ -1148,14 +1069,14 @@ fn insert_text(
         let at_start = position == first;
         let at_end = position == last;
         // INTEROP: Stay inside a link when moving outside would cross its trailing line break or a block.
-        if block_node_of_node(main_thread, node).is_some_and(|block| is_ancestor_of(anchor, block)) {
+        if block_node_of_node(main_thread, node).is_some_and(|block| anchor.is_ancestor_of(block)) {
             break;
         }
         let end = last_equivalent_point(main_thread, (node, offset));
         if at_end
             && let Some(next) = child_at_index(end.0, end.1 as usize)
             && is_br(next)
-            && is_ancestor_of(anchor, next)
+            && anchor.is_ancestor_of(next)
         {
             break;
         }
@@ -1169,15 +1090,11 @@ fn insert_text(
             if let Some(text) = child_at_index(node, offset as usize).filter(|&child| is_text(child)) {
                 node = text;
                 offset = 0;
-            } else if let Some(text) = offset
-                .checked_sub(1)
-                .and_then(|index| child_at_index(node, index as usize))
-                .filter(|&child| is_text(child))
-            {
+            } else if let Some(text) = child_before_offset(node, offset).filter(|&child| is_text(child)) {
                 node = text;
                 offset = length_of(main_thread, text);
             }
-            collapse(main_thread, document, (node, offset));
+            selection_core::collapse_selection(main_thread, document, (node, offset));
         }
         break;
     }
@@ -1190,7 +1107,7 @@ fn insert_text(
         // 2. Call collapse(node, offset) on the context object's selection.
         // NB: Collapsing can run script, which can change node so that a boundary point is no longer valid. The
         //     command then fails before it edits the whitespace around a selection it did not make.
-        if !collapse(main_thread, document, (node, offset)) {
+        if !selection_core::collapse_selection(main_thread, document, (node, offset)) {
             return false;
         }
 
@@ -1217,7 +1134,7 @@ fn insert_text(
 
         // 4. Call collapse(text, 0) on the context object's selection.
         // NB: See step 13.2.
-        if !collapse(main_thread, document, (text, 0)) {
+        if !selection_core::collapse_selection(main_thread, document, (text, 0)) {
             return false;
         }
 
@@ -1405,7 +1322,7 @@ fn plain_text_of_fragment(main_thread: &MainThread<'_>, fragment: NodeRef) -> Ve
 
         let is_element = node.is_element();
         if is_element {
-            if is_element_named(
+            if has_local_name(
                 node,
                 &[
                     "head", "title", "script", "style", "noscript", "noframes", "template", "meta", "link", "base",
@@ -1426,7 +1343,7 @@ fn plain_text_of_fragment(main_thread: &MainThread<'_>, fragment: NodeRef) -> Ve
                 continue;
             }
             preserves_white_space =
-                preserves_white_space || is_element_named(node, &["pre", "listing", "xmp", "plaintext", "textarea"]);
+                preserves_white_space || has_local_name(node, &["pre", "listing", "xmp", "plaintext", "textarea"]);
         }
 
         let is_block = is_element && local_name(&node).is_some_and(is_prohibited_paragraph_child_name);
@@ -1438,14 +1355,12 @@ fn plain_text_of_fragment(main_thread: &MainThread<'_>, fragment: NodeRef) -> Ve
                 is_block_end: true,
             });
         }
-        let mut child = node.last_child();
-        while let Some(current) = child {
+        for child in core::iter::successors(node.last_child(), |child| child.previous_sibling()) {
             pending_nodes.push(PendingNode {
-                node: current,
+                node: child,
                 preserves_white_space,
                 is_block_end: false,
             });
-            child = current.previous_sibling();
         }
     }
     builder
@@ -1473,7 +1388,7 @@ pub(crate) fn insert_html(main_thread: &mut MainThread<'_>, document: NodeRef, v
     // 4. Let frag be the result of calling createContextualFragment(value) on the active range.
     // NB: A user paste passes the fragment its sanitizer inspected, which is inserted as is.
     let create_fragment = |main_thread: &mut MainThread<'_>, range| match &value {
-        InsertedHtml::Markup(html) => hooks::create_contextual_fragment(main_thread, range, html),
+        InsertedHtml::Markup(html) => hooks::create_contextual_fragment(main_thread, range, html, false),
         InsertedHtml::Fragment(fragment) => Some(*fragment),
     };
 

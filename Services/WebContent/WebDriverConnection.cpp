@@ -44,7 +44,6 @@
 #include <LibWeb/DOM/Position.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/Geometry/DOMRect.h>
-#include <LibWeb/HTML/AnimationFrameCallbackDriver.h>
 #include <LibWeb/HTML/AttributeNames.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/FormAssociatedElement.h>
@@ -144,19 +143,14 @@ static Gfx::IntRect compute_window_rect(Web::Page const& page)
 static void scroll_element_into_view(Web::DOM::Element& element)
 {
     // 1. Let options be the following ScrollIntoViewOptions:
-    Web::DOM::Element::ScrollIntoViewOptions options {};
     // "behavior"
     //     "instant"
-    options.behavior = Web::DOM::Element::ScrollBehavior::Instant;
     // Logical scroll position "block"
     //     "end"
-    options.block = Web::DOM::Element::ScrollLogicalPosition::End;
     // Logical scroll position "inline"
     //     "nearest"
-    options.inline_ = Web::DOM::Element::ScrollLogicalPosition::Nearest;
-
     // 2. Run Function.[[Call]](scrollIntoView, options) with element as the this value.
-    element.scroll_into_view(options, nullptr);
+    Web::DOM::scroll_element_into_view(element, Web::Bindings::ScrollBehavior::Instant, Web::Bindings::ScrollLogicalPosition::End, Web::Bindings::ScrollLogicalPosition::Nearest);
 }
 
 // https://w3c.github.io/webdriver/#dfn-container
@@ -1746,7 +1740,7 @@ Web::WebDriver::Response WebDriverConnection::element_clear_impl(StringView elem
     // https://w3c.github.io/webdriver/#dfn-clear-a-content-editable-element
     auto clear_content_editable_element = [&](Web::DOM::Element& element) {
         // 1. If element's innerHTML IDL attribute is an empty string do nothing and return.
-        if (auto result = element.inner_html(); result.is_error() || result.value().is_empty())
+        if (auto result = element.inner_html(); !result.has_value() || result->is_empty())
             return;
 
         // 2. Run the focusing steps for element.
@@ -2048,13 +2042,12 @@ Web::WebDriver::Response WebDriverConnection::get_source()
         // 3. Let source be the result of invoking the fragment serializing algorithm on a fictional node whose only
         //    child is the document element providing true for the require well-formed flag. If this causes an exception
         //    to be thrown, let source be null.
-        if (auto result = document->document_element()->serialize_fragment(Web::HTML::RequireWellFormed::Yes, Web::DOM::FragmentSerializationMode::Outer); !result.is_error())
-            source = result.release_value();
+        source = document->document_element()->serialize_fragment(Web::HTML::RequireWellFormed::Yes, Web::DOM::FragmentSerializationMode::Outer);
 
         // 4. Let source be the result of serializing to string session's current browsing context's active document,
         //    if source is null.
         if (!source.has_value())
-            source = MUST(document->serialize_fragment(Web::HTML::RequireWellFormed::No));
+            source = document->serialize_fragment(Web::HTML::RequireWellFormed::No).release_value();
 
         // 5. Return success with data source.
         connection->driver_execution_complete({ source.release_value().to_utf8_but_should_be_ported_to_utf16() });
@@ -2553,11 +2546,15 @@ Web::WebDriver::Response WebDriverConnection::take_screenshot(Optional<Compositi
         auto window = document->window();
 
         // 2. When the user agent is next to run the animation frame callbacks:
-        (void)window->animation_frame_callback_driver().add(GC::create_function(GC::Heap::the(), GC::captures(connection, document, request_id), [](auto& connection, auto& document, auto& request_id, double) {
+        window->add_animation_frame_steps(GC::create_function(GC::Heap::the(), GC::captures(connection, request_id), [](auto& connection, auto& request_id, double) {
             if (!connection)
                 return;
             // a. Let root rect be session's current top-level browsing context's document element's rectangle.
-            auto root_rect = connection->calculate_absolute_rect_of_element(*document->document_element());
+            // AD-HOC: Other engines take a screenshot of the whole viewport, which the tests of this command expect. The
+            //         document element's rectangle can be narrower than the viewport or start inside it, as it does in a
+            //         document whose principal writing mode is vertical, and would crop the screenshot to it. An empty
+            //         rectangle at the origin of the viewport makes the steps below paint all of the viewport.
+            Gfx::IntRect root_rect;
 
             // b. Let screenshot result be the result of trying to call draw a bounding box from the framebuffer, given root rect as an argument.
             Web::WebDriver::draw_bounding_box_from_the_framebuffer(*connection->current_top_level_browsing_context(), root_rect, request_id, [connection](auto region_or_error) mutable {
@@ -2605,7 +2602,7 @@ Web::WebDriver::Response WebDriverConnection::take_element_screenshot(String ele
         scroll_element_into_view(element);
 
         // 5. When the user agent is next to run the animation frame callbacks:
-        (void)window->animation_frame_callback_driver().add(GC::create_function(GC::Heap::the(), GC::captures(connection, element, request_id), [](auto& connection, auto& element, auto& request_id, double) {
+        window->add_animation_frame_steps(GC::create_function(GC::Heap::the(), GC::captures(connection, element, request_id), [](auto& connection, auto& element, auto& request_id, double) {
             if (!connection)
                 return;
             // a. Let element rect be element's rectangle.
@@ -2917,9 +2914,7 @@ public:
         GC::Ref<GC::Timer> timer)
         : m_browsing_context(browsing_context)
         , m_location_strategy(location_strategy)
-        , m_selector(location_strategy == Web::WebDriver::LocationStrategy::TagName
-                  ? Variant<String, Utf16FlyString> { Utf16FlyString::from_utf8(selector) }
-                  : Variant<String, Utf16FlyString> { move(selector) })
+        , m_selector(move(selector))
         , m_get_start_node(get_start_node)
         , m_on_complete(on_complete)
         , m_timer(timer)
@@ -2993,7 +2988,7 @@ private:
     GC::Ref<Web::HTML::BrowsingContext const> m_browsing_context;
 
     Web::WebDriver::LocationStrategy m_location_strategy;
-    Variant<String, Utf16FlyString> m_selector;
+    String m_selector;
 
     WebDriverConnection::GetStartNode m_get_start_node;
     WebDriverConnection::OnFindComplete m_on_complete;

@@ -4,11 +4,15 @@ import argparse
 import base64
 import hashlib
 import http.server
+import importlib.machinery
+import importlib.util
 import ipaddress
 import itertools
 import json
 import logging
 import os
+import secrets
+import select
 import socket
 import socketserver
 import ssl
@@ -19,6 +23,7 @@ import urllib.parse
 
 from collections import defaultdict
 from functools import lru_cache
+from types import ModuleType
 from types import SimpleNamespace
 from typing import Any
 from typing import Callable
@@ -34,10 +39,17 @@ Description:
 Endpoints:
     - POST /echo <json body>, Creates an echo response for later use. See "Echo" class below for body properties.
       With "replace": true, the echo replaces one that exists for its method and path.
+      With "not_modified_headers": {...}, the echo adds those headers to a 304 that it answers a revalidation with.
+      With "authorization": "...", a request without exactly that Authorization header gets a 401 with the body
+      "denied" and the WWW-Authenticate header "challenge", by default 'Basic realm="test"'.
     - Echo responses accept chunks=<byte-counts> and chunk_unblock_tokens=<tokens> query parameters.
     - Echo responses accept request_body_read_size=<bytes> and request_body_read_delay_ms=<ms> query parameters,
       which read the request's body that many bytes at a time, waiting that long before each read.
       Each named token holds the response after the corresponding chunk until GET /unblock/<token>.
+    - GET /lock/<name> answers once no other request holds the named lock, which it then holds until
+      GET /unlock/<name>?token=<token>, with the token that the answer gave. Requests get the lock in the order that
+      they arrived. Tests that change state of the whole browser take one, so that their copies run one at a time. A
+      lock that is not given back within 150 seconds, as by a test that crashed, is free again.
     - An echo response's body may contain $BODY, which the server replaces with the request's body.
     - An echo with status 200 answers a Range request with 206 and the requested part of its body, or with 416 if the
       range starts past its end. Its Content-Length header, if any, gives the length of the resource, even where the
@@ -76,6 +88,9 @@ class Echo:
     close_connection: bool
     ignore_range: bool
     wait_for_unblock: Optional[str]
+    not_modified_headers: Dict[str, str]
+    authorization: Optional[str]
+    challenge: str
 
     def __eq__(self, other):
         if not isinstance(other, Echo):
@@ -94,6 +109,9 @@ class Echo:
             and self.close_connection == other.close_connection
             and self.ignore_range == other.ignore_range
             and self.wait_for_unblock == other.wait_for_unblock
+            and self.not_modified_headers == other.not_modified_headers
+            and self.authorization == other.authorization
+            and self.challenge == other.challenge
         )
 
 
@@ -114,6 +132,13 @@ recorded_request_counts_lock = threading.Lock()
 
 # Named events used by tests that need deterministic delayed responses.
 unblock_events: Dict[str, threading.Event] = {}
+# The named locks that tests hold, with the time that each was taken and the token of its holder, see GET /lock/<name>.
+held_locks: Dict[str, tuple[float, str]] = {}
+held_locks_condition = threading.Condition()
+# The tokens of the requests that wait for each named lock, in the order that they arrived and get it in.
+lock_waiters: Dict[str, list[str]] = defaultdict(list)
+# NB: Longer than the longest per-test timeout that CI uses, so a lock stays held for as long as its test may run.
+LOCK_LEASE_SECONDS = 150
 stalled_tls_port = 0
 stalled_tls_connection_count = 0
 # How many connections to the stalled TLS port asked for each server name in their TLS ClientHello.
@@ -156,12 +181,27 @@ def name_of_download_in_progress(filename: str) -> Optional[str]:
 
 
 def test_web_host_for(hostname):
-    # A test's subdomains and its -alt host belong to the test-web-*.localhost or test-web-*.test host of the test.
+    # A test's subdomains and its -alt host belong to the test-web-*.localhost or test-web-*.test host of the test, or
+    # to its test-web-*.shared.localhost or test-web-*.shared.test host if it is loaded under the shared domain.
     rest, _, top_level_domain = hostname.rpartition(".")
+    domain = top_level_domain
+    if rest.endswith(".shared"):
+        rest = rest.removesuffix(".shared")
+        domain = f"shared.{top_level_domain}"
     host = rest.rpartition(".")[2].removesuffix("-alt")
     if top_level_domain not in ("localhost", "test") or not host.startswith("test-web-"):
         return None
-    return f"{host}.{top_level_domain}"
+    return f"{host}.{domain}"
+
+
+def load_source(module_name, path):
+    loader = importlib.machinery.SourceFileLoader(module_name, path)
+    spec = importlib.util.spec_from_file_location(module_name, path, loader=loader)
+    assert spec
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module.__name__] = module
+    loader.exec_module(module)
+    return module
 
 
 class WPTContext:
@@ -181,6 +221,14 @@ class WPTContext:
         sys.modules["tools.localpaths"] = localpaths
         sys.modules["localpaths"] = localpaths
         localpaths.repo_root = os.path.abspath(wpt_directory)
+
+        # Handlers load one another with tools.wpt.utils.load_source(), which is all they use of that module.
+        wpt_utils = ModuleType("tools.wpt.utils")
+        cast(Any, wpt_utils).load_source = load_source
+        wpt_package = ModuleType("tools.wpt")
+        cast(Any, wpt_package).utils = wpt_utils
+        sys.modules["tools.wpt"] = wpt_package
+        sys.modules["tools.wpt.utils"] = wpt_utils
 
         from wptserve.config import ConfigBuilder
         from wptserve.handlers import AsIsHandler
@@ -253,7 +301,8 @@ class WPTContext:
             return config
 
     def apply_config_for_request(self, request):
-        # test-web uses unique test-web-*.localhost hosts, or test-web-*.test for insecure-origin tests.
+        # test-web uses unique test-web-*.localhost hosts, or test-web-*.test for insecure-origin tests, under the
+        # shared domain for some tests.
         # Substitutions like {{host}} and {{domains[www1]}} must name that test host and its subdomains.
         hostname = request.url_parts.hostname or ""
         test_host = test_web_host_for(hostname)
@@ -269,7 +318,8 @@ class WPTContext:
                 if len(self.configs_by_host) >= 64:
                     self.configs_by_host.pop(next(iter(self.configs_by_host)))
                 if is_https:
-                    config = self._build_config(test_host, test_host.removesuffix(".localhost") + "-alt.localhost")
+                    label, _, domain = test_host.partition(".")
+                    config = self._build_config(test_host, f"{label}-alt.{domain}")
                 else:
                     config = self._build_config(test_host)
                 self.configs_by_host[key] = config
@@ -465,6 +515,10 @@ class TestHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
 
         if request_path.startswith("/unblock/"):
             self._serve_unblock()
+        elif request_path.startswith("/lock/"):
+            self._serve_lock(urllib.parse.unquote(request_path[len("/lock/") :]))
+        elif request_path.startswith("/unlock/"):
+            self._serve_unlock(urllib.parse.unquote(request_path[len("/unlock/") :]))
         elif request_path.startswith("/echo"):
             self.handle_echo()
         elif request_path.startswith("/recorded-request-headers/"):
@@ -557,6 +611,10 @@ class TestHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
         echo.close_connection = data.get("close_connection", False)
         echo.ignore_range = data.get("ignore_range", False)
         echo.wait_for_unblock = data.get("wait_for_unblock", None)
+        echo.not_modified_headers = data.get("not_modified_headers", {})
+        # A request without this Authorization header gets a 401 with the WWW-Authenticate header "challenge" instead.
+        echo.authorization = data.get("authorization", None)
+        echo.challenge = data.get("challenge", 'Basic realm="test"')
 
         is_invalid_echo_path = echo.path is None or not echo.path.startswith("/echo/")
 
@@ -607,6 +665,48 @@ class TestHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.end_headers()
         self.wfile.write(json.dumps(fetch_config).encode("utf-8"))
+
+    def _client_is_gone(self):
+        # A client that waits for this answer sends nothing more, so anything to read is the end of its connection.
+        readable, _, _ = select.select([self.connection], [], [], 0)
+        return bool(readable)
+
+    def _serve_lock(self, name):
+        token = secrets.token_hex(16)
+        with held_locks_condition:
+            waiters = lock_waiters[name]
+            waiters.append(token)
+            try:
+                while waiters[0] != token or (
+                    name in held_locks and time.monotonic() - held_locks[name][0] < LOCK_LEASE_SECONDS
+                ):
+                    if self._client_is_gone():
+                        return
+                    held_locks_condition.wait(timeout=1)
+                if self._client_is_gone():
+                    return
+                held_locks[name] = (time.monotonic(), token)
+            finally:
+                waiters.remove(token)
+                held_locks_condition.notify_all()
+        body = token.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _serve_unlock(self, name):
+        token = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("token", [""])[0]
+        with held_locks_condition:
+            # NB: Only the holder frees the lock, so that a test that outlived its lease frees no other test's lock.
+            if name in held_locks and held_locks[name][1] == token:
+                del held_locks[name]
+                held_locks_condition.notify_all()
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
 
     def _serve_unblock(self):
         token = urllib.parse.unquote(self.path.partition("?")[0][len("/unblock/") :])
@@ -754,9 +854,20 @@ class TestHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
 
         response_status = echo.status
         response_reason_phrase = echo.reason_phrase
+        if echo.authorization is not None and self.headers.get("Authorization") != echo.authorization:
+            response_status = 401
+            response_reason_phrase = None
+            response_headers["WWW-Authenticate"] = echo.challenge
+            response_body_bytes = b"denied"
+            for header in list(response_headers):
+                if header.lower() == "content-length":
+                    response_headers[header] = str(len(response_body_bytes))
+            # A failed check stays a 401, whatever the request asks for.
+            send_not_modified = False
+            send_incomplete_response = False
         if (
             "Range" in self.headers
-            and echo.status == 200
+            and response_status == 200
             and not echo.ignore_range
             and not send_not_modified
             and not send_incomplete_response
@@ -791,6 +902,7 @@ class TestHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
 
         if send_not_modified:
             self.send_response(304)
+            response_headers.update(echo.not_modified_headers)
         else:
             self.send_response_only(response_status, response_reason_phrase)
 

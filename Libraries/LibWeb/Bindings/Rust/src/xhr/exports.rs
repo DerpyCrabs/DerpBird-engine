@@ -18,7 +18,7 @@ use super::xml_http_request::{NullOrFailureOrBytes, SyncSendRef, XMLHttpRequest}
 use crate::bindings::conversions::UsvString;
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
-use crate::bindings::interface::{InterfaceCell, Ref, allocate, cell_from_abi, cell_into_abi};
+use crate::bindings::interface::{InterfaceCell, allocate, cell_from_abi, cell_into_abi};
 use crate::fetch::infrastructure::fetch_controller::CppFetchController;
 use crate::fetch::infrastructure::http::response_view::CppResponseView;
 
@@ -99,20 +99,6 @@ pub unsafe extern "C" fn web_form_data_create(entries: ak::Span<'_, EntryAbi>) -
     }))
 }
 
-/// The size of the entry list of the FormData.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_form_data_entry_count(cell: &InterfaceCell) -> usize {
-    let form_data: Ref<FormData> = cell.object();
-    form_data.entry_list().len()
-}
-
-/// The entry at the index in the entry list of the FormData. C++ owns its strings.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_form_data_entry(cell: &InterfaceCell, index: usize) -> EntryAbi {
-    let form_data: Ref<FormData> = cell.object();
-    EntryAbi::from_entry(&form_data.entry_list()[index])
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_xhr_create(
     settings_object: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
@@ -162,41 +148,6 @@ pub extern "C" fn web_rust_xhr_process_response(
     let (xhr, response) = (xhr.object::<XMLHttpRequest>(), CppResponseView::from_lent(response));
     if xhr.is_fetching(request) {
         XMLHttpRequest::process_response(xhr, vm, request, response);
-    }
-}
-
-/// https://xhr.spec.whatwg.org/#dom-xmlhttprequest-send
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_xhr_process_body_chunk(
-    xhr: &InterfaceCell,
-    request: *mut c_void,
-    length: u64,
-    bytes: ak::Span<'_, u8>,
-) {
-    let vm = xhr.vm();
-    let xhr = xhr.object::<XMLHttpRequest>();
-    if xhr.is_fetching(request) {
-        xhr.process_body_chunk(vm, length, bytes.as_slice());
-    }
-}
-
-/// https://xhr.spec.whatwg.org/#dom-xmlhttprequest-send
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_xhr_process_end_of_body(xhr: &InterfaceCell, request: *mut c_void) {
-    let vm = xhr.vm();
-    let xhr = xhr.object::<XMLHttpRequest>();
-    if xhr.is_fetching(request) {
-        xhr.process_end_of_body(vm);
-    }
-}
-
-/// https://xhr.spec.whatwg.org/#dom-xmlhttprequest-send
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_xhr_process_body_error(xhr: &InterfaceCell, request: *mut c_void) {
-    let vm = xhr.vm();
-    let xhr = xhr.object::<XMLHttpRequest>();
-    if xhr.is_fetching(request) {
-        xhr.process_body_error(vm);
     }
 }
 

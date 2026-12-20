@@ -28,9 +28,10 @@ use crate::dom::queries::descendant_text_content;
 use crate::dom::rooted_nodes::RootedNodes;
 use crate::dom::rooted_nodes::with_rooted_node_list;
 use crate::dom::slots;
-use crate::dom::strings::units_equal_ascii;
+use crate::dom::strings::{push_units, units_equal_ascii};
+use crate::editing::algorithms::is_text;
 use crate::html::aria_role::AriaRole;
-use crate::html::aria_role::role_from_raw;
+use crate::html::aria_role::{element_default_role, role_from_raw};
 use crate::html::input_state::type_state;
 use crate::html::presentational_hints::attribute;
 use crate::stage::MainThread;
@@ -53,17 +54,8 @@ enum ShouldComputeRole {
     Yes,
 }
 
-fn append_units(text: &mut Vec<u16>, units: Utf16StringUnits<'_>) {
-    match units {
-        Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => {
-            text.extend(units.iter().map(|&unit| u16::from(unit)));
-        }
-        Utf16StringUnits::Utf16(units) => text.extend_from_slice(units),
-    }
-}
-
 fn append_string(text: &mut Vec<u16>, string: &ak::Utf16String) {
-    append_units(text, string.as_units());
+    push_units(text, string.as_units());
 }
 
 fn to_vec(string: &ak::Utf16String) -> Vec<u16> {
@@ -110,12 +102,7 @@ fn allows_name_from_content(role: AriaRole) -> bool {
 
 /// The first child of `parent` of the class `class_id`.
 fn first_child_of_class(parent: NodeRef, class_id: NodeClassId) -> Option<NodeRef> {
-    core::iter::successors(parent.first_child(), |child| child.next_sibling())
-        .find(|child| child.class_id().is_a(class_id))
-}
-
-fn is_text(node: NodeRef) -> bool {
-    node.class_id().is_a(NodeClassId::Text)
+    parent.children().find(|child| child.class_id().is_a(class_id))
 }
 
 struct Computation<'a, 'b> {
@@ -141,16 +128,16 @@ impl Computation<'_, '_> {
             .filter(|label| !label.is_empty() && !is_ascii_whitespace(label.as_units()))
     }
 
-    fn attribute_value(&self, element: NodeRef, name: &str) -> Option<Vec<u16>> {
+    fn attribute_value(&self, element: NodeRef, name: usize) -> Option<Vec<u16>> {
         let element = element.read(self.main_thread).as_element()?;
         attribute(element, name).map(|value| {
             let mut text = Vec::new();
-            append_units(&mut text, value.units());
+            push_units(&mut text, value.units());
             text
         })
     }
 
-    fn has_attribute(&self, element: NodeRef, name: &str) -> bool {
+    fn has_attribute(&self, element: NodeRef, name: usize) -> bool {
         element
             .read(self.main_thread)
             .as_element()
@@ -169,12 +156,12 @@ impl Computation<'_, '_> {
     }
 
     fn append_data(&self, text: &mut Vec<u16>, node: NodeRef) {
-        append_units(text, node.read(self.main_thread).data().units());
+        push_units(text, node.read(self.main_thread).data().units());
     }
 
     /// The value of an input element that has a value attribute.
     fn append_input_value_if_specified(&mut self, builder: &mut Vec<u16>, input: NodeRef) {
-        if self.has_attribute(input, "value")
+        if self.has_attribute(input, ak::fly_string_raw!("value"))
             && let Some(value) = self.step(input, AccessibleNameStep::InputValue)
         {
             append_string(builder, &value);
@@ -216,7 +203,7 @@ impl Computation<'_, '_> {
             // isn’t an aside element or section element.
             // https://github.com/w3c/aria/issues/2391
             if role.is_none() && !self.has_local_name(element, "aside") && !self.has_local_name(element, "section") {
-                role = self.role(element, AriaStep::DefaultRole);
+                role = element_default_role(self.main_thread, element);
             }
 
             // 2. Compute the text alternative for the current node:
@@ -364,7 +351,7 @@ impl Computation<'_, '_> {
             // use alt attribute, even if its value is the empty string.
             // See also https://wpt.fyi/results/accname/name/comp_tooltip.tentative.html.
             if element.class_id().is_a(NodeClassId::HTMLImageElement)
-                && let Some(alt) = self.attribute_value(element, "alt")
+                && let Some(alt) = self.attribute_value(element, ak::fly_string_raw!("alt"))
             {
                 return alt;
             }
@@ -409,7 +396,7 @@ impl Computation<'_, '_> {
                 if matches!(
                     type_state,
                     INPUT_TYPE_STATE_BUTTON | INPUT_TYPE_STATE_SUBMIT_BUTTON | INPUT_TYPE_STATE_RESET_BUTTON
-                ) && let Some(value) = self.attribute_value(element, "value")
+                ) && let Some(value) = self.attribute_value(element, ak::fly_string_raw!("value"))
                 {
                     return value;
                 }
@@ -417,7 +404,7 @@ impl Computation<'_, '_> {
                 // https://w3c.github.io/html-aam/#input-type-image-accessible-name-computation
                 // 3. Otherwise use alt attribute if present and its value is not the empty string.
                 if type_state == INPUT_TYPE_STATE_IMAGE_BUTTON
-                    && let Some(alt) = self.attribute_value(element, "alt")
+                    && let Some(alt) = self.attribute_value(element, ak::fly_string_raw!("alt"))
                 {
                     return alt;
                 }
@@ -533,7 +520,7 @@ impl Computation<'_, '_> {
         // hover in desktop user agents.
         // FIXME: Support SVG tooltips and CSS tooltips
         if root_node.class_id().is_a(NodeClassId::HTMLElement)
-            && let Some(tooltip) = self.attribute_value(root_node, "title")
+            && let Some(tooltip) = self.attribute_value(root_node, ak::fly_string_raw!("title"))
             && !tooltip.is_empty()
         {
             if let Some(used_title) = used_title {
@@ -644,10 +631,10 @@ impl Computation<'_, '_> {
             let name = attribute.name().parts();
             name.namespace()
                 .is_some_and(|namespace| units_equal_ascii(namespace.units(), XLINK_NAMESPACE))
-                && units_equal_ascii(name.local_name().units(), "title")
+                && name.local_name().raw_identity() == ak::fly_string_raw!("title")
         })?;
         let mut text = Vec::new();
-        append_units(&mut text, attribute.value().units());
+        push_units(&mut text, attribute.value().units());
         Some(text)
     }
 
@@ -696,27 +683,17 @@ fn to_flat_string(text: &[u16]) -> ak::Utf16String {
     ak::Utf16String::from_utf16(&strip_and_collapse_ascii_whitespace(text))
 }
 
-/// The accessible name of the node, as the raw word of a reference to a string that passes to the caller. C++ passes
-/// the context of the computation, which the hooks read, and where given, `used_title` learns whether the title of the
-/// node supplied its name.
+/// The accessible name of `node`, and whether its title supplied it, where `context` is the context of the computation
+/// that C++ began, which the hooks read.
 /// https://www.w3.org/TR/accname-1.2/#mapping_additional_nd_name
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_accessible_name(
-    node: &NodeCell,
+pub(crate) fn accessible_name(
+    main_thread: &mut MainThread<'_>,
     context: *const c_void,
+    node: NodeRef,
     should_compute_role: bool,
-    used_title: Option<&mut bool>,
-) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
+) -> (ak::Utf16String, bool) {
     let mut computation = Computation {
-        main_thread: &mut main_thread,
+        main_thread,
         context,
         visited_nodes: HashSet::new(),
     };
@@ -728,37 +705,26 @@ pub unsafe extern "C" fn rust_html_accessible_name(
     // User agents MUST compute an accessible name using the rules outlined below in the section titled Accessible Name and Description Computation.
     let mut name_used_title = false;
     let name = computation.name_or_description(node, IsDescendant::No, should_compute_role, Some(&mut name_used_title));
-    if let Some(used_title) = used_title {
-        *used_title = name_used_title;
-    }
-    to_flat_string(&name).into_raw()
+    (to_flat_string(&name), name_used_title)
 }
 
-/// The accessible description of the node, as the raw word of a reference to a string that passes to the caller. C++
-/// passes the context of the computation, which the hooks read, and whether the title of the node supplied its name.
+/// The accessible description of `node`, given whether its title supplied its name, where `context` is the context of
+/// the computation that C++ began, which the hooks read.
 /// https://www.w3.org/TR/accname-1.2/#mapping_additional_nd_description
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_accessible_description(
-    node: &NodeCell,
+pub(crate) fn accessible_description(
+    main_thread: &mut MainThread<'_>,
     context: *const c_void,
+    node: NodeRef,
     name_used_title: bool,
-) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
+) -> ak::Utf16String {
     // If aria-describedby is present, user agents MUST compute the accessible description by concatenating the text alternatives for elements referenced by an aria-describedby attribute on the current element.
     // The text alternatives for the referenced elements are computed using a number of methods, outlined below in the section titled Accessible Name and Description Computation.
     if !node.is_element() {
-        return ak::Utf16String::default().into_raw();
+        return ak::Utf16String::default();
     }
 
     let mut computation = Computation {
-        main_thread: &mut main_thread,
+        main_thread,
         context,
         visited_nodes: HashSet::new(),
     };
@@ -797,19 +763,39 @@ pub unsafe extern "C" fn rust_html_accessible_description(
         })
     };
     if let Some(builder) = builder {
-        return to_flat_string(&builder).into_raw();
+        return to_flat_string(&builder);
     }
 
     if let Some(description) = computation.step(node, AccessibleNameStep::AriaDescription) {
-        return to_flat_string(&to_vec(&description)).into_raw();
+        return to_flat_string(&to_vec(&description));
     }
     // https://www.w3.org/TR/html-aam-1.0/#accdesc-computation
     // 3. Otherwise, use the flat string of the title attribute if it was not used as the accessible name for the element.
     if !name_used_title
         && node.class_id() == NodeClassId::HTMLButtonElement
-        && let Some(title) = computation.attribute_value(node, "title")
+        && let Some(title) = computation.attribute_value(node, ak::fly_string_raw!("title"))
     {
-        return to_flat_string(&title).into_raw();
+        return to_flat_string(&title);
     }
-    ak::Utf16String::default().into_raw()
+    ak::Utf16String::default()
+}
+
+/// The accessible name of the node, as the raw word of a reference to a string that passes to the caller. C++ passes
+/// the context of the computation, which the hooks read.
+/// https://www.w3.org/TR/accname-1.2/#mapping_additional_nd_name
+///
+/// # Safety
+///
+/// The node must be live, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_accessible_name(
+    node: &NodeCell,
+    context: *const c_void,
+    should_compute_role: bool,
+) -> usize {
+    // SAFETY: Guaranteed by the caller.
+    let (mut main_thread, node) = unsafe { main_thread_and_node(node) };
+    accessible_name(&mut main_thread, context, node, should_compute_role)
+        .0
+        .into_raw()
 }

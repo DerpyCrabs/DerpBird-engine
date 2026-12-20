@@ -10,8 +10,6 @@
 //!
 //! Working out where on a slider the pointer is stays in C++, which the steps here reach through hooks::input_step().
 
-use std::sync::LazyLock;
-
 use crate::dom::dispatch::{CHANGE, EVENT_INIT_BUBBLES, EVENT_INIT_COMPOSED, INPUT, fire_an_event, fire_input_event};
 use crate::dom::element_core::INPUT_TYPE_STATE_CHECKBOX;
 use crate::dom::element_core::INPUT_TYPE_STATE_COLOR;
@@ -30,6 +28,7 @@ use crate::dom::hooks::InputStep;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
+use crate::editing::history::forget_steps_for;
 use crate::html::form::blocks_implicit_submission;
 use crate::html::form::implicitly_submit_form;
 use crate::html::form_owner::default_button;
@@ -39,11 +38,16 @@ use crate::html::input::convert_number_to_string;
 use crate::html::input::maximum;
 use crate::html::input::minimum;
 use crate::html::input::step_up_or_down;
+use crate::html::input_shadow_tree;
 use crate::html::input_state;
 use crate::html::input_state::type_state;
 use crate::html::text_control::INPUT_HAS_UNCOMMITTED_CHANGES;
+use crate::html::text_control::SELECTION_DIRECTION_NONE;
+use crate::html::text_control::SelectionSource;
 use crate::html::text_control::TEXT_CONTROL_DIRTY_VALUE;
 use crate::html::text_control::TEXT_CONTROL_USER_VALIDITY;
+use crate::html::text_control::TEXT_CONTROL_VALUE_WAS_LAST_CHANGED_BY_USER_EDIT;
+use crate::html::text_control::set_the_selection_range;
 use crate::html::text_control::set_user_validity;
 use crate::html::text_control::text_control_core;
 use crate::stage::MainThread;
@@ -62,8 +66,8 @@ fn set_has_uncommitted_changes(input: NodeRef, value: bool) {
     text_control_core(&input).set(INPUT_HAS_UNCOMMITTED_CHANGES, value);
 }
 
-/// The interned string "insertText", which is too long to be a short string. Only the main thread reads it.
-static INSERT_TEXT: LazyLock<ak::Utf16FlyString> = LazyLock::new(|| ak::Utf16FlyString::from_utf8("insertText"));
+/// The raw word of the interned string "insertText".
+const INSERT_TEXT: usize = ak::fly_string_raw!("insertText");
 
 /// How the user changed the value of an input element, see [`user_interaction_did_change_input_value`].
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -93,8 +97,7 @@ pub(crate) fn user_interaction_did_change_input_value(
     match how {
         UserInputValue::Typed => {
             let value = input_state::value(main_thread, input);
-            // NB: The static keeps the input type alive.
-            fire_input_event(main_thread, input, INSERT_TEXT.raw_identity(), Some(&value));
+            fire_input_event(main_thread, input, INSERT_TEXT, Some(&value));
         }
         UserInputValue::NotTyped => {
             let empty = ak::utf16_short_string_raw("").expect("the empty string is a short string");
@@ -149,21 +152,19 @@ fn clear_search_value(main_thread: &mut MainThread<'_>, input: NodeRef) {
 /// Clears the search field whose shadow tree holds `button`, where `button` is the cancel button of a search field,
 /// and answers whether it is one.
 pub(crate) fn clear_search_input_of_cancel_button(main_thread: &mut MainThread<'_>, button: NodeRef) -> bool {
-    if !hooks::is_search_cancel_button(main_thread, button) {
+    let root = button.root();
+    let Some(input) = root.is_shadow_root().then(|| root.host()).flatten() else {
+        return false;
+    };
+    if input.class_id() != NodeClassId::HTMLInputElement || !input_shadow_tree::is_search_clear_button(input, button) {
         return false;
     }
-    let root = button.root();
-    if root.is_shadow_root()
-        && let Some(input) = root.host()
-    {
-        assert!(input.class_id() == NodeClassId::HTMLInputElement);
-        clear_search_value(main_thread, input);
-    }
+    clear_search_value(main_thread, input);
     true
 }
 
 /// What the Enter key does in `input`, an input element.
-fn handle_return_key(main_thread: &mut MainThread<'_>, input: NodeRef) {
+pub(crate) fn handle_return_key(main_thread: &mut MainThread<'_>, input: NodeRef) {
     // NB: Without a default button, only a field that blocks implicit submission submits its form on Enter.
     if let Some(form) = form_owner(input)
         && (default_button(form).is_some() || blocks_implicit_submission(type_state(input)))
@@ -290,6 +291,29 @@ pub(crate) fn focus_update_steps_commit_changes(main_thread: &mut MainThread<'_>
     }
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_input_did_choose_data_list_suggestion(
+    input: &NodeCell,
+    caret: u32,
+    value_changed: bool,
+) {
+    let (mut main_thread, input) = unsafe { main_thread_and_node(input) };
+    if value_changed {
+        forget_steps_for(&mut main_thread, input);
+    }
+    set_the_selection_range(
+        &mut main_thread,
+        input,
+        Some(caret),
+        Some(caret),
+        SELECTION_DIRECTION_NONE,
+        SelectionSource::Ui,
+    );
+    text_control_core(&input).set(TEXT_CONTROL_VALUE_WAS_LAST_CHANGED_BY_USER_EDIT, true);
+    set_has_uncommitted_changes(input, true);
+    set_user_validity(&mut main_thread, input, true);
+}
+
 /// See [`commit_pending_changes`], for C++.
 ///
 /// # Safety
@@ -298,9 +322,7 @@ pub(crate) fn focus_update_steps_commit_changes(main_thread: &mut MainThread<'_>
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_input_commit_pending_changes(input: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let input = unsafe { NodeRef::from_cell(input, &main_thread) };
+    let (mut main_thread, input) = unsafe { main_thread_and_node(input) };
     commit_pending_changes(&mut main_thread, input);
 }
 
@@ -312,24 +334,8 @@ pub unsafe extern "C" fn rust_html_input_commit_pending_changes(input: &NodeCell
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_input_commit_changes_that_lost_focus(input: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let input = unsafe { NodeRef::from_cell(input, &main_thread) };
+    let (mut main_thread, input) = unsafe { main_thread_and_node(input) };
     did_lose_focus(&mut main_thread, input);
-}
-
-/// See [`handle_return_key`], for C++.
-///
-/// # Safety
-///
-/// The element must be a live input element, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_input_handle_return_key(input: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let input = unsafe { NodeRef::from_cell(input, &main_thread) };
-    handle_return_key(&mut main_thread, input);
 }
 
 /// See [`step_for_user_interaction`], for C++.
@@ -344,9 +350,7 @@ pub unsafe extern "C" fn rust_html_input_step_for_user_interaction(
     commit_change: bool,
 ) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let input = unsafe { NodeRef::from_cell(input, &main_thread) };
+    let (mut main_thread, input) = unsafe { main_thread_and_node(input) };
     step_for_user_interaction(&mut main_thread, input, is_down, commit_change);
 }
 
@@ -358,9 +362,7 @@ pub unsafe extern "C" fn rust_html_input_step_for_user_interaction(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_input_set_slider_value_from_user(input: &NodeCell, number: f64, commit: bool) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let input = unsafe { NodeRef::from_cell(input, &main_thread) };
+    let (mut main_thread, input) = unsafe { main_thread_and_node(input) };
     set_slider_value_from_user(&mut main_thread, input, number, commit);
 }
 
@@ -373,9 +375,7 @@ pub unsafe extern "C" fn rust_html_input_set_slider_value_from_user(input: &Node
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_input_set_slider_value_from_fraction(input: &NodeCell, fraction: f64) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let input = unsafe { NodeRef::from_cell(input, &main_thread) };
+    let (mut main_thread, input) = unsafe { main_thread_and_node(input) };
     let (Some(minimum), Some(maximum)) = (minimum(&main_thread, input), maximum(&main_thread, input)) else {
         return;
     };
@@ -401,9 +401,7 @@ pub unsafe extern "C" fn rust_html_input_set_slider_value_from_fraction(input: &
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_input_finish_slider_drag(input: &NodeCell, value_before_edit: usize) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let input = unsafe { NodeRef::from_cell(input, &main_thread) };
+    let (mut main_thread, input) = unsafe { main_thread_and_node(input) };
     // SAFETY: Guaranteed by the caller.
     let value_before_edit = unsafe { ak::Utf16String::from_raw_borrowed(value_before_edit) };
     finish_slider_drag(&mut main_thread, input, &value_before_edit);
@@ -419,7 +417,7 @@ fn did_pick_color(main_thread: &mut MainThread<'_>, input: NodeRef, picked_value
     drop(text_control_core(&input).replace_value(value));
 
     // NB: The color well shows the value.
-    hooks::input_step(main_thread, input, InputStep::UpdateShadowTree, false);
+    input_shadow_tree::update_shadow_tree(main_thread, input);
 
     // the user agent must queue an element task on the user interaction task source
     user_interaction_did_change_input_value(main_thread, input, UserInputValue::NotTyped);
@@ -450,11 +448,11 @@ fn did_dismiss_color_picker(main_thread: &mut MainThread<'_>, input: NodeRef, va
     // NB: The alpha or colorspace attribute can have changed since the picker opened.
     let restored_value = input_state::sanitize_value(main_thread, input, value_before_picker);
     let core = text_control_core(&input);
-    if core.value() == restored_value {
+    if core.value == restored_value {
         return;
     }
     drop(core.replace_value(restored_value));
-    hooks::input_step(main_thread, input, InputStep::UpdateShadowTree, false);
+    input_shadow_tree::update_shadow_tree(main_thread, input);
     user_interaction_did_change_input_value(main_thread, input, UserInputValue::NotTyped);
 }
 
@@ -468,9 +466,7 @@ fn did_dismiss_color_picker(main_thread: &mut MainThread<'_>, input: NodeRef, va
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_input_did_pick_color(input: &NodeCell, picked_value: usize, closed: bool) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let input = unsafe { NodeRef::from_cell(input, &main_thread) };
+    let (mut main_thread, input) = unsafe { main_thread_and_node(input) };
     // SAFETY: Guaranteed by the caller.
     let picked_value = unsafe { ak::Utf16String::from_raw_owned(picked_value) };
     did_pick_color(&mut main_thread, input, picked_value, closed);
@@ -486,9 +482,7 @@ pub unsafe extern "C" fn rust_html_input_did_pick_color(input: &NodeCell, picked
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_input_did_dismiss_color_picker(input: &NodeCell, value_before_picker: usize) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let input = unsafe { NodeRef::from_cell(input, &main_thread) };
+    let (mut main_thread, input) = unsafe { main_thread_and_node(input) };
     // SAFETY: Guaranteed by the caller.
     let value_before_picker = unsafe { ak::Utf16String::from_raw_owned(value_before_picker) };
     did_dismiss_color_picker(&mut main_thread, input, value_before_picker);

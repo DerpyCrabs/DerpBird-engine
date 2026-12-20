@@ -7,12 +7,12 @@
 use core::ffi::c_void;
 use core::ops::ControlFlow;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
 
 use ak::ScopeGuard;
 
 use super::vm::Vm;
+use crate::ast::FunctionKind;
+use crate::bytecode::dump_options::should_dump_bytecode;
 use crate::bytecode::executable::Executable;
 use crate::gc::root::Root;
 use crate::jit::code::EntryStatus;
@@ -21,11 +21,13 @@ use crate::layout::execution_context::{ExecutionContext, ScriptOrModule};
 use crate::layout::function_object::EcmascriptFunctionObject;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
-use crate::runtime::completion::{Completion, CompletionType, Throw, ThrowCompletionOr};
+use crate::runtime::async_function_driver_wrapper::AsyncFunctionDriverWrapper;
+use crate::runtime::async_generator::AsyncGenerator;
+use crate::runtime::completion::{Completion, Throw, ThrowCompletionOr};
 use crate::runtime::environment::Environment;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
-use crate::runtime::generator_object::PendingCompletion;
+use crate::runtime::generator_object::GeneratorObject;
 use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
 use crate::runtime::promise::Promise;
 use crate::runtime::source_text_module::SourceTextModule;
@@ -35,37 +37,6 @@ use libjs_abi::register;
 unsafe extern "C" {
     /// Defined in the assembly flapc generates from interpreter.flap.
     fn js_interpreter(bytecode: *const u8, entry_point: u32, values: *mut Value, vm: *const c_void);
-}
-
-/// Bytecode::g_dump_bytecode, which js --dump-bytecode sets.
-static DUMP_BYTECODE: AtomicBool = AtomicBool::new(false);
-
-pub fn set_dump_bytecode(dump_bytecode: bool) {
-    DUMP_BYTECODE.store(dump_bytecode, Ordering::Relaxed);
-}
-
-pub fn should_dump_interpreter_assembly() -> bool {
-    static SHOULD_DUMP: OnceLock<bool> = OnceLock::new();
-    *SHOULD_DUMP.get_or_init(|| {
-        let Some(value) = std::env::var_os("LADYBIRD_JS_INTERPRETER_DUMP") else {
-            return false;
-        };
-        if value == "0" {
-            return false;
-        }
-        if value == "1" {
-            return true;
-        }
-        ak::warnln!(
-            "Ignoring LADYBIRD_JS_INTERPRETER_DUMP value '{}': expected 0 or 1",
-            value.to_string_lossy()
-        );
-        false
-    })
-}
-
-pub fn should_dump_bytecode() -> bool {
-    DUMP_BYTECODE.load(Ordering::Relaxed) || should_dump_interpreter_assembly()
 }
 
 impl Vm {
@@ -215,6 +186,10 @@ impl Vm {
             return;
         }
 
+        if frame.returns_promise_to_caller.get() {
+            return self.return_promise_from_running_frame(Ok(return_value));
+        }
+
         // NB: The frame of a derived constructor returns its this value only for undefined.
         if frame.caller_is_construct.get()
             && !return_value.is_object()
@@ -222,6 +197,16 @@ impl Vm {
         {
             return_value = frame.this_value.get();
         }
+        self.return_to_caller_frame(return_value);
+    }
+
+    /// Leaves the running frame, an inline frame, for its caller, which continues at its return pc with
+    /// `return_value` as the value of the call.
+    fn return_to_caller_frame(&self, return_value: Value) {
+        let frame_pointer = self.running_execution_context().expect("a frame is running");
+        // SAFETY: The running context is live until it is deallocated below.
+        let frame = unsafe { frame_pointer.as_ref() };
+        let caller_frame = frame.caller_frame.get();
         // SAFETY: A frame's caller outlives it.
         let caller = unsafe { &*caller_frame };
         caller.program_counter.set(frame.caller_return_pc.get());
@@ -229,6 +214,37 @@ impl Vm {
         self.set_running_frame_in_current_realm(caller_frame);
         self.interpreter_stack().deallocate(frame_pointer.as_ptr().cast());
         self.head.finish_execution_generation();
+    }
+
+    /// Ends the call of the async function in the running frame, an inline frame, whose code returned, threw or
+    /// awaits for the first time (`result`): the frame's caller continues at its return pc with the function's
+    /// promise as the value of the call.
+    pub(crate) fn return_promise_from_running_frame(&self, result: Result<Value, Value>) {
+        let frame_pointer = self.running_execution_context().expect("a frame is running");
+        // SAFETY: The running context is live until return_to_caller_frame() deallocates it.
+        let frame = unsafe { frame_pointer.as_ref() };
+        debug_assert!(frame.returns_promise_to_caller.get());
+        let realm = self.current_realm().expect("a function runs in a realm");
+        if !frame.is_suspended() {
+            let promise = AsyncFunctionDriverWrapper::start(self, realm, result);
+            return self.return_to_caller_frame(Value::from_object(promise));
+        }
+
+        // NB: The driver copies the context of a function that awaits, and may resume it first. Both need a context
+        //     of the execution context stack, as [[Call]] pushes one.
+        let caller_frame = frame.caller_frame.get();
+        let caller_return_pc = frame.caller_return_pc.get();
+        let caller_dst_raw = frame.caller_dst_raw.get();
+        frame.returns_promise_to_caller.set(false);
+        self.head.running_execution_context.set(caller_frame);
+        self.push_execution_context_in_realm(frame_pointer, Some(realm));
+        let promise = AsyncFunctionDriverWrapper::start(self, realm, result);
+        self.pop_execution_context();
+        frame.caller_frame.set(caller_frame);
+        frame.caller_return_pc.set(caller_return_pc);
+        frame.caller_dst_raw.set(caller_dst_raw);
+        self.head.running_execution_context.set(frame_pointer.as_ptr());
+        self.return_to_caller_frame(Value::from_object(promise));
     }
 
     #[cold]
@@ -247,39 +263,63 @@ impl Vm {
         }
     }
 
-    /// Resumes the running generator frame at its suspended yield, with the generator in the accumulator.
-    /// Resumes the code of `generator`, whose context is running, with `completion`, which the code reads from
-    /// `pending_completion`. Returns what the code yields or returns, or what it throws.
-    pub fn resume_generator(
-        &self,
-        generator: Value,
-        pending_completion: &PendingCompletion,
-        completion: Completion,
-    ) -> Result<Value, Value> {
-        pending_completion.value.set(completion.value());
-        pending_completion.completion_type.set(completion.completion_type());
-        let result = self.resume_generator_bytecode(generator);
-        pending_completion.value.set(Value::UNDEFINED);
-        pending_completion.completion_type.set(CompletionType::Normal);
-        result.map(|value| if value.is_empty() { Value::UNDEFINED } else { value })
+    /// Runs a JavaScript function, including a builtin written in JavaScript, in its call's frame.
+    pub(crate) fn run_function_body(&self, executable: Gc<Executable>, kind: FunctionKind) -> ThrowCompletionOr<Value> {
+        let context = self.running_execution_context_ref();
+        let result = self.run_executable(NonNull::from(context), executable, 0);
+        if kind == FunctionKind::Normal {
+            return result.map_err(Throw::new);
+        }
+
+        let realm = self.current_realm().expect("a function runs in a realm");
+        if kind == FunctionKind::Async {
+            return Ok(Value::from_object(AsyncFunctionDriverWrapper::start(
+                self, realm, result,
+            )));
+        }
+
+        // A generator runs up to its initial yield. Any exception in the parameters leaves the call directly.
+        result.map_err(Throw::new)?;
+        let function = context
+            .function
+            .get()
+            .expect("a generator runs in its function's frame");
+        if kind == FunctionKind::AsyncGenerator {
+            return Ok(Value::from_object(AsyncGenerator::create(
+                self,
+                realm,
+                function,
+                context.copy_for_suspension(),
+            )));
+        }
+        debug_assert!(kind == FunctionKind::Generator);
+        Ok(Value::from_object(GeneratorObject::create(
+            self,
+            realm,
+            function,
+            context.copy_for_suspension(),
+        )))
     }
 
-    fn resume_generator_bytecode(&self, generator: Value) -> Result<Value, Value> {
-        let context = self
-            .running_execution_context()
-            .expect("the generator's context is running");
-        // SAFETY: The suspended generator frame has been pushed onto the execution context stack.
-        let frame = unsafe { context.as_ref() };
-        let executable = Executable::from_head(frame.executable.get().expect("a suspended generator ran bytecode"));
-        // Clear the continuation so that a return without another yield completes the generator.
+    /// Resumes the running context of a generator or async function after a yield or await.
+    pub(crate) fn resume_suspended_bytecode(&self, completion: Completion) -> Result<Value, Value> {
+        let frame = self.running_execution_context_ref();
+        let executable = Executable::from_head(frame.executable.get().expect("a suspended function ran bytecode"));
+        // Clear the continuation so that a return without another suspension completes the function.
         let entry_point = frame
             .yield_continuation
             .replace(ExecutionContext::NO_YIELD_CONTINUATION);
         assert!(entry_point != ExecutionContext::NO_YIELD_CONTINUATION);
-        frame.register(register::ACCUMULATOR).set(generator);
+        // NB: The continuation reads both fields directly from the frame, in the interpreter and in compiled code.
+        //     The next suspension or return overwrites the return value.
+        frame
+            .register(register::ACCUMULATOR)
+            .set(Value::from_i32(completion.completion_type() as i32));
+        frame.register(register::RETURN_VALUE).set(completion.value());
         // NB: A resumed frame continues after its Enter, so the resume counts as entering the executable.
         executable.head.idle_collection_count.set(0);
-        self.run_executable(context, executable, entry_point)
+        self.run_executable(NonNull::from(frame), executable, entry_point)
+            .map(|value| if value.is_empty() { Value::UNDEFINED } else { value })
     }
 
     // 16.1.6 ScriptEvaluation ( scriptRecord ), https://tc39.es/ecma262/#sec-runtime-semantics-scriptevaluation
@@ -300,7 +340,7 @@ impl Vm {
         // NB: The top-level code runs once, so the script lets it go when this returns, on every path.
         let _forget_executable_guard = ScopeGuard::new(|| script_record.forget_executable());
         if should_dump_bytecode() {
-            executable.dump();
+            executable.dump(None);
         }
 
         let registers_and_locals_count = executable.registers_and_locals_count();
@@ -463,8 +503,10 @@ impl Vm {
             return_pc,
             dst_raw,
         )?;
-        callee_context.caller_is_construct.set(is_construct);
+        let returns_promise = callee_function.kind() == FunctionKind::Async;
+        callee_context.caller_is_construct.set(is_construct || returns_promise);
         callee_context.caller_is_derived_construct.set(false);
+        callee_context.returns_promise_to_caller.set(returns_promise);
 
         // Inlined PrepareForOrdinaryCall (avoids function call overhead on hot path).
         callee_context
@@ -681,6 +723,17 @@ impl Vm {
                     if let Some(debugger) = self.debugger() {
                         debugger.did_finish_exception_propagation(exception);
                     }
+                }
+                return HandleExceptionResponse::ContinueInThisExecutable;
+            }
+
+            // An async function that throws returns its promise to the caller of its inline frame.
+            if context.returns_promise_to_caller.get() {
+                let returns_to_native_caller = context.returns_to_native_caller.get();
+                crate::embedding::completion::log_exception_if_enabled(self, exception);
+                self.return_promise_from_running_frame(Err(exception));
+                if returns_to_native_caller {
+                    return HandleExceptionResponse::ExitFromExecutable;
                 }
                 return HandleExceptionResponse::ContinueInThisExecutable;
             }

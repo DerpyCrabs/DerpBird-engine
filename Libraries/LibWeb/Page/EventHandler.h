@@ -23,6 +23,7 @@
 #include <LibWeb/CSS/PseudoElement.h>
 #include <LibWeb/DOM/HoverEventData.h>
 #include <LibWeb/DOM/NodeIdentity.h>
+#include <LibWeb/DOM/RustFFI.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/Layout/LayoutRustFFI.h>
@@ -40,12 +41,9 @@ namespace Web::DOM::RustFFI {
 
 struct InputData;
 struct KeyInputState;
-struct TargetRange;
 enum class ClipboardAction : uint8_t;
 enum class EventHandlerStep : uint8_t;
 enum class EventResult : uint8_t;
-enum class InputEventsTargetEdit : uint8_t;
-enum class InputEventsTargetKind : uint8_t;
 enum class InputEventsTargetMovement : uint8_t;
 enum class InputType : uint8_t;
 enum class KeyScroll : uint8_t;
@@ -55,8 +53,6 @@ enum class KeyboardActivationStep : uint8_t;
 }
 
 namespace Web {
-
-struct ContextMenuMisspelling;
 
 struct AsyncScrollOperation {
     GC::Ptr<HTML::LocalNavigable> navigable;
@@ -71,7 +67,6 @@ struct RemoteInputEventTarget {
 };
 
 class WEB_API EventHandler {
-    friend class AutoScrollHandler;
 
 public:
     EventHandler(Badge<HTML::LocalNavigable>, HTML::LocalNavigable&);
@@ -86,7 +81,6 @@ public:
     // hover nor the pointer.
     void set_handling_outdated_input(bool handling_outdated_input) { m_handling_outdated_input = handling_outdated_input; }
     void set_handling_input_event_id(u64 input_event_id) { m_handling_input_event_id = input_event_id; }
-    bool handling_outdated_input() const { return m_handling_outdated_input; }
     u64 handling_input_event_id() const { return m_handling_input_event_id; }
     EventResult handle_mouseup(CSSPixelPoint, CSSPixelPoint screen_position, unsigned button, unsigned buttons, unsigned modifiers, Optional<RemoteInputEventTarget>* remote_target = nullptr);
     EventResult handle_mousewheel(CSSPixelPoint, CSSPixelPoint screen_position, unsigned button, unsigned buttons, unsigned modifiers, double wheel_delta_x, double wheel_delta_y, double wheel_tick_120ths_x, double wheel_tick_120ths_y, Web::WheelDeltaPrecision = Web::WheelDeltaPrecision::Discrete, Web::ScrollGesturePhase = Web::ScrollGesturePhase::None, bool async_scroll_performed_default_action = false, Optional<AsyncScrollOperation>* async_scroll_operation = nullptr, Optional<RemoteInputEventTarget>* remote_target = nullptr, Optional<Web::WheelGestureMark> = {});
@@ -101,8 +95,10 @@ public:
     void set_pending_pointer_capture_target_override(Badge<DOM::Element>, i32 pointer_id, DOM::Element&);
     void clear_pending_pointer_capture_target_override(Badge<DOM::Element>, i32 pointer_id);
     EventResult insert_replacement_text(Utf16String const&);
-    bool select_word_for_dictionary_lookup(CSSPixelPoint visual_viewport_position);
+    GC::Ptr<DOM::Range> dictionary_lookup_range_at(CSSPixelPoint visual_viewport_position);
     void update_hover_at_last_known_mouse_position(Optional<i64> visual_animation_sample_time_nanoseconds = {});
+    void update_hover_from_embedder(Optional<CSSPixelPoint> position, CSSPixelPoint screen_position, unsigned buttons, unsigned modifiers);
+    void did_change_browser_zoom(double previous_device_pixels_per_css_pixel);
 
     struct MousePosition {
         CSSPixelPoint visual_viewport_position;
@@ -136,7 +132,7 @@ public:
     void note_animated_content_moved_under_pointer(i64 frame_time_nanoseconds);
     GC::Ptr<DOM::Node> target_node_for_mouse_position(CSSPixelPoint);
 
-    EventResult handle_keydown(UIEvents::KeyCode, unsigned modifiers, u32 code_point, bool repeat, bool should_insert_text, bool async_scroll_performed_default_action = false, ReadonlySpan<TextEditingCommand> editing_commands = {}, bool native_editing_binding_resolved = false, UIEvents::KeyCode physical_key = UIEvents::KeyCode::Key_Invalid);
+    EventResult handle_keydown(UIEvents::KeyCode, unsigned modifiers, u32 code_point, bool repeat, bool should_insert_text, bool async_scroll_performed_default_action = false, ReadonlySpan<TextEditingCommand> editing_commands = {}, bool native_editing_binding_resolved = false, UIEvents::KeyCode physical_key = UIEvents::KeyCode::Key_Invalid, UIEvents::KeyCode unmodified_key = UIEvents::KeyCode::Key_Invalid);
     // Whether a key the user pressed or a paste is being handled, along with what the page does in response to it.
     static bool is_handling_user_key_press_or_paste();
     EventResult handle_text_editing_command(TextEditingCommand const&);
@@ -146,21 +142,19 @@ public:
         GC::Weak<DOM::Node> scroll_target;
     };
     KeyboardScrollSnapshot keyboard_scroll_snapshot() const;
-    EventResult handle_keyup(UIEvents::KeyCode, unsigned modifiers, u32 code_point, bool repeat, UIEvents::KeyCode physical_key = UIEvents::KeyCode::Key_Invalid);
+    EventResult handle_keyup(UIEvents::KeyCode, unsigned modifiers, u32 code_point, bool repeat, UIEvents::KeyCode physical_key = UIEvents::KeyCode::Key_Invalid, UIEvents::KeyCode unmodified_key = UIEvents::KeyCode::Key_Invalid);
     void pointer_lock_changed(bool locked)
     {
         if (locked)
-            m_mousemove_previous_screen_position = m_pointer_lock_screen_position;
+            m_mouse_pointer.previous_screen_position_for_movement = m_pointer_lock_screen_position;
         else
-            m_mousemove_previous_screen_position.clear();
+            m_mouse_pointer.previous_screen_position_for_movement.clear();
     }
     void cancel_keyboard_activation();
 
     // The handling of keys runs in Rust, see Rust/src/html/key_input.rs. These are the callbacks through which it
     // reaches the event handler of a navigable, the events and the input events targets that C++ keeps.
     static void key_input_state(EventHandler*, DOM::RustFFI::KeyInputState*);
-    static bool input_events_target_edit(DOM::Node* target, DOM::RustFFI::InputEventsTargetKind, DOM::RustFFI::InputEventsTargetEdit, DOM::RustFFI::InputType, DOM::RustFFI::InputData const*, u32 typed_code_point, DOM::RustFFI::TargetRange*);
-    static void input_events_target_move(DOM::Node* target, DOM::RustFFI::InputEventsTargetKind, DOM::RustFFI::InputEventsTargetMovement, bool collapse);
     static DOM::RustFFI::EventResult key_input_step(EventHandler*, DOM::RustFFI::EventHandlerStep, DOM::Node* document, u32 modifiers);
     static bool content_navigable_event_handler(DOM::Node* container, EventHandler** handler);
     static EventHandler* hosted_focused_navigable_event_handler(EventHandler*);
@@ -192,13 +186,7 @@ public:
 
     void process_auto_scroll(double frame_timestamp);
 
-    enum class SelectionMode : u8 {
-        None,
-        Character,
-        Word,
-        Paragraph,
-    };
-    bool is_handling_mouse_selection() const { return m_selection_mode != SelectionMode::None; }
+    bool is_handling_mouse_selection() const { return m_mouse_selection.mode != DOM::RustFFI::MOUSE_SELECTION_MODE_NONE; }
 
     // What a clock lane reads of a drag selecting the page's text by characters, which it shows beside a task.
     struct SelectionDragForLanes {
@@ -209,27 +197,21 @@ public:
         CSS::StyleNodeID anchor_child;
         Optional<CSSPixelRect> scrollport;
     };
-    Optional<SelectionDragForLanes> selection_drag_for_lanes(Layout::BegunRead const&) const;
+    Optional<SelectionDragForLanes> selection_drag_for_lanes() const;
 
     void reset_mouse_input_tracking(Badge<Page>);
     void end_primary_press(Badge<Page>);
     // The hover stood still while the pointer was locked, and catches up with where the pointer rests.
     void note_hover_may_be_stale_after_pointer_lock(Badge<Page>) { note_hover_may_be_stale(); }
     void reset_hover_for_document_replacement(Badge<HTML::LocalNavigable>);
+    void drop_drag_image(Badge<HTML::LocalNavigable>);
 
+    void stop_middle_button_scroll();
     void update_middle_button_scroll(Badge<Page>, CSSPixelPoint screen_position);
     void end_middle_button_scroll_for_press(Badge<Page>);
     void end_middle_button_scroll_after_release_elsewhere(Badge<Page>, u32 button);
 
-    Optional<MiddleButtonScrollHandler&> middle_button_scroll_handler() const
-    {
-        if (m_middle_button_scroll_handler)
-            return *m_middle_button_scroll_handler;
-        return {};
-    }
-
     // For a held key whose release will not reach the page, as when the window loses focus.
-    void release_held_scroll_key();
 
     void clear_per_test_input_state();
     void clear_hover_for_next_test();
@@ -238,11 +220,9 @@ private:
     bool should_ignore_device_input_event() const;
     void record_input_routing(InputRoutingDecision, Optional<AsyncScrollNodeStableID> scroller = {}, GC::Ptr<DOM::Node const> target = {}, InputTraceStage = InputTraceStage::WebContent);
     GC::Ptr<DOM::Node> scroll_target_for_key_input() const;
-    int page_scroll_distance_for_key_input() const;
 
     void fill_key_input_state(DOM::RustFFI::KeyInputState&) const;
     EventResult insert_text(DOM::RustFFI::InputType, Utf16String const& text, Utf16String const* html);
-    void scroll_for_key(DOM::Document&, UIEvents::KeyCode, DOM::RustFFI::KeyScroll);
 
     EventResult insert_pasted_content(Utf16View plain_text, Optional<Utf16String> const& html);
 
@@ -283,6 +263,7 @@ private:
         bool pointer_event_stream_suppressed { false };
         unsigned buttons { 0 };
         unsigned modifiers { 0 };
+        Optional<CSSPixelPoint> previous_screen_position_for_movement;
         // NB: A pointercancel uses the last dispatched position.
         Optional<PointerEventPosition> last_position;
         Optional<PointerEventSnapshot> last_event;
@@ -319,7 +300,7 @@ private:
     struct Target {
         Compositing::RustFFI::NodeSlotId hit_node;
         NonnullRefPtr<Layout::NodeArena> arena;
-        RefPtr<Painting::ChromeWidget> chrome_widget;
+        Optional<Compositing::RustFFI::NodeSlotId> resize_handle;
         bool is_scrollbar { false };
         DOM::NodeIdentity node;
         Optional<int> index_in_node;
@@ -332,39 +313,18 @@ private:
     // locked pointer go to it, as those of a captured pointer go to the pointer capture target override.
     GC::Ptr<DOM::Element> pointer_lock_target() const;
     Optional<Target> target_for_mouse_position(CSSPixelPoint position, Optional<i64> visual_animation_sample_time_nanoseconds = {});
-    GC::Ptr<DOM::Node> focus_candidate_for_position(Layout::BegunRead const& read, CSSPixelPoint) const;
+    void focus_for_press(DOM::Document&, CSSPixelPoint visual_viewport_position);
 
-    void run_mousedown_default_actions(Layout::BegunRead const& read, DOM::Document&, CSSPixelPoint visual_viewport_position, CSSPixelPoint screen_position, unsigned button, unsigned modifiers, int click_count, bool press_is_locked);
+    void run_mousedown_default_actions(Layout::BegunRead const& read, DOM::Document&, DOM::Node& pressed_node, CSSPixelPoint visual_viewport_position, CSSPixelPoint screen_position, unsigned button, unsigned modifiers, int click_count, bool press_is_locked);
+    DOM::RustFFI::MouseSelectionOutcome run_mouse_selection_step(DOM::Document&, DOM::RustFFI::MouseSelectionStep, DOM::RustFFI::MouseSelectionInput const&);
     void run_activation_behavior(DOM::Node const&, unsigned button, unsigned modifiers);
 
     void maybe_show_context_menu(GC::Ref<DOM::Node>, MouseEventCoordinates const&, CSSPixelPoint screen_position, CSSPixelPoint viewport_position, unsigned buttons, unsigned modifiers);
     void show_context_menu(GC::Ref<DOM::Node>, CSSPixelPoint viewport_position, unsigned modifiers, Optional<MouseEventCoordinates const&> = {});
     void show_keyboard_context_menu(DOM::Document&, unsigned modifiers);
 
-    bool maybe_request_paste_for_middle_click(Layout::BegunRead const& read, DOM::Document&, CSSPixelPoint visual_viewport_position);
-
-    Optional<Painting::CaretPosition> prepare_mouse_selection(DOM::Document&, CSSPixelPoint visual_viewport_position);
-    Optional<Painting::CaretPosition> caret_position_for_mouse_selection(Layout::BegunRead const& read, DOM::Document&, CSSPixelPoint visual_viewport_position, GC::Ptr<DOM::Node> editable_hit_node_before_focus, GC::Ptr<DOM::Node> editing_host_before_focus);
-    bool dispatch_selectstart_event(DOM::Document&, DOM::Node& target);
-    bool fire_selectstart_event(Layout::BegunRead const& read, DOM::Document&, CSSPixelPoint visual_viewport_position, Optional<Painting::CaretPosition>&, CSS::UserSelect&);
-    bool initiate_character_selection(DOM::Document&, Painting::CaretPosition const&, CSS::UserSelect, bool shift_held);
-    bool initiate_word_selection(Layout::BegunRead const& read, DOM::Document&, Painting::CaretPosition const&, CSS::UserSelect);
-    bool initiate_paragraph_selection(DOM::Document&, Painting::CaretPosition const&, CSS::UserSelect);
-    void move_caret_for_context_menu_press(Layout::BegunRead const& read, DOM::Document&, CSSPixelPoint visual_viewport_position, DOM::Node& hit_node, GC::Ptr<DOM::Node> editing_host);
-    bool select_context_menu_text(Layout::BegunRead const& read, DOM::Document&, MouseEventCoordinates const&, DOM::Element const* link = nullptr);
-    Optional<ContextMenuMisspelling> select_context_menu_misspelling(Layout::BegunRead const& read, DOM::Document&, MouseEventCoordinates const&);
-    bool select_word_at_position(Layout::BegunRead const& read, DOM::Document&, CSSPixelPoint visual_viewport_position);
-#if defined(AK_OS_MACOS)
-    void start_selection_from_preserved_mousedown(Layout::BegunRead const& read, DOM::Document&);
-    void finish_selection_from_preserved_mousedown(DOM::Document&, CSSPixelPoint visual_viewport_position);
-#endif
-
-    void update_mouse_selection(Layout::BegunRead const& read, CSSPixelPoint visual_viewport_position);
-    void apply_mouse_selection(Layout::BegunRead const& read, CSSPixelPoint visual_viewport_position);
-
-    void clear_mousedown_tracking();
+    void clear_mousedown_tracking(int click_count = 0);
     void stop_updating_selection();
-    void stop_middle_button_scroll();
 
     enum class HoverUpdateCause : u8 {
         PointerMoved,
@@ -393,10 +353,13 @@ private:
         // target, if any.
         GC::Ptr<DOM::Node> pointer_capture_target;
     };
-    DispatchedPointerEvent dispatch_a_pointer_event_for_a_device_that_supports_hover(Layout::BegunRead const&, PointerEventType, GC::Ptr<DOM::Node> hit_test_target, RefPtr<Painting::ChromeWidget>, MouseEventCoordinates, CSSPixelPoint screen_position, CSSPixelPoint movement, unsigned button, unsigned buttons, unsigned modifiers, int click_count = 0);
+    DispatchedPointerEvent dispatch_a_pointer_event_for_a_device_that_supports_hover(Layout::BegunRead const&, PointerEventType, GC::Ptr<DOM::Node> hit_test_target, Optional<Compositing::RustFFI::NodeSlotId> resize_handle, MouseEventCoordinates, CSSPixelPoint screen_position, CSSPixelPoint movement, unsigned button, unsigned buttons, unsigned modifiers, int click_count = 0);
+    template<typename Callback>
+    EventResult dispatch_to_local_child(HTML::LocalNavigable&, Callback&&);
+    Optional<EventResult> dispatch_event_to_nested_navigable(Layout::Node const&, GC::Ptr<DOM::Node>, CSSPixelPoint, Optional<RemoteInputEventTarget>*, Function<EventResult(EventHandler&, CSSPixelPoint)>);
     template<typename Callback>
     Optional<EventResult> dispatch_mouse_event_to_captured_child(Layout::BegunRead const&, CSSPixelPoint, Callback&&);
-    // Whether the next pointer event goes to a capturing element rather than to the hit test target.
+    // Whether the next pointer event goes to a capturing element or a resize drag rather than to the hit test target.
     bool next_pointer_event_is_captured() const;
     enum class PointerCaptureEventsFired : u8 {
         No,
@@ -408,12 +371,13 @@ private:
     void track_the_effective_position_of_the_legacy_mouse_pointer(GC::Ptr<DOM::Node>, Optional<DOM::HoverEventData> = {});
     void move_effective_legacy_mouse_pointer_position(DOM::Document&, GC::Ptr<DOM::Node>, DOM::HoverEventData const&);
     void report_hovered_node_to_client(GC::Ptr<DOM::Node>);
+    u64 hover_input_event_id() const;
     void report_hovered_link_to_client(GC::Ptr<DOM::Node>);
 
-    void dispatch_chrome_widget_pointer_event(RefPtr<Painting::ChromeWidget>, Utf16FlyString const& type, unsigned button, CSSPixelPoint visual_viewport_position);
-    void update_nested_navigable_under_pointer(GC::Ptr<HTML::LocalNavigable>);
+    void dispatch_chrome_widget_pointer_event(Optional<Compositing::RustFFI::NodeSlotId> resize_handle, PointerEventType, unsigned button, CSSPixelPoint visual_viewport_position);
+    void update_nested_navigable_under_pointer(GC::Ptr<HTML::Navigable>);
 
-    void update_cursor(Layout::BegunRead const& read, Layout::Node const*, GC::Ptr<DOM::Node> host_element, Layout::Node const* dispatch_layout_node, RefPtr<Painting::ChromeWidget>, bool hit_text_fragment = false);
+    void update_cursor(Layout::BegunRead const& read, Layout::Node const*, GC::Ptr<DOM::Node> host_element, Layout::Node const* dispatch_layout_node, Optional<Compositing::RustFFI::NodeSlotId> resize_handle, bool hit_text_fragment = false);
     void note_hover_may_be_stale();
     void record_last_known_mouse_position(CSSPixelPoint visual_viewport_position, CSSPixelPoint screen_position, unsigned buttons, unsigned modifiers);
     EventResult cancel_drag_and_drop_event(CSSPixelPoint, CSSPixelPoint screen_position, unsigned button, unsigned buttons, unsigned modifiers);
@@ -422,11 +386,10 @@ private:
 
     GC::Ref<HTML::LocalNavigable> m_navigable;
 
-    SelectionMode m_selection_mode { SelectionMode::None };
-    InputEventsTarget* m_mouse_selection_target { nullptr };
-    GC::Ptr<DOM::Range> m_selection_origin;
+    DOM::RustFFI::MouseSelection m_mouse_selection {};
 
-    RefPtr<Painting::ChromeWidget> m_captured_chrome_widget;
+    // The document whose resizer captured the pointer.
+    GC::Ptr<DOM::Document> m_resize_capture_document;
 
     GC::Weak<DOM::Node> m_effective_legacy_mouse_pointer_position;
     PointerType m_effective_legacy_mouse_pointer_type { PointerType::Mouse };
@@ -440,7 +403,7 @@ private:
     GC::Weak<DOM::Node> m_last_mousedown_target;
     GC::Weak<DOM::Node> m_mousedown_target;
     bool m_mousedown_was_locked { false };
-    GC::Weak<HTML::LocalNavigable> m_nested_navigable_under_pointer;
+    GC::Weak<HTML::Navigable> m_nested_navigable_under_pointer;
     Optional<CSSPixelPoint> m_mousedown_visual_viewport_position;
     int m_mousedown_click_count { 0 };
     bool m_mousedown_target_is_drag_candidate { false };
@@ -448,7 +411,6 @@ private:
     bool m_mousedown_preserved_selection { false };
 #endif
 
-    Optional<CSSPixelPoint> m_mousemove_previous_screen_position;
     Optional<CSSPixelPoint> m_last_known_mouse_visual_viewport_position;
     // Whether what is under the pointer may have moved, or changed its cursor, since the hover last followed it.
     bool m_hover_may_be_stale { false };
@@ -467,14 +429,10 @@ private:
     PointerState m_mouse_pointer;
     HashMap<i32, NonnullRefPtr<AdditionalPointerState>> m_additional_pointers;
 
-    OwnPtr<AutoScrollHandler> m_auto_scroll_handler;
-    OwnPtr<MiddleButtonScrollHandler> m_middle_button_scroll_handler;
     // The drag-and-drop operation in progress, a cell of Bindings/Rust/src/html/drag_and_drop.rs.
     GC::Ptr<GC::ForeignCell> m_drag_and_drop_operation;
 
     GC::Weak<DOM::Element> m_keyboard_activation_target;
-    Optional<UIEvents::KeyCode> m_held_scroll_key;
-    OwnPtr<HTML::UserScrollGestureHold> m_scroll_key_gesture_hold;
 
     // The target of the wheel gesture in progress, which the gesture's later wheel events go to without hit testing.
     // The compositor latches the scroller of the gesture.

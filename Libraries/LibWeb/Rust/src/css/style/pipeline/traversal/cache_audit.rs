@@ -234,13 +234,19 @@ fn recompute(context: &PassContext<'_>, node: StyleNodeID) -> Option<Recomputed>
     }
     let mut scratch = Scratch::new(&reference);
     let facts = state.projection.facts(node)?;
-    scratch.enter_parent(&reference, state.projection.parent(node));
+    scratch
+        .ancestors
+        .enter_parent(&state.projection, state.projection.parent(node));
     scratch
         .matcher
-        .match_element(node, facts, &scratch.filter, &mut scratch.matches)
+        .match_element(node, facts, &scratch.ancestors.filter, &mut scratch.matches)
         .ok()?;
     scratch.apply_container_gates(&reference, node, false);
-    if !scratch.cascade_element(&reference, node, state.backed_host_pseudo_element(node)) {
+    if !scratch.cascade_element(
+        &reference,
+        node,
+        state.backed_host_pseudo_element(node, state.projection.host_facts(node)),
+    ) {
         return None;
     }
     let (record, _) = scratch.compute(&reference, node, None).ok()?;
@@ -351,29 +357,41 @@ pub(super) mod tests {
         let mut scratch = Scratch::new(&context);
         let (last, first) = nodes.split_last().expect("there are elements to style");
         for &node in first {
-            scratch.style_element(&context, node, None, super::super::PARENT_CHANGED);
+            scratch.style_element(&context, None, node, None, super::super::PARENT_CHANGED);
         }
         poison(&mut scratch, &context);
-        scratch.style_element(&context, *last, None, super::super::PARENT_CHANGED);
+        scratch.style_element(&context, None, *last, None, super::super::PARENT_CHANGED);
         *scratch.cache_audit.take().expect("the scratch audits")
     }
 
     #[test]
     fn a_shared_style_that_differs_from_recomputation_is_reported() {
         let (mut engine, nodes) = document_of_items();
+        // Give the root a ::before with different content from the item's.
+        let sheet = add_sheet(&mut engine, TreeScopeID::DOCUMENT);
+        add_rules(&mut engine, sheet, "div::before { content: 'root'; }");
         start_live(&mut engine, nodes[0]);
         let audit = poisoned_pass(&mut engine, &nodes[..3], |scratch, context| {
-            // Seed a candidate the second item agrees with, holding the root's record.
+            // Offer the root's style under the key of the second item.
             let state = context.state;
             let facts = state.projection.facts(nodes[2]).unwrap();
-            let key = super::super::super::sharing::key_of(state, context.index, context.records, nodes[2], facts)
-                .expect("the item can share");
-            let wrong = context.records.get_shared(nodes[0]).unwrap().clone();
+            let key = super::super::super::sharing::key_of(
+                context,
+                &mut scratch.tested_names,
+                nodes[2],
+                facts,
+                state.projection.parent(nodes[2]).unwrap(),
+                state.projection.shadow_root_of(nodes[2]),
+                state.projection.adjustment_facts(nodes[2]),
+            )
+            .expect("the item can share");
             scratch.sharing = Default::default();
-            scratch.sharing.insert(key, wrong, nodes[1], Default::default());
+            scratch
+                .sharing
+                .insert(context.records, key, nodes[0], Default::default());
         });
         assert_eq!(audit.checked[Reuse::SharedStyle as usize], 1);
-        // NB: The `::before` the item shares recomputes over the record the item holds.
+        // The item also took the root's ::before and its content.
         assert_eq!(audit.failures.len(), 2, "{:?}", audit.failures);
         assert!(audit.failures[1].starts_with("::before of "), "{:?}", audit.failures);
         let failure = &audit.failures[0];

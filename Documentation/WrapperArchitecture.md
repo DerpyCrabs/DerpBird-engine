@@ -109,6 +109,62 @@ realm mentions outside `Bindings/`,
 `HTML/Scripting/`, and `WebIDL/` should be treated as architecture changes and
 must be justified in the lint allowlist.
 
+## Direct getters
+
+Use `[DirectGetter]` when reading a field gives the exact result of a getter
+without running any observable steps. Keep the ordinary implementation. It
+handles exceptions, missing wrappers and values outside the JIT's fast path.
+Setters still run all their normal steps.
+
+A regular zero-argument method can use the same annotation when it just
+reads a field. For example, `Node.hasChildNodes()` checks whether the first
+child member holds a node. The JIT checks the callee and the receiver.
+
+For example, the IDL of `ImageData` declares
+
+```webidl
+[DirectGetter] readonly attribute unsigned long width;
+```
+
+and the Rust implementation declares the field in its `impl ImageData` block.
+
+```rust
+pub(crate) const WIDTH_GETTER: Field = Field::immutable(offset_of!(Self, width), FieldKind::Uint32);
+```
+
+For a Rust getter on a C++ interface, declare `Fields::INTERFACE_ATTRIBUTE`
+in [direct_getters.rs](../Libraries/LibWeb/Rust/src/dom/direct_getters.rs)
+or next to the field, as in [event.rs](../Libraries/LibWeb/Rust/src/dom/event.rs).
+Mixins and aliases can name a shared field explicitly. For example,
+`[DirectGetter=first_element_child]` selects `Fields::FIRST_ELEMENT_CHILD`
+for both `ParentNode.firstElementChild` and `Document.documentElement`.
+Use offsets from the start of the wrappable and match the actual storage
+width. The generated bindings check at compile time that the field kind
+matches the IDL return type. Choose an immutable field only when its
+value stays constant for the lifetime of the implementation. A readonly
+attribute can change after a DOM operation.
+
+The bindings generator builds one static description per binding. Both
+the interpreter and the JIT read it. The generator supplies the receiver
+check based on the interface. Node classes use their
+class id range, other C++ interfaces use the host class chain, and Rust
+implementations in host data require an exact class match. The JIT checks
+the actual getter and the receiver before reading the field. This allows
+different node types to share one fast path while respecting JavaScript
+overrides. For a link, it reuses a live main-world wrapper only when the
+receiver is also its implementation's main-world wrapper.
+
+`NodeList` and `HTMLCollection` share a storage description for `length`
+and indexed reads. See
+[`install_direct_indexed_getter`](../Libraries/LibWeb/Bindings/Rust/src/bindings/interface.rs).
+For indexed reads the JIT requires an exact host class match. It can read
+a static list's vector or, after checking the generation of a live
+collection, a cached item or array. LibWeb handles traversal and cache
+updates. For example, `childNodes` and `children` can keep an array when
+a second walk starts. After mutation, reading `length` alone does not
+rebuild that array. A miss goes through ordinary lookup so inherited
+properties are still visible.
+
 ## Preservation and wrapper state
 
 Any non-default JavaScript state on a platform wrapper preserves that exact
@@ -295,19 +351,21 @@ In each case, keep the value as a `StoredValue` or a `StoredPromise`, and
 
 ## Window and Location cross-origin descriptors
 
-Cross-origin property descriptor maps live on the per-world wrapper, not on the
-implementation object. The Window and Location wrappers both keep theirs in a
-companion cell in the wrapper's host data slot, created on the first
-cross-origin property access and reached through
-`HTML::cross_origin_property_descriptor_map()`. Descriptor cache reachability is
-ordinary wrapper reachability: cached descriptor values and accessors are traced
-through the wrapper, but they are not roots, so a wrapper/realm cycle can still
-be collected when nothing outside the cycle reaches it. This removes the need
-for world serials or detach-time pruning of implementation-owned maps.
+A Location keeps one cross-origin property descriptor map for all of its
+wrappers, as the host data slot of each wrapper holds the Location itself. A
+Window wrapper keeps a map of its own in a companion cell in its host data slot.
+Both are created on the first cross-origin property access and reached through
+`cross_origin_property_descriptor_map()` in the Rust bindings. Cached descriptor
+values and accessors are traced through the holder of the map, but they are not
+roots, so a wrapper/realm cycle can still be collected when nothing outside the
+cycle reaches it. This removes the need for world serials or detach-time pruning
+of the maps.
 
-Each world's wrapper has its own descriptor map. A descriptor cached for one
-world cannot alias another world's descriptor because it is stored in a
-different wrapper object.
+The key of a cached descriptor holds the current realm where the specification
+has the current settings object, which the realms of all worlds share. A
+descriptor cached for one world cannot alias another world's descriptor because
+the worlds have different realms. The map holds the realm weakly, and its
+functions live only while something else keeps the realm alive.
 
 ## Accepted risks
 

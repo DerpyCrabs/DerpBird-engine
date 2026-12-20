@@ -11,20 +11,15 @@ use std::cell::Cell;
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
 
-use ak::Utf16FlyString;
-use ak::Utf16String;
-
 use crate::ast::FunctionKind;
 use crate::ast::Name;
 use crate::ast::SyntaxTree;
-use crate::bytecode::constant::AbstractOperationKind;
-use crate::bytecode::constant::WellKnownSymbolKind;
-use crate::bytecode::constant_fold::ConstantPool;
 use crate::bytecode::executable_data::ConstantValue;
+use crate::bytecode::executable_data::EnvironmentLayout;
 use crate::bytecode::executable_data::ExecutableCacheCounts;
+use crate::bytecode::executable_data::InstanceElements;
 use crate::bytecode::executable_data::PendingClassBlueprint;
-use crate::bytecode::instruction::Instruction;
-use crate::bytecode::instruction::OpCode;
+use crate::bytecode::executable_data::TemplateStrings;
 use crate::bytecode::instruction::typed as op;
 use crate::bytecode::operand::*;
 use crate::bytecode::source_map::SourceOffset;
@@ -35,6 +30,7 @@ use super::constants::ConstantTable;
 use super::environment::BindingLocation;
 use super::environment::EnclosingEnvironmentScope;
 use super::environment::EnvironmentCoordinateScope;
+use super::members::PropertyKey;
 use super::names::NameClass;
 use super::names::NameTables;
 
@@ -42,12 +38,6 @@ use super::names::NameTables;
 pub(super) const MAXIMUM_SPARE_CAPACITY: usize = 1024;
 
 const MAXIMUM_SPARE_BYTECODE_SIZE: usize = 64 * 1024;
-
-/// Feedback slot indices are encoded as u16. Sites beyond the last index share
-/// it, which only merges their feedback.
-const MAX_FEEDBACK_SLOT_COUNT: u32 = u16::MAX as u32 + 1;
-
-const ENVIRONMENT_MODE_LEXICAL: u8 = libjs_abi::EnvironmentMode::Lexical as u8;
 
 /// Everything of a compile that has memory of its own, which stays around for the next compile on the thread. It resets
 /// by clearing and by moving on to a new generation, never by allocating anew.
@@ -58,13 +48,12 @@ pub struct CodegenContext {
     pub(super) constants: ConstantTable,
     pub(super) names: NameTables,
 
-    pub(super) lexical_environment_register_stack: Vec<Operand>,
+    pub(super) function_environment_layout: Option<Arc<EnvironmentLayout>>,
+    pub(super) environment_layouts: Vec<Option<Arc<EnvironmentLayout>>>,
     pub(super) environment_coordinate_scope_stack: Vec<EnvironmentCoordinateScope>,
-    pub(super) initialized_locals: Vec<bool>,
-    pub(super) initialized_arguments: Vec<bool>,
     pub(super) annexb_function_names: Vec<Name>,
 
-    /// The memo of what `binding_location_for_identifier()` found, by identifier, while `environment_generation` stays.
+    /// Caches `known_binding_location()` by identifier, with the `environment_generation` it is valid for.
     pub(super) binding_locations: Vec<(u32, Option<BindingLocation>)>,
     /// What moves on whenever an environment or a binding of one comes or goes.
     pub(super) environment_generation: u32,
@@ -75,10 +64,9 @@ pub struct CodegenContext {
 impl CodegenContext {
     /// Drops what the last compile left, so that the next one starts from nothing.
     fn clear(&mut self) {
-        self.lexical_environment_register_stack.clear();
         self.environment_coordinate_scope_stack.clear();
-        self.initialized_locals.clear();
-        self.initialized_arguments.clear();
+        self.function_environment_layout = None;
+        self.environment_layouts.clear();
         self.annexb_function_names.clear();
         self.environment_generation = self.environment_generation.wrapping_add(1);
         self.stream.clear();
@@ -115,54 +103,31 @@ pub struct Generator<'t> {
     /// starts with `EnterCoercingThis`.
     pub(super) coerces_this: bool,
     pub(super) enclosing_environment_scope: Option<Arc<EnclosingEnvironmentScope>>,
+    /// What the function adds to its `this` if it is the constructor of a class with fields or private methods.
+    pub(super) instance_elements: Option<&'t InstanceElements>,
     pub(super) variable_environment_coordinate_scope_index: Option<usize>,
-    pub(super) enclosing_code: Arc<EnclosingCode>,
+    /// The code around the function, if this is no program.
+    pub(super) enclosing_code: Option<Arc<EnclosingCode>>,
 
     pub(super) class_blueprints: Vec<PendingClassBlueprint>,
 
     pub(super) cache_counts: ExecutableCacheCounts,
+    pub(super) template_strings: Vec<TemplateStrings>,
+    pub(super) object_property_iterator_cache_count: u32,
 }
 
 // A dead segment discards the instruction and its placeholder index. Emission into a live function head
 // uses that segment's own cursor and reserves slots as usual.
-macro_rules! next_cache_method {
-    ($method:ident, $field:ident) => {
+macro_rules! next_shared_slot_method {
+    ($method:ident, $field:ident, $index:ty) => {
         #[inline(always)]
-        pub(super) fn $method(&mut self) -> u32 {
-            if self.is_stream_dead() {
-                return 0;
-            }
-            let index = self.cache_counts.$field;
-            self.cache_counts.$field += 1;
-            index
-        }
-    };
-}
-
-macro_rules! next_shared_cache_method {
-    ($method:ident, $field:ident) => {
-        #[inline(always)]
-        pub(super) fn $method(&mut self) -> u32 {
+        pub(super) fn $method(&mut self) -> $index {
             if self.is_stream_dead() {
                 return 0;
             }
             let index = self.cache_counts.$field.min(UNCACHED_SITE);
             self.cache_counts.$field = index + 1;
-            index
-        }
-    };
-}
-
-macro_rules! next_feedback_slot_method {
-    ($method:ident, $field:ident) => {
-        #[inline(always)]
-        pub(super) fn $method(&mut self) -> u16 {
-            if self.is_stream_dead() {
-                return 0;
-            }
-            let index = u16::try_from(self.cache_counts.$field).unwrap_or(u16::MAX);
-            self.cache_counts.$field = (self.cache_counts.$field + 1).min(MAX_FEEDBACK_SLOT_COUNT);
-            index
+            index.into()
         }
     };
 }
@@ -181,7 +146,11 @@ impl Drop for Generator<'_> {
 }
 
 impl<'t> Generator<'t> {
-    pub(super) fn new(tree: &'t SyntaxTree<'t>, enclosing_code: Arc<EnclosingCode>, stack_limit: usize) -> Self {
+    pub(super) fn new(
+        tree: &'t SyntaxTree<'t>,
+        enclosing_code: Option<Arc<EnclosingCode>>,
+        stack_limit: usize,
+    ) -> Self {
         let mut context = SPARE_CONTEXT.take().unwrap_or_default();
         context.names.begin_compile(&tree.script);
         Self {
@@ -199,10 +168,13 @@ impl<'t> Generator<'t> {
             keeps_own_environments: false,
             coerces_this: false,
             enclosing_environment_scope: None,
+            instance_elements: None,
             variable_environment_coordinate_scope_index: None,
             enclosing_code,
             class_blueprints: Vec::new(),
             cache_counts: ExecutableCacheCounts::default(),
+            template_strings: Vec::new(),
+            object_property_iterator_cache_count: 0,
         }
     }
 
@@ -219,65 +191,13 @@ impl<'t> Generator<'t> {
         self.enclosing_function_kind == FunctionKind::AsyncGenerator
     }
 
-    pub(super) fn is_in_generator_or_async_function(&self) -> bool {
-        self.enclosing_function_kind != FunctionKind::Normal
-    }
-
     // --- Constant pool ---
 
-    #[inline(always)]
-    pub(super) fn add_constant_number(&mut self, value: f64) -> Operand {
-        self.context.constants.add_number(value)
-    }
-
-    #[inline(always)]
-    pub(super) fn add_constant_i32(&mut self, value: i32) -> Operand {
-        self.add_constant_number(f64::from(value))
-    }
-
-    #[inline(always)]
-    pub(super) fn add_constant_boolean(&mut self, value: bool) -> Operand {
-        self.context.constants.add_boolean(value)
-    }
-
-    #[inline(always)]
-    pub(super) fn add_constant_null(&mut self) -> Operand {
-        self.context.constants.add_null()
-    }
-
-    #[inline(always)]
-    pub(super) fn add_constant_undefined(&mut self) -> Operand {
-        self.context.constants.add_undefined()
-    }
-
-    #[inline(always)]
-    pub(super) fn add_constant_string(&mut self, value: Utf16String) -> Operand {
-        self.context.constants.add_string(value)
-    }
-
-    /// A constant of the string `text`.
+    /// Adds a string constant.
     #[inline(always)]
     pub(super) fn add_constant_string_view(&mut self, text: Utf16View<'_>) -> Operand {
         let context = &mut *self.context;
         context.constants.add_string_view(text, &mut context.names)
-    }
-
-    pub(super) fn add_constant_bigint(&mut self, value: String) -> Operand {
-        self.context.constants.add_bigint(value)
-    }
-
-    pub(super) fn add_constant_well_known_symbol(&mut self, symbol: WellKnownSymbolKind) -> Operand {
-        self.context.constants.add_well_known_symbol(symbol)
-    }
-
-    pub(super) fn add_constant_abstract_operation(&mut self, operation: AbstractOperationKind) -> Operand {
-        self.context.constants.add_abstract_operation(operation)
-    }
-
-    /// Get the constant value for a constant operand.
-    #[inline(always)]
-    pub(super) fn get_constant(&self, operand: Operand) -> Option<&ConstantValue> {
-        self.context.constants.get(operand)
     }
 
     // --- Table interning ---
@@ -317,57 +237,20 @@ impl<'t> Generator<'t> {
         (&raw const marker as usize) < self.stack_limit
     }
 
-    /// If `operand` is a constant string that is not an array index, intern it as a property key and return the index.
-    pub(super) fn try_constant_string_to_property_key(&mut self, operand: Operand) -> Option<PropertyKeyTableIndex> {
+    pub(super) fn property_key_of_operand(&mut self, operand: Operand) -> PropertyKey {
         let context = &mut *self.context;
-        let ConstantValue::String(string) = context.constants.get(operand)? else {
-            return None;
+        let Some(ConstantValue::String(string)) = context.constants.get(operand) else {
+            return PropertyKey::Computed(operand);
         };
         // NB: An array-index string is a number as a property key, so it can't be accessed by name.
         let text = Utf16View::of_string(string);
         if text.as_array_index().is_some() {
-            return None;
+            return PropertyKey::Computed(operand);
         }
-        Some(context.names.intern_property_key_text(self.tree, text))
+        PropertyKey::Named(context.names.intern_property_key_text(self.tree, text))
     }
 
     // --- Instruction emission ---
-
-    /// Keep coordinate scopes in lockstep with the actual declarative environment shape. Most bindings are created
-    /// explicitly, while CreateArguments can implicitly create an `arguments` binding.
-    #[cold]
-    pub(super) fn note_environment_change(&mut self, instruction: &Instruction) {
-        match instruction {
-            Instruction::CreateVariable {
-                identifier,
-                mode,
-                is_global,
-                ..
-            } => {
-                if !is_global {
-                    let name = self.context.names.identifier_fly_string(self.tree, *identifier);
-                    if *mode == ENVIRONMENT_MODE_LEXICAL {
-                        self.record_environment_binding(name);
-                    } else {
-                        self.record_variable_environment_binding(name);
-                    }
-                }
-            }
-            Instruction::CreateMutableBinding { identifier, .. }
-            | Instruction::CreateImmutableBinding { identifier, .. } => {
-                let name = self.context.names.identifier_fly_string(self.tree, *identifier);
-                self.record_environment_binding(name);
-            }
-            Instruction::CreateArguments { dst: None, .. } => {
-                self.record_environment_binding(Utf16FlyString::from_utf8("arguments"));
-            }
-            Instruction::CreateArguments { .. } | Instruction::GetLexicalEnvironment { .. } => {}
-            _ => assert!(
-                self.creates_environment,
-                "scope analysis missed an environment of this code"
-            ),
-        }
-    }
 
     /// Emit a Mov instruction (optimized away if src == dst).
     #[inline(always)]
@@ -377,108 +260,24 @@ impl<'t> Generator<'t> {
         }
     }
 
-    /// Emit a conditional jump, with comparison fusion and constant folding.
-    pub(super) fn emit_jump_if(&mut self, condition: Operand, true_target: Label, false_target: Label) {
-        self.put(op::JumpIf {
-            condition,
-            true_target,
-            false_target,
-        });
-    }
-
     // --- Cache index allocation ---
 
-    next_shared_cache_method!(next_property_lookup_cache, property_lookup);
-    next_shared_cache_method!(next_global_variable_cache, global_variable);
-    next_shared_cache_method!(next_environment_coordinate_cache, environment_coordinate);
-    next_cache_method!(next_template_object_cache, template_object);
-    next_shared_cache_method!(next_object_shape_cache, object_shape);
-    next_cache_method!(next_object_property_iterator_cache, object_property_iterator);
-    next_cache_method!(next_environment_shape_cache, environment_shape);
-    next_feedback_slot_method!(next_arith_feedback, arith_feedback);
-    next_feedback_slot_method!(next_value_feedback, value_feedback);
-    next_feedback_slot_method!(next_call_feedback, call_feedback);
-    next_feedback_slot_method!(next_keyed_feedback, keyed_feedback);
-
-    // --- Local variable initialization tracking ---
-
     #[inline(always)]
-    pub(super) fn is_local_initialized(&self, index: u32) -> bool {
-        self.context
-            .initialized_locals
-            .get(index as usize)
-            .copied()
-            .unwrap_or(false)
-    }
-
-    /// Whether a local starts out uninitialized. Besides what a declaration binds lexically, that goes for the names of a
-    /// binding pattern of a parameter or a catch clause: initializers in the pattern can read them before they are bound.
-    #[inline(always)]
-    pub(super) fn local_has_temporal_dead_zone(&self, index: u32) -> bool {
-        self.context.scope.is_local_lexical(index)
-    }
-
-    pub(super) fn mark_local_initialized(&mut self, index: u32) {
-        let index = index as usize;
-        if index >= self.context.initialized_locals.len() {
-            self.context.initialized_locals.resize(index + 1, false);
+    pub(super) fn next_object_property_iterator_cache(&mut self) -> u32 {
+        if self.is_stream_dead() {
+            return 0;
         }
-        self.context.initialized_locals[index] = true;
+        let index = self.object_property_iterator_cache_count;
+        self.object_property_iterator_cache_count += 1;
+        index
     }
 
-    #[inline(always)]
-    pub(super) fn is_argument_initialized(&self, index: u32) -> bool {
-        self.context
-            .initialized_arguments
-            .get(index as usize)
-            .copied()
-            .unwrap_or(false)
-    }
-
-    pub(super) fn mark_argument_initialized(&mut self, index: u32) {
-        let index = index as usize;
-        if index >= self.context.initialized_arguments.len() {
-            self.context.initialized_arguments.resize(index + 1, false);
-        }
-        self.context.initialized_arguments[index] = true;
-    }
-}
-
-impl ConstantPool for Generator<'_> {
-    fn get_constant(&self, operand: Operand) -> Option<&ConstantValue> {
-        Generator::get_constant(self, operand)
-    }
-
-    fn add_constant_number(&mut self, value: f64) -> Operand {
-        Generator::add_constant_number(self, value)
-    }
-
-    fn add_constant_boolean(&mut self, value: bool) -> Operand {
-        Generator::add_constant_boolean(self, value)
-    }
-
-    fn add_constant_string(&mut self, value: Utf16String) -> Operand {
-        Generator::add_constant_string(self, value)
-    }
-
-    fn add_constant_bigint(&mut self, value: String) -> Operand {
-        Generator::add_constant_bigint(self, value)
-    }
-}
-
-/// Whether an instruction changes which environments there are, or which bindings they have.
-#[inline(always)]
-pub(super) const fn changes_environment_state(opcode: OpCode) -> bool {
-    matches!(
-        opcode,
-        OpCode::CreateVariable
-            | OpCode::CreateMutableBinding
-            | OpCode::CreateImmutableBinding
-            | OpCode::CreateArguments
-            | OpCode::CreateLexicalEnvironment
-            | OpCode::CreateVariableEnvironment
-            | OpCode::EnterObjectEnvironment
-            | OpCode::SetLexicalEnvironment
-            | OpCode::GetLexicalEnvironment
-    )
+    next_shared_slot_method!(next_property_lookup_cache, property_lookup, u32);
+    next_shared_slot_method!(next_global_variable_cache, global_variable, u32);
+    next_shared_slot_method!(next_environment_coordinate_cache, environment_coordinate, u32);
+    next_shared_slot_method!(next_object_shape_cache, object_shape, u32);
+    next_shared_slot_method!(next_arith_feedback, arith_feedback, u16);
+    next_shared_slot_method!(next_value_feedback, value_feedback, u16);
+    next_shared_slot_method!(next_call_feedback, call_feedback, u16);
+    next_shared_slot_method!(next_keyed_feedback, keyed_feedback, u16);
 }

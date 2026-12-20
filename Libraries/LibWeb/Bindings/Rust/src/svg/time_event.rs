@@ -7,36 +7,51 @@
 //! TimeEvent, https://svgwg.org/specs/animations/#InterfaceTimeEvent
 
 use core::cell::Cell;
-use core::ffi::c_void;
-use core::ptr::NonNull;
+use core::mem::offset_of;
 
 use ak::Utf16String;
 use libjs_rust::api::{Trace, Vm};
 
 use crate::bindings::WebIdlResult;
-use crate::bindings::conversions::{CppInterface, window_proxy_object};
-use crate::bindings::event_target::CppEvent;
-use crate::bindings::interface::{Wrappable, allocate};
-use crate::bindings::lent_string::LentUtf16FlyString;
+use crate::bindings::conversions::CppInterface;
+use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
+use crate::dom::event::{Event, EventInit};
 
 // https://svgwg.org/specs/animations/#InterfaceTimeEvent
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct TimeEvent {
-    event: CppEvent,
+    event: Event,
     view: Cell<Option<CppInterface>>,
     detail: Cell<i32>,
 }
 
-impl Wrappable for TimeEvent {
-    fn cpp_parent(&self) -> Option<NonNull<c_void>> {
-        self.event.as_cpp_parent()
+impl Inherits<Event> for TimeEvent {
+    const PARENT_IS_AT_START: bool = offset_of!(Self, event) == 0;
+
+    fn parent(&self) -> &Event {
+        &self.event
     }
 }
 
+impl Wrappable for TimeEvent {}
+
 impl TimeEvent {
-    pub(crate) fn event(&self) -> &CppEvent {
-        &self.event
+    /// A new trusted TimeEvent whose time stamp is the given one, for the implementation to fire.
+    pub(crate) fn create(
+        vm: &Vm,
+        time_stamp: f64,
+        r#type: &Utf16String,
+        view: Option<CppInterface>,
+        detail: i32,
+    ) -> Ref<Self> {
+        let event = Event::new_at::<TimeEvent>(time_stamp, r#type, &EventInit::default());
+        allocate(vm, |_| Self {
+            event,
+            view: Cell::new(view),
+            detail: Cell::new(detail),
+        })
     }
 
     pub(crate) fn view(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<CppInterface>> {
@@ -59,41 +74,14 @@ impl TimeEvent {
         // document.createEvent(). This method may only be called before the TimeEvent has been dispatched via the
         // dispatchEvent method, though it may be called multiple times during that phase if necessary. If called
         // multiple times, the final invocation takes precedence.
-        if self.event.dispatched() {
+        if self.event.core().dispatch() {
             return Ok(());
         }
 
         // NB: Time events neither bubble nor are cancelable.
-        self.event.initialize_event(&type_arg, false, false);
+        self.event.initialize(&type_arg, false, false);
         self.view.set(view_arg);
         self.detail.set(detail_arg);
         Ok(())
     }
-}
-
-/// The Event of a new trusted TimeEvent whose time stamp is the given one, for the implementation to fire. The view
-/// is a HTML::WindowProxy, or null.
-///
-/// # Safety
-///
-/// `view` must be null or a live HTML::WindowProxy.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_time_event_create(
-    time_stamp: f64,
-    r#type: LentUtf16FlyString<'_>,
-    view: *mut c_void,
-    detail: i32,
-) -> *mut c_void {
-    let vm = Vm::of_this_thread();
-    let r#type: Utf16String = r#type.to_utf16_fly_string().into();
-    // SAFETY: Guaranteed by the caller.
-    let view = unsafe { window_proxy_object(view) };
-    let event = CppEvent::create_for_owner_at(time_stamp, &r#type, false, false, false);
-    let object = allocate(vm, |_| TimeEvent {
-        event,
-        view: Cell::new(view),
-        detail: Cell::new(detail),
-    });
-    object.event.set_owner(object);
-    object.event().as_ptr()
 }

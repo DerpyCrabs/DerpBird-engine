@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Optional.h>
 #include <Compositor/CompositorCoreRustFFI.h>
 #include <Compositor/FontSkia.h>
 #include <Compositor/PaintingSurface.h>
@@ -21,6 +22,7 @@
 #include <effects/SkRuntimeEffect.h>
 #include <gpu/ganesh/GrBackendSurface.h>
 #include <gpu/ganesh/GrDirectContext.h>
+#include <gpu/ganesh/SkImageGanesh.h>
 #include <gpu/ganesh/SkSurfaceGanesh.h>
 
 #ifdef AK_OS_MACOS
@@ -52,6 +54,9 @@ struct PaintingSurface::Impl {
     // that it was made from.
     sk_sp<SkImage> premultiplied_snapshot {};
     u32 premultiplied_snapshot_source_id { 0 };
+    bool is_drawn_outside_skia { false };
+    Optional<GrSurfaceOrigin> origin_of_wrapped_texture {};
+    sk_sp<SkImage> image_borrowing_wrapped_texture {};
 };
 
 static sk_sp<SkImage> image_with_colors_multiplied_by_alpha(SkImage& image, SkiaBackendContext* context)
@@ -164,24 +169,6 @@ static void release_d3d_texture(void* context)
     texture->unref();
 }
 
-ErrorOr<NonnullRefPtr<PaintingSurface>> PaintingSurface::create_from_d3d_texture(NonnullRefPtr<SkiaBackendContext> context, NonnullRefPtr<D3DSharedTexture> texture, Origin origin)
-{
-    auto size = texture->size();
-    GrD3DTextureResourceInfo info(nullptr, nullptr, D3D12_RESOURCE_STATE_COMMON, DXGI_FORMAT_R8G8B8A8_UNORM,
-        /* sampleCount */ 1, /* levelCount */ 1, /* sampleQualityLevel */ 0);
-    // NOTE: The positional resource argument of GrD3DTextureResourceInfo would adopt our reference, so attach it with retain() instead.
-    info.fResource.retain(texture->resource());
-    auto render_target = GrBackendRenderTargets::MakeD3D(size.width(), size.height(), info);
-    // Note, we're implicitly giving Skia a reference to the texture. It will eventually be released by the callback function,
-    // which is guaranteed to be invoked even if wrapping fails.
-    texture->ref();
-    sk_sp<SkSurface> surface = SkSurfaces::WrapBackendRenderTarget(context->sk_context(), render_target, origin_to_sk_origin(origin),
-        kRGBA_8888_SkColorType, SkColorSpace::MakeSRGB(), nullptr, release_d3d_texture, texture.ptr());
-    if (!surface)
-        return Error::from_string_literal("Failed to wrap shared Direct3D texture in a Skia surface");
-    return adopt_impl(size, make<Impl>(context, surface, nullptr, true));
-}
-
 ErrorOr<NonnullRefPtr<PaintingSurface>> PaintingSurface::create_from_d3d_texture_also_drawn_from(NonnullRefPtr<SkiaBackendContext> context, NonnullRefPtr<D3DSharedTexture> texture, Origin origin)
 {
     auto size = texture->size();
@@ -197,7 +184,9 @@ ErrorOr<NonnullRefPtr<PaintingSurface>> PaintingSurface::create_from_d3d_texture
         /* sampleCnt */ 1, kRGBA_8888_SkColorType, SkColorSpace::MakeSRGB(), nullptr, release_d3d_texture, texture.ptr());
     if (!surface)
         return Error::from_string_literal("Failed to wrap shared Direct3D texture in a Skia surface");
-    return adopt_impl(size, make<Impl>(context, surface, nullptr, true));
+    auto impl = make<Impl>(context, surface, nullptr, true);
+    impl->origin_of_wrapped_texture = origin_to_sk_origin(origin);
+    return adopt_impl(size, move(impl));
 }
 
 ErrorOr<NonnullRefPtr<PaintingSurface>> PaintingSurface::create_over_swap_chain_buffer(NonnullRefPtr<SkiaBackendContext> context, void* buffer, IntSize size)
@@ -430,19 +419,32 @@ SkSurface& PaintingSurface::sk_surface() const
 
 void PaintingSurface::notify_content_will_change()
 {
-    impl().surface->notifyContentWillChange(SkSurface::kDiscard_ContentChangeMode);
+    auto& surface_impl = impl();
+    surface_impl.image_borrowing_wrapped_texture = nullptr;
+    surface_impl.surface->notifyContentWillChange(surface_impl.is_drawn_outside_skia ? SkSurface::kRetain_ContentChangeMode : SkSurface::kDiscard_ContentChangeMode);
+}
+
+static sk_sp<SkImage> image_borrowing_texture_of(SkSurface& surface, GrSurfaceOrigin origin)
+{
+    auto texture = SkSurfaces::GetBackendTexture(&surface, SkSurfaces::BackendHandleAccess::kFlushRead);
+    if (!texture.isValid())
+        return nullptr;
+    auto image_info = surface.imageInfo();
+    return SkImages::BorrowTextureFrom(surface.recordingContext(), texture, origin, image_info.colorType(), image_info.alphaType(), image_info.refColorSpace());
 }
 
 template<>
 sk_sp<SkImage> PaintingSurface::sk_image_snapshot() const
 {
-    auto snapshot = impl().surface->makeImageSnapshot();
-    if (!impl().holds_unpremultiplied_pixels || !snapshot)
+    auto& surface_impl = impl();
+    if (surface_impl.is_drawn_outside_skia && surface_impl.origin_of_wrapped_texture.has_value() && !surface_impl.image_borrowing_wrapped_texture)
+        surface_impl.image_borrowing_wrapped_texture = image_borrowing_texture_of(*surface_impl.surface, *surface_impl.origin_of_wrapped_texture);
+    auto snapshot = surface_impl.image_borrowing_wrapped_texture ? surface_impl.image_borrowing_wrapped_texture : surface_impl.surface->makeImageSnapshot();
+    if (!surface_impl.holds_unpremultiplied_pixels || !snapshot)
         return snapshot;
 
     // OPTIMIZATION: Skia hands out the same snapshot until the content of the surface changes, so the premultiplied
     //               image made from it stays good for as long.
-    auto& surface_impl = impl();
     if (!surface_impl.premultiplied_snapshot || surface_impl.premultiplied_snapshot_source_id != snapshot->uniqueID()) {
         surface_impl.premultiplied_snapshot = image_with_colors_multiplied_by_alpha(*snapshot, surface_impl.context);
         surface_impl.premultiplied_snapshot_source_id = snapshot->uniqueID();
@@ -450,9 +452,55 @@ sk_sp<SkImage> PaintingSurface::sk_image_snapshot() const
     return surface_impl.premultiplied_snapshot;
 }
 
+bool PaintingSurface::draw_into(SkCanvas& canvas, IntRect const& source_rect, IntRect const& target_rect, bool filtered, SkPaint const& paint) const
+{
+    auto const& surface_impl = impl();
+    auto& surface = *surface_impl.surface;
+    auto src = to_skia_rect(source_rect);
+    auto dst = to_skia_rect(target_rect);
+    auto const& matrix = canvas.getTotalMatrix();
+    bool can_draw_at_offset = !filtered && source_rect.size() == target_rect.size() && matrix.isTranslate();
+
+    // Let Skia sample the surface's texture directly when possible. This avoids keeping a backup copy of a
+    // wrapped texture for a snapshot and lets Skia order the read before any subsequent writes.
+    bool can_draw_surface = surface.recordingContext()
+        && !surface_impl.is_drawn_outside_skia
+        && !surface_impl.holds_unpremultiplied_pixels
+        && canvas.recordingContext() == surface.recordingContext()
+        && canvas.getSurface() != &surface;
+    if (can_draw_surface && can_draw_at_offset && SkScalarIsInt(matrix.getTranslateX()) && SkScalarIsInt(matrix.getTranslateY())) {
+        SkAutoCanvasRestore restore { &canvas, true };
+        canvas.clipRect(dst);
+        surface.draw(&canvas, dst.x() - src.x(), dst.y() - src.y(), {}, &paint);
+        return true;
+    }
+
+    auto image = sk_image_snapshot<sk_sp<SkImage>>();
+    if (!image)
+        return false;
+    if (filtered) {
+        SkCanvas::ImageSetEntry tile(image, src, dst, 1.0f, SkCanvas::kNone_QuadAAFlags);
+        canvas.experimental_DrawEdgeAAImageSet(&tile, 1, nullptr, nullptr, SkSamplingOptions { SkFilterMode::kLinear }, &paint, SkCanvas::kFast_SrcRectConstraint);
+    } else if (can_draw_at_offset && !image->isTextureBacked()) {
+        // On the CPU, drawing the whole image clipped to the target rect lets Skia copy the pixels instead of
+        // sampling them one by one through a shader when the source rect starts inside the tile's border.
+        SkAutoCanvasRestore restore { &canvas, true };
+        canvas.clipRect(dst);
+        canvas.drawImage(image, dst.x() - src.x(), dst.y() - src.y(), {}, &paint);
+    } else {
+        canvas.drawImageRect(image, src, dst, {}, &paint, SkCanvas::kStrict_SrcRectConstraint);
+    }
+    return true;
+}
+
 void PaintingSurface::set_holds_unpremultiplied_pixels()
 {
     impl().holds_unpremultiplied_pixels = true;
+}
+
+void PaintingSurface::set_is_drawn_outside_skia()
+{
+    impl().is_drawn_outside_skia = true;
 }
 
 RefPtr<SkiaBackendContext> PaintingSurface::skia_backend_context() const
@@ -474,6 +522,22 @@ void PaintingSurface::flush()
 {
     if (impl().on_flush)
         impl().on_flush(*this);
+}
+
+void PaintingSurface::flush_and_submit()
+{
+    if (auto context = skia_backend_context())
+        context->flush_and_submit(*this);
+    flush();
+}
+
+void PaintingSurface::flush_and_submit_async(Function<void()>&& did_finish)
+{
+    if (auto context = skia_backend_context())
+        context->flush_and_submit_async(*this, move(did_finish));
+    else
+        did_finish();
+    flush();
 }
 
 void PaintingSurface::ref() const

@@ -18,9 +18,11 @@ use core::ptr::NonNull;
 
 use hashbrown::HashTable;
 
+use super::character_data::units_of_view;
 use super::strings::BorrowedString;
 use super::strings::FlyStringField;
 use super::strings::OptionalFlyStringField;
+use super::strings::code_units;
 use super::strings::string_hash;
 use super::strings::units_contain_ascii_uppercase;
 use super::strings::units_equal_ascii;
@@ -65,14 +67,19 @@ const _: () = assert!(offset_of!(QualifiedNameImpl, as_string) == 40);
 const _: () = assert!(offset_of!(QualifiedNameImpl, ascii_uppercased_as_string) == 48);
 
 /// The attribute types of the collections whose filters read an attribute without a namespace, as a mask of the bits
-/// of the HTMLCollection::AttributeInvalidationType values but None, less one.
+/// of the CollectionAttributeType values but None, less one. The Class and Name bits also identify
+/// the class and name attributes themselves.
 pub(super) const LOCAL_NAME_COLLECTION_ATTRIBUTE_TYPES: u16 = 0b1_1111;
-/// The name is that of the slot attribute, or of the name attribute, without a namespace.
+pub(super) const LOCAL_NAME_IS_CLASS: u16 = 1 << 0;
+pub(super) const LOCAL_NAME_IS_NAME: u16 = 1 << 1;
+/// The name is that of the slot attribute, without a namespace.
 pub(super) const LOCAL_NAME_IS_SLOT: u16 = 1 << 5;
-pub(super) const LOCAL_NAME_IS_NAME: u16 = 1 << 6;
-/// The name is that of the id attribute, or of the class attribute, without a namespace.
+/// The name is that of a value or checked attribute, which the reset algorithm of a new input reads.
+pub(super) const LOCAL_NAME_IS_READ_BY_INPUT_RESET: u16 = 1 << 6;
+/// The name is that of the id attribute, without a namespace.
 pub(super) const LOCAL_NAME_IS_ID: u16 = 1 << 7;
-pub(super) const LOCAL_NAME_IS_CLASS: u16 = 1 << 8;
+/// The name is that of the dir attribute, without a namespace.
+pub(super) const LOCAL_NAME_IS_DIR: u16 = 1 << 9;
 /// The attribute change steps of every element act on each change to an attribute with the name, which has no
 /// namespace.
 pub(super) const LOCAL_NAME_HAS_BASE_STEPS: u16 = 1 << 10;
@@ -84,11 +91,13 @@ pub(super) const LOCAL_NAME_HAS_BASE_STEPS_FOR_NEW_VALUE: u16 = 1 << 11;
 pub(super) const LOCAL_NAME_HAS_HTML_ELEMENT_STEPS: u16 = 1 << 12;
 /// The insertion steps of an HTML element read an attribute with the local name as the element connects: the style
 /// attribute, whose declarations await their Content Security Policy check, the name attribute, which the document
-/// registers, the dir attribute, which can give the element auto directionality, and the nonce and autofocus
-/// attributes.
+/// registers, the dir attribute, which can give the element auto directionality, the form attribute of a listed
+/// control, and the nonce and autofocus attributes.
 pub(super) const LOCAL_NAME_IS_READ_BY_CONNECTING_ELEMENT: u16 = 1 << 13;
 /// The local name is "bdi", in any namespace, which gives an HTML element with it auto directionality.
 pub(super) const LOCAL_NAME_IS_BDI: u16 = 1 << 14;
+/// The local name is "lang", in any namespace.
+pub(super) const LOCAL_NAME_IS_LANG: u16 = 1 << 15;
 
 /// The LOCAL_NAME_* facts of a name whose local name is `local_name`, in a namespace where `has_namespace` says so.
 fn local_name_facts_of(local_name: Utf16StringUnits<'_>, has_namespace: bool) -> u16 {
@@ -97,20 +106,23 @@ fn local_name_facts_of(local_name: Utf16StringUnits<'_>, has_namespace: bool) ->
         return 0;
     };
     let facts_in_any_namespace = match ascii {
-        b"style" | b"name" | b"dir" | b"nonce" | b"autofocus" => LOCAL_NAME_IS_READ_BY_CONNECTING_ELEMENT,
+        b"style" | b"name" | b"dir" | b"nonce" | b"autofocus" | b"form" => LOCAL_NAME_IS_READ_BY_CONNECTING_ELEMENT,
         b"bdi" => LOCAL_NAME_IS_BDI,
+        b"lang" => LOCAL_NAME_IS_LANG,
         _ => 0,
     };
     if has_namespace {
         return facts_in_any_namespace;
     }
-    let collection_and_slot_facts = match ascii {
-        b"class" => (1 << 0) | LOCAL_NAME_IS_CLASS,
-        b"name" => (1 << 1) | (1 << 2) | LOCAL_NAME_IS_NAME,
+    let attribute_facts = match ascii {
+        b"class" => LOCAL_NAME_IS_CLASS,
+        b"name" => LOCAL_NAME_IS_NAME | (1 << 2),
         b"id" => (1 << 2) | LOCAL_NAME_IS_ID,
         b"href" => 1 << 3,
         b"type" => 1 << 4,
         b"slot" => LOCAL_NAME_IS_SLOT,
+        b"dir" => LOCAL_NAME_IS_DIR,
+        b"value" | b"checked" => LOCAL_NAME_IS_READ_BY_INPUT_RESET,
         _ => 0,
     };
     let step_facts = match ascii {
@@ -134,11 +146,11 @@ fn local_name_facts_of(local_name: Utf16StringUnits<'_>, has_namespace: bool) ->
         // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#nonce-attributes
         b"nonce" => LOCAL_NAME_HAS_BASE_STEPS,
         // The names HTML::HTMLElement::attribute_changed() acts on, and its event handler content attributes.
-        b"inert" | b"popover" => LOCAL_NAME_HAS_HTML_ELEMENT_STEPS,
+        b"inert" | b"inputmode" | b"popover" => LOCAL_NAME_HAS_HTML_ELEMENT_STEPS,
         _ if ascii.starts_with(b"on") => LOCAL_NAME_HAS_HTML_ELEMENT_STEPS,
         _ => 0,
     };
-    facts_in_any_namespace | collection_and_slot_facts | step_facts
+    facts_in_any_namespace | attribute_facts | step_facts
 }
 
 impl QualifiedNameImpl {
@@ -483,30 +495,20 @@ pub unsafe extern "C" fn rust_dom_qualified_name_free(parts: NonNull<QualifiedNa
     unsafe { free(&mut main_thread, parts) }
 }
 
-/// The code units of a string.
-#[inline(always)]
-fn code_units<'a>(units: &'a Utf16StringUnits<'a>) -> impl Iterator<Item = u16> + 'a {
-    let (narrow, wide): (&[u8], &[u16]) = match units {
-        Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => (units, &[]),
-        Utf16StringUnits::Utf16(units) => (&[], units),
-    };
-    narrow.iter().copied().map(u16::from).chain(wide.iter().copied())
-}
-
 /// https://dom.spec.whatwg.org/#valid-namespace-prefix
 pub fn is_valid_namespace_prefix(prefix: Utf16StringUnits<'_>) -> bool {
     // A string is a valid namespace prefix if its length is at least 1 and it does not contain ASCII whitespace, U+0000
     // NULL, U+002F (/), or U+003E (>).
-    let mut units = code_units(&prefix).peekable();
-    units.peek().is_some() && units.all(|unit| !is_ascii_whitespace(unit) && !matches!(unit, 0x00 | 0x2F | 0x3E))
+    let (length, mut units) = code_units(prefix);
+    length != 0 && units.all(|unit| !is_ascii_whitespace(unit) && !matches!(unit, 0x00 | 0x2F | 0x3E))
 }
 
 /// https://dom.spec.whatwg.org/#valid-attribute-local-name
 pub fn is_valid_attribute_local_name(local_name: Utf16StringUnits<'_>) -> bool {
     // A string is a valid attribute local name if its length is at least 1 and it does not contain ASCII whitespace,
     // U+0000 NULL, U+002F (/), U+003D (=), or U+003E (>).
-    let mut units = code_units(&local_name).peekable();
-    units.peek().is_some() && units.all(|unit| !is_ascii_whitespace(unit) && !matches!(unit, 0x00 | 0x2F | 0x3D | 0x3E))
+    let (length, mut units) = code_units(local_name);
+    length != 0 && units.all(|unit| !is_ascii_whitespace(unit) && !matches!(unit, 0x00 | 0x2F | 0x3D | 0x3E))
 }
 
 /// https://dom.spec.whatwg.org/#valid-element-local-name
@@ -516,7 +518,7 @@ pub fn is_valid_element_local_name(name: Utf16StringUnits<'_>) -> bool {
     //     ASCII code point any step looks for.
     let is_ascii_alpha = |unit: u16| matches!(unit, 0x41..=0x5A | 0x61..=0x7A);
     let is_ascii_digit = |unit: u16| matches!(unit, 0x30..=0x39);
-    let mut units = code_units(&name);
+    let mut units = code_units(name).1;
 
     // 1. If name’s length is 0, then return false.
     let Some(first) = units.next() else {
@@ -577,7 +579,7 @@ fn is_name_character(code_point: u32) -> bool {
 /// Whether `name` matches the Name production of XML. https://www.w3.org/TR/xml/#NT-Name
 pub fn is_valid_name(name: Utf16StringUnits<'_>) -> bool {
     // NB: A lone surrogate is no character, and matches no production.
-    let mut code_points = char::decode_utf16(code_units(&name)).map(|code_point| code_point.map(u32::from));
+    let mut code_points = char::decode_utf16(code_units(name).1).map(|code_point| code_point.map(u32::from));
     let Some(Ok(first)) = code_points.next() else {
         return false;
     };
@@ -586,9 +588,8 @@ pub fn is_valid_name(name: Utf16StringUnits<'_>) -> bool {
 
 /// What validating and extracting a namespace and a qualified name answers is valid for.
 /// https://dom.spec.whatwg.org/#validate-and-extract
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ValidationContext {
+pub(crate) enum ValidationContext {
     Attribute,
     Element,
 }
@@ -615,8 +616,7 @@ pub const VALIDATE_AND_EXTRACT_XMLNS_NAMESPACE_WITHOUT_XMLNS_PREFIX: u8 = 7;
 /// What validating and extracting a namespace and a qualified name answers: the error that it throws, one of
 /// VALIDATE_AND_EXTRACT_*, or 0 and the parts of the name it extracts, with a reference to them that passes to the
 /// caller.
-#[repr(C)]
-pub struct ExtractedName {
+pub(crate) struct ExtractedName {
     pub error: u8,
     pub name: Option<NonNull<QualifiedNameImpl>>,
 }
@@ -634,7 +634,7 @@ pub(crate) const XMLNS_NAMESPACE: &str = "http://www.w3.org/2000/xmlns/";
 
 /// The interned string of the code units at `range` of `units`.
 fn interned_substring(units: &Utf16StringUnits<'_>, range: core::ops::Range<usize>) -> ak::Utf16FlyString {
-    let code_units: Vec<u16> = code_units(units).skip(range.start).take(range.len()).collect();
+    let code_units: Vec<u16> = code_units(*units).1.skip(range.start).take(range.len()).collect();
     ak::Utf16FlyString::from_utf16(&code_units)
 }
 
@@ -672,10 +672,10 @@ pub(crate) unsafe fn validate_and_extract(
     let mut prefix = None;
 
     // 3. Let localName be qualifiedName.
-    let mut local_name_range = 0..code_units(&qualified_name_units()).count();
+    let mut local_name_range = 0..code_units(qualified_name_units()).1.count();
 
     // 4. If qualifiedName contains a U+003A (:):
-    if let Some(colon) = code_units(&qualified_name_units()).position(|unit| unit == 0x3A) {
+    if let Some(colon) = code_units(qualified_name_units()).1.position(|unit| unit == 0x3A) {
         // 1. Set prefix to the part of qualifiedName before the first U+003A (:).
         let prefix_string = interned_substring(&qualified_name_units(), 0..colon);
 
@@ -748,42 +748,6 @@ pub(crate) unsafe fn validate_and_extract(
     }
 }
 
-/// Validates and extracts the namespace whose raw word is `namespace`, 0 for null, and the qualified name whose raw
-/// word is `qualified_name`, given `context`, for C++, which throws the DOMException the answer names.
-/// https://dom.spec.whatwg.org/#validate-and-extract
-///
-/// # Safety
-///
-/// The strings must be live interned strings, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_validate_and_extract(
-    namespace: usize,
-    qualified_name: usize,
-    context: ValidationContext,
-) -> ExtractedName {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: Guaranteed by the caller.
-    unsafe { validate_and_extract(&mut main_thread, namespace, qualified_name, context) }
-}
-
-/// The code units C++ passes as a view of `length` Latin-1 code units at `latin1`, where it is not null, or UTF-16 code
-/// units at `utf16`.
-///
-/// # Safety
-///
-/// The code units must be live for the lifetime the caller picks.
-#[inline(always)]
-unsafe fn units_of_view<'a>(latin1: *const u8, utf16: *const u16, length: usize) -> Utf16StringUnits<'a> {
-    // SAFETY: Guaranteed by the caller.
-    unsafe {
-        match latin1.is_null() {
-            false => Utf16StringUnits::Latin1(ak::slice_from_raw_parts(latin1, length)),
-            true => Utf16StringUnits::Utf16(ak::slice_from_raw_parts(utf16, length)),
-        }
-    }
-}
-
 /// Whether the string C++ passes as a view, see units_of_view(), is a valid element local name.
 /// https://dom.spec.whatwg.org/#valid-element-local-name
 ///
@@ -798,18 +762,6 @@ pub unsafe extern "C" fn rust_dom_is_valid_element_local_name(
 ) -> bool {
     // SAFETY: Guaranteed by the caller.
     is_valid_element_local_name(unsafe { units_of_view(latin1, utf16, length) })
-}
-
-/// Whether the string C++ passes as a view, see units_of_view(), matches the Name production of XML.
-/// https://www.w3.org/TR/xml/#NT-Name
-///
-/// # Safety
-///
-/// The code units must be live for the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_is_valid_name(latin1: *const u8, utf16: *const u16, length: usize) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    is_valid_name(unsafe { units_of_view(latin1, utf16, length) })
 }
 
 /// A field that holds a qualified name, laid out as C++'s DOM::QualifiedName, which is what C++ sees it as: a reference
@@ -849,6 +801,27 @@ impl QualifiedNameField {
         unsafe {
             let parts = core::ptr::replace(self.0.get().cast::<*const QualifiedNameImpl>(), core::ptr::null());
             release(main_thread, NonNull::new_unchecked(parts.cast_mut()));
+        }
+    }
+
+    /// Gives the name the prefix `prefix`.
+    ///
+    /// # Safety
+    ///
+    /// Nothing may borrow the parts of the name the field held before.
+    pub(super) unsafe fn set_prefix(&self, main_thread: &mut MainThread<'_>, prefix: Option<&ak::Utf16FlyString>) {
+        // SAFETY: The strings live for the call. The field holds a reference to the old parts, which passes to the
+        //         release.
+        unsafe {
+            let old_parts = *self.0.get();
+            let parts = ensure(
+                main_thread,
+                old_parts.as_ref().local_name().raw_identity(),
+                prefix.map_or(0, ak::Utf16FlyString::raw_identity),
+                old_parts.as_ref().namespace().map_or(0, FlyStringField::raw_identity),
+            );
+            *self.0.get() = parts;
+            release(main_thread, old_parts);
         }
     }
 

@@ -20,7 +20,6 @@
 #include <LibHTTP/Cookie/Cookie.h>
 #include <LibHTTP/Header.h>
 #include <LibRequests/CacheState.h>
-#include <LibRequests/NetworkError.h>
 #include <LibRequests/RequestTimingInfo.h>
 #include <LibWebCommon/CSS/PseudoElement.h>
 #include <LibWebCommon/CSS/StyleSheetIdentifier.h>
@@ -38,6 +37,7 @@ class DEVTOOLS_API DevToolsDelegate {
 public:
     virtual ~DevToolsDelegate() = default;
 
+    virtual Optional<String> extension_id_for_source(StringView) const { return {}; }
     virtual Vector<TabDescription> tab_list() const { return {}; }
     virtual Vector<CSSProperty> css_property_list() const { return {}; }
     virtual void navigate_tab(TabDescription const&, String const&) const { }
@@ -229,7 +229,6 @@ public:
         u64 request_id { 0 };
         u64 body_size { 0 };
         Requests::RequestTimingInfo timing_info;
-        Optional<Requests::NetworkError> network_error;
     };
 
     using OnNetworkRequestStarted = Function<void(NetworkRequestData)>;

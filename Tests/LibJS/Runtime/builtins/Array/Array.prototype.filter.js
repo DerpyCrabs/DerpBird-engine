@@ -54,3 +54,65 @@ describe("normal behavior", () => {
         expect(filterItems(fruits, "P")).toEqual(["Apple", "Grape", "Peach", "Pineapple", "Raspberry"]);
     });
 });
+
+test("filter defines own elements and respects changes to the result length descriptor", () => {
+    const input = [1, 2];
+    const output = [];
+    Object.setPrototypeOf(output, {
+        set 0(value) {
+            throw new Error("filter must ignore inherited setters");
+        },
+    });
+    input.constructor = {
+        [Symbol.species]: function () {
+            return output;
+        },
+    };
+    expect(() => {
+        input.filter(value => {
+            if (value === 2) Object.defineProperty(output, "length", { writable: false });
+            return true;
+        });
+    }).toThrow(TypeError);
+    expect(output[0]).toBe(1);
+    expect(output.length).toBe(1);
+});
+
+test("filter rechecks the result array after each callback", () => {
+    const input = [1, 2, 3];
+    const output = [];
+    Object.setPrototypeOf(output, {
+        set 1(value) {
+            throw new Error("filter must define its own property");
+        },
+    });
+    input.constructor = {
+        [Symbol.species]: function () {
+            return output;
+        },
+    };
+    expect(() => {
+        input.filter((value, index) => {
+            expect(output.length).toBe(index);
+            if (index === 2) Object.preventExtensions(output);
+            return true;
+        });
+    }).toThrow(TypeError);
+    expect(output[1]).toBe(2);
+    expect(output.length).toBe(2);
+    expect(2 in output).toBeFalse();
+});
+
+test("a young value appended to the promoted filter result survives collection", () => {
+    const input = [0, 1];
+    Object.defineProperty(input, 1, {
+        get() {
+            // The result already holds its first element. Promote it before allocating the second.
+            gc();
+            return { value: 42 };
+        },
+    });
+    const output = input.filter(() => true);
+    gcYoung();
+    expect(output[1].value).toBe(42);
+});

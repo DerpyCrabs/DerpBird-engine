@@ -28,12 +28,16 @@ public:
         Core::AnonymousBuffer system_theme;
         Optional<ScreenRects> screen_rects;
         Optional<u64> owner_view_id;
+        // The page host that the view belongs to from the start, so that its page never presents frames for anything
+        // else first.
+        Optional<u64> page_host_id;
         bool websites_prefer_dark { false };
         // The view of a tab can open others and ask the user about things, unlike that of a Picture-in-Picture window.
         bool is_tab { true };
         Optional<URL::URL> app_scope {};
         bool scales_frames_to_fit { false };
         bool is_extension_popup { false };
+        Optional<u64> extension_sidebar_window {};
     };
 
     explicit View(InitialState);
@@ -49,17 +53,11 @@ public:
     void flush_state_to_ui();
     void push_blocking_log_to_ui(bool reset = false);
 
-    void did_get_answer(u64 answer_id, bool answer);
-    void did_get_permission_answer(u64 answer_id, Web::Permissions::PromptOutcome);
-    void did_get_passkey_choice(u64 answer_id, Optional<u32> index);
-    void did_get_pin(u64 answer_id, Optional<String> pin);
-
     Gfx::IntSize screen_size() const;
 
     void set_viewport(Web::DevicePixelSize, double device_pixel_ratio);
     void set_system_theme(Core::AnonymousBuffer);
     void set_screen_rects(ScreenRects);
-    void set_wants_frame_notifications(bool wants_frame_notifications) { m_wants_frame_notifications = wants_frame_notifications; }
     void did_install_backing_stores_in_ui();
 
     // Whether the view is that of a tab, rather than of a window that is part of one.
@@ -75,6 +73,7 @@ private:
     virtual Optional<ScreenRects> screen_rects() const override { return m_screen_rects; }
     virtual void update_zoom() override;
     virtual void did_change_state() override { push_state_to_ui(); }
+    virtual void did_unregister_view_id() override;
     virtual bool supports_discarding() const override { return m_is_tab; }
     virtual void did_request_discard() override;
     virtual Web::DevicePixelSize viewport_size() const override { return m_viewport_size; }
@@ -89,10 +88,8 @@ private:
     virtual void did_accept_presented_backing_store(i32 bitmap_id, Gfx::IntRect damage_rect) override;
     // NB: The UI hands a backing store back, once it no longer shows what is in it.
     virtual void release_backing_store(i32) override { }
-    virtual void did_create_remote_layer(Compositing::RemoteLayerHostHandle) override;
+    virtual void did_change_how_page_host_shows_view() override;
     virtual void did_present_frame_in_remote_layer(Gfx::IntSize, double device_pixel_ratio) override;
-    virtual void did_hold_synchronized_resize_frame(u64 token) override;
-    virtual void did_commit_synchronized_resize(u64 token) override;
 
     void forward_callbacks_to_ui(bool is_tab);
     RefPtr<Core::Timer> m_blocking_log_timer;
@@ -106,19 +103,7 @@ private:
     bool m_is_tab { true };
     bool m_state_push_pending { false };
     Vector<Function<void(ConnectionFromUI&)>> m_state_notifications;
-    ByteBuffer m_last_state_pushed_to_ui;
-    bool m_wants_frame_notifications { false };
-    bool m_ui_hosts_remote_layer { false };
-    bool m_ui_awaits_first_frame_in_remote_layer { false };
-
-    // What the view waits to hear from the user, through the UI.
-    HashMap<u64, Function<void(bool)>> m_pending_answers;
-    // The answer that the prompt for the touch of a security key gives when the user cancels it.
-    Optional<u64> m_security_key_prompt_answer_id;
-    HashMap<u64, WebView::PermissionPromptCallback> m_pending_permission_answers;
-    HashMap<u64, WebView::PasskeyChoiceCallback> m_pending_passkey_choices;
-    HashMap<u64, Function<void(Optional<String>)>> m_pending_pins;
-    u64 m_next_answer_id { 1 };
+    Optional<Utf16String> m_loading_navigation_id;
 };
 
 }

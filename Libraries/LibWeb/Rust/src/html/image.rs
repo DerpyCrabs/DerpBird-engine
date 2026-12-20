@@ -17,6 +17,7 @@
 //! ImageContinuation, and the Rust bindings keep what it continues with until they call continue_image().
 
 use crate::dom::dispatch::{ERROR, LOAD, fire_an_event};
+use crate::stage::OnMainThread;
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use std::rc::Rc;
@@ -39,6 +40,7 @@ use crate::dom::hooks::ImageRequestStep;
 use crate::dom::hooks::ImageStep;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
+use crate::dom::node_core::NodeMember;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::strings::BorrowedString;
@@ -46,9 +48,13 @@ use crate::dom::strings::units_equal;
 use crate::dom::strings::units_slice;
 use crate::html::available_images::{AvailableImageKey, AvailableImages};
 use crate::html::body::changed_attribute_value;
+use crate::html::image_provider::{image_data_of_shared_resource_request, shared_resource_request_is_fetching};
+use crate::html::lazy_loading_element::{
+    is_lazy, start_intersection_observing_a_lazy_loading_element, stop_intersection_observing_a_lazy_loading_element,
+    will_lazy_load_element,
+};
 use crate::html::microsyntaxes::parse_non_negative_integer_units;
 use crate::html::presentational_hints::attribute;
-use crate::html::presentational_hints::equals_ignoring_case;
 use crate::html::source_set;
 use crate::stage::MainThread;
 use core::ptr::NonNull;
@@ -76,12 +82,23 @@ pub struct ImageCore {
     pub cors_setting: Cell<u8>,
     /// The IMAGE_* flags of the img element.
     pub flags: Cell<u8>,
+    /// The map element the img element was found to be associated with, or null, as of the DOM tree version one less
+    /// than `associated_map_dom_tree_version`. HTMLImageElement::visit_edges() traces it.
+    pub associated_map: NodeMember,
+    /// One more than the DOM tree version as of which `associated_map` was found, or 0 where nothing was found.
+    pub associated_map_dom_tree_version: Cell<u64>,
+    /// The raw GC::WeakImpl of the decoded image data that the img element registered with as a client, or 0.
+    pub registered_image_data: Cell<usize>,
+    /// A cell that HTMLImageElement::visit_edges() traces, or null.
+    /// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#lazy-load-resumption-steps
+    pub lazy_load_resumption_steps: Cell<*mut c_void>,
 }
 
 /// Whether the img element resumed lazy loading once, after which it does not defer a fetch anymore.
 pub const IMAGE_HAS_RESUMED_LAZY_LOADING: u8 = 1 << 0;
 /// Whether the img element retires its lazy load continuation, which then must not fetch.
 pub const IMAGE_IS_RETIRING_LAZY_LOAD_CONTINUATION: u8 = 1 << 1;
+const IMAGE_UPDATE_QUEUED: u8 = 1 << 2;
 
 /// The state of the crossorigin attribute that requests no CORS, as C++'s HTML::CORSSettingAttribute::NoCORS has it.
 const CORS_SETTING_NO_CORS: u8 = 0;
@@ -165,6 +182,22 @@ impl ImageRequest {
 
     fn shared_resource_request(&self) -> *mut c_void {
         self.facts.shared_resource_request.get()
+    }
+
+    fn is_available_or_fetching(&self) -> bool {
+        // SAFETY: The img element traces the shared resource request of its request.
+        self.is_available()
+            || NonNull::new(self.shared_resource_request())
+                .is_some_and(|request| unsafe { shared_resource_request_is_fetching(request) })
+    }
+
+    /// Sets the image data of the request to that of its fetched resource.
+    fn set_image_data_from_fetch(&self) {
+        let shared_resource_request =
+            NonNull::new(self.shared_resource_request()).expect("a fetched request has its resource");
+        // SAFETY: The img element traces the shared resource request of its request.
+        let image_data = unsafe { image_data_of_shared_resource_request(shared_resource_request) };
+        self.set_image_data(image_data.map_or(core::ptr::null_mut(), NonNull::as_ptr));
     }
 }
 
@@ -312,11 +345,6 @@ impl Image<'_> {
     }
 
     #[inline(always)]
-    fn cell_step(self, main_thread: &mut MainThread<'_>, step: ImageRequestStep, cell: *mut c_void) -> usize {
-        hooks::image_request_step(main_thread, self.img, step, cell, 0, 0.0, None)
-    }
-
-    #[inline(always)]
     fn string_step(
         self,
         main_thread: &mut MainThread<'_>,
@@ -391,28 +419,6 @@ impl Image<'_> {
         }
     }
 
-    fn is_available_or_fetching(self, main_thread: &mut MainThread<'_>, request: &ImageRequest) -> bool {
-        request.is_available()
-            || (!request.shared_resource_request().is_null()
-                && self.cell_step(
-                    main_thread,
-                    ImageRequestStep::SharedResourceRequestIsFetching,
-                    request.shared_resource_request(),
-                ) != 0)
-    }
-
-    /// Sets the image data of `request` to that of its fetched resource.
-    fn set_image_data_from_fetch(self, main_thread: &mut MainThread<'_>, request: &ImageRequest) {
-        let shared_resource_request = request.shared_resource_request();
-        assert!(!shared_resource_request.is_null(), "a fetched request has its resource");
-        let image_data = self.cell_step(
-            main_thread,
-            ImageRequestStep::SharedResourceRequestImageData,
-            shared_resource_request,
-        );
-        request.set_image_data(image_data as *mut c_void);
-    }
-
     /// Aborts the image request for the current request and the pending request.
     fn abort_current_and_pending_requests(self, main_thread: &mut MainThread<'_>) {
         self.step(main_thread, ImageRequestStep::UnregisterWithDecodedImageData);
@@ -437,6 +443,18 @@ impl Image<'_> {
         self.step(main_thread, ImageRequestStep::RegisterWithDecodedImageData);
         retire_lazy_load_continuation(main_thread, self);
         self.step(main_thread, ImageRequestStep::RecordReplacedContentInput);
+    }
+
+    fn settle_decodes_waiting_for_lazy_load(self, main_thread: &mut MainThread<'_>, resumed: bool) {
+        hooks::image_request_step(
+            main_thread,
+            self.img,
+            ImageRequestStep::SettleDecodesWaitingForLazyLoad,
+            core::ptr::null_mut(),
+            0,
+            f64::from(resumed),
+            None,
+        );
     }
 
     fn clear_load_event_delayer(self, main_thread: &mut MainThread<'_>) {
@@ -586,7 +604,7 @@ fn state_string(raw: usize) -> ak::Utf16String {
     unsafe { ak::Utf16String::from_raw_borrowed(raw) }
 }
 
-fn element_has_attribute(main_thread: &MainThread<'_>, img: NodeRef, name: &str) -> bool {
+fn element_has_attribute(main_thread: &MainThread<'_>, img: NodeRef, name: usize) -> bool {
     attribute(
         img.read(main_thread)
             .as_element()
@@ -596,7 +614,7 @@ fn element_has_attribute(main_thread: &MainThread<'_>, img: NodeRef, name: &str)
     .is_some()
 }
 
-fn element_attribute(main_thread: &MainThread<'_>, img: NodeRef, name: &str) -> Option<ak::Utf16String> {
+fn element_attribute(main_thread: &MainThread<'_>, img: NodeRef, name: usize) -> Option<ak::Utf16String> {
     attribute(
         img.read(main_thread)
             .as_element()
@@ -610,7 +628,7 @@ fn element_attribute(main_thread: &MainThread<'_>, img: NodeRef, name: &str) -> 
 fn uses_srcset_or_picture(main_thread: &MainThread<'_>, img: NodeRef) -> bool {
     // An img element is said to use srcset or picture if it has a srcset attribute specified or if it has a parent that
     // is a picture element.
-    element_has_attribute(main_thread, img, "srcset")
+    element_has_attribute(main_thread, img, ak::fly_string_raw!("srcset"))
         || img
             .parent()
             .is_some_and(|parent| parent.class_id() == NodeClassId::HTMLPictureElement)
@@ -622,7 +640,7 @@ fn loading_attribute_is_eager(main_thread: &MainThread<'_>, img: NodeRef) -> boo
         .read(main_thread)
         .as_element()
         .expect("an img element is an element");
-    !attribute(element, "loading").is_some_and(|value| equals_ignoring_case(value.units(), "lazy"))
+    !is_lazy(attribute(element, ak::fly_string_raw!("loading")).map(|value| value.units()))
 }
 
 /// https://html.spec.whatwg.org/multipage/images.html#select-an-image-source
@@ -635,6 +653,7 @@ fn select_an_image_source(main_thread: &mut MainThread<'_>, img: NodeRef) -> Opt
 fn update_the_image_data(main_thread: &mut MainThread<'_>, image: Image<'_>, flags: u8) {
     let update_the_image_data_count = image.core.update_the_image_data_count.get() + 1;
     image.core.update_the_image_data_count.set(update_the_image_data_count);
+    image.core.set(IMAGE_UPDATE_QUEUED, false);
 
     // 1. If element's node document is not fully active, then:
     if !image.is_fully_active(main_thread) {
@@ -690,7 +709,7 @@ fn update_the_image_data_once_fully_active(
     //    1.0.
     let uses_srcset_or_picture = uses_srcset_or_picture(main_thread, image.img);
     if !uses_srcset_or_picture
-        && let Some(src) = element_attribute(main_thread, image.img, "src")
+        && let Some(src) = element_attribute(main_thread, image.img, ak::fly_string_raw!("src"))
         && !src.is_empty()
     {
         selected_source = Some(src);
@@ -744,6 +763,7 @@ fn update_the_image_data_once_fully_active(
     //    continue.
     let mut state = continuation_state(update_the_image_data_count, flags);
     state.previous_url = raw(&previous_url);
+    image.core.set(IMAGE_UPDATE_QUEUED, true);
     image.queue(main_thread, ImageContinuation::RestOfUpdateTheImageData, &state);
 }
 
@@ -793,6 +813,8 @@ fn rest_of_update_the_image_data(main_thread: &mut MainThread<'_>, image: Image<
     if state.update_the_image_data_count != image.core.update_the_image_data_count.get() {
         return;
     }
+
+    image.core.set(IMAGE_UPDATE_QUEUED, false);
 
     // AD-HOC: Bail out if the document became inactive (e.g. iframe removed or navigated) between when this microtask
     //         was queued and when it runs.
@@ -890,7 +912,7 @@ fn rest_of_update_the_image_data(main_thread: &mut MainThread<'_>, image: Image<
     {
         pending_request.set_current_pixel_density(pixel_density);
         // NB: Retire the superseded lazy continuation and recreate it below for this update.
-        if image.step(main_thread, ImageRequestStep::RunLazyLoadResumptionSteps) == 0 {
+        if !invoke_lazy_load_resumption_steps(main_thread, image) {
             return;
         }
     }
@@ -988,7 +1010,7 @@ fn rest_of_update_the_image_data(main_thread: &mut MainThread<'_>, image: Image<
     fetch_state.cors_setting = image.core.cors_setting.get();
 
     // AD-HOC: If the image request is already available or fetching, no need to start another fetch.
-    if image.is_available_or_fetching(main_thread, &image_request) {
+    if image_request.is_available_or_fetching() {
         image.queue_waiting_for_fetch(main_thread, ImageContinuation::AwaitTheFetch, &fetch_state);
         return;
     }
@@ -1008,27 +1030,32 @@ fn rest_of_update_the_image_data(main_thread: &mut MainThread<'_>, image: Image<
     // 28. If the will lazy load element steps given the img return true, then:
     // INTEROP: Like Blink and WebKit, only defer until the image first resumes lazy loading. Subsequent source changes
     //          must not wait for another intersection observation.
-    if !image.core.has(IMAGE_HAS_RESUMED_LAZY_LOADING)
-        && image.step(main_thread, ImageRequestStep::WillLazyLoadElement) != 0
-    {
+    if !image.core.has(IMAGE_HAS_RESUMED_LAZY_LOADING) && will_lazy_load_element(main_thread, image.img) {
         // 1. Set the img's lazy load resumption steps to the rest of this algorithm starting with the step labeled
         //    fetch the image.
         // NB: The image waits for the fetch only once it resumes. The shared resource request may stay unfetched, and
         //     callbacks added to it before then would keep the image alive for as long as its document lives.
-        // 2. Start intersection-observing a lazy loading element for element.
-        // 3. Return.
         fetch_state.flags &= !IMAGE_CONTINUATION_DELAYS_LOAD_EVENT;
         image.queue(main_thread, ImageContinuation::DeferFetchingTheImage, &fetch_state);
+
+        // 2. Start intersection-observing a lazy loading element for element.
+        start_intersection_observing_a_lazy_loading_element(main_thread, image.img);
+
+        // 3. Return.
         return;
     }
 
     image.queue_waiting_for_fetch(main_thread, ImageContinuation::FetchTheImage, &fetch_state);
 }
 
-/// The lazy load resumption steps that step 28 of "update the image data" sets, after C++ stopped intersection-observing
-/// the img element in the document that registered it. Answers whether they resume fetching the image, in which case
-/// they wait for its fetch, and C++ then fetches it before it settles the decode() calls that waited for them.
+/// Step 28.1 of "update the image data". Returns whether the Rust bindings must fetch the image.
 fn lazy_load_resumption(main_thread: &mut MainThread<'_>, image: Image<'_>, state: &ImageContinuationState) -> bool {
+    // NB: The image may have been adopted since the document started observing it.
+    let observing_document = state
+        .document()
+        .expect("the lazy load resumption steps have their document");
+    stop_intersection_observing_a_lazy_loading_element(main_thread, observing_document, image.img);
+
     let resumes = !image.core.has(IMAGE_IS_RETIRING_LAZY_LOAD_CONTINUATION)
         && state.update_the_image_data_count == image.core.update_the_image_data_count.get();
     if resumes {
@@ -1040,6 +1067,26 @@ fn lazy_load_resumption(main_thread: &mut MainThread<'_>, image: Image<'_>, stat
     resumes
 }
 
+/// Returns whether `image` had lazy load resumption steps. Can run script.
+fn invoke_lazy_load_resumption_steps(main_thread: &mut MainThread<'_>, image: Image<'_>) -> bool {
+    let resumption_steps = image.core.lazy_load_resumption_steps.replace(core::ptr::null_mut());
+    let Some(resumption_steps) = NonNull::new(resumption_steps) else {
+        return false;
+    };
+    let resumed = hooks::invoke_image_lazy_load_resumption_steps(main_thread, resumption_steps);
+    image.settle_decodes_waiting_for_lazy_load(main_thread, resumed);
+    true
+}
+
+pub(super) fn has_lazy_load_resumption_steps(img: NodeRef) -> bool {
+    !image_of(img).core.lazy_load_resumption_steps.get().is_null()
+}
+
+/// Can run script.
+pub(super) fn resume_lazy_loading(main_thread: &mut MainThread<'_>, img: NodeRef) {
+    invoke_lazy_load_resumption_steps(main_thread, image_of(img));
+}
+
 /// NB: Called when the current request is replaced or becomes broken. A continuation deferred by an earlier update of
 ///     the image data no longer applies, so run it now: being superseded, it stops intersection-observing the element
 ///     and rejects the decode() calls waiting for it, instead of making decode() calls on the new request wait for it.
@@ -1048,9 +1095,9 @@ fn retire_lazy_load_continuation(main_thread: &mut MainThread<'_>, image: Image<
     //     tell from the update count alone that it must not fetch.
     let was_retiring = image.core.has(IMAGE_IS_RETIRING_LAZY_LOAD_CONTINUATION);
     image.core.set(IMAGE_IS_RETIRING_LAZY_LOAD_CONTINUATION, true);
-    image.step(main_thread, ImageRequestStep::RunLazyLoadResumptionSteps);
+    invoke_lazy_load_resumption_steps(main_thread, image);
     image.core.set(IMAGE_IS_RETIRING_LAZY_LOAD_CONTINUATION, was_retiring);
-    image.step(main_thread, ImageRequestStep::RejectDecodesWaitingForLazyLoad);
+    image.settle_decodes_waiting_for_lazy_load(main_thread, false);
 }
 
 /// The steps of the task that step 11.2 of "update the image data" queues.
@@ -1070,7 +1117,8 @@ fn no_selected_source_task(main_thread: &mut MainThread<'_>, image: Image<'_>, s
     //    - element has a src attribute or it uses srcset or picture; and
     //    - maybe omit events is not set or previousURL is not the empty string
     //    then fire an event named error at element.
-    if (element_has_attribute(main_thread, image.img, "src") || uses_srcset_or_picture(main_thread, image.img))
+    if (element_has_attribute(main_thread, image.img, ak::fly_string_raw!("src"))
+        || uses_srcset_or_picture(main_thread, image.img))
         && (!state.has(IMAGE_CONTINUATION_MAYBE_OMIT_EVENTS) || !current_request.current_url().is_empty())
     {
         image.fire_error_event(main_thread);
@@ -1125,7 +1173,7 @@ fn fetch_succeeded(main_thread: &mut MainThread<'_>, image: Image<'_>, state: &I
         return;
     };
 
-    image.set_image_data_from_fetch(main_thread, &image_request);
+    image_request.set_image_data_from_fetch();
 
     // 1. If image request is the pending request, abort the image request for the current request, upgrade the pending
     //    request to the current request and prepare image request for presentation given element.
@@ -1163,11 +1211,10 @@ fn fetch_succeeded(main_thread: &mut MainThread<'_>, image: Image<'_>, state: &I
         Some(originating_document),
     ) != 0
     {
-        let image_data = image.cell_step(
-            main_thread,
-            ImageRequestStep::SharedResourceRequestImageData,
-            shared_resource_request,
-        ) as *mut c_void;
+        let image_data = NonNull::new(shared_resource_request)
+            // SAFETY: The img element traces the shared resource request of its request.
+            .and_then(|request| unsafe { image_data_of_shared_resource_request(request) })
+            .map_or(core::ptr::null_mut(), NonNull::as_ptr);
         let key = image.available_image_key(
             main_thread,
             state_string(state.url),
@@ -1435,7 +1482,7 @@ fn environment_fetch_succeeded(main_thread: &mut MainThread<'_>, image: Image<'_
     //         canvas).
     // NB: Only the pending request finishes the update, so a request that is no longer the img element's keeps no data.
     if let Some(image_request) = image.core.request_with_serial(state.image_request) {
-        image.set_image_data_from_fetch(main_thread, &image_request);
+        image_request.set_image_data_from_fetch();
     }
 
     // 18.6.3. Queue an element task on the DOM manipulation task source given the img element and finishUpdate.
@@ -1491,7 +1538,8 @@ fn environment_image_task(main_thread: &mut MainThread<'_>, image: Image<'_>, st
 }
 
 /// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-complete
-fn complete(main_thread: &mut MainThread<'_>, image: Image<'_>) -> bool {
+pub(crate) fn complete(main_thread: &mut MainThread<'_>, img: NodeRef) -> bool {
+    let image = image_of(img);
     // The IDL attribute complete must return true if any of the following conditions is true:
 
     // - Both the src attribute and the srcset attribute are omitted.
@@ -1501,9 +1549,9 @@ fn complete(main_thread: &mut MainThread<'_>, image: Image<'_>) -> bool {
             .read(main_thread)
             .as_element()
             .expect("an img element is an element");
-        attribute(element, "src").map(|src| src.is_empty())
+        attribute(element, ak::fly_string_raw!("src")).map(|src| src.is_empty())
     };
-    let has_srcset = element_has_attribute(main_thread, image.img, "srcset");
+    let has_srcset = element_has_attribute(main_thread, image.img, ak::fly_string_raw!("srcset"));
     if src_is_empty.is_none() && !has_srcset {
         return true;
     }
@@ -1511,6 +1559,11 @@ fn complete(main_thread: &mut MainThread<'_>, image: Image<'_>) -> bool {
     // - The srcset attribute is omitted and the src attribute's value is the empty string.
     if !has_srcset && src_is_empty == Some(true) {
         return true;
+    }
+
+    // AD-HOC: HTML only checks the requests, but a script can read complete before the microtask starts the next load.
+    if image.core.has(IMAGE_UPDATE_QUEUED) {
+        return false;
     }
 
     // - The img element's current request's state is completely available and its pending request is null.
@@ -1533,10 +1586,10 @@ pub(crate) fn allows_auto_sizes(main_thread: &MainThread<'_>, img: NodeRef) -> b
         .read(main_thread)
         .as_element()
         .expect("an img element is an element");
-    attribute(element, "sizes").is_some_and(|sizes| {
+    attribute(element, ak::fly_string_raw!("sizes")).is_some_and(|sizes| {
         let sizes = sizes.units();
-        equals_ignoring_case(sizes, "auto")
-            || (sizes.len() >= 5 && equals_ignoring_case(units_slice(sizes, 0, 5), "auto,"))
+        sizes.eq_ignore_ascii_case("auto")
+            || (sizes.len() >= 5 && units_slice(sizes, 0, 5).eq_ignore_ascii_case("auto,"))
     })
 }
 
@@ -1548,7 +1601,10 @@ fn apply_dimension_attributes(main_thread: &MainThread<'_>, img: NodeRef, width:
         .read(main_thread)
         .as_element()
         .expect("an img element is an element");
-    for (name, dimension) in [("width", width), ("height", height)] {
+    for (name, dimension) in [
+        (ak::fly_string_raw!("width"), width),
+        (ak::fly_string_raw!("height"), height),
+    ] {
         // 4. If element has a width attribute:
         // 5. If element has a height attribute:
         if let Some(value) = attribute(element, name) {
@@ -1593,7 +1649,7 @@ fn parse_a_hash_name_reference_to_a_map_element(
                 .as_element()
                 .expect("a map element is an element");
             if element.id().is_some_and(|id| units_equal(id.units(), s))
-                || attribute(element, "name").is_some_and(|name| units_equal(name.units(), s))
+                || attribute(element, ak::fly_string_raw!("name")).is_some_and(|name| units_equal(name.units(), s))
             {
                 return Some(current);
             }
@@ -1605,10 +1661,8 @@ fn parse_a_hash_name_reference_to_a_map_element(
 
 /// The img element `img` and its core `core`.
 ///
-/// Where the ImageCore of an img element starts: right after its HTMLElement base and the LazyLoadingElement,
-/// Layout::ImageProvider and DOM::ViewportClient bases of HTMLImageElement, which hold three vtable pointers and two
-/// pointers.
-const IMAGE_CORE_OFFSET: usize = HTML_ELEMENT_PAYLOAD_OFFSET + 5 * size_of::<usize>();
+/// Where the ImageCore of an img element starts, after the vtable pointer of its DOM::ViewportClient base.
+const IMAGE_CORE_OFFSET: usize = HTML_ELEMENT_PAYLOAD_OFFSET + size_of::<usize>();
 
 /// `img`, an img element, and its core.
 fn image_of(img: NodeRef) -> Image<'static> {
@@ -1625,16 +1679,30 @@ fn image_of(img: NodeRef) -> Image<'static> {
     Image { img, core }
 }
 
+/// The decoded image data of the current request of the img element `img`, or none, and the current pixel density of
+/// that request, or 1 where that is not positive.
+pub(crate) fn current_image_data(img: NodeRef) -> (Option<NonNull<c_void>>, f32) {
+    // SAFETY: The core keeps a reference to its current request, which lives as long as the core names it.
+    let Some(request) = (unsafe { image_of(img).core.current_request.get().as_ref() }) else {
+        return (None, 1.0);
+    };
+    let density = request.current_pixel_density.get();
+    (
+        NonNull::new(request.image_data.get()),
+        if density <= 0.0 { 1.0 } else { density },
+    )
+}
+
 /// The state of the crossorigin attribute whose value is `value`, or none for an absent attribute, as C++'s
 /// HTML::CORSSettingAttribute has it.
 /// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#cors-settings-attribute
-fn cors_setting_attribute_from_keyword(value: Option<Utf16StringUnits<'_>>) -> u8 {
+pub fn cors_setting_attribute_from_keyword(value: Option<Utf16StringUnits<'_>>) -> u8 {
     const CORS_SETTING_ANONYMOUS: u8 = 1;
     const CORS_SETTING_USE_CREDENTIALS: u8 = 2;
     match value {
         // its missing value default is the No CORS state
         None => CORS_SETTING_NO_CORS,
-        Some(value) if equals_ignoring_case(value, "use-credentials") => CORS_SETTING_USE_CREDENTIALS,
+        Some(value) if value.eq_ignore_ascii_case("use-credentials") => CORS_SETTING_USE_CREDENTIALS,
         // The attribute's invalid value default is the Anonymous state
         Some(_) => CORS_SETTING_ANONYMOUS,
     }
@@ -1643,7 +1711,7 @@ fn cors_setting_attribute_from_keyword(value: Option<Utf16StringUnits<'_>>) -> u
 /// The state of the referrerpolicy attribute whose value is `value`, or none for an absent attribute, as the index of
 /// its keyword, where the empty string and invalid values are the empty string state.
 /// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#referrer-policy-attribute
-fn referrer_policy_attribute_state(value: Option<Utf16StringUnits<'_>>) -> usize {
+pub fn referrer_policy_attribute_state(value: Option<Utf16StringUnits<'_>>) -> usize {
     // https://w3c.github.io/webappsec-referrer-policy/#referrer-policies
     const REFERRER_POLICIES: [&str; 8] = [
         "no-referrer",
@@ -1659,14 +1727,9 @@ fn referrer_policy_attribute_state(value: Option<Utf16StringUnits<'_>>) -> usize
         .and_then(|value| {
             REFERRER_POLICIES
                 .iter()
-                .position(|policy| equals_ignoring_case(value, policy))
+                .position(|policy| value.eq_ignore_ascii_case(policy))
         })
         .map_or(0, |index| index + 1)
-}
-
-/// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#lazy-loading-attributes
-fn is_lazy(value: Option<Utf16StringUnits<'_>>) -> bool {
-    value.is_some_and(|value| equals_ignoring_case(value, "lazy"))
 }
 
 /// Runs "update the image data" for `image` as a relevant mutation of its img element, with the
@@ -1713,7 +1776,7 @@ pub(crate) fn attribute_change_steps(
                 // 3. Set the img's lazy load resumption steps to null.
                 // 2. If resumptionSteps is null, then return.
                 // 4. Invoke resumptionSteps.
-                image.step(main_thread, ImageRequestStep::RunLazyLoadResumptionSteps);
+                invoke_lazy_load_resumption_steps(main_thread, image);
             }
         }
         // https://html.spec.whatwg.org/multipage/images.html#relevant-mutations
@@ -1754,7 +1817,7 @@ pub(crate) fn attribute_change_steps(
         }
         b"decoding" => {
             if changed_attribute_value(main_thread, img, name, |value| {
-                equals_ignoring_case(value.units(), "sync")
+                value.units().eq_ignore_ascii_case("sync")
             })
             .unwrap_or(false)
             {
@@ -1762,7 +1825,10 @@ pub(crate) fn attribute_change_steps(
             }
         }
         b"usemap" => {
-            hooks::image_step(main_thread, img, ImageStep::UsemapChanged, 0, None);
+            forget_associated_map_element(img);
+            img.read(main_thread)
+                .document_core()
+                .set_image_map_areas_need_publication();
         }
         _ => {}
     }
@@ -1799,22 +1865,28 @@ pub unsafe extern "C" fn rust_html_image_update_the_image_data(img: &NodeCell, c
 ///
 /// # Safety
 ///
-/// The img element must be live, its core must be the one it embeds, the strings and the cells of the state must be
-/// live, and the call must be made on the main thread.
+/// The img element must be live, its core must be the one it embeds, the strings and the cells of the state must be live.
 pub unsafe fn continue_image(
+    cx: impl OnMainThread,
     img: &NodeCell,
     core: &ImageCore,
     continuation: ImageContinuation,
     state: &ImageContinuationState,
 ) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
+    let mut main_thread = MainThread::of(cx);
     // SAFETY: Guaranteed by the caller.
     let image = unsafe { image(img, core, &main_thread) };
     let main_thread = &mut main_thread;
     match continuation {
         ImageContinuation::UpdateTheImageDataWhenFullyActive => {
-            update_the_image_data_once_fully_active(main_thread, image, state.flags, state.update_the_image_data_count);
+            if state.update_the_image_data_count == image.core.update_the_image_data_count.get() {
+                update_the_image_data_once_fully_active(
+                    main_thread,
+                    image,
+                    state.flags,
+                    state.update_the_image_data_count,
+                );
+            }
         }
         ImageContinuation::RestOfUpdateTheImageData => rest_of_update_the_image_data(main_thread, image, state),
         ImageContinuation::AvailableImageTask => available_image_task(main_thread, image, state),
@@ -1866,21 +1938,6 @@ pub unsafe extern "C" fn rust_html_image_react_to_changes_in_the_environment(img
     // SAFETY: Guaranteed by the caller.
     let image = unsafe { image(img, core, &main_thread) };
     react_to_changes_in_the_environment(&mut main_thread, image);
-}
-
-/// Answers the complete IDL attribute of `img`. Runs no script.
-/// https://html.spec.whatwg.org/multipage/embedded-content.html#dom-img-complete
-///
-/// # Safety
-///
-/// The img element must be live, its core must be the one it embeds, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_image_complete(img: &NodeCell, core: &ImageCore) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: Guaranteed by the caller.
-    let image = unsafe { image(img, core, &main_thread) };
-    complete(&mut main_thread, image)
 }
 
 /// Releases what the core of an img element holds, as the element is finalized.
@@ -1940,22 +1997,190 @@ pub unsafe extern "C" fn rust_html_image_allows_auto_sizes(img: &NodeCell) -> bo
     allows_auto_sizes(&main_thread, img)
 }
 
-/// The map element that parsing `usemap`, the raw word of the live value of the usemap attribute of `img`, as a
-/// hash-name reference to a map element with `img` as the context node gives, or null. Runs no script.
+/// The map element the img element `img` is associated with, or none.
 /// https://html.spec.whatwg.org/multipage/image-maps.html#image-map-processing-model
+pub(crate) fn associated_map_element(main_thread: &MainThread<'_>, img: NodeRef) -> Option<NodeRef> {
+    // If an img element has a usemap attribute specified, user agents must process it as follows:
+    let usemap = attribute(img.read(main_thread).as_element()?, ak::fly_string_raw!("usemap"))?;
+
+    // OPTIMIZATION: Resolving the map element walks the entire tree, so the result is cached until the DOM changes.
+    let image = image_of(img);
+    let version = crate::dom::tree_version::dom_tree_version(img) + 1;
+    if image.core.associated_map_dom_tree_version.get() == version {
+        // SAFETY: The img element traces the map element it holds, which keeps it alive.
+        return image
+            .core
+            .associated_map
+            .get()
+            .map(|map| unsafe { NodeRef::from_pointer(map) });
+    }
+
+    // 1. Parse the attribute's value using the rules for parsing a hash-name reference to a map element, with the
+    //    element as the context node. This will return either an element (the map) or null.
+    // 2. If that returned null, then return. The image is not associated with an image map after all.
+    // NB: Step 3 is performed when the image's areas are published for hit testing, and the Rust
+    //     ImageMapAreaColumn::area_for_point() answers which of them a pointing device interacts with.
+    let map = parse_a_hash_name_reference_to_a_map_element(main_thread, usemap.units(), img);
+    image.core.associated_map.set(map.map(NodeRef::pointer));
+    image.core.associated_map_dom_tree_version.set(version);
+    map
+}
+
+/// Forgets the map element the img element `img` was found to be associated with.
+fn forget_associated_map_element(img: NodeRef) {
+    let image = image_of(img);
+    image.core.associated_map.set(None);
+    image.core.associated_map_dom_tree_version.set(0);
+}
+
+/// Forgets the map element the img element `img` was found to be associated with, as it moves to another document.
 ///
 /// # Safety
 ///
-/// The img element and the string must be live, and the call must be made on the main thread.
+/// The img element must be live, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_image_map_element_for_usemap(img: &NodeCell, usemap: usize) -> Option<&NodeCell> {
+pub unsafe extern "C" fn rust_html_image_forget_associated_map_element(img: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
     let main_thread = unsafe { main_thread() };
     // SAFETY: Guaranteed by the caller.
-    let img = unsafe { NodeRef::from_cell(img, &main_thread) };
+    forget_associated_map_element(unsafe { NodeRef::from_cell(img, &main_thread) });
+}
+
+/// The map element that is an ancestor of the area element `area`, if any.
+fn map_of_area(area: NodeRef) -> Option<NodeRef> {
+    core::iter::successors(area.parent(), |node| node.parent())
+        .find(|node| node.class_id() == NodeClassId::HTMLMapElement)
+}
+
+/// The first img element after `after`, or from `root` where that is none, in tree order in the tree of `root`, that is
+/// associated with the map element `map`, or none.
+fn next_image_associated_with_map(
+    main_thread: &MainThread<'_>,
+    map: NodeRef,
+    root: NodeRef,
+    after: Option<NodeRef>,
+) -> Option<NodeRef> {
+    let mut node = match after {
+        Some(after) => after.next_in_subtree(root),
+        None => Some(root),
+    };
+    while let Some(current) = node {
+        if current.class_id() == NodeClassId::HTMLImageElement
+            && associated_map_element(main_thread, current) == Some(map)
+        {
+            return Some(current);
+        }
+        node = current.next_in_subtree(root);
+    }
+    None
+}
+
+/// The first img element in the tree of the map element that is an ancestor of the area element `area`, in tree order,
+/// that is associated with that map element and for which `predicate` holds, or none.
+pub(crate) fn first_image_associated_with_area(
+    main_thread: &MainThread<'_>,
+    area: NodeRef,
+    mut predicate: impl FnMut(NodeRef) -> bool,
+) -> Option<NodeRef> {
+    let map = map_of_area(area)?;
+    let root = map.root();
+    let mut image = next_image_associated_with_map(main_thread, map, root, None);
+    while let Some(current) = image {
+        if predicate(current) {
+            return Some(current);
+        }
+        image = next_image_associated_with_map(main_thread, map, root, Some(current));
+    }
+    None
+}
+
+/// Whether an img element associated with the map element that is an ancestor of the area element `area` is being
+/// rendered and is not inert, as makes the shapes of the area a focusable area.
+/// https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
+///
+/// Updates the style of the img elements it asks about. Runs no script, and leaves the tree as it is.
+pub(crate) fn area_has_rendered_associated_image(main_thread: &mut MainThread<'_>, area: NodeRef) -> bool {
+    let Some(map) = map_of_area(area) else {
+        return false;
+    };
+    let root = map.root();
+    let mut image = next_image_associated_with_map(main_thread, map, root, None);
+    while let Some(current) = image {
+        // The shapes of area elements in an image map associated with an img element that is being rendered and is
+        // not inert.
+        if hooks::focus_step(
+            main_thread,
+            current,
+            hooks::FocusStep::MeetsFocusableAreaRenderingRequirements,
+        )
+        .0 && !crate::html::focus::is_inert(current)
+        {
+            return true;
+        }
+        image = next_image_associated_with_map(main_thread, map, root, Some(current));
+    }
+    false
+}
+
+/// Whether an img element associated with the map element that is an ancestor of the area element `area` is being
+/// rendered and is not inert. Updates the style of the img elements it asks about, and runs no script.
+///
+/// # Safety
+///
+/// The area element must be live, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_area_has_rendered_associated_image(area: &NodeCell) -> bool {
     // SAFETY: Guaranteed by the caller.
-    let usemap = unsafe { BorrowedString::from_raw(usemap) };
-    parse_a_hash_name_reference_to_a_map_element(&main_thread, usemap.units(), img)
-        // SAFETY: The map element is in the tree of the img element, which keeps it alive.
-        .map(|map| unsafe { &*core::ptr::from_ref(map.cell()) })
+    let mut main_thread = unsafe { main_thread() };
+    // SAFETY: Guaranteed by the caller.
+    let area = unsafe { NodeRef::from_cell(area, &main_thread) };
+    area_has_rendered_associated_image(&mut main_thread, area)
+}
+
+/// No img element is associated with the map of the area element, or the document has no layout node arena.
+pub const AREA_IMAGES_NONE: u8 = 0;
+/// The document repaints, and records its display list again for none of the img elements.
+pub const AREA_IMAGES_REPAINT_DOCUMENT: u8 = 1;
+/// The document repaints, and records its paint commands and hit test list again.
+pub const AREA_IMAGES_RECORD_DISPLAY_LIST: u8 = 2;
+
+/// Marks the box of each img element associated with the map element that is an ancestor of the area element `area`
+/// to paint and be hit-tested again, in the document whose layout node arena has the host `host`, and answers how the
+/// document repaints for them: an AREA_IMAGES_* value.
+///
+/// # Safety
+///
+/// The area element must be live, `host` must be the host of the layout node arena of its document, and the call must
+/// be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_html_mark_boxes_of_images_associated_with_area(
+    area: &NodeCell,
+    host: &crate::render_state::DocumentHost,
+) -> u8 {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: Guaranteed by the caller.
+    let area = unsafe { NodeRef::from_cell(area, &main_thread) };
+    let marks = crate::layout::tree_update_marks::FfiBoxMarks {
+        repaint: true,
+        repaint_hit_testing: true,
+        ..Default::default()
+    };
+    let mut repaint = AREA_IMAGES_NONE;
+    first_image_associated_with_area(&main_thread, area, |img| {
+        // NB: An img element the style mirror has not named has no box to mark.
+        let core = img.read(&main_thread).core();
+        let Some(style_node) = core.style_node_id() else {
+            return false;
+        };
+        // The node is marked whether or not the host knows of a box for it: a frame in flight may have built one.
+        crate::layout::tree_update_marks::render_state_mark_node_box(host, style_node.raw(), marks);
+        repaint = repaint.max(if core.has_layout_box() {
+            AREA_IMAGES_RECORD_DISPLAY_LIST
+        } else {
+            AREA_IMAGES_REPAINT_DOCUMENT
+        });
+        false
+    });
+    repaint
 }

@@ -1,9 +1,86 @@
-// JIT code handles some builtins and operators inline, or through the runtime without a native frame: hasOwnProperty
+// JIT code handles some builtins and operators inline, or through the runtime without a native frame: Object.is, hasOwnProperty
 // (also through Function.prototype.call), `in`, charCodeAt, charAt, String.fromCharCode and calls of the String, Array,
-// Object and Boolean constructors. These tests run each site often enough to be compiled with a low JIT threshold,
+// Object, Number and Boolean constructors. These tests run each site often enough to be compiled with a low JIT threshold,
 // then pass it what the inline paths do not handle.
 
 const iterations = 100;
+
+test("concat copies two packed arrays and rechecks species and spreadability", () => {
+    function concatenate(a, b) {
+        return a.concat(b);
+    }
+    function copyOnly(a) {
+        return a.concat();
+    }
+    function three(a, b, c) {
+        return a.concat(b, c);
+    }
+    const a = [1, 2];
+    const b = [3];
+    for (let i = 0; i < iterations; ++i) {
+        expect(concatenate(a, b)).toEqual([1, 2, 3]);
+        expect(concatenate(a, [])).toEqual([1, 2]);
+        expect(concatenate([], b)).toEqual([3]);
+        expect(concatenate([], [])).toEqual([]);
+        expect(copyOnly(a)).toEqual([1, 2]);
+        expect(three(a, b, [4])).toEqual([1, 2, 3, 4]);
+    }
+    const copy = concatenate(a, a);
+    a[0] = 9;
+    expect(copy).toEqual([1, 2, 1, 2]);
+    expect(0 in concatenate([, 1], b)).toBeFalse();
+    expect(2 in concatenate(a, new Array(1))).toBeFalse();
+    const explicit = [4];
+    explicit[Symbol.isConcatSpreadable] = false;
+    expect(concatenate(a, explicit)).toEqual([9, 2, explicit]);
+
+    class Result extends Array {}
+    const species = Object.getOwnPropertyDescriptor(Array, Symbol.species);
+    let custom;
+    try {
+        Object.defineProperty(Array, Symbol.species, { configurable: true, value: Result });
+        custom = concatenate(a, b);
+    } finally {
+        Object.defineProperty(Array, Symbol.species, species);
+    }
+    expect(custom instanceof Result).toBeTrue();
+
+    let reads = 0;
+    Object.defineProperty(Array.prototype, Symbol.isConcatSpreadable, {
+        configurable: true,
+        get() {
+            ++reads;
+            return this !== b;
+        },
+    });
+    try {
+        expect(concatenate(a, b)).toEqual([9, 2, b]);
+        expect(reads).toBe(2);
+    } finally {
+        delete Array.prototype[Symbol.isConcatSpreadable];
+    }
+    a.constructor = { [Symbol.species]: Result };
+    expect(concatenate(a, b) instanceof Result).toBeTrue();
+    a.concat = () => 42;
+    expect(concatenate(a, b)).toBe(42);
+});
+
+test("Object.is compares values and checks the callee", () => {
+    function compare(is, a, b) {
+        return is(a, b);
+    }
+    const object = {};
+    for (let i = 0; i < iterations; ++i) {
+        expect(compare(Object.is, object, object)).toBeTrue();
+        expect(compare(Object.is, object, {})).toBeFalse();
+        expect(compare(Object.is, NaN, NaN)).toBeTrue();
+        expect(compare(Object.is, -0, 0)).toBeFalse();
+        expect(compare(Object.is, -0, -0)).toBeTrue();
+        expect(compare(Object.is, "ab" + i, ["ab", i].join(""))).toBeTrue();
+        expect(compare(Object.is, 123n, BigInt("123"))).toBeTrue();
+    }
+    expect(compare(() => "replacement", object, object)).toBe("replacement");
+});
 
 describe("Object.prototype.hasOwnProperty", () => {
     test("own, inherited, deleted and index keys", () => {
@@ -57,8 +134,8 @@ describe("Object.prototype.hasOwnProperty", () => {
 
         // Dictionaries change their properties without changing their shape.
         const dictionary = {};
-        for (let i = 0; i < 100; ++i) dictionary["p" + i] = i;
-        for (let i = 0; i < 100; ++i) delete dictionary["p" + i];
+        for (let i = 0; i < 200; ++i) dictionary["p" + i] = i;
+        for (let i = 0; i < 200; ++i) delete dictionary["p" + i];
         for (let i = 0; i < iterations; ++i) {
             expect(has(dictionary, "late")).toBeFalse();
             dictionary.late = i;
@@ -158,8 +235,8 @@ describe("the in operator", () => {
             return key in object;
         }
         const dictionary = {};
-        for (let i = 0; i < 100; ++i) dictionary["p" + i] = i;
-        for (let i = 0; i < 100; ++i) delete dictionary["p" + i];
+        for (let i = 0; i < 200; ++i) dictionary["p" + i] = i;
+        for (let i = 0; i < 200; ++i) delete dictionary["p" + i];
         const base = { inherited: 1 };
         const child = Object.create(base);
         child.own = 2;
@@ -349,4 +426,102 @@ describe("builtin constructors called as functions", () => {
         }
         expect(toString(2)).toBe("2");
     });
+});
+
+test("Number calls convert primitive values and fall back before observable coercion", () => {
+    function convert(fn, value) {
+        return fn(value);
+    }
+    for (let i = 0; i < iterations; ++i) {
+        expect(convert(Number, String(i))).toBe(i);
+        expect(convert(Number, -0)).toBe(-0);
+        expect(convert(Number, null)).toBe(0);
+        expect(convert(Number, true)).toBe(1);
+        expect(convert(Number, undefined)).toBeNaN();
+    }
+    let calls = 0;
+    const value = {
+        [Symbol.toPrimitive](hint) {
+            ++calls;
+            expect(hint).toBe("number");
+            return 42n;
+        },
+    };
+    expect(convert(Number, value)).toBe(42);
+    expect(calls).toBe(1);
+    expect(convert(Number, 42n)).toBe(42);
+    expect(() => convert(Number, Symbol())).toThrow(TypeError);
+    expect(convert(() => "replacement", 1)).toBe("replacement");
+});
+
+test("Number.prototype.toString checks the receiver before converting the radix", () => {
+    let argumentsEvaluated = 0;
+    function convert(value, radix) {
+        return value.toString(radix, ++argumentsEvaluated);
+    }
+    function decimal(value) {
+        return value.toString();
+    }
+
+    for (let i = 0; i < iterations; ++i) {
+        expect(convert(35, 36)).toBe("z");
+        expect(convert(-42, 16)).toBe("-2a");
+        expect(convert(2.5, 2)).toBe("10.1");
+        expect(decimal(-0)).toBe("0");
+        expect(decimal(12.5)).toBe("12.5");
+    }
+    expect(argumentsEvaluated).toBe(3 * iterations);
+    expect(convert(Infinity, 8)).toBe("Infinity");
+    expect(convert(NaN, 16)).toBe("NaN");
+    expect(() => convert(1, 37)).toThrow(RangeError);
+    expect(convert(new Number(10), 2)).toBe("1010");
+    expect(convert(42, undefined)).toBe("42");
+
+    let conversions = 0;
+    const radix = {
+        valueOf() {
+            ++conversions;
+            return 8;
+        },
+    };
+    expect(convert(16, radix)).toBe("20");
+    expect(conversions).toBe(1);
+    expect(() => convert({ toString: Number.prototype.toString }, radix)).toThrow(TypeError);
+    expect(convert({ toString: () => "replacement" }, radix)).toBe("replacement");
+    expect(conversions).toBe(1);
+});
+
+test("isNaN coerces once and Number.isNaN never coerces", () => {
+    function globalCheck(fn, value) {
+        return fn(value);
+    }
+    function numberCheck(fn, value) {
+        return fn(value);
+    }
+    let conversions = 0;
+    const object = {
+        valueOf() {
+            ++conversions;
+            return NaN;
+        },
+    };
+    for (let i = 0; i < iterations; ++i) {
+        for (const n of [0, -0, 1.5, Infinity, -Infinity, NaN]) {
+            expect(globalCheck(isNaN, n)).toBe(n !== n);
+            expect(numberCheck(Number.isNaN, n)).toBe(n !== n);
+        }
+        expect(numberCheck(Number.isNaN, object)).toBeFalse();
+    }
+    expect(conversions).toBe(0);
+    expect(globalCheck(isNaN, object)).toBeTrue();
+    expect(conversions).toBe(1);
+    expect(globalCheck(isNaN, "1")).toBeFalse();
+    expect(globalCheck(isNaN, "bad")).toBeTrue();
+    expect(() => globalCheck(isNaN, 1n)).toThrow(TypeError);
+    expect(() => globalCheck(isNaN, Symbol())).toThrow(TypeError);
+    expect(numberCheck(Number.isNaN, Symbol())).toBeFalse();
+    expect(numberCheck(Number.isNaN, 1n)).toBeFalse();
+    expect(numberCheck(Number.isNaN, "bad")).toBeFalse();
+    expect(numberCheck(isNaN, "bad")).toBeTrue();
+    expect(globalCheck(Number.isNaN, "bad")).toBeFalse();
 });

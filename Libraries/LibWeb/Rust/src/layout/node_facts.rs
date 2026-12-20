@@ -7,6 +7,7 @@
 use super::formatting_context::{PixelFraction, ReplacedIntrinsicSize};
 use super::*;
 use crate::css::style::{NaturalSize, ReplacedContentInput};
+use crate::painting::paint_read::{GeometryRead as _, PaintRead, PaintRow as _};
 
 #[inline]
 pub(crate) fn node_may_have_replaced_content_facts(data: &NodeData) -> bool {
@@ -56,7 +57,7 @@ fn style_has_inline_size_containment(style: ComputedValuesView<'_>) -> bool {
 }
 
 // NB: Like size containment in that axis, a replaced element takes its explicit intrinsic inner inline size, or zero,
-//     as its natural inline size, and has no natural aspect ratio.
+//     as its natural inline size, and has no natural aspect ratio. A form control keeps its default size without one.
 fn apply_inline_size_containment(facts: &mut ReplacedContentFacts, style: ComputedValuesView<'_>) {
     let is_horizontal = style.writing_mode() == crate::css::css_enums::writing_mode::HORIZONTAL_TB;
     let (has_length, length) = if is_horizontal {
@@ -70,6 +71,9 @@ fn apply_inline_size_containment(facts: &mut ReplacedContentFacts, style: Comput
             style.contain_intrinsic_height_px(),
         )
     };
+    if facts.has_default_size_under_containment && !has_length {
+        return;
+    }
     let inline_size = if has_length {
         CssPixels::nearest_value_for(length)
     } else {
@@ -98,9 +102,8 @@ pub(crate) fn derived_replaced_content_facts(data: &NodeData, input: ReplacedCon
 /// What a replaced box's facts read of its computed style.
 #[derive(Clone, Copy)]
 struct ReplacedContentStyle {
-    /// The explicit intrinsic inner size that stands for the natural size of a size-contained box,
-    /// zero in an axis that has none.
-    size_contained: Option<(CssPixels, CssPixels)>,
+    /// The explicit intrinsic inner size of a size-contained box, in each axis that has one.
+    size_contained: Option<(Option<CssPixels>, Option<CssPixels>)>,
     /// The `ch` unit.
     zero_advance: CssPixels,
     average_advance: CssPixels,
@@ -119,13 +122,8 @@ impl ReplacedContentStyle {
         // https://drafts.csswg.org/css-sizing-4/#intrinsic-size-override
         // If an element has an explicit intrinsic inner size in an axis, [...] the size of the contents in that axis
         // are instead treated as being the explicit intrinsic inner size.
-        let explicit_size = |has_length: bool, length_px: f64| {
-            if has_length {
-                CssPixels::nearest_value_for(length_px)
-            } else {
-                CssPixels::default()
-            }
-        };
+        let explicit_size =
+            |has_length: bool, length_px: f64| has_length.then(|| CssPixels::nearest_value_for(length_px));
         let (average_advance, maximum_advance) = match input {
             ReplacedContentInput::Input {
                 is_text_entry: true, ..
@@ -230,6 +228,7 @@ fn replaced_content_facts(
 ) -> ReplacedContentFacts {
     let mut facts = ReplacedContentFacts {
         auto_content_size: auto_content_size(kind, style, input),
+        has_default_size_under_containment: has_default_size_under_containment(kind, style, input),
         ..ReplacedContentFacts::default()
     };
     if let ReplacedContentInput::Input {
@@ -249,10 +248,12 @@ fn replaced_content_facts(
     }
     if let ReplacedContentInput::Input {
         applies_middle_ellipsis,
+        is_sized_by_its_fields,
         ..
     } = input
     {
         facts.applies_middle_ellipsis = applies_middle_ellipsis;
+        facts.is_sized_by_its_fields = is_sized_by_its_fields;
     }
     if matches!(input, ReplacedContentInput::RangeInput) {
         facts.is_slider = true;
@@ -279,6 +280,10 @@ pub(crate) struct ReplacedContentFacts {
     /// Whether a text-overflow ellipsis on the box's lines takes the place of text in the middle of the line rather
     /// than at its end, as it does for a file input with at most one selected file.
     pub(crate) applies_middle_ellipsis: bool,
+    /// Whether the box is a date and time input's, which lays out as the block container it is to fit its fields.
+    pub(crate) is_sized_by_its_fields: bool,
+    /// Whether the box is a form control that keeps its default size under containment.
+    pub(crate) has_default_size_under_containment: bool,
     /// The default object size of an SVG `<image>`, which applies once something has decoded. The SVG formatting
     /// context reads it as it is: it is no preferred size the sizing of an ordinary replaced box would take.
     pub(crate) svg_image_default_object_size: CssPixelSize,
@@ -317,6 +322,28 @@ impl ReplacedIntrinsicSize {
         }
     }
 
+    fn for_marker(self, marker: ComputedValuesView<'_>) -> Self {
+        use super::replaced_sizing::{Fraction, SizeWithAspectRatio, run_default_sizing_algorithm};
+        let natural = if generated_content::marker_gradient(marker).is_some() {
+            SizeWithAspectRatio::default()
+        } else if self.width.is_some() && self.height.is_some() {
+            return self;
+        } else {
+            SizeWithAspectRatio {
+                width: self.width,
+                height: self.height,
+                aspect_ratio: self
+                    .aspect_ratio
+                    .map(|ratio| Fraction::of(ratio.numerator, ratio.denominator)),
+            }
+        };
+        // https://drafts.csswg.org/css-lists-3/#image-markers
+        // AD-HOC: CSS Lists specifies a 1em square. For compatibility, use half the marker font's ascent instead.
+        let side = CssPixels::nearest_value_for_f32(marker.font_ascent() / 2.0);
+        let concrete = run_default_sizing_algorithm(None, None, &natural, CssPixelSize::new(side, side));
+        Self::of_size((concrete.width, concrete.height))
+    }
+
     fn natural(natural_size: NaturalSize) -> Self {
         Self {
             width: natural_size.width.map(CssPixels::from_raw),
@@ -333,8 +360,41 @@ fn auto_content_size(
     style: ReplacedContentStyle,
     input: ReplacedContentInput,
 ) -> ReplacedIntrinsicSize {
-    if let Some(explicit_size) = style.size_contained {
-        return ReplacedIntrinsicSize::of_size(explicit_size);
+    if let Some((explicit_width, explicit_height)) = style.size_contained {
+        if !has_default_size_under_containment(kind, style, input) {
+            return ReplacedIntrinsicSize::of_size((
+                explicit_width.unwrap_or_default(),
+                explicit_height.unwrap_or_default(),
+            ));
+        }
+        // A form control's default size isn't the size of its contents, so containment leaves it in each axis that
+        // has no explicit intrinsic inner size.
+        let mut size = auto_content_size(
+            kind,
+            ReplacedContentStyle {
+                size_contained: None,
+                ..style
+            },
+            input,
+        );
+        if matches!(kind, NodeKind::CheckBox | NodeKind::RadioButton) {
+            // Zoom scales a natural size later, but not that of a size-contained box.
+            let zoomed = |length: Option<CssPixels>| length.map(|length| length.scaled(f64::from(style.zoom)));
+            size.width = zoomed(size.width);
+            size.height = zoomed(size.height);
+        }
+        // A slider's block size is that of its thumb, which is contents.
+        if matches!(input, ReplacedContentInput::RangeInput) {
+            if style.is_horizontal {
+                size.height = Some(CssPixels::default());
+            } else {
+                size.width = Some(CssPixels::default());
+            }
+        }
+        size.width = explicit_width.or(size.width);
+        size.height = explicit_height.or(size.height);
+        size.aspect_ratio = None;
+        return size;
     }
     // https://drafts.csswg.org/css-forms-1/#valdef-field-sizing-content
     // The UA must determine the element's intrinsic size based on its content, and must ignore any default preferred
@@ -370,9 +430,17 @@ fn auto_content_size(
             }
         }
         NodeKind::TextInputBox => {
-            let ReplacedContentInput::Input { size, .. } = input else {
+            let ReplacedContentInput::Input {
+                size,
+                is_sized_by_its_fields,
+                ..
+            } = input
+            else {
                 panic!("an input publishes its size as it arrives");
             };
+            if is_sized_by_its_fields {
+                return ReplacedIntrinsicSize::default();
+            }
             ReplacedIntrinsicSize::of_size(style.text_control_default_preferred_size(size))
         }
         NodeKind::VideoBox => {
@@ -394,6 +462,25 @@ fn auto_content_size(
             _ => ReplacedIntrinsicSize::default(),
         },
         _ => ReplacedIntrinsicSize::default(),
+    }
+}
+
+/// Whether the box is a form control whose size containment leaves its default size, rather than one sized as if it had
+/// no contents.
+fn has_default_size_under_containment(
+    kind: NodeKind,
+    style: ReplacedContentStyle,
+    input: ReplacedContentInput,
+) -> bool {
+    match input {
+        ReplacedContentInput::Input {
+            is_text_entry: true,
+            is_sized_by_its_fields,
+            ..
+        } => !style.field_sizing_is_content && !is_sized_by_its_fields,
+        ReplacedContentInput::TextArea { .. } => !style.field_sizing_is_content,
+        ReplacedContentInput::RangeInput => true,
+        _ => matches!(kind, NodeKind::CheckBox | NodeKind::RadioButton),
     }
 }
 
@@ -497,6 +584,25 @@ pub(crate) fn node_display(style: Option<ComputedValuesView<'_>>) -> crate::css:
     style.map_or_else(crate::css::display::FfiDisplay::none, |style| style.display())
 }
 
+/// Only ordinary block containers can keep leading static position markers among their
+/// block children. List items can still prepend an inside marker, and buttons and anonymous
+/// boxes have their own rules for wrapping their contents.
+pub(crate) fn node_can_position_leading_abspos_children(data: &impl NodeShape) -> bool {
+    data.kind() == NodeKind::BlockContainer
+        && !has_flag(data, NodeFlag::Anonymous)
+        && !has_flag(data, NodeFlag::UsesButtonLayout)
+}
+
+/// The tree builder can leave inline-level abspos boxes before the first block.
+/// Their markers still form the first line for static positioning and propagation.
+pub(super) fn node_positions_leading_static_markers(parent: &impl NodeShape) -> bool {
+    !has_flag(parent, NodeFlag::ChildrenAreInline) && node_can_position_leading_abspos_children(parent)
+}
+
+pub(super) fn style_is_inline_level_abspos(style: ComputedValuesView<'_>) -> bool {
+    style.is_absolutely_positioned() && style.display_before_box_type_transformation().is_inline_outside()
+}
+
 pub(crate) fn node_can_have_children(data: &impl NodeShape) -> bool {
     match data.kind() {
         NodeKind::BreakNode | NodeKind::WordBreakOpportunityNode => false,
@@ -531,8 +637,7 @@ pub(crate) fn node_forms_containing_block_for_children(
 /// An inline-level box laid out as a single opaque box on the line rather than as a fragmented inline. Inline flow
 /// boxes are otherwise walked into by inline layout, which would lay the boxes inside out against the containing block
 /// of the enclosing inline formatting context: a box that is its own children's containing block has to be laid out as
-/// one box instead. Elements whose box type does not follow from their display reach that case, since <legend> and
-/// <fieldset> get a block container box whatever their computed display says.
+/// one box instead.
 pub(crate) fn node_is_atomic_inline(data: &impl NodeShape, style: Option<ComputedValuesView<'_>>) -> bool {
     has_flag(data, NodeFlag::IsReplacedElement)
         || data.kind() == NodeKind::ListItemMarkerBox
@@ -592,9 +697,14 @@ pub(crate) fn node_creates_block_formatting_context(
             return false;
         }
         let inside_is_laid_out_as_flow = display.is_flow_inside();
-        if (style.is_floating() && !has_flag(data, NodeFlag::IsFlexItem))
-            || style.own_style_establishes_block_formatting_context()
-        {
+        // A position option can substitute another style for the one the row holds.
+        let establishes_context = || match data.style_establishes_block_context {
+            Some(result) if data.style.get() == Some(super::node_data::LayoutStyleRef::of(style.record_groups())) => {
+                result
+            }
+            _ => style.own_style_establishes_block_formatting_context(),
+        };
+        if (style.is_floating() && !has_flag(data, NodeFlag::IsFlexItem)) || establishes_context() {
             return true;
         }
         // https://drafts.csswg.org/css-writing-modes-4/#block-flow
@@ -715,11 +825,14 @@ pub(crate) fn construction_facts_name_replaced_element(construction_facts: u32) 
 /// The [`ElementFact`]s of the principal box of an element whose published construction facts are `construction_facts`.
 pub(crate) fn construction_element_facts(construction_facts: u32) -> u8 {
     use crate::css::style::bridge::element_construction_fact as fact;
+    let mut facts = 0;
     if construction_facts & fact::IS_HTML_SELECT_ELEMENT != 0 {
-        ElementFact::IsHtmlSelectElement as u8
-    } else {
-        0
+        facts |= ElementFact::IsHtmlSelectElement as u8;
     }
+    if construction_facts & fact::IS_DROP_DOWN_SELECT_ELEMENT != 0 {
+        facts |= ElementFact::IsDropDownSelectElement as u8;
+    }
+    facts
 }
 
 pub(crate) fn has_element_fact(data: &NodeData, fact: ElementFact) -> bool {
@@ -842,22 +955,13 @@ pub(crate) fn kind_and_style_make_scroll_container(kind: NodeKind, style: Option
 /// Whether the overflow values of `style` make a box other than the viewport a scroll container.
 pub(crate) fn style_makes_scroll_container(style: ComputedValuesView<'_>) -> bool {
     let overflow_value_makes_box_a_scroll_container =
-        |overflow_keyword: u8| matches!(overflow_keyword, overflow::AUTO | overflow::HIDDEN | overflow::SCROLL);
+        |overflow_keyword: u8| super::node_data::SCROLL_CONTAINER_OVERFLOW_KEYWORDS & (1 << overflow_keyword) != 0;
     overflow_value_makes_box_a_scroll_container(style.overflow_x())
         || overflow_value_makes_box_a_scroll_container(style.overflow_y())
 }
 
 pub(crate) fn kind_is_box(kind: NodeKind) -> bool {
-    !matches!(
-        kind,
-        NodeKind::Unset
-            | NodeKind::BreakNode
-            | NodeKind::WordBreakOpportunityNode
-            | NodeKind::InlineNode
-            | NodeKind::Node
-            | NodeKind::GeneratedTextNode
-            | NodeKind::TextNode
-    )
+    super::node_data::NON_BOX_NODE_KINDS & (1 << kind as u8) == 0
 }
 
 pub(crate) fn kind_is_block_container(kind: NodeKind) -> bool {
@@ -918,12 +1022,12 @@ pub(crate) fn kind_is_replaced_box(kind: NodeKind) -> bool {
     )
 }
 
-/// Whether the kind names an SVG resource box (a mask, clip path or pattern), which is laid out on behalf of an element
+/// Whether the kind names an SVG resource box, which is laid out on behalf of an element
 /// that references it rather than at its own place in the tree.
 pub(crate) fn kind_is_svg_resource_box(kind: NodeKind) -> bool {
     matches!(
         kind,
-        NodeKind::SVGMaskBox | NodeKind::SVGClipBox | NodeKind::SVGPatternBox
+        NodeKind::SVGMarkerBox | NodeKind::SVGMaskBox | NodeKind::SVGClipBox | NodeKind::SVGPatternBox
     )
 }
 
@@ -939,6 +1043,7 @@ pub(crate) fn kind_is_svg_box(kind: NodeKind) -> bool {
             | NodeKind::SVGGeometryBox
             | NodeKind::SVGGraphicsBox
             | NodeKind::SVGImageBox
+            | NodeKind::SVGMarkerBox
             | NodeKind::SVGMaskBox
             | NodeKind::SVGPatternBox
             | NodeKind::SVGTextBox
@@ -952,7 +1057,7 @@ pub(crate) fn kind_is_svg_box(kind: NodeKind) -> bool {
 /// Nothing is materialized per node, so every answer is as live as its source.
 #[derive(Clone, Copy)]
 pub(crate) struct NodeFacts<'pass> {
-    pass: LayoutPass<'pass>,
+    pass: &'pass LayoutPass<'pass>,
     node: Node,
     data: &'pass NodeData,
     style: Option<ComputedValuesView<'pass>>,
@@ -960,7 +1065,7 @@ pub(crate) struct NodeFacts<'pass> {
 
 impl<'pass> NodeFacts<'pass> {
     #[inline]
-    pub(crate) fn new(pass: &LayoutPass<'pass>, node: Node) -> Self {
+    pub(crate) fn new(pass: &'pass LayoutPass<'pass>, node: Node) -> Self {
         let (data, style) = pass.row_and_style(node);
         Self::from_lookups(pass, node, data, style)
     }
@@ -968,17 +1073,21 @@ impl<'pass> NodeFacts<'pass> {
     /// The facts of `node`, from the node data and style payloads that [`Self::new`] looked up for it.
     #[inline]
     pub(super) fn from_lookups(
-        pass: &LayoutPass<'pass>,
+        pass: &'pass LayoutPass<'pass>,
         node: Node,
         data: &'pass NodeData,
         style: Option<ComputedValuesView<'pass>>,
     ) -> Self {
         Self {
-            pass: *pass,
+            pass,
             node,
             data,
             style,
         }
+    }
+
+    pub(super) fn node(&self) -> Node {
+        self.node
     }
 
     pub(super) fn data(&self) -> &'pass NodeData {
@@ -987,6 +1096,14 @@ impl<'pass> NodeFacts<'pass> {
 
     pub(super) fn style_view(&self) -> Option<ComputedValuesView<'pass>> {
         self.style
+    }
+
+    pub(super) fn insets_use_anchor_functions(&self) -> bool {
+        // The row describes the installed style. A position option can supply different insets.
+        if self.pass.lays_out_with_position_option() {
+            return self.style.is_some_and(style_insets_use_anchor_functions);
+        }
+        has_flag(self.data(), NodeFlag::InsetsUseAnchorFunctions)
     }
 
     /// The writing mode of the box's parent box, which it lays out its contents in if it has another one.
@@ -1054,6 +1171,15 @@ impl<'pass> NodeFacts<'pass> {
 
     fn physical_replaced_content(&self) -> ReplacedContentFacts {
         let mut facts = self.zoomed_physical_replaced_content();
+        if self.data().kind.get() == NodeKind::ImageBox
+            && self.is_anonymous()
+            && let Some(parent) = self.parent_data()
+            && parent.kind.get() == NodeKind::ListItemMarkerBox
+            && let Some(marker) = self.parent_computed_values_view_if_styled()
+            && marker.content_keyword_is_normal()
+        {
+            facts.auto_content_size = facts.auto_content_size.for_marker(marker);
+        }
         // NB: The explicit intrinsic inner inline size already resolves against computed lengths, so it replaces the
         //     natural inline size after zoom, including the natural size that an <svg> root negotiates.
         if node_may_have_replaced_content_facts(self.data())
@@ -1102,7 +1228,7 @@ impl<'pass> NodeFacts<'pass> {
             .pass
             .replaced_content_facts(self.node)
             .expect("replaced content facts were not synced to the arena before layout");
-        if facts.include_number_stepper && !self.node_has_size_containment() {
+        if facts.include_number_stepper && !self.has_explicit_contained_inline_size() {
             let decoration = self.number_stepper_inline_size();
             if self
                 .computed_values_view_if_styled()
@@ -1172,7 +1298,7 @@ impl<'pass> NodeFacts<'pass> {
         if size_contained && !is_document_element_box {
             return facts;
         }
-        let (width, height, aspect_ratio) = super::svg_formatting_context::svg_root_natural_size(&self.pass, self.node);
+        let (width, height, aspect_ratio) = super::svg_formatting_context::svg_root_natural_size(self.pass, self.node);
         // An <object> showing the document is sized from what its <svg> document element would be
         // without size containment.
         if is_document_element_box {
@@ -1246,6 +1372,11 @@ impl<'pass> NodeFacts<'pass> {
         has_element_fact(self.data(), ElementFact::IsHtmlSelectElement)
     }
 
+    /// A select box that renders as a drop-down box, showing its selected option's label next to a chevron icon.
+    pub(crate) fn is_drop_down_select_box(&self) -> bool {
+        has_element_fact(self.data(), ElementFact::IsDropDownSelectElement)
+    }
+
     pub(crate) fn is_range_input_box(&self) -> bool {
         self.data().kind.get() == NodeKind::RangeInputBox
     }
@@ -1275,6 +1406,11 @@ impl<'pass> NodeFacts<'pass> {
     pub(crate) fn is_absolutely_positioned(&self) -> bool {
         self.computed_values_view_if_styled()
             .is_some_and(|style| style.is_absolutely_positioned())
+    }
+
+    pub(super) fn is_leading_static_position_marker(&self) -> bool {
+        self.style.is_some_and(style_is_inline_level_abspos)
+            && self.parent_data().is_some_and(node_positions_leading_static_markers)
     }
 
     pub(crate) fn is_fixed_position(&self) -> bool {
@@ -1329,10 +1465,12 @@ impl<'pass> NodeFacts<'pass> {
             return false;
         }
         let data = self.data();
-        let Some(parent) = self.parent_data() else {
+        let parent = data.parent.get();
+        if parent.is_invalid() {
             return false;
-        };
-        let parent_is_inline_flow = self.parent_computed_values_view_if_styled().is_some_and(|style| {
+        }
+        let (parent, parent_style) = self.pass.row_and_style(parent);
+        let parent_is_inline_flow = parent_style.is_some_and(|style| {
             let display = style.display();
             display.is_inline_outside() && display.is_flow_inside()
         });
@@ -1419,7 +1557,7 @@ impl<'pass> NodeFacts<'pass> {
     }
 
     pub(crate) fn is_anchor_candidate(&self) -> bool {
-        self.pass.arena().node_is_anchor_candidate(self.node)
+        self.pass.arena().node_is_anchor_candidate(self.node, self.data())
     }
 
     pub(crate) fn can_have_children(&self) -> bool {
@@ -1473,9 +1611,8 @@ impl<'pass> NodeFacts<'pass> {
         has_flag(self.data(), NodeFlag::UsesButtonLayout)
     }
 
-    /// Whether the box is generated for a MathML element whose tag name selects a MathML layout algorithm.
     pub(crate) fn uses_math_layout(&self) -> bool {
-        self.pass.arena().math_layout_kind(self.node).uses_math_layout()
+        self.pass.arena().uses_math_layout(self.node)
     }
 
     // https://drafts.csswg.org/css2/#propdef-vertical-align
@@ -1517,15 +1654,9 @@ impl<'pass> NodeFacts<'pass> {
         if data.kind.get() != NodeKind::FieldSetBox {
             return Node::INVALID;
         }
-        let mut child = data.first_child.get();
-        while !child.is_invalid() {
-            let child_data = self.pass.node_data(child);
-            if child_data.kind.get() == NodeKind::LegendBox
-                && !node_is_out_of_flow(child_data, self.pass.computed_values_view_if_styled(child))
-            {
-                return child;
-            }
-            child = child_data.next_sibling.get();
+        let child = data.first_child.get();
+        if !child.is_invalid() && self.pass.node_data(child).is_rendered_legend() {
+            return child;
         }
         Node::INVALID
     }
@@ -1537,19 +1668,19 @@ impl<'pass> NodeFacts<'pass> {
     }
 
     pub(crate) fn has_fieldset_content_wrapper(&self) -> bool {
-        let data = self.data();
-        if data.kind.get() != NodeKind::FieldSetBox {
-            return false;
+        self.fieldset_content_wrapper().is_some()
+    }
+
+    pub(crate) fn fieldset_content_wrapper(&self) -> Option<Node> {
+        if !self.is_fieldset_box() {
+            return None;
         }
-        let mut child = data.first_child.get();
-        while !child.is_invalid() {
-            let child_data = self.pass.node_data(child);
-            if node_is_fieldset_content_wrapper(child_data, self.pass.computed_values_view_if_styled(child)) {
-                return true;
-            }
-            child = child_data.next_sibling.get();
-        }
-        false
+        self.pass.children(self.node).find(|&child| {
+            node_is_fieldset_content_wrapper(
+                self.pass.node_data(child),
+                self.pass.computed_values_view_if_styled(child),
+            )
+        })
     }
 
     pub(crate) fn list_item_marker(&self) -> Node {
@@ -1597,8 +1728,33 @@ impl<'pass> NodeFacts<'pass> {
         self.replaced_content().auto_content_size
     }
 
+    /// A text control or a date and time input that lays out as the block container it is, sized by its content.
+    pub(crate) fn is_form_control_sized_by_its_content(&self) -> bool {
+        (node_may_have_replaced_content_facts(self.data()) && self.replaced_content().is_sized_by_its_fields)
+            || ((self.is_text_input() || self.data().kind.get() == NodeKind::TextAreaBox)
+                && node_style_view(self.data()).is_some_and(style_sizes_field_to_content))
+    }
+
+    pub(crate) fn has_default_size_under_containment(&self) -> bool {
+        node_may_have_replaced_content_facts(self.data()) && self.replaced_content().has_default_size_under_containment
+    }
+
     pub(crate) fn has_auto_content_box_size(&self) -> bool {
         node_has_auto_content_box_size(self.data())
+            && !(self.data().kind.get() == NodeKind::TextInputBox && self.replaced_content().is_sized_by_its_fields)
+    }
+
+    /// Whether containment sizes the box's inline axis from an explicit intrinsic inner size.
+    fn has_explicit_contained_inline_size(&self) -> bool {
+        node_style_view(self.data()).is_some_and(|style| {
+            let is_horizontal = style.writing_mode() == crate::css::css_enums::writing_mode::HORIZONTAL_TB;
+            (style_has_size_containment(style) || style_has_inline_size_containment(style))
+                && if is_horizontal {
+                    style.contain_intrinsic_width_has_length()
+                } else {
+                    style.contain_intrinsic_height_has_length()
+                }
+        })
     }
 
     pub(crate) fn node_has_size_containment(&self) -> bool {
@@ -1629,6 +1785,10 @@ impl<'pass> NodeFacts<'pass> {
 
     #[inline]
     pub(crate) fn has_preferred_aspect_ratio(&self) -> bool {
+        // Most boxes have neither a CSS ratio to validate nor a natural size to consult.
+        if !self.style().box_values().aspect_ratio.has_preferred_ratio && !self.may_have_replaced_content_facts() {
+            return false;
+        }
         self.preferred_aspect_ratio().is_some()
     }
 
@@ -1653,6 +1813,16 @@ impl<'pass> NodeFacts<'pass> {
     #[inline]
     pub(crate) fn default_preferred_height(&self) -> Option<CssPixels> {
         self.replaced_content().default_preferred_height
+    }
+
+    pub(crate) fn has_scrollable_overflow_for_sizing(&self) -> bool {
+        if let Some(wrapper) = self.fieldset_content_wrapper() {
+            return self
+                .pass
+                .computed_values_view_if_styled(wrapper)
+                .is_some_and(style_makes_scroll_container);
+        }
+        self.is_scroll_container()
     }
 
     pub(crate) fn is_scroll_container(&self) -> bool {
@@ -1877,6 +2047,7 @@ mod node_facts_tests {
             is_text_entry: true,
             include_number_stepper: false,
             applies_middle_ellipsis: false,
+            is_sized_by_its_fields: false,
         };
         let text_input = super::replaced_content_facts(NodeKind::TextInputBox, horizontal_style(), input);
         assert_eq!(auto_content_size(text_input), Some((160, 16)));
@@ -1896,9 +2067,18 @@ mod node_facts_tests {
             is_text_entry: false,
             include_number_stepper: false,
             applies_middle_ellipsis: false,
+            is_sized_by_its_fields: false,
         };
         let checkbox = super::replaced_content_facts(NodeKind::BlockContainer, primitive_style, checkbox_input);
         assert!(checkbox.default_preferred_width.is_none());
+        for kind in [NodeKind::CheckBox, NodeKind::RadioButton, NodeKind::BlockContainer] {
+            for style in [horizontal_style(), primitive_style] {
+                assert_eq!(
+                    super::replaced_content_facts(kind, style, checkbox_input),
+                    super::replaced_content_facts(kind, style, ReplacedContentInput::None),
+                );
+            }
+        }
     }
 
     #[test]
@@ -1908,6 +2088,7 @@ mod node_facts_tests {
             is_text_entry: true,
             include_number_stepper: false,
             applies_middle_ellipsis: false,
+            is_sized_by_its_fields: false,
         };
         for (maximum_advance, expected_width) in [(11, 20), (12, 28), (100, 36)] {
             let style = super::ReplacedContentStyle {
@@ -1957,7 +2138,7 @@ mod node_facts_tests {
         );
         assert!(without_size.auto_content_size.width.is_none() && without_size.auto_content_size.height.is_none());
         let contained_style = super::ReplacedContentStyle {
-            size_contained: Some((CssPixels::from_integer(5), CssPixels::default())),
+            size_contained: Some((Some(CssPixels::from_integer(5)), None)),
             ..horizontal_style()
         };
         let contained = super::replaced_content_facts(
@@ -1967,6 +2148,114 @@ mod node_facts_tests {
         );
         assert_eq!(auto_content_size(contained), Some((5, 0)));
     }
+}
+
+/// The bottom edge of the margin box of the absolutely positioned box `id`, where no ancestor that clips its overflow cuts
+/// it off. Only the chain of containing blocks from its own up to `root` or the viewport counts, as an ancestor that clips
+/// its overflow clips no box whose containing block is outside it, and the root's overflow and that of the viewport are
+/// those of the page itself.
+fn bottom_edge_of_positioned_box(rows: &impl PaintRead, id: NodeSlotId, root: NodeSlotId) -> CssPixels {
+    let border_box = crate::painting::paintable_geometry::first_fragment_border_box_rect(rows, id);
+    let (margin, _, _) = crate::painting::paintable_geometry::unbroken_box_model(rows, id);
+    let mut bottom = border_box.bottom() + margin.bottom;
+    let mut ancestor = rows.node_containing_block_if_live(id);
+    while let Some(containing_block) = ancestor {
+        if containing_block == root || rows.node_kind_if_live(containing_block) == Some(NodeKind::Viewport) {
+            break;
+        }
+        if rows.paintable_row_is_populated(containing_block)
+            && rows
+                .node_style_if_live(containing_block)
+                .is_some_and(|style| style.overflow_y() != crate::css::css_enums::overflow::VISIBLE)
+        {
+            let padding_box =
+                crate::painting::paintable_geometry::first_fragment_padding_box_rect(rows, containing_block);
+            bottom = bottom.min(padding_box.bottom());
+        }
+        ancestor = rows.node_containing_block_if_live(containing_block);
+    }
+    bottom
+}
+
+/// The position of the box `id`, which is static for a text node.
+fn position_of(rows: &impl PaintRead, id: NodeSlotId) -> Option<u8> {
+    let row = rows.node(id)?;
+    (!kind_is_text(row.kind())).then(|| node_position(row.style()))
+}
+
+/// Whether the box `id` is a fixed box that the viewport contains, or is in one.
+fn is_in_viewport_fixed_box(rows: &impl PaintRead, id: NodeSlotId, root: NodeSlotId) -> bool {
+    let mut ancestor = Some(id);
+    while let Some(box_id) = ancestor.filter(|&box_id| box_id != root) {
+        let containing_block = rows.node_containing_block_if_live(box_id);
+        if position_of(rows, box_id) == Some(crate::css::css_enums::positioning::FIXED)
+            && containing_block.is_some_and(|block| rows.node_kind_if_live(block) == Some(NodeKind::Viewport))
+        {
+            return true;
+        }
+        ancestor = containing_block;
+    }
+    false
+}
+
+/// Writes the size that the document's content asks for to `size` and returns true, or returns false if no layout
+/// measured it or the document element, whose style node is `document_element`, has no committed box. The width is the
+/// inline size the last full layout measured.
+#[unsafe(no_mangle)]
+pub extern "C" fn render_state_size_of_content(
+    host: &crate::render_state::DocumentHost,
+    read: &crate::render_state::BegunRead,
+    document_element: u32,
+    size: &mut crate::layout::FfiCssPixelSize,
+) -> bool {
+    let Some(width) = super::shell_reads::read_arena(host, read, (), |arena, ()| arena.content_inline_size()) else {
+        return false;
+    };
+    let identities = host.row_identities(read);
+    let Some(root) = crate::css::style::tree::StyleNodeID::from_raw(document_element)
+        .and_then(|style_node| identities.bound_row(style_node))
+        .filter(|&row| identities.shell_facts(row).is_some())
+    else {
+        return false;
+    };
+    let height = host.read_rows(read, true, |rows| {
+        if !rows.paintable_row_is_populated(root) {
+            return None;
+        }
+
+        // NB: The content's height is that of the document element's margin box, and of what overflows it, which is in
+        //     the coordinates of the document as well. The viewport is not part of it, so that a page whose content
+        //     shrinks asks for less.
+        let border_box = crate::painting::paintable_geometry::first_fragment_border_box_rect(rows, root);
+        let (margin, _, _) = crate::painting::paintable_geometry::unbroken_box_model(rows, root);
+        let mut bottom = border_box.bottom() + margin.bottom;
+        if let Some(overflow) = crate::painting::paintable_geometry::scrollable_overflow_rect(rows, root) {
+            bottom = bottom.max(overflow.bottom());
+        }
+
+        // The overflow leaves out some absolutely positioned boxes, so the content reaches at least as far down as their
+        // margin boxes do in the document, as far as they show. The width that layout measured has them already.
+        rows.for_each_node_in_layout_subtree_in_pre_order_with_pruning(root, |id| {
+            let position = position_of(rows, id);
+            let is_absolutely_positioned = position == Some(crate::css::css_enums::positioning::ABSOLUTE)
+                || position == Some(crate::css::css_enums::positioning::FIXED);
+            // NB: A fixed box that the viewport contains is placed in the viewport, whose size this is to give, so
+            //     neither it nor what it contains is part of the content, as in the document's scrollable overflow.
+            if is_absolutely_positioned
+                && rows.paintable_row_is_populated(id)
+                && !is_in_viewport_fixed_box(rows, id, root)
+            {
+                bottom = bottom.max(bottom_edge_of_positioned_box(rows, id, root));
+            }
+            true
+        });
+        Some(bottom)
+    });
+    let Some(height) = height else {
+        return false;
+    };
+    *size = crate::layout::FfiCssPixelSize { width, height };
+    true
 }
 
 /// Writes the natural size of the document's `<svg>` document element as its last layout

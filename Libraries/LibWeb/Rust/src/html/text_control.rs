@@ -17,6 +17,7 @@
 use core::cell::Cell;
 use core::ptr::NonNull;
 
+use crate::css::style::language_inputs;
 use crate::dom::character_data;
 use crate::dom::element_objects::HTML_ELEMENT_PAYLOAD_OFFSET;
 use crate::dom::hooks;
@@ -28,14 +29,13 @@ use crate::dom::strings::StringField;
 use crate::dom::strings::units_equal;
 use crate::dom::strings::units_slice;
 use crate::editing::history;
+use crate::html::focus::{RequestedFocusVisibility, ScrollIntoViewOnFocus, focus};
 use crate::html::input::InputException;
 use crate::html::input_state;
 use crate::html::input_state::INPUT_FACT_HAS_SELECTABLE_TEXT;
 use crate::html::input_state::INPUT_FACT_SELECT_APPLIES;
 use crate::html::input_state::INPUT_FACT_SELECTION_APPLIES;
 use crate::html::input_state::INPUT_FACT_SELECTION_DIRECTION_APPLIES;
-use crate::html::presentational_hints::attribute_in_no_namespace;
-use crate::html::presentational_hints::equals_ignoring_case;
 use crate::html::text_area;
 use crate::stage::MainThread;
 
@@ -82,6 +82,9 @@ pub const INPUT_INDETERMINATE: u16 = 1 << 5;
 /// Whether the API value of a textarea element differs from its raw value, which it does where the raw value holds a
 /// CR.
 pub const TEXT_AREA_API_VALUE_DIFFERS: u16 = 1 << 6;
+/// Whether the picker of an input element that supports one is open, which C++ sets as it opens and closes it. Only an
+/// input element has it, so it shares its bit with TEXT_AREA_API_VALUE_DIFFERS.
+pub const INPUT_PICKER_IS_OPEN: u16 = 1 << 6;
 /// Whether the element keeps an inline coordinate for moves of the selection end to other lines.
 pub const TEXT_CONTROL_HAS_LINE_MOVE_INLINE_COORDINATE: u16 = 1 << 7;
 /// https://w3c.github.io/selection-api/#dfn-has-scheduled-selectionchange-event
@@ -190,6 +193,21 @@ pub(crate) fn text_node(text_control: &NodeRef) -> Option<NodeRef> {
     }
 }
 
+/// Points the text node of `text_control`, an input or textarea element, at `text_node`.
+pub(crate) fn set_text_node(text_control: NodeRef, text_node: Option<NodeRef>) {
+    assert!(is_text_control(&text_control));
+    // SAFETY: As for text_node() above. The field is a GC::Ptr, which takes no write barrier, and the element keeps the
+    //         node alive from here on, as it visits the field.
+    unsafe {
+        NonNull::from(text_control.cell())
+            .cast::<u8>()
+            .add(TEXT_CONTROL_TEXT_NODE_OFFSET)
+            .cast::<Cell<Option<NonNull<NodeCell>>>>()
+            .as_ref()
+            .set(text_node.map(|node| NonNull::from(node.cell())));
+    }
+}
+
 impl TextControlCore {
     #[inline(always)]
     pub(crate) fn has(&self, flag: u16) -> bool {
@@ -260,7 +278,7 @@ pub(crate) fn relevant_value(main_thread: &mut MainThread<'_>, text_control: Nod
 }
 
 /// The length of the relevant value of `text_control`, which only a value that C++ works out needs a copy of.
-fn relevant_value_length(main_thread: &mut MainThread<'_>, text_control: NodeRef) -> usize {
+pub(crate) fn relevant_value_length(main_thread: &mut MainThread<'_>, text_control: NodeRef) -> usize {
     if text_control.class_id() == NodeClassId::HTMLTextAreaElement {
         return text_area::api_value_length(text_control);
     }
@@ -298,8 +316,7 @@ fn replace_range_of_relevant_value(
 /// Sets the data of `text_node`, a Text node, to `data`, as its data setter does.
 pub(crate) fn set_text_node_data(main_thread: &mut MainThread<'_>, text_node: NodeRef, data: &ak::Utf16String) {
     let length = text_node.read(main_thread).data().units().len();
-    // SAFETY: The string lives for the call.
-    let data_string = unsafe { crate::dom::strings::BorrowedString::from_raw(data.raw_identity()) };
+    let data_string = crate::dom::strings::BorrowedString::of(data);
     // NB: Since the offset is 0, it can never be above data's length, so this can never throw.
     let replaced = character_data::replace_data(main_thread, text_node, 0, length, data.as_units(), Some(data_string));
     debug_assert!(replaced);
@@ -322,58 +339,37 @@ pub(crate) fn set_user_validity(main_thread: &mut MainThread<'_>, text_control: 
 /// What changing the relevant value of `text_control` does to its selection and its directionality.
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-textarea/input-relevant-value
 pub(crate) fn relevant_value_was_changed(main_thread: &mut MainThread<'_>, text_control: NodeRef) {
-    let has_auto_dir = text_control
-        .read(main_thread)
-        .as_element()
-        .and_then(|element| attribute_in_no_namespace(element, "dir"))
-        .is_some_and(|dir| equals_ignoring_case(dir.units(), "auto"));
-    if has_auto_dir {
-        hooks::text_control_step(
-            main_thread,
-            text_control,
-            TextControlStep::InvalidateStyleAfterDirectionalityChange,
-            false,
-            SelectionSource::ValueChange,
-        );
+    if crate::html::directionality::has_auto_directionality(main_thread, text_control) {
+        language_inputs::invalidate_style_after_directionality_change(main_thread, text_control);
     }
 
     let core = text_control_core(&text_control);
     core.set(TEXT_CONTROL_HAS_LINE_MOVE_INLINE_COORDINATE, false);
-    let relevant_value_length = relevant_value_length(main_thread, text_control);
-    // NB: The length truncates to the width of the offsets, as it did in C++.
-    #[expect(clippy::cast_possible_truncation, reason = "the offsets are 32 bits wide")]
-    let clamped_length = relevant_value_length as u32;
-    let start = core.selection_start.get();
-    let end = core.selection_end.get();
 
     // 1. If the element has a selection:
-    // NB: A selection the user extended backward has its start past its end.
-    if start != end {
-        // 1. If the start of the selection is now past the end of the relevant value, set it to the end of the relevant
-        //    value.
-        if start as usize > relevant_value_length {
-            core.selection_start.set(clamped_length);
-        }
-
-        // 2. If the end of the selection is now past the end of the relevant value, set it to the end of the relevant
-        //    value.
-        if end as usize > relevant_value_length {
-            core.selection_end.set(clamped_length);
-        }
-
-        // 3. If the user agent does not support empty selection, and both the start and end of the selection are now
-        //    pointing to the end of the relevant value, then instead set the element's text entry cursor position to
-        //    the end of the relevant value, removing any selection.
-        // NOTE: We support empty selections.
-        return;
-    }
-
+    // 1. If the start of the selection is now past the end of the relevant value, set it to the end of the relevant
+    //    value.
+    // 2. If the end of the selection is now past the end of the relevant value, set it to the end of the relevant
+    //    value.
+    // 3. If the user agent does not support empty selection, and both the start and end of the selection are now
+    //    pointing to the end of the relevant value, then instead set the element's text entry cursor position to
+    //    the end of the relevant value, removing any selection.
+    // NOTE: We support empty selections.
     // 2. Otherwise, the element must have a text entry cursor position position. If it is now past the end of the
     //    relevant value, set it to the end of the relevant value.
-    // NB: With no selection, the start and the end of the selection both hold the text entry cursor position.
-    if start as usize > relevant_value_length {
-        core.selection_start.set(clamped_length);
-        core.selection_end.set(clamped_length);
+    // NB: A collapsed selection stores the cursor position in both offsets. Clamp each offset independently
+    //     so this also handles backward selections.
+    let start = core.selection_start.get();
+    let end = core.selection_end.get();
+    if start == 0 && end == 0 {
+        return;
+    }
+    let length = u32::try_from(relevant_value_length(main_thread, text_control)).unwrap_or(u32::MAX);
+    if start > length {
+        core.selection_start.set(length);
+    }
+    if end > length {
+        core.selection_end.set(length);
     }
 }
 
@@ -419,16 +415,17 @@ pub(crate) fn set_the_selection_range(
     //    the code unit at the startth position (in logical order) and ending with the code unit at the (end-1)th
     //    position. Arguments greater than the length of the relevant value of the text control (including the special
     //    value infinity) must be treated as pointing at the end of the text control.
-    // NB: The length truncates to the width of the offsets, as it did in C++.
-    #[expect(clippy::cast_possible_truncation, reason = "the offsets are 32 bits wide")]
-    let relevant_value_length = relevant_value_length(main_thread, text_control) as u32;
-    let mut new_selection_start = start.min(relevant_value_length);
-    let mut new_selection_end = end.min(relevant_value_length);
+    // OPTIMIZATION: A range ending at zero is empty regardless of the value length.
+    let mut new_selection_end = if end == 0 {
+        0
+    } else {
+        end.min(u32::try_from(relevant_value_length(main_thread, text_control)).unwrap_or(u32::MAX))
+    };
 
     //    If end is less than or equal to start, then the start of the selection and the end of the selection must both
     //    be placed immediately before the character with offset end. In UAs where there is no concept of an empty
     //    selection, this must set the cursor to be just before the character with offset end.
-    new_selection_start = new_selection_start.min(new_selection_end);
+    let mut new_selection_start = start.min(new_selection_end);
 
     // NB: The core holds the anchor and the focus of the selection. The focus of a backward selection is its start, so
     //     that the user extends it from there.
@@ -437,6 +434,11 @@ pub(crate) fn set_the_selection_range(
     }
 
     let core = text_control_core(&text_control);
+    if source == SelectionSource::Dom && text_control.document().document_core().focused_area() == Some(text_control) {
+        crate::editing::document_editing::ensure_editing(&text_control.document())
+            .focused_control_selection_set_by_script
+            .set(true);
+    }
     let mut was_modified =
         core.selection_start.get() != new_selection_start || core.selection_end.get() != new_selection_end;
     core.selection_start.set(new_selection_start);
@@ -511,12 +513,11 @@ pub(crate) fn select(main_thread: &mut MainThread<'_>, text_control: NodeRef) {
 
     // INTEROP: select() also focuses the control, without scrolling it into view. Sites rely on this to focus an
     //          input, e.g. Instagram's search box.
-    hooks::text_control_step(
+    focus(
         main_thread,
         text_control,
-        TextControlStep::FocusWithoutScrolling,
-        false,
-        SelectionSource::Dom,
+        ScrollIntoViewOnFocus::No,
+        RequestedFocusVisibility::Unspecified,
     );
 
     // AD-HOC: Focus event handlers may have changed the control's type, so check step 1 again.
@@ -955,9 +956,7 @@ pub(crate) fn selected_text_for_stringifier(
 /// The element must be a live input or textarea element, and the call must be made on the main thread.
 unsafe fn text_control_entry(element: &NodeCell) -> (MainThread<'static>, NodeRef) {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (main_thread, element) = unsafe { main_thread_and_node(element) };
     (main_thread, element)
 }
 
@@ -972,18 +971,6 @@ pub unsafe extern "C" fn rust_html_text_control_relevant_value(text_control: &No
     // SAFETY: Guaranteed by the caller.
     let (mut main_thread, text_control) = unsafe { text_control_entry(text_control) };
     relevant_value(&mut main_thread, text_control).into_raw()
-}
-
-/// Runs what changing the relevant value of `text_control`, an input or textarea element, does, for C++.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_text_control_relevant_value_was_changed(text_control: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, text_control) = unsafe { text_control_entry(text_control) };
-    relevant_value_was_changed(&mut main_thread, text_control);
 }
 
 /// Sets the selection range of `text_control`, an input or textarea element, where `has_start` and `has_end` say
@@ -1012,37 +999,6 @@ pub unsafe extern "C" fn rust_html_text_control_set_the_selection_range(
         direction,
         source,
     );
-}
-
-/// Runs setRangeText() for `text_control`, an input or textarea element, from its step 2, with the string whose raw
-/// reference `replacement` passes in, for C++. Answers false where that throws an "IndexSizeError" DOMException.
-///
-/// # Safety
-///
-/// The element must be live, `replacement` a raw reference to a string, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_text_control_set_range_text(
-    text_control: &NodeCell,
-    replacement: usize,
-    start: u32,
-    end: u32,
-    selection_mode: SelectionMode,
-    selection_source: SelectionSource,
-) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, text_control) = unsafe { text_control_entry(text_control) };
-    // SAFETY: The caller passes one reference to the string.
-    let replacement = unsafe { ak::Utf16String::from_raw_owned(replacement) };
-    set_range_text(
-        &mut main_thread,
-        text_control,
-        &replacement,
-        start,
-        end,
-        selection_mode,
-        selection_source,
-    )
-    .is_ok()
 }
 
 /// The selected text of `text_control`, an input or textarea element, for the stringifier of the selection, which

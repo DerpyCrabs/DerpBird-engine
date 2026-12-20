@@ -32,6 +32,7 @@
 #include <LibWebView/Forward.h>
 #include <LibWebView/NavigationParams.h>
 #include <LibWebView/OngoingNavigation.h>
+#include <LibWebView/PageCoverHold.h>
 #include <LibWebView/PartitionedRequestServerClient.h>
 #include <LibWebView/RequestServerManager.h>
 #include <LibWebView/WebContentPage.h>
@@ -80,11 +81,17 @@ public:
     RefPtr<NavigationParamsCreation> const& navigation_params_creation() const { return m_navigation_params_creation; }
     RefPtr<WebContentPage> const& page_to_populate() const { return m_page_to_populate; }
     RefPtr<CanonicalDocument> take_populated_document();
+    CanonicalDocument const* populated_document() const { return m_populated_document; }
+    CanonicalDocument* populated_document() { return m_populated_document; }
     // Whether the completed population left historyEntry's document null.
     bool creates_no_document() const { return !m_document_content.has_value(); }
     void cancel();
     // The origin of the document that started the navigation, if any.
     Optional<URL::Origin> const& source_origin() const { return m_source_origin; }
+    // The origin of the document that created the history entry, which stays the same however often the entry is
+    // populated, and the origin that content scripts match in place of an opaque one.
+    Optional<URL::Origin> const& creator_origin() const { return m_creator_origin; }
+    String const& creator_content_script_precursor() const { return m_creator_content_script_precursor; }
 
     // Building the response's descriptor left the end of its WebDriver BiDi events, in the context given, to the
     // process that takes the result. The loader reports that end as a fetch error if it lets go of the response first.
@@ -120,6 +127,8 @@ public:
     Web::HTML::NavigationPopulationRequest const& request() const { return m_request; }
     NavigationPopulationResult const& result() const;
     Web::HTML::HistoryEntryUpdates const& history_entry_updates() const { return result().history_entry_updates; }
+    // The URL that the response came from after redirects, once it has one.
+    Optional<URL::URL> response_url() const { return m_result.has_value() ? m_result->history_entry_updates.url : Optional<URL::URL> {}; }
     Web::HTML::NavigationPopulation take_population();
     // A host that refused the population before adopting its response body leaves the response's end to the loader.
     void did_refuse_handoff_before_adopting_response_body();
@@ -183,9 +192,12 @@ private:
     RefPtr<WebContentPage> m_population_page;
     RefPtr<WebContentPage> m_source_page;
     Optional<URL::Origin> m_source_origin;
+    Optional<URL::Origin> m_creator_origin;
+    String m_creator_content_script_precursor;
     RefPtr<CanonicalDocumentState> m_document_state;
     RefPtr<CanonicalDocument> m_populated_document;
     RefPtr<WebContentPage> m_page_to_populate;
+    RefPtr<PageCoverHold> m_page_cover_hold;
 };
 
 // Reports a violation of a navigation response's policy in the process hosting the navigable's active document.

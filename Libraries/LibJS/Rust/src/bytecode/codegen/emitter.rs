@@ -6,7 +6,9 @@
 
 //! What the emission core writes instructions with, and what it leaves when it is done.
 
+use super::ConstantTable;
 use crate::bytecode::executable_data::{ExceptionHandler, StrictRange};
+use crate::bytecode::operand::IdentifierTableIndex;
 use crate::bytecode::operand::Operand;
 use crate::bytecode::operand::OperandType;
 use crate::layout::buffer::BlockSlice;
@@ -17,6 +19,8 @@ pub struct AssembledBytecode {
     pub bytecode: BlockSlice<u8>,
     pub strict_ranges: Box<[StrictRange]>,
     pub source_map: BlockSlice<u8>,
+    /// See `ExecutableData::binding_names()`.
+    pub binding_names: Box<[IdentifierTableIndex]>,
     pub exception_handlers: Box<[ExceptionHandler]>,
     pub number_of_registers: u32,
     /// One past the highest `Operand::argument` index referenced by any
@@ -40,31 +44,34 @@ pub(super) struct OperandPosition {
 /// What the generated encoder writes an instruction with: the bytes of its block, and the notes for `finish()`.
 pub struct BlockEncoder<'a> {
     pub bytes: &'a mut Vec<u8>,
+    pub(crate) constants: &'a ConstantTable,
+    /// An instruction with an already bound target uses its loop variant, if it has one.
+    pub(crate) is_back_edge: bool,
     operand_positions: &'a mut Vec<OperandPosition>,
     label_positions: &'a mut Vec<u32>,
     /// One past the highest argument that an instruction refers to so far.
     number_of_arguments: &'a mut u32,
-    /// The register to note the position of the first time it comes up.
-    watched: Operand,
-    pub(super) watched_position: u32,
+    pub(super) destination: Option<OperandPosition>,
 }
 
 impl<'a> BlockEncoder<'a> {
     #[inline(always)]
     pub(super) fn for_stream(
         bytes: &'a mut Vec<u8>,
+        constants: &'a ConstantTable,
         operand_positions: &'a mut Vec<OperandPosition>,
         label_positions: &'a mut Vec<u32>,
         number_of_arguments: &'a mut u32,
-        watched: Operand,
+        is_back_edge: bool,
     ) -> Self {
         Self {
             bytes,
+            constants,
             operand_positions,
             label_positions,
             number_of_arguments,
-            watched,
-            watched_position: u32::MAX,
+            is_back_edge,
+            destination: None,
         }
     }
 }
@@ -76,10 +83,6 @@ impl BlockEncoder<'_> {
     pub fn operand(&mut self, operand: Operand, offset: usize) -> u32 {
         match operand.operand_type() {
             OperandType::Register => {
-                if operand == self.watched {
-                    self.watched = Operand::invalid();
-                    self.watched_position = u32_from_usize(self.bytes.len() + offset);
-                }
                 if operand.index() >= FIRST_WIDE_SLOT {
                     self.note_operand(offset, operand);
                 }
@@ -91,6 +94,14 @@ impl BlockEncoder<'_> {
             OperandType::Local | OperandType::Constant => self.note_operand(offset, operand),
         }
         operand.raw()
+    }
+
+    #[inline(always)]
+    pub fn note_destination(&mut self, operand: Operand, offset: usize) {
+        self.destination = Some(OperandPosition {
+            offset: u32_from_usize(self.bytes.len() + offset),
+            operand,
+        });
     }
 
     #[inline(always)]

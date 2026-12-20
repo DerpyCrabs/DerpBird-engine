@@ -23,11 +23,15 @@ impl Clone for CppCell {
 /// The C++ classes of the cells that LibWeb's C++ code lends the exports of the crate, which name the class of a
 /// LentCppCell.
 pub(crate) mod cpp_class {
+    pub(crate) use libweb_rust::dom::node_class::node_classes::{Document, Element, Node};
+
     /// A GC::Cell of any class, which the code that the export hands it to does not rely on.
     pub(crate) enum Cell {}
 
     /// A GC::Function<void()> that runs an abort algorithm.
     pub(crate) enum AbortAlgorithm {}
+    /// A GC::Function<void(double)> that runs with the animation frame callbacks of a Window.
+    pub(crate) enum AnimationFrameSteps {}
     /// A Fetch::Fetching::BodyStreamPullSource.
     pub(crate) enum BodyStreamPullSource {}
     /// A GC::Function<void(ByteBuffer)>, a Streams::ReadableStreamDefaultReader::SuccessSteps.
@@ -42,10 +46,6 @@ pub(crate) mod cpp_class {
     pub(crate) enum CSSStyleProperties {}
     /// A CSS::CSSStyleSheet.
     pub(crate) enum CSSStyleSheet {}
-    /// A DOM::Document.
-    pub(crate) enum Document {}
-    /// A DOM::Element.
-    pub(crate) enum Element {}
     /// An HTML::EnvironmentSettingsObject.
     pub(crate) enum EnvironmentSettingsObject {}
     /// A DOM::Event.
@@ -60,12 +60,16 @@ pub(crate) mod cpp_class {
     pub(crate) enum FetchController {}
     /// A WebIDL::NativeCallbackSteps, a GC::Function<void(DOM::Event*)>.
     pub(crate) enum NativeCallbackSteps {}
-    /// A DOM::Node.
-    pub(crate) enum Node {}
+    /// An HTML::NavigationParams.
+    pub(crate) enum NavigationParams {}
     /// A GC::Function<GC::Ref<WebIDL::Promise>()>, a Streams::PullAlgorithm.
     pub(crate) enum PromiseAlgorithm {}
+    /// A WebRTC::RTCPeerConnection.
+    pub(crate) enum RTCPeerConnection {}
     /// A Streams::ReadRequest.
     pub(crate) enum ReadRequest {}
+    /// An HTML::RemoteWindow.
+    pub(crate) enum RemoteWindow {}
     /// A Fetch::Infrastructure::ResponseView.
     pub(crate) enum ResponseView {}
     /// A GC::Function<void()> that streams run.

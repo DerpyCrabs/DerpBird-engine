@@ -56,6 +56,7 @@ from Generators.libweb_bindings.includes import GeneratedIncludes
 from Generators.libweb_bindings.operations import bindings_operation_call
 from Generators.libweb_bindings.operations import bindings_wrapper_header_for_operation
 from Generators.libweb_bindings.operations import implementation_operation_call
+from Generators.libweb_bindings.property_keys import rust_property_key
 from Generators.libweb_bindings.realms import cpp_steps_settings_object_realm
 from Generators.libweb_bindings.rust_names import rust_identifier
 from Generators.libweb_bindings.rust_names import rust_local_name
@@ -69,11 +70,11 @@ from Generators.libweb_bindings.rust_types import has_cpp_steps
 from Generators.libweb_bindings.rust_types import holds_dom_node_handles
 from Generators.libweb_bindings.rust_types import inheriting_interfaces
 from Generators.libweb_bindings.rust_types import is_constructor_implemented_in_rust
+from Generators.libweb_bindings.rust_types import is_event_interface
 from Generators.libweb_bindings.rust_types import is_sequence_of_cells
 from Generators.libweb_bindings.rust_types import is_window_proxy
 from Generators.libweb_bindings.rust_types import named_special_operations
 from Generators.libweb_bindings.rust_types import node_class_name
-from Generators.libweb_bindings.rust_types import range_interface_name
 from Generators.libweb_bindings.rust_types import runtime_union_type
 from Generators.libweb_bindings.rust_types import rust_any_interface_path
 from Generators.libweb_bindings.rust_types import rust_enumeration_path
@@ -475,16 +476,12 @@ def rust_core_slot_writes(
     if named_interface is not None:
         if receives_dom_node_handles(interface, context) and node_class_name(named_interface, context) is not None:
             return [f"slots[{offset}] = {expression}.as_ptr() as u64;"]
-        if receives_dom_node_handles(interface, context) and range_interface_name(named_interface, context) is not None:
-            raise UnsupportedByRustBindings(
-                f"{what} has the range type {idl_type}, which the C++ steps do not read yet"
-            )
         # NB: The slot holds the Bindings::Wrappable that the wrapper wraps.
         return [f"slots[{offset}] = {expression}.cell_ptr().as_ptr() as u64;"]
     named_rust_interface = rust_interface(idl_type, context)
     if named_rust_interface is not None:
         inheriting = inheriting_interfaces(named_rust_interface, context)
-        if not inheriting:
+        if not inheriting or is_event_interface(named_rust_interface, context):
             return [f"slots[{offset}] = {expression}.as_ptr() as u64;"]
         # NB: The value is an object of the interface or of one that inherits from it, whose cell C++ holds as one of
         #     the interface.
@@ -587,13 +584,13 @@ def write_rust_cpp_steps_export_declaration(out: TextIO, interface: Interface, t
     """The declaration of the export, and the functions through which the bindings of the members call it. The type of
     the object that the members run on is None if only constructors call the export."""
     export = cpp_steps_export(interface)
-    # NB: The export receives a node, a range, an event target or an event as the start of its cell, and any other
-    #     object as the Bindings::Wrappable that its wrapper wraps, see cpp_receiver().
+    # NB: The export receives a node or an event target as the start of its cell, and any other object as the
+    #     Bindings::Wrappable that its wrapper wraps, see cpp_receiver().
     if this_type is None:
         pointer = None
-    elif this_type in ("DomNode", "DomEvent"):
+    elif this_type == "DomNode":
         pointer = "implementation.as_ptr()"
-    elif this_type in ("DomRange", "DomEventTarget"):
+    elif this_type == "DomEventTarget":
         pointer = "core::ptr::from_ref(implementation.cell()).cast_mut().cast()"
     elif this_type == "CppInterface":
         pointer = "implementation.cell_ptr().as_ptr()"
@@ -979,13 +976,8 @@ def cpp_receiver(interface: Interface, context: GenerationContext, includes: Gen
     cpp_class = fully_qualified_name_for_interface(interface)
     if node_class_name(interface, context) is not None:
         base = "DOM::Node"
-    elif range_interface_name(interface, context) is not None:
-        includes.add("LibWeb/DOM/AbstractRange.h")
-        base = "DOM::AbstractRange"
     elif interface.name == "EventTarget" or global_scope_event_target_flag(interface) is not None:
         base = "DOM::EventTarget"
-    elif interface.name == "Event":
-        base = "DOM::Event"
     else:
         includes.add("LibWeb/Bindings/Wrappable.h")
         # NB: The Rust bindings have checked that the wrapper is one of an object of the interface, and hand over the
@@ -1622,7 +1614,7 @@ def rust_cpp_steps_result(
             if words[{2 * index}] != 0 {{
                 let word = words[{2 * index + 1}];
                 let value = {member_value}?;
-                dictionary_object.create_data_property(cx.vm(), &libjs_rust::api::PropertyKey::from_utf8("{member.name}"), value, None, None)?;
+                dictionary_object.create_data_property(cx.vm(), {rust_property_key(member.name)}, value, None, None)?;
             }}"""
         return f"""{{
         // SAFETY: The C++ steps hand over a sequence of whether each member of the dictionary is present and the word

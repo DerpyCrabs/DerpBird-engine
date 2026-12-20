@@ -22,6 +22,7 @@ use crate::bindings::setlike::WorldEntries;
 use crate::bindings::structured_data::{Serializable, SerializationReader, SerializationWriter};
 use crate::bindings::world::{self, BrandedCallContext, StoredValue, ToWorldValue};
 use crate::bindings::{Exception, WebIdlResult};
+use crate::crypto::crypto_algorithms::hybrid_kem_kind_from_name;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -145,7 +146,7 @@ fn create_key_algorithm_object(cx: &BrandedCallContext<'_>, name: &Utf16String) 
     let object = create_dictionary_object(cx);
     object.create_data_property_or_throw(
         cx.vm(),
-        &PropertyKey::from_utf8("name"),
+        const { &PropertyKey::from_constant_string("name") },
         Value::from_string(PrimitiveString::create(cx.vm(), name.clone())),
     )?;
     Ok(object)
@@ -192,7 +193,7 @@ fn create_algorithm_object(cx: &BrandedCallContext<'_>, algorithm: &InternalAlgo
             )?;
             object.create_data_property_or_throw(
                 vm,
-                &PropertyKey::from_utf8("hash"),
+                const { &PropertyKey::from_constant_string("hash") },
                 Value::from_object(create_key_algorithm_object(cx, hash)?),
             )?;
             Ok(object)
@@ -210,7 +211,7 @@ fn create_algorithm_object(cx: &BrandedCallContext<'_>, algorithm: &InternalAlgo
             let object = create_key_algorithm_object(cx, name)?;
             object.create_data_property_or_throw(
                 vm,
-                &PropertyKey::from_utf8("length"),
+                const { &PropertyKey::from_constant_string("length") },
                 Value::from_i32(i32::from(*length)),
             )?;
             Ok(object)
@@ -219,12 +220,12 @@ fn create_algorithm_object(cx: &BrandedCallContext<'_>, algorithm: &InternalAlgo
             let object = create_key_algorithm_object(cx, name)?;
             object.create_data_property_or_throw(
                 vm,
-                &PropertyKey::from_utf8("hash"),
+                const { &PropertyKey::from_constant_string("hash") },
                 Value::from_object(create_key_algorithm_object(cx, hash)?),
             )?;
             object.create_data_property_or_throw(
                 vm,
-                &PropertyKey::from_utf8("length"),
+                const { &PropertyKey::from_constant_string("length") },
                 Value::from_f64(f64::from(*length)),
             )?;
             Ok(object)
@@ -233,7 +234,7 @@ fn create_algorithm_object(cx: &BrandedCallContext<'_>, algorithm: &InternalAlgo
             let object = create_key_algorithm_object(cx, name)?;
             object.create_data_property_or_throw(
                 vm,
-                &PropertyKey::from_utf8("length"),
+                const { &PropertyKey::from_constant_string("length") },
                 Value::from_f64(f64::from(*length)),
             )?;
             Ok(object)
@@ -580,12 +581,22 @@ impl Serializable for CryptoKey {
         ]
         .into_iter()
         .find_map(|(curve_name, curve)| (name == curve_name).then_some(curve));
+        let key_type = KEY_TYPE_VALUES[usize::from(r#type)];
+        let has_handle_of_another_type = match handle_tag {
+            HandleTag::HybridKemPublic => key_type != KeyType::Public,
+            HandleTag::HybridKemPrivate => key_type != KeyType::Private,
+            _ => false,
+        };
+        if has_handle_of_another_type {
+            return Err(data_clone_error(b"Invalid CryptoKey handle components"));
+        }
         let Ok(handle) = KeyHandle::from_stored(
             handle_tag,
             &buffers,
             has_ec_parameters.then_some(ec_parameters.as_slice()),
             has_ec_public_key,
             okp_curve,
+            hybrid_kem_kind_from_name(&name),
         ) else {
             return Err(data_clone_error(b"Invalid CryptoKey handle components"));
         };
@@ -599,7 +610,7 @@ impl Serializable for CryptoKey {
                 .map_err(Into::into);
         }
         public_exponent_bytes.extend_from_slice(public_exponent);
-        key.r#type.set(Some(KEY_TYPE_VALUES[usize::from(r#type)]));
+        key.r#type.set(Some(key_type));
         key.extractable.set(extractable);
         key.set_algorithm(match algorithm_type {
             ALGORITHM_KEY => InternalAlgorithmData::Key { name },

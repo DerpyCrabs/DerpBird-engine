@@ -414,7 +414,7 @@ fn sizing_directives_match_ignoring_unobserved(
         outer_float_intrusion_before_list_item_children,
         treat_block_axis_percentage_insets_as_auto_beyond_root,
         math_stretch_size_constraint,
-        root_is_measured_for_its_content_block_size,
+        content_block_size_measurement,
         table_ignores_specified_block_size,
     } = *a;
     forced_content_block_size == b.forced_content_block_size
@@ -429,7 +429,7 @@ fn sizing_directives_match_ignoring_unobserved(
         && treat_block_axis_percentage_insets_as_auto_beyond_root
             == b.treat_block_axis_percentage_insets_as_auto_beyond_root
         && math_stretch_size_constraint == b.math_stretch_size_constraint
-        && root_is_measured_for_its_content_block_size == b.root_is_measured_for_its_content_block_size
+        && content_block_size_measurement == b.content_block_size_measurement
 }
 
 /// What must still be true for a stored entry to be replayed: the slot
@@ -448,8 +448,23 @@ pub(crate) struct FcRunCacheEntry {
     key: LayoutRequest,
     validity: FcRunCacheValidity,
     pub(super) result: formatting_context::LayoutResult,
-    last_used_at_layout_commit: std::sync::atomic::AtomicU64,
+    last_used_at_layout_commit: LastUse,
     structural_epoch_bumps_when_stored: u32,
+}
+
+// NB: The run cache keeps an entry for most boxes, so this keeps each entry in the allocator's 384 byte size class.
+const _: () = assert!(size_of::<FcRunCacheEntry>() <= 368);
+
+/// The layout commit an entry was last used at, as its low 32 bits.
+///
+/// OPTIMIZATION: An entry only asks how many commits ago it was used, which these bits tell while that is fewer than
+///               2^31 commits, and an entry unused for longer at worst looks recently used and stays a while longer.
+struct LastUse(std::sync::atomic::AtomicU32);
+
+impl LastUse {
+    fn at(layout_commit_count: u64) -> Self {
+        Self(std::sync::atomic::AtomicU32::new(layout_commit_count as u32))
+    }
 }
 
 /// A stored run a probe may take in place of running.
@@ -494,16 +509,27 @@ impl FcRunCacheEntry {
             || cells_at_probe(&self.result, probe).content_block_size == self.result.cells.content_block_size
     }
 
-    fn last_used_at_layout_commit(&self) -> u64 {
+    /// How many layout commits ago the entry was last used, at the commit `layout_commit_count`.
+    ///
+    /// NB: A render fork and its host share entries, so an entry may hold a stamp ahead of this count. That counts as
+    ///     used just now.
+    fn layout_commits_since_used(&self, layout_commit_count: u64) -> u32 {
+        let age = (layout_commit_count as u32).wrapping_sub(self.last_used_stamp()) as i32;
+        age.max(0) as u32
+    }
+
+    fn last_used_stamp(&self) -> u32 {
         self.last_used_at_layout_commit
+            .0
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn note_used_at_layout_commit(&self, layout_commit_count: u64) {
         // NB: Reused entries are read on many threads, so a write that changes nothing would still evict their line.
-        if self.last_used_at_layout_commit() != layout_commit_count {
+        if self.last_used_stamp() != layout_commit_count as u32 {
             self.last_used_at_layout_commit
-                .store(layout_commit_count, std::sync::atomic::Ordering::Relaxed);
+                .0
+                .store(layout_commit_count as u32, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -512,14 +538,14 @@ impl FcRunCacheEntry {
     }
 
     fn was_used_by_the_last_layout(&self, layout_commit_count: u64) -> bool {
-        self.last_used_at_layout_commit() + 1 >= layout_commit_count
+        self.layout_commits_since_used(layout_commit_count) <= 1
     }
 
     /// Whether the entry holds fragments and went unused for longer than an entry whose fragments the box did not
     /// commit survives.
     fn holds_fragments_unused_too_long(&self, layout_commit_count: u64) -> bool {
         self.holds_fragments()
-            && layout_commit_count.saturating_sub(self.last_used_at_layout_commit())
+            && u64::from(self.layout_commits_since_used(layout_commit_count))
                 > LAYOUT_COMMITS_AN_UNCOMMITTED_ENTRY_SURVIVES_UNUSED
     }
 
@@ -626,6 +652,7 @@ impl FcRunCacheStore {
             {
                 let first = sizer.arc_shallow(held);
                 if first != 0 {
+                    bytes += held.result.outcome.rare.as_deref().map_or(0, size_of_val);
                     entry(held, sizer);
                 }
                 bytes += first;
@@ -730,7 +757,7 @@ impl FcRunCacheStore {
         self.forget_inline_layout_damage(slot);
     }
 
-    pub(crate) fn note_inline_layout_damage(&mut self, box_: Node) {
+    pub(crate) fn note_inline_layout_damage(&mut self, box_: Node, changes: u32) {
         if !self.slot_holds_entries(box_.slot_index()) {
             return;
         }
@@ -742,10 +769,10 @@ impl FcRunCacheStore {
         if entry.generation != box_.generation() {
             *entry = InlineLayoutDamage {
                 generation: box_.generation(),
-                structural_epoch_bumps: 1,
+                structural_epoch_bumps: changes,
             };
         } else {
-            entry.structural_epoch_bumps = entry.structural_epoch_bumps.wrapping_add(1);
+            entry.structural_epoch_bumps = entry.structural_epoch_bumps.wrapping_add(changes);
         }
     }
 
@@ -930,7 +957,7 @@ fn shared_entry_in_allocation_of(
 }
 
 pub(super) fn run_root_validity(pass: &LayoutPass<'_>, box_: Node) -> FcRunCacheValidity {
-    let data = NodeFacts::new(pass, box_).data();
+    let data = pass.node_data(box_);
     FcRunCacheValidity {
         slot_generation: data.slot_generation.get(),
         fragment_cache_epoch: data.fragment_cache_epoch,
@@ -1105,9 +1132,7 @@ impl FcRunCacheAttempt {
                         key: key.clone(),
                         validity,
                         result,
-                        last_used_at_layout_commit: std::sync::atomic::AtomicU64::new(
-                            pass.arena().layout_commit_count(),
-                        ),
+                        last_used_at_layout_commit: LastUse::at(pass.arena().layout_commit_count()),
                         structural_epoch_bumps_when_stored: 0,
                     },
                     |entry| entry.holds_committed_fragments(pass.arena(), box_),
@@ -1127,7 +1152,7 @@ impl FcRunCacheAttempt {
             key: key.clone(),
             validity,
             result,
-            last_used_at_layout_commit: std::sync::atomic::AtomicU64::new(pass.arena().layout_commit_count()),
+            last_used_at_layout_commit: LastUse::at(pass.arena().layout_commit_count()),
             structural_epoch_bumps_when_stored: 0,
         };
         formatting_context::LayoutResultHandle::Stored(
@@ -1168,7 +1193,7 @@ pub(super) fn can_describe_run(
     // pass; scroll compensation compares chains that converge at the run root; and
     // anchor-size() resolves to None today, so inset properties are the only anchor
     // dependency a run can have.
-    !node_facts::has_flag(NodeFacts::new(pass, box_).data(), NodeFlag::InsetsUseAnchorFunctions)
+    !node_facts::has_flag(pass.node_data(box_), NodeFlag::InsetsUseAnchorFunctions)
 }
 
 #[cfg(test)]
@@ -1214,7 +1239,7 @@ mod tests {
         let mut root = fragment_tree::FragmentLink::for_test(Node::new(0, 1)).fragment;
         std::sync::Arc::get_mut(&mut root)
             .expect("a fresh fragment is not shared")
-            .children = vec![fragment_tree::FragmentLink::for_test(Node::new(1, 1))];
+            .children = Box::new([fragment_tree::FragmentLink::for_test(Node::new(1, 1))]);
         fragment_tree::RunRootFragment::propagating_nothing(root)
     }
 
@@ -1245,7 +1270,7 @@ mod tests {
                 },
                 residue: None,
             },
-            last_used_at_layout_commit: std::sync::atomic::AtomicU64::new(layout_commit_count),
+            last_used_at_layout_commit: LastUse::at(layout_commit_count),
             structural_epoch_bumps_when_stored: 0,
         }
     }
@@ -1551,6 +1576,7 @@ mod tests {
     #[test]
     fn queued_memo_invalidations_count_structural_changes_only_while_the_box_holds_entries() {
         use crate::layout::in_flow_block_cache::InFlowBlockCacheStore;
+        use crate::layout::layout_node_arena::AncestorInvalidation::{ContentChange, StructuralChanges};
         use crate::layout::memo_invalidations::MemoInvalidations;
         let mut store = FcRunCacheStore::for_test();
         let mut in_flow_block_cache = InFlowBlockCacheStore::default();
@@ -1559,7 +1585,7 @@ mod tests {
         let mut intrinsic_size_caches = crate::layout::layout_node_arena::IntrinsicSizeCaches::default();
         let node = Node::new(0, 1);
         let mut notes = MemoInvalidations::default();
-        notes.note_structural_inline_change(node);
+        notes.note_fragment_cache_epoch_bumped(node, StructuralChanges(1), false);
         notes.apply_to(
             &mut store,
             &mut in_flow_block_cache,
@@ -1575,9 +1601,9 @@ mod tests {
             nothing_is_committed,
         );
         let mut notes = MemoInvalidations::default();
-        notes.note_structural_inline_change(node);
-        notes.note_fragment_cache_epoch_bumped(node);
-        notes.note_structural_inline_change(node);
+        notes.note_fragment_cache_epoch_bumped(node, StructuralChanges(3), false);
+        notes.note_fragment_cache_epoch_bumped(node, ContentChange, false);
+        notes.note_fragment_cache_epoch_bumped(node, StructuralChanges(1), false);
         notes.apply_to(
             &mut store,
             &mut in_flow_block_cache,
@@ -1585,13 +1611,13 @@ mod tests {
             &mut prepared_inline_content,
             &mut intrinsic_size_caches,
         );
-        assert_eq!(store.structural_epoch_bumps_of(node), 2);
+        assert_eq!(store.structural_epoch_bumps_of(node), 4);
 
         let reused = Node::new(0, 2);
         let mut notes = MemoInvalidations::default();
-        notes.note_structural_inline_change(node);
+        notes.note_fragment_cache_epoch_bumped(node, StructuralChanges(1), false);
         notes.note_slot_freed(node.slot_index());
-        notes.note_structural_inline_change(reused);
+        notes.note_fragment_cache_epoch_bumped(reused, StructuralChanges(1), false);
         notes.apply_to(
             &mut store,
             &mut in_flow_block_cache,
@@ -1612,7 +1638,7 @@ mod tests {
             entry(at(300), 1, Some(root_with_a_descendant()), 0),
             nothing_is_committed,
         );
-        store.note_inline_layout_damage(box_);
+        store.note_inline_layout_damage(box_, 1);
         store.store(box_, entry(at(320), 3, None, 0), nothing_is_committed);
         let damaged_validity = FcRunCacheValidity {
             slot_generation: 1,
@@ -1625,7 +1651,7 @@ mod tests {
             damaged.key.input.available_space.inline_size,
             AvailableSize::definite(px(300))
         );
-        store.note_inline_layout_damage(box_);
+        store.note_inline_layout_damage(box_, 1);
         assert!(
             store
                 .structurally_damaged_entry(box_, damaged_validity, &at(300))

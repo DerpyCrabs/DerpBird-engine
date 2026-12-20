@@ -73,7 +73,16 @@ Optional<Role> ARIAMixin::role_or_default() const
 {
     if (auto role = role_from_role_attribute_value(); role.has_value())
         return role;
-    return to_element().default_role();
+    return default_role();
+}
+
+// NB: libweb_rust picks the default role, see Rust/src/html/aria_role.rs.
+Optional<Role> ARIAMixin::default_role() const
+{
+    auto role = DOM::RustFFI::AriaRole::alert;
+    if (!DOM::RustFFI::rust_element_default_role(&to_element(), &role))
+        return {};
+    return static_cast<Role>(role);
 }
 
 // https://www.w3.org/TR/wai-aria-1.2/#global_states
@@ -157,7 +166,7 @@ ENUMERATE_ARIA_ELEMENT_REFERENCING_ATTRIBUTES
             to_element().ensure_aria_rare_data().attribute = make<Vector<GC::Weak<DOM::Element>>>(*value); \
         }                                                                                                  \
         /* NB: The referenced elements are cached per DOM tree version. */                                 \
-        to_element().bump_dom_tree_version_for_attribute_change();                                         \
+        to_element().bump_dom_tree_version();                                                              \
     }
 ENUMERATE_ARIA_ELEMENT_LIST_REFERENCING_ATTRIBUTES
 #undef __ENUMERATE_ARIA_ATTRIBUTE

@@ -21,11 +21,9 @@ extern "C" {
 Promise* web_webidl_create_promise(HTML::EnvironmentSettingsObject&);
 HTML::EnvironmentSettingsObject* web_webidl_promise_relevant_settings_object(Promise const&);
 Promise* web_webidl_create_promise_resolved_with_undefined(HTML::EnvironmentSettingsObject&);
-Promise* web_webidl_create_promise_rejected_with_dom_exception(HTML::EnvironmentSettingsObject&, GC::Cell* exception);
+Promise* web_webidl_create_promise_rejected_with_dom_exception(HTML::EnvironmentSettingsObject&, DOMException* exception);
 void web_webidl_resolve_promise_with_undefined(Promise const&);
 void web_webidl_resolve_promise_with_boolean(Promise const&, bool value);
-void web_webidl_resolve_promise_with_null(Promise const&);
-void web_webidl_reject_promise_with_not_implemented_error(Promise const&, FlatPtr operation);
 void web_webidl_resolve_promise_with_rust_interface_objects(Promise const&, Bindings::InterfaceName, void* const* cells, size_t count);
 void web_webidl_resolve_promise_with_string(Promise const&, FlatPtr value);
 void web_webidl_reject_promise_with_string(Promise const&, FlatPtr reason);
@@ -38,12 +36,11 @@ void web_webidl_resolve_promise_with_promise(Promise const&, Promise const& valu
 void web_webidl_resolve_promise_with_wrappable(Promise const&, GC::Cell* wrappable);
 void web_webidl_resolve_promise_with_rust_interface_object(Promise const&, Bindings::InterfaceName, Bindings::RustInterfaceCell*);
 Promise* web_webidl_create_promise_resolved_with_wrappable(HTML::EnvironmentSettingsObject&, GC::Cell* wrappable);
-void web_webidl_reject_promise_with_dom_exception(HTML::EnvironmentSettingsObject*, Promise const&, GC::Cell* exception);
+void web_webidl_reject_promise_with_dom_exception(HTML::EnvironmentSettingsObject*, Promise const&, DOMException* exception);
 void web_webidl_reject_promise_with_simple_exception(HTML::EnvironmentSettingsObject*, Promise const&, SimpleExceptionType, FlatPtr message);
 Promise* web_webidl_create_promise_rejected_with_simple_exception(HTML::EnvironmentSettingsObject&, SimpleExceptionType, FlatPtr message);
 Promise* web_webidl_upon_fulfillment_with_undefined(Promise const&, GC::Function<void()>* steps);
 Promise* web_webidl_react_to_promise_with_undefined(Promise const&, GC::Function<void()>& on_fulfilled, GC::Function<void()>& on_rejected);
-void web_webidl_reject_promise_with_reason_of(Promise const&, Promise const& rejected_promise);
 void web_webidl_reject_promise_with_pending_exception(Promise const&);
 
 // Called by Libraries/LibWeb/Bindings/Rust/src/webidl/promise.rs.
@@ -91,7 +88,7 @@ GC::Ref<Promise> create_resolved_promise_for(DOM::Node const& node)
 // https://webidl.spec.whatwg.org/#a-promise-rejected-with
 GC::Ref<Promise> create_rejected_promise_for(HTML::EnvironmentSettingsObject& settings_object, GC::Ref<DOMException> exception)
 {
-    return *web_webidl_create_promise_rejected_with_dom_exception(settings_object, static_cast<GC::Cell*>(exception.ptr()));
+    return *web_webidl_create_promise_rejected_with_dom_exception(settings_object, exception.ptr());
 }
 
 GC::Ref<Promise> create_rejected_promise_for(HTML::EnvironmentSettingsObject& settings_object, SimpleException exception)
@@ -113,11 +110,6 @@ void resolve_promise(Promise const& promise)
 void resolve_promise_with_boolean(Promise const& promise, bool value)
 {
     web_webidl_resolve_promise_with_boolean(promise, value);
-}
-
-void resolve_promise_with_null(Promise const& promise)
-{
-    web_webidl_resolve_promise_with_null(promise);
 }
 
 void resolve_promise(Promise const& promise, Utf16String value)
@@ -153,12 +145,12 @@ void resolve_promise(Promise const& promise, Bindings::InterfaceName interface_n
 // https://webidl.spec.whatwg.org/#reject
 void reject_promise(HTML::EnvironmentSettingsObject& settings_object, Promise const& promise, GC::Ref<DOMException> exception)
 {
-    web_webidl_reject_promise_with_dom_exception(&settings_object, promise, static_cast<GC::Cell*>(exception.ptr()));
+    web_webidl_reject_promise_with_dom_exception(&settings_object, promise, exception.ptr());
 }
 
 void reject_promise(Promise const& promise, GC::Ref<DOMException> exception)
 {
-    web_webidl_reject_promise_with_dom_exception(nullptr, promise, static_cast<GC::Cell*>(exception.ptr()));
+    web_webidl_reject_promise_with_dom_exception(nullptr, promise, exception.ptr());
 }
 
 void reject_promise(Promise const& promise, SimpleException exception)
@@ -169,11 +161,6 @@ void reject_promise(Promise const& promise, SimpleException exception)
 void reject_promise(HTML::EnvironmentSettingsObject& settings_object, Promise const& promise, SimpleException exception)
 {
     web_webidl_reject_promise_with_simple_exception(&settings_object, promise, exception.type, move(exception.message).into_raw());
-}
-
-void reject_promise_with_not_implemented_error(Promise const& promise, Utf16String operation)
-{
-    web_webidl_reject_promise_with_not_implemented_error(promise, move(operation).into_raw());
 }
 
 // https://webidl.spec.whatwg.org/#dfn-perform-steps-once-promise-is-settled
@@ -202,11 +189,6 @@ GC::Ref<Promise> upon_fulfillment(Promise const& promise, GC::Ptr<GC::Function<v
 GC::Ref<Promise> react_to_promise(Promise const& promise, GC::Ref<GC::Function<void()>> on_fulfilled_steps, GC::Ref<GC::Function<void()>> on_rejected_steps)
 {
     return *web_webidl_react_to_promise_with_undefined(promise, on_fulfilled_steps, on_rejected_steps);
-}
-
-void reject_promise_with_reason_of(Promise const& promise, Promise const& rejected_promise)
-{
-    web_webidl_reject_promise_with_reason_of(promise, rejected_promise);
 }
 
 void web_webidl_run_fulfillment_steps(GC::Function<void()>& steps)

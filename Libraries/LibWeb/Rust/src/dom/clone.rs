@@ -7,23 +7,25 @@
 //! Cloning a node and its descendants.
 //! https://dom.spec.whatwg.org/#concept-node-clone
 //!
-//! Rust runs "clone a node": it walks the subtree, copies the attributes of each element, and appends each copy to the
-//! copy of its parent. It makes the copy of a node of a class whose objects it defines itself, see node_objects.rs. C++
-//! makes every other copy, which is "clone a single node" but for the attributes, runs the cloning steps of other
-//! specifications, and attaches a shadow root to the copy of a shadow host, through the clone hooks, which get the
-//! fallback registry, and put a thrown exception in the HookException slot of the caller of the clone.
+//! Rust runs "clone a node": it walks the subtree, clones each node, and appends each copy to the copy of its parent. C++
+//! makes the copy of a document and of a document fragment, runs the cloning steps of other specifications, and attaches
+//! a shadow root to the copy of a shadow host, through the clone hooks, which put a thrown exception in the
+//! HookException slot of the caller of the clone.
 //!
 //! The spec clones the descendants by recursing into each child, and into the children of each clonable shadow root.
-//! The walk here clones them in the same order, and runs the same steps for each, without recursing, so neither a deep
-//! tree nor a deep nesting of shadow trees takes stack: it keeps each node whose children it clones and its copy in a
-//! list that C++ roots, see rooted_nodes.rs, and runs step 6 for a node once it has cloned all of its children, as the
-//! recursion does when the call for it returns.
+//! The walk keeps the current node and its copy in local variables. It saves suspended pairs on the stack
+//! and, for deeper trees, in a list rooted by C++ (see rooted_nodes.rs). This keeps the order of the recursion
+//! without growing the call stack with the depth of the tree or the nesting of shadow trees.
+
+use smallvec::SmallVec;
 
 use super::attributes::copy_attributes;
-use super::element_objects;
+use super::element_core::ELEMENT_USES_DOCUMENT_GLOBAL_CUSTOM_ELEMENT_REGISTRY;
+use super::element_factory::ElementRegistry;
+use super::element_factory::create_an_element;
+use super::element_factory::create_an_uncustomized_element;
 use super::element_steps;
 use super::hooks;
-use super::hooks::FallbackRegistry;
 use super::hooks::HookException;
 use super::node::NodeCell;
 use super::node_core::NodeType;
@@ -33,17 +35,127 @@ use super::node_ref::NullableNodeRef;
 use super::node_ref::RawNullableNodeRef;
 use super::pre_insert::PreInsertValidity;
 use super::pre_insert::pre_insert;
+use super::prefix::CUSTOM_ELEMENT_STATE_UNCUSTOMIZED;
 use super::rooted_nodes::RootedNodeListCore;
 use super::rooted_nodes::RootedNodes;
+use super::strings::units_contain_ascii;
+use crate::html::custom_element_registry::CustomElementRegistry;
+use crate::html::custom_element_registry::RawCustomElementRegistry;
+use crate::html::custom_element_registry::is_a_global_custom_element_registry;
+use crate::html::custom_element_registry::is_value;
+use crate::html::custom_element_registry::keep_custom_element_registry_null;
+use crate::html::custom_element_registry::look_up_a_custom_element_registry;
+use crate::html::custom_element_registry::set_keep_custom_element_registry_null;
+use crate::namespace;
 use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
+
+/// Whether the children of `node`, which is cloned with the fallback registry of the scope where
+/// `uses_fallback_registry` says so, are cloned with it too, as childFallbackRegistry of step 5 says.
+fn children_use_fallback_registry(node: NodeRef, uses_fallback_registry: bool) -> bool {
+    // 1. Let childFallbackRegistry be fallbackRegistry.
+    // 2. If node is an element, its custom element registry is null, and its keep custom element registry null is
+    //    true, then set childFallbackRegistry to null.
+    uses_fallback_registry
+        && !(node.is_element()
+            && keep_custom_element_registry_null(node)
+            && look_up_a_custom_element_registry(node).is_none())
+}
+
+/// The copy for steps 2.1 to 2.5 when the element is uncustomized and the C++ cloning steps have nothing to copy.
+/// https://dom.spec.whatwg.org/#clone-a-single-node
+fn try_clone_uncustomized_element(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    node: NodeRef,
+    fallback_registry: Option<CustomElementRegistry>,
+) -> Option<NodeRef> {
+    let element = node.element_prefix()?;
+    // The is value, any scoped registry, the keep-registry-null flag and the nonce live in rare data.
+    // SAFETY: The element is live, and C++ does not change it during these reads.
+    if element.custom_element_state.get() != CUSTOM_ELEMENT_STATE_UNCUSTOMIZED
+        || unsafe { element.has_rare_data() || element.has_inline_style() }
+    {
+        return None;
+    }
+    let name = element.core.qualified_name();
+    // Only custom element names and is values can require looking up a definition.
+    if units_contain_ascii(name.local_name().units(), b'-')
+        && name
+            .namespace()
+            .is_some_and(|ns| ns.raw_identity() == namespace::HTML.raw_identity())
+    {
+        return None;
+    }
+
+    // NB: Map a global registry to the destination document's effective global registry.
+    //     A scoped fallback needs the full registry lookup.
+    let registry = if element.core.flags() & ELEMENT_USES_DOCUMENT_GLOBAL_CUSTOM_ELEMENT_REGISTRY != 0 {
+        ElementRegistry::of_effective_global_registry(document)
+    } else {
+        match ElementRegistry::new(document, fallback_registry) {
+            ElementRegistry::Other(Some(_)) => return None,
+            registry => registry,
+        }
+    };
+    // OPTIMIZATION: The copy has the same name and namespace, so reuse the original element's interface.
+    Some(create_an_uncustomized_element(
+        main_thread,
+        document,
+        node.class_id(),
+        name.parts(),
+        registry,
+    ))
+}
+
+/// Step 2 of cloning a single node `element`, with `document` and `fallback_registry`, but for step 2.6, which copies
+/// the attributes.
+/// https://dom.spec.whatwg.org/#clone-a-single-node
+///
+/// Runs no script, as it creates the element without the synchronous custom elements flag.
+fn clone_single_element(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    element: NodeRef,
+    fallback_registry: Option<CustomElementRegistry>,
+) -> NodeRef {
+    // 1. Let registry be node's custom element registry.
+    let mut registry = look_up_a_custom_element_registry(element);
+
+    // 2. If registry is null and node's keep custom element registry null is false, then set registry to
+    //    fallbackRegistry.
+    let keep_registry_null = keep_custom_element_registry_null(element);
+    if registry.is_none() && !keep_registry_null {
+        registry = fallback_registry;
+    }
+
+    // 3. If registry is a global custom element registry, then set registry to document's effective global custom
+    //    element registry.
+    let registry = match is_a_global_custom_element_registry(registry) {
+        true => ElementRegistry::of_effective_global_registry(document),
+        false => ElementRegistry::new(document, registry),
+    };
+
+    // 4. Set copy to the result of creating an element, given document, node's local name, node's namespace, node's
+    //    namespace prefix, node's is value, false, and registry.
+    let name = element.element_core().expect("the node is an element").qualified_name();
+    let is = is_value(element);
+    let copy = create_an_element(main_thread, document, name.parts(), is.as_ref(), false, registry);
+
+    // 5. Set copy's keep custom element registry null to node's keep custom element registry null.
+    // NB: It is false for a new element.
+    if keep_registry_null {
+        set_keep_custom_element_registry_null(main_thread, copy, true);
+    }
+    copy
+}
 
 /// What every step of one clone works with: the slot of the exception a step that C++ runs throws, the fallback
 /// registry, and the document it clones into.
 pub(crate) struct Cloning<'a> {
     pub(super) exception: &'a mut HookException,
-    pub(super) fallback_registry: FallbackRegistry,
+    pub(super) fallback_registry: RawCustomElementRegistry,
     pub(super) document: NodeRef,
 }
 
@@ -52,7 +164,7 @@ impl<'a> Cloning<'a> {
     pub(crate) fn new(exception: &'a mut HookException, document: NodeRef) -> Self {
         Self {
             exception,
-            fallback_registry: FallbackRegistry::null(),
+            fallback_registry: RawCustomElementRegistry::null(),
             document,
         }
     }
@@ -70,10 +182,12 @@ impl Cloning<'_> {
     }
 
     /// The fallback registry a copy is made with, which is null where `uses_fallback_registry` says so.
-    fn fallback_registry(&self, uses_fallback_registry: bool) -> FallbackRegistry {
-        match uses_fallback_registry {
-            true => self.fallback_registry,
-            false => FallbackRegistry::null(),
+    fn fallback_registry(&self, uses_fallback_registry: bool) -> Option<CustomElementRegistry> {
+        // SAFETY: The caller of the clone keeps the fallback registry alive.
+        if uses_fallback_registry {
+            unsafe { self.fallback_registry.get() }
+        } else {
+            None
         }
     }
 }
@@ -87,9 +201,8 @@ pub(crate) enum CloneError {
 }
 
 /// "Clone a node" given `node`, the document of `cloning`, `subtree`, `parent`, and the fallback registry of `cloning`
-/// where `uses_fallback_registry` says so, or null. `copies` holds the nodes whose children the walk
-/// clones and their copies, above the nodes it holds as the call starts, which it holds again as it returns where
-/// nothing throws.
+/// where `uses_fallback_registry` says so, or null. Deeper walks save suspended pairs above the nodes
+/// already in `copies` and restore the original length on success.
 /// https://dom.spec.whatwg.org/#concept-node-clone
 pub(crate) fn clone_a_node(
     main_thread: &mut MainThread<'_>,
@@ -121,9 +234,12 @@ pub(crate) fn clone_a_node(
         copies,
     )?;
 
-    // 5. If subtree is true, then for each child of node's children, in tree order: clone a node given child with
-    //    document set to document, subtree set to subtree, parent set to copy, and fallbackRegistry set to
-    //    fallbackRegistry.
+    // 5. If subtree is true:
+    //    1. Let childFallbackRegistry be fallbackRegistry.
+    //    2. If node is an element, its custom element registry is null, and its keep custom element registry null is
+    //       true, then set childFallbackRegistry to null.
+    //    3. For each child of node's children, in tree order: clone a node given child with document set to document,
+    //       subtree set to subtree, parent set to copy, and fallbackRegistry set to childFallbackRegistry.
     // 6. If node is an element, node is a shadow host, and node's shadow root's clonable is true: ...
     clone_children_and_shadow_roots(
         main_thread,
@@ -151,45 +267,41 @@ fn clone_and_append(
     copies: &mut RootedNodes<'_>,
 ) -> Result<NodeRef, CloneError> {
     // 2. Let copy be the result of cloning a single node given node, document, and fallbackRegistry.
-    // NB: Rust makes the copy of a node of a class whose objects it defines, which has no cloning steps for step 3.
-    //     The callback makes any other copy, and runs step 3 too for a node that is no element, whose copy has no
-    //     attributes to copy first.
-    // NB: Rust also makes the copy of an element of such a class that holds nothing the cloning steps of other
-    //     specifications copy, and they then have nothing to do.
-    let mut runs_cloning_steps = true;
+    // NB: A node of a class whose objects Rust defines that is no element has no cloning steps for step 3. The callback
+    //     makes the copy of a document and of a document fragment, and runs step 3 for it too, as it has no attributes to
+    //     copy first.
+    // OPTIMIZATION: An uncustomized element with no inline style or rare data has no declarations or nonce
+    //               for the C++ steps to copy. Its class can still have cloning steps, such as copying the value
+    //               and checkedness of an input element.
+    let fallback_registry = cloning.fallback_registry(uses_fallback_registry);
+    let mut runs_cxx_cloning_steps = true;
     let copy = match node_objects::clone_single_node(main_thread, cloning.document, node) {
         Some(copy) => copy,
-        None => match element_objects::clone_element(main_thread, cloning.document, node, uses_fallback_registry) {
+        None => match try_clone_uncustomized_element(main_thread, cloning.document, node, fallback_registry) {
             Some(copy) => {
-                runs_cloning_steps = false;
+                runs_cxx_cloning_steps = false;
                 copy
             }
-            None => hooks::clone_single_node(
-                main_thread,
-                cloning.exception,
-                cloning.document,
-                node,
-                cloning.fallback_registry(uses_fallback_registry),
-                subtree,
-            )
-            .ok_or(CloneError::Threw)?,
+            None if node.is_element() => clone_single_element(main_thread, cloning.document, node, fallback_registry),
+            None => hooks::clone_single_node(main_thread, cloning.exception, cloning.document, node, subtree)
+                .ok_or(CloneError::Threw)?,
         },
     };
     if node.is_element() {
         // https://dom.spec.whatwg.org/#clone-a-single-node
-        // 2.5. For each attribute of node's attribute list:
+        // 2.6. For each attribute of node's attribute list:
         //      1. Let copyAttribute be the result of cloning a single node given attribute, document, and null.
         //      2. Append copyAttribute to copy.
         copy_attributes(main_thread, node, copy);
 
         // 3. Run any cloning steps defined for node in other applicable specifications and pass node, copy, and
         //    subtree as parameters.
-        if runs_cloning_steps && !hooks::run_element_cloning_steps(main_thread, cloning.exception, node, copy, subtree)
+        if runs_cxx_cloning_steps
+            && !hooks::run_element_cloning_steps(main_thread, cloning.exception, node, copy, subtree)
         {
             return Err(CloneError::Threw);
         }
-        // NB: Those of the class in Rust run after those of C++, which a class whose objects Rust defines has none of
-        //     beyond those of every element.
+        // NB: The steps of the class run after the common C++ steps, even when the latter had nothing to do.
         if let Some(cloning_steps) = element_steps::cloning_steps(node.class_id()) {
             cloning_steps(main_thread, cloning, node, copy, subtree, copies)?;
         }
@@ -223,12 +335,46 @@ enum CloneStep {
     Done,
 }
 
-/// The state of the walk for a node whose children it clones, which `copies` holds with its copy.
+/// How to resume cloning the children of a node.
 #[derive(Clone, Copy)]
 struct CloneFrame {
     step: CloneStep,
     /// Whether the children are cloned with the fallback registry of the scope, rather than null.
     uses_fallback_registry: bool,
+}
+
+/// Suspended parents and their copies must remain visible to the collector. Keep the first
+/// four pairs on the stack and deeper pairs in the rooted list. Only CloneFrame can spill
+/// into the SmallVec's heap storage.
+#[derive(Default)]
+struct ClonePath {
+    frames: SmallVec<[CloneFrame; 8]>,
+    parents: [Option<(NodeRef, NodeRef)>; 4],
+}
+
+impl ClonePath {
+    fn push(&mut self, frame: CloneFrame, parent: NodeRef, copy: NodeRef, roots: &mut RootedNodes<'_>) {
+        if let Some(pair) = self.parents.get_mut(self.frames.len()) {
+            *pair = Some((parent, copy));
+        } else {
+            roots.push(parent);
+            roots.push(copy);
+        }
+        self.frames.push(frame);
+    }
+
+    fn pop(&mut self, roots: &mut RootedNodes<'_>) -> Option<(CloneFrame, NodeRef, NodeRef)> {
+        let frame = self.frames.pop()?;
+        let (parent, copy) = if let Some(pair) = self.parents.get_mut(self.frames.len()) {
+            pair.take().expect("each frame has a parent and its copy")
+        } else {
+            let length = roots.len();
+            let pair = (roots.get(length - 2), roots.get(length - 1));
+            roots.truncate(length - 2);
+            pair
+        };
+        Some((frame, parent, copy))
+    }
 }
 
 /// Steps 5 and 6 of cloning `node`, whose copy is `copy`, as the recursion of steps 5 and 6.7 runs them: clones the
@@ -243,50 +389,48 @@ fn clone_children_and_shadow_roots(
     uses_fallback_registry: bool,
     copies: &mut RootedNodes<'_>,
 ) -> Result<(), CloneError> {
-    // NB: Above `base`, the list holds `node` and each node whose children are being cloned, each followed by its copy,
-    //     with a frame for each, so the last one is the copy of the parent of the next child to clone. The walk goes
-    //     back up to the nodes it holds there, not to their parents, so it goes on as the recursion does where a step
-    //     changes the tree: with the next sibling that each node it cloned has after its steps 5 and 6.
-    let base = copies.len();
-    let mut frames = vec![CloneFrame {
-        step: CloneStep::Children,
-        uses_fallback_registry,
-    }];
-    copies.push(node);
-    copies.push(copy);
+    // Cloning steps can change the tree. Resume with the saved parent and copy, and with
+    // the next sibling the child has after completing its steps 5 and 6.
     let mut child = if subtree { node.first_child() } else { None };
+    if child.is_none() && node.shadow_root().is_none() {
+        return Ok(());
+    }
+
+    let base = copies.len();
+    let mut path = ClonePath::default();
+    let (mut parent, mut parent_copy) = (node, copy);
+    let mut frame = CloneFrame {
+        step: CloneStep::Children,
+        uses_fallback_registry: children_use_fallback_registry(node, uses_fallback_registry),
+    };
     loop {
-        let Some(&frame) = frames.last() else {
-            return Ok(());
-        };
         if let Some(current) = child {
             let current_copy = clone_and_append(
                 main_thread,
                 cloning,
                 current,
                 true,
-                Some(copies.last()),
+                Some(parent_copy),
                 frame.uses_fallback_registry,
                 copies,
             )?;
             // NB: Steps 5 and 6 for current clone its children and its shadow root's before its next sibling is cloned.
-            if current.first_child().is_none() && current.shadow_root().is_none() {
+            let first_child = current.first_child();
+            if first_child.is_none() && current.shadow_root().is_none() {
                 child = current.next_sibling();
                 continue;
             }
-            copies.push(current);
-            copies.push(current_copy);
-            frames.push(CloneFrame {
+            path.push(frame, parent, parent_copy, copies);
+            frame = CloneFrame {
                 step: CloneStep::Children,
-                uses_fallback_registry: frame.uses_fallback_registry,
-            });
-            child = current.first_child();
+                uses_fallback_registry: children_use_fallback_registry(current, frame.uses_fallback_registry),
+            };
+            (parent, parent_copy) = (current, current_copy);
+            child = first_child;
             continue;
         }
 
         // NB: Every child of parent is cloned, which ends step 5 for it, or step 6.7 for its host.
-        let length = copies.len();
-        let (parent, parent_copy) = (copies.get(length - 2), copies.get(length - 1));
         if frame.step == CloneStep::Children
             && let Some(shadow_root) = parent.shadow_root()
         {
@@ -307,14 +451,13 @@ fn clone_children_and_shadow_roots(
                 // 7. For each child of node's shadow root's children, in tree order: clone a node given child with
                 //    document set to document, subtree set to true, and parent set to copy's shadow root.
                 // NB: These leave fallbackRegistry at its default, null.
-                let index = frames.len() - 1;
-                frames[index].step = CloneStep::Done;
-                frames.push(CloneFrame {
+                frame.step = CloneStep::Done;
+                path.push(frame, parent, parent_copy, copies);
+                frame = CloneFrame {
                     step: CloneStep::ShadowRootChildren,
                     uses_fallback_registry: false,
-                });
-                copies.push(shadow_root);
-                copies.push(shadow_root_copy);
+                };
+                (parent, parent_copy) = (shadow_root, shadow_root_copy);
                 child = shadow_root.first_child();
                 continue;
             }
@@ -322,10 +465,12 @@ fn clone_children_and_shadow_roots(
 
         // NB: Steps 5 and 6 are done for parent, or step 6.7 for the host of parent, a shadow root, which has no
         //     siblings, so the walk goes on with the host's frame.
-        frames.pop();
-        copies.truncate(length - 2);
-        debug_assert!(copies.len() >= base);
+        let Some(saved) = path.pop(copies) else {
+            debug_assert_eq!(copies.len(), base);
+            return Ok(());
+        };
         child = parent.next_sibling();
+        (frame, parent, parent_copy) = saved;
     }
 }
 
@@ -347,14 +492,12 @@ pub unsafe extern "C" fn rust_dom_clone_a_node(
     subtree: bool,
     parent: RawNullableNodeRef,
     exception: &mut HookException,
-    fallback_registry: FallbackRegistry,
+    fallback_registry: RawCustomElementRegistry,
     copies: &RootedNodeListCore,
     copy: &mut NullableNodeRef,
 ) -> PreInsertValidity {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let node = unsafe { NodeRef::from_cell(node, &main_thread) };
+    let (mut main_thread, node) = unsafe { main_thread_and_node(node) };
     // SAFETY: The document is live.
     let document = unsafe { NodeRef::from_cell(document, &main_thread) };
     // SAFETY: The list lives for the call, and only this code uses it.

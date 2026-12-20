@@ -2,14 +2,6 @@
 (async () => {
     const lines = [];
     const report = line => lines.push(line);
-    const describe = async promise => {
-        try {
-            return JSON.stringify(await promise);
-        } catch (error) {
-            return `error: ${error.message}`;
-        }
-    };
-
     // NB: Other copies of this page may use the storage at the same time, and it outlives them, so each copy uses only
     //     keys that start with an ID of its own, and reports only those, without the ID.
     const page = crypto.randomUUID();
@@ -30,9 +22,6 @@
         }
     };
     const storageChanges = () => browser.runtime.sendMessage({ kind: "storageChanges", page });
-
-    // NB: The background page may still be loading, and the other pages of the extension do not answer.
-    while (!Array.isArray(await storageChanges().catch(() => null)));
 
     browser.storage.onChanged.addListener((changes, areaName) => {
         if (Object.keys(own(changes)).length > 0) report(`onChanged in ${areaName}: ${JSON.stringify(own(changes))}`);
@@ -55,6 +44,12 @@
         )}`
     );
     report(`getBytesInUse("a"): ${await describe(browser.storage.local.getBytesInUse(key("a")))}`);
+    const ownKeys = async area => {
+        const keys = await area.getKeys();
+        return JSON.stringify(keys.filter(name => name.startsWith(prefix)).map(name => name.substring(prefix.length)));
+    };
+    report(`getKeys(): ${await ownKeys(browser.storage.local)}`);
+    report(`session getKeys(): ${await ownKeys(browser.storage.session)}`);
     report(`remove("a"): ${await describe(browser.storage.local.remove(key("a")))}`);
     report(`get() after remove: ${await describeOwn(browser.storage.local.get(null))}`);
     report(`set a function: ${await describe(browser.storage.local.set(keys({ f: () => {} })))}`);

@@ -205,19 +205,14 @@ public:
     NodeType type() const { return m_core.node_type; }
     bool is_element() const { return type() == NodeType::ELEMENT_NODE; }
     bool is_text() const { return type() == NodeType::TEXT_NODE || type() == NodeType::CDATA_SECTION_NODE; }
-    bool is_exclusive_text() const { return type() == NodeType::TEXT_NODE; }
     bool is_document() const { return type() == NodeType::DOCUMENT_NODE; }
-    bool is_document_type() const { return type() == NodeType::DOCUMENT_TYPE_NODE; }
     bool is_comment() const { return type() == NodeType::COMMENT_NODE; }
-    bool is_character_data() const { return first_is_one_of(type(), NodeType::TEXT_NODE, NodeType::COMMENT_NODE, NodeType::CDATA_SECTION_NODE, NodeType::PROCESSING_INSTRUCTION_NODE); }
     bool is_document_fragment() const { return type() == NodeType::DOCUMENT_FRAGMENT_NODE; }
-    bool is_slottable() const { return is_element() || is_text() || is_cdata_section(); }
     bool is_attribute() const { return type() == NodeType::ATTRIBUTE_NODE; }
-    bool is_cdata_section() const { return type() == NodeType::CDATA_SECTION_NODE; }
     bool is_shadow_root() const { return fast_is<ShadowRoot>(); }
 
     bool is_svg_element() const { return fast_is<SVG::SVGElement>(); }
-    bool is_svg_graphics_element() const { return fast_is<SVG::SVGGraphicsElement>(); }
+    bool is_svg_marker_element() const { return fast_is<SVG::SVGMarkerElement>(); }
     bool is_svg_mask_element() const { return fast_is<SVG::SVGMaskElement>(); }
     bool is_svg_script_element() const { return fast_is<SVG::SVGScriptElement>(); }
     bool is_svg_style_element() const { return fast_is<SVG::SVGStyleElement>(); }
@@ -257,10 +252,8 @@ public:
     bool is_html_button_element() const { return fast_is<HTML::HTMLButtonElement>(); }
     bool is_html_input_element() const { return fast_is<HTML::HTMLInputElement>(); }
     bool is_html_link_element() const { return fast_is<HTML::HTMLLinkElement>(); }
-    bool is_html_media_element() const { return fast_is<HTML::HTMLMediaElement>(); }
     bool is_html_script_element() const { return fast_is<HTML::HTMLScriptElement>(); }
     bool is_html_style_element() const { return fast_is<HTML::HTMLStyleElement>(); }
-    bool is_html_template_element() const { return fast_is<HTML::HTMLTemplateElement>(); }
     bool is_html_iframe_element() const { return fast_is<HTML::HTMLIFrameElement>(); }
     bool is_html_textarea_element() const { return fast_is<HTML::HTMLTextAreaElement>(); }
     bool is_html_frameset_element() const { return fast_is<HTML::HTMLFrameSetElement>(); }
@@ -273,8 +266,6 @@ public:
         return is_html_olist_element() || is_html_ulist_element() || is_html_menu_element();
     }
     bool is_navigable_container() const { return fast_is<HTML::NavigableContainer>(); }
-    // NB: HTML::LazyLoadingElement asserts that these are its only classes.
-    bool is_lazy_loading() const { return fast_is<HTML::HTMLImageElement>() || fast_is<HTML::HTMLIFrameElement>(); }
 
     WebIDL::ExceptionOr<GC::Ref<Node>> pre_insert(GC::Ref<Node>, GC::Ptr<Node>);
     WebIDL::ExceptionOr<GC::Ref<Node>> pre_remove(GC::Ref<Node>);
@@ -306,11 +297,10 @@ public:
     WebIDL::ExceptionOr<GC::Ref<Node>> replace_child(GC::Ref<Node> node, GC::Ref<Node> child);
 
     WebIDL::ExceptionOr<GC::Ref<Node>> clone_node(GC::Ptr<Document> document = nullptr, bool subtree = false, GC::Ptr<Node> parent = nullptr, GC::Ptr<HTML::CustomElementRegistry> fallback_registry = nullptr) const;
-    WebIDL::ExceptionOr<GC::Ref<Node>> clone_single_node(Document&, GC::Ptr<HTML::CustomElementRegistry> fallback_registry) const;
+    WebIDL::ExceptionOr<GC::Ref<Node>> clone_single_node(Document&) const;
 
     // NOTE: This is intended for the JS bindings.
     bool has_child_nodes() const { return has_children(); }
-    GC::Ref<NodeList> child_nodes();
     GC::RootVector<GC::Ref<Node>> children_as_vector() const;
 
     // NB: Not pure, so that Node is not an abstract class: the node objects libweb_rust defines destroy the members of
@@ -346,7 +336,6 @@ public:
     GC::Ptr<Document> owner_document() const;
 
     Element const* enclosing_link_element() const;
-    HTML::HTMLElement const* enclosing_html_element() const;
 
     Utf16String child_text_content() const;
 
@@ -404,8 +393,6 @@ public:
 
     MUST_UPCALL virtual void inserted();
     virtual void post_connection();
-    // Whether the node's class overrides post_connection(), which insertions skip the post-connection steps without.
-    bool has_post_connection_steps() const { return node_class_steps(node_class_id()) & RustFFI::NODE_CLASS_HAS_POST_CONNECTION_STEPS; }
     using IsSubtreeRoot = RustFFI::IsSubtreeRoot;
     MUST_UPCALL virtual void removed_from(IsSubtreeRoot, Node* old_ancestor, Node& old_root);
     MUST_UPCALL virtual void moved_from(IsSubtreeRoot, GC::Ptr<Node> old_ancestor);
@@ -471,10 +458,7 @@ public:
     // at once, so a read far away from the page's animations never looks at an animation.
     [[nodiscard]] u32 associated_animation_count_in_subtree() const { return m_associated_animation_count_in_subtree; }
 
-    CSS::StyleScope& style_scope();
-    CSS::StyleScope const& style_scope() const { return const_cast<Node*>(this)->style_scope(); }
-
-    void set_document(Badge<Document, NamedNodeMap>, Document&);
+    CSS::StyleScope style_scope() const;
 
     // Whether the node is of class T, or of a class that descends from it, which its class id tells. See
     // DOM/NodeClassId.h.
@@ -493,9 +477,6 @@ public:
     T* fast_as() = delete;
     template<typename T>
     T const* fast_as() const = delete;
-
-    using ChildrenToExclude = RustFFI::ChildrenToExclude;
-    WebIDL::ExceptionOr<void> ensure_pre_insertion_validity(GC::Ref<Node> node, GC::Ptr<Node> child, ChildrenToExclude = ChildrenToExclude::Nothing) const;
 
     // https://dom.spec.whatwg.org/#concept-tree-host-including-inclusive-ancestor
     // NB: libweb_rust runs the algorithm, see Rust/src/dom/tree.rs.
@@ -518,19 +499,10 @@ public:
     Optional<String> webdriver_node_id() const;
     void set_webdriver_node_id(String) const;
 
-    WebIDL::ExceptionOr<Utf16String> serialize_fragment(HTML::RequireWellFormed, FragmentSerializationMode = FragmentSerializationMode::Inner) const;
-
-    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-parsing-and-serialization
-    // NB: These are the NonDocumentTypeChildNode methods, which are exposed on Element and CharacterData objects.
-    WebIDL::ExceptionOr<void> before_html(Utf16String const& html, Bindings::SetHTMLOptions const&);
-    WebIDL::ExceptionOr<void> after_html(Utf16String const& html, Bindings::SetHTMLOptions const&);
-    WebIDL::ExceptionOr<void> replace_with_html(Utf16String const& html, Bindings::SetHTMLOptions const&);
+    // NB: Empty if the steps threw.
+    Optional<Utf16String> serialize_fragment(HTML::RequireWellFormed, FragmentSerializationMode = FragmentSerializationMode::Inner) const;
 
     void replace_all(GC::Ptr<Node>);
-    void replace_all(GC::RootVector<GC::Ref<Node>>);
-
-    void string_replace_all(Utf16View);
-    void string_replace_all(Utf16String);
 
     bool is_uninteresting_whitespace_node() const;
 
@@ -570,11 +542,9 @@ public:
         return nullptr;
     }
 
-    ErrorOr<Utf16String> accessible_name(Document const&, ShouldComputeRole = ShouldComputeRole::Yes, bool* used_title = nullptr) const;
-    ErrorOr<Utf16String> accessible_description(Document const&, bool name_used_title) const;
+    ErrorOr<Utf16String> accessible_name(Document const&, ShouldComputeRole = ShouldComputeRole::Yes) const;
 
     Optional<Utf16String> locate_a_namespace(Optional<Utf16View> prefix) const;
-    Optional<Utf16String> lookup_namespace_uri(Optional<Utf16View> prefix) const;
     bool is_default_namespace(Optional<Utf16View> namespace_) const;
 
     bool is_inert() const;
@@ -587,8 +557,6 @@ public:
     }
 
 protected:
-    friend class HTMLCollection;
-
     struct RareData {
         AK_ALLOC_WITH_KMALLOC;
 
@@ -610,27 +578,10 @@ protected:
 
         GC::Member<NodeList> child_nodes;
         GC::Member<HTMLCollection> children;
-
-        // The collections getElementsByTagName() returned, which it may return again for the same argument while the
-        // type of the root's node document stays the same, so that type is kept with each.
-        struct CollectionByTagName {
-            GC::Weak<HTMLCollection> collection;
-            bool for_html_document { false };
-        };
-        struct CollectionsByTagName {
-            AK_ALLOC_WITH_KMALLOC;
-
-            HashMap<Utf16FlyString, CollectionByTagName> map;
-            // The size the map grows to before the entries of collected collections are swept from it.
-            size_t sweep_size { 0 };
-        };
-        OwnPtr<CollectionsByTagName> collections_by_tag_name;
     };
 
     explicit Node(VtableProbe);
     explicit Node(RustMadePrefix);
-
-    void set_document(Document&);
 
     virtual OwnPtr<RareData> create_rare_data() const;
     RareData& ensure_rare_data() const;
@@ -666,10 +617,7 @@ protected:
     // NB: libweb_rust keeps the directory and the slot, see Rust/src/dom/node_directory.rs.
     u32 m_node_directory_slot { 0 };
 
-    void build_accessibility_tree(AccessibilityTreeNode& parent);
-
     // The first ID token of an aria-labelledby or aria-describedby value that names an element in the document.
-    static Optional<Utf16View> first_valid_id(Utf16View, Document const&);
 
 private:
     friend class TreeNode<Node>;
@@ -685,7 +633,7 @@ private:
     RustFFI::NodeCore const& tree_node_links() const { return m_core; }
 
     bool schedule_list_item_renumber_for_removal();
-    void report_removal_to_style_engine(Node& parent);
+    void report_removal_to_style_engine();
     void update_layout_tree_for_removal(Node& parent);
 
     void begin_move(MoveScope&, Node& old_parent, Node& old_parent_root, Node& new_parent);
@@ -794,10 +742,6 @@ struct CellConstructionHook<T> {
             steps |= NODE_CLASS_HAS_CHILDREN_CHANGED_STEPS;
         if (!IsSame<decltype(&T::adopted_from), void (Node::*)(DOM::Document&)>)
             steps |= NODE_CLASS_HAS_ADOPTING_STEPS;
-        if constexpr (IsBaseOf<HTML::HTMLElement, T>) {
-            if (!IsSame<decltype(&T::reset_algorithm), void (HTML::HTMLElement::*)()>)
-                steps |= NODE_CLASS_HAS_RESET_ALGORITHM;
-        }
         return steps;
     }
 

@@ -23,11 +23,14 @@ extern "C" {
 
 #include <AK/HashMap.h>
 #include <AK/OwnPtr.h>
+#include <AK/ScopeGuard.h>
 #include <AK/String.h>
 #include <Compositor/PaintingSurface.h>
+#include <LibCore/CrashHandler.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/SharedImageBuffer.h>
 #ifdef USE_VULKAN_DMABUF_IMAGES
+#    include <LibGfx/GBMAllocation.h>
 #    include <LibGfx/VulkanImage.h>
 #endif
 #include <Compositor/OpenGLContext.h>
@@ -38,15 +41,57 @@ extern "C" {
 #include <core/SkImage.h>
 
 #ifdef USE_DIRECTX
+#    include <LibCore/Handle.h>
 #    include <LibGfx/D3DSharedTexture.h>
 #    include <LibGfx/Direct3DContext.h>
-#    include <d3d11_1.h>
+#    include <d3d11_4.h>
+#    include <d3d12.h>
 #    include <wrl/client.h>
 #endif
 
 namespace Compositor {
 
 using namespace Compositing::WebGL;
+
+#ifdef USE_DIRECTX
+struct D3DDrawingBufferSync {
+    struct SharedFence {
+        Microsoft::WRL::ComPtr<ID3D11Fence> d3d11;
+        Microsoft::WRL::ComPtr<ID3D12Fence> d3d12;
+
+        bool initialize(ID3D11Device5& device11, ID3D12Device& device12)
+        {
+            if (FAILED(device12.CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&d3d12))))
+                return false;
+            HANDLE handle = nullptr;
+            if (FAILED(device12.CreateSharedHandle(d3d12.Get(), nullptr, GENERIC_ALL, nullptr, &handle)))
+                return false;
+            auto shared_handle = Core::Handle::adopt(handle);
+            return SUCCEEDED(device11.OpenSharedFence(shared_handle.native(), IID_PPV_ARGS(&d3d11)));
+        }
+    };
+
+    static Optional<D3DDrawingBufferSync> create(EGLDisplay, ID3D12Device&);
+    bool synchronize(ID3D12CommandQueue&);
+
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext4> angle_context;
+    SharedFence drawing_finished;
+    SharedFence compositing_finished;
+    u64 value { 0 };
+};
+#endif
+
+#ifdef ENABLE_WEBGL
+static HashMap<EGLDisplay, size_t> s_context_counts;
+
+static void terminate_display_without_contexts(EGLDisplay display)
+{
+    if (s_context_counts.contains(display))
+        return;
+    if (!eglTerminate(display))
+        dbgln("Compositor: Failed to terminate the EGL display: {:#x}", eglGetError());
+}
+#endif
 
 struct OpenGLContext::ColorBuffer {
     RefPtr<Gfx::PaintingSurface> painting_surface;
@@ -97,6 +142,10 @@ struct OpenGLContext::Impl {
     size_t drawing_color_buffer_index { 0 };
     Optional<size_t> presented_color_buffer_index {};
 
+#ifdef USE_DIRECTX
+    Optional<D3DDrawingBufferSync> drawing_buffer_sync {};
+#endif
+
 #ifdef USE_VULKAN_DMABUF_IMAGES
     struct {
         PFNEGLQUERYDMABUFFORMATSEXTPROC query_dma_buf_formats { nullptr };
@@ -111,6 +160,13 @@ OpenGLContext::OpenGLContext(RefPtr<Gfx::SkiaBackendContext> skia_backend_contex
     , m_webgl_version(webgl_version)
     , m_drawing_buffer_options(drawing_buffer_options)
 {
+#ifdef ENABLE_WEBGL
+    ++s_context_counts.ensure(m_impl->display);
+#endif
+#ifdef USE_DIRECTX
+    if (!m_impl->uses_cpu_painting_surface)
+        m_impl->drawing_buffer_sync = D3DDrawingBufferSync::create(m_impl->display, *m_skia_backend_context->direct3d_context().device());
+#endif
 }
 
 OpenGLContext::~OpenGLContext()
@@ -119,6 +175,13 @@ OpenGLContext::~OpenGLContext()
     free_surface_resources();
     eglMakeCurrent(m_impl->display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     eglDestroyContext(m_impl->display, m_impl->context);
+#    ifdef USE_DIRECTX
+    m_impl->drawing_buffer_sync.clear();
+#    endif
+    auto it = s_context_counts.find(m_impl->display);
+    if (--it->value == 0)
+        s_context_counts.remove(it);
+    terminate_display_without_contexts(m_impl->display);
 #endif
 }
 
@@ -236,6 +299,41 @@ static Microsoft::WRL::ComPtr<ID3D11Device1> get_d3d11_device(EGLDisplay display
         return {};
     return d3d11_device1;
 }
+
+Optional<D3DDrawingBufferSync> D3DDrawingBufferSync::create(EGLDisplay display, ID3D12Device& skia_device)
+{
+    auto device = get_d3d11_device(display);
+    Microsoft::WRL::ComPtr<ID3D11Device5> angle_device;
+    if (!device || FAILED(device.As(&angle_device)))
+        return {};
+
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
+    angle_device->GetImmediateContext(&context);
+    D3DDrawingBufferSync sync;
+    if (FAILED(context.As(&sync.angle_context)))
+        return {};
+    if (!sync.drawing_finished.initialize(*angle_device.Get(), skia_device))
+        return {};
+    if (!sync.compositing_finished.initialize(*angle_device.Get(), skia_device))
+        return {};
+    return sync;
+}
+
+bool D3DDrawingBufferSync::synchronize(ID3D12CommandQueue& skia_queue)
+{
+    glFlush();
+    ++value;
+    if (FAILED(angle_context->Signal(drawing_finished.d3d11.Get(), value)))
+        return false;
+    angle_context->Flush();
+
+    if (FAILED(skia_queue.Signal(compositing_finished.d3d12.Get(), value)))
+        return false;
+    if (FAILED(skia_queue.Wait(drawing_finished.d3d12.Get(), value)))
+        return false;
+
+    return SUCCEEDED(angle_context->Wait(compositing_finished.d3d11.Get(), value));
+}
 #endif
 
 void const* OpenGLContext::address_of_function([[maybe_unused]] char const* name)
@@ -247,9 +345,63 @@ void const* OpenGLContext::address_of_function([[maybe_unused]] char const* name
 #endif
 }
 
+static Optional<Gfx::DrmRenderNode> s_presentation_render_node;
+
+WebGLDisplayPolicy webgl_display_policy(Optional<Gfx::DrmRenderNode> intended, Optional<Gfx::DrmRenderNode> reported)
+{
+    if (!intended.has_value() || intended == reported)
+        return WebGLDisplayPolicy::AllowDmaBuf;
+    if (!reported.has_value())
+        return WebGLDisplayPolicy::UseCPUSurfaces;
+    return WebGLDisplayPolicy::Reject;
+}
+
+void OpenGLContext::set_presentation_render_node(Gfx::DrmRenderNode node)
+{
+    s_presentation_render_node = node;
+}
+
+#ifdef USE_VULKAN_DMABUF_IMAGES
+static Optional<Gfx::DrmRenderNode> egl_render_node(EGLDisplay display)
+{
+    EGLAttrib device = 0;
+    if (!eglQueryDisplayAttribEXT(display, EGL_DEVICE_EXT, &device) || !device)
+        return {};
+    auto egl_device = reinterpret_cast<EGLDeviceEXT>(device);
+    auto const* extensions = eglQueryDeviceStringEXT(egl_device, EGL_EXTENSIONS);
+    if (!extensions || !StringView { extensions, strlen(extensions) }.split_view(' ').contains_slow("EGL_EXT_device_drm_render_node"sv))
+        return {};
+    auto const* path = eglQueryDeviceStringEXT(egl_device, EGL_DRM_RENDER_NODE_FILE_EXT);
+    return Gfx::DrmRenderNode::from_device_path(path);
+}
+#endif
+
 OwnPtr<OpenGLContext> OpenGLContext::create(RefPtr<Gfx::SkiaBackendContext> skia_backend_context, WebGLVersion webgl_version, [[maybe_unused]] DrawingBufferOptions drawing_buffer_options)
 {
 #ifdef ENABLE_WEBGL
+    Optional<Gfx::DrmRenderNode> render_node;
+#    ifdef USE_VULKAN_DMABUF_IMAGES
+    render_node = skia_backend_context ? skia_backend_context->vulkan_context().render_node : s_presentation_render_node;
+    if (render_node.has_value()) {
+        auto device = Gfx::gbm_device_for_render_node(*render_node);
+        if (device.is_error()) {
+            dbgln("Failed to open the WebGL render node: {}", device.error());
+        } else if (auto context = create_on_display(skia_backend_context, webgl_version, drawing_buffer_options, device.value(), render_node)) {
+            return context;
+        }
+    }
+#    endif
+    return create_on_display(skia_backend_context, webgl_version, drawing_buffer_options, reinterpret_cast<void*>(EGL_DEFAULT_DISPLAY), render_node);
+#else
+    (void)skia_backend_context;
+    (void)webgl_version;
+    return {};
+#endif
+}
+
+#ifdef ENABLE_WEBGL
+OwnPtr<OpenGLContext> OpenGLContext::create_on_display(RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context, WebGLVersion webgl_version, DrawingBufferOptions drawing_buffer_options, void* native_display, [[maybe_unused]] Optional<Gfx::DrmRenderNode> render_node)
+{
     bool use_cpu_painting_surface = !skia_backend_context;
 
 #    if !defined(AK_OS_MACOS) && !defined(USE_VULKAN_DMABUF_IMAGES) && !defined(USE_DIRECTX)
@@ -264,11 +416,17 @@ OwnPtr<OpenGLContext> OpenGLContext::create(RefPtr<Gfx::SkiaBackendContext> skia
 #    elif defined(USE_VULKAN_DMABUF_IMAGES) || (defined(AK_OS_LINUX) && !defined(AK_OS_ANDROID))
         EGL_PLATFORM_ANGLE_TYPE_OPENGL_ANGLE,
         EGL_PLATFORM_ANGLE_NATIVE_PLATFORM_TYPE_ANGLE,
-        EGL_PLATFORM_SURFACELESS_MESA,
+        native_display ? EGL_PLATFORM_GBM_KHR : EGL_PLATFORM_SURFACELESS_MESA,
 #    elif defined(AK_OS_WINDOWS)
         EGL_PLATFORM_ANGLE_TYPE_D3D11_ANGLE,
 #    endif
     };
+#    ifdef USE_VULKAN_DMABUF_IMAGES
+    if (native_display) {
+        display_attributes.append(EGL_PLATFORM_ANGLE_DEVICE_TYPE_ANGLE);
+        display_attributes.append(EGL_PLATFORM_ANGLE_DEVICE_TYPE_EGL_ANGLE);
+    }
+#    endif
 #    ifdef USE_DIRECTX
     // ANGLE can only open the textures that Skia composites if its device is on the same adapter as Skia's.
     if (!use_cpu_painting_surface) {
@@ -290,7 +448,7 @@ OwnPtr<OpenGLContext> OpenGLContext::create(RefPtr<Gfx::SkiaBackendContext> skia
 #    endif
     display_attributes.append(EGL_NONE);
 
-    auto display = eglGetPlatformDisplay(EGL_PLATFORM_ANGLE_ANGLE, reinterpret_cast<void*>(EGL_DEFAULT_DISPLAY), display_attributes.data());
+    auto display = eglGetPlatformDisplay(EGL_PLATFORM_ANGLE_ANGLE, native_display, display_attributes.data());
     if (display == EGL_NO_DISPLAY) {
         dbgln("Failed to get EGL display");
         return {};
@@ -301,6 +459,22 @@ OwnPtr<OpenGLContext> OpenGLContext::create(RefPtr<Gfx::SkiaBackendContext> skia
         dbgln("Failed to initialize EGL");
         return {};
     }
+    ScopeGuard terminate_display_unless_it_got_a_context = [&] { terminate_display_without_contexts(display); };
+
+#    ifdef USE_VULKAN_DMABUF_IMAGES
+    // ANGLE can fall back to the first available device if it fails to initialize the requested display.
+    auto display_node = egl_render_node(display);
+    switch (webgl_display_policy(render_node, display_node)) {
+    case WebGLDisplayPolicy::AllowDmaBuf:
+        break;
+    case WebGLDisplayPolicy::UseCPUSurfaces:
+        use_cpu_painting_surface = true;
+        break;
+    case WebGLDisplayPolicy::Reject:
+        dbgln("Compositor: Rejecting WebGL display on render node {}, expected {}", display_node->to_byte_string(), render_node->to_byte_string());
+        return {};
+    }
+#    endif
 
     auto* config = get_egl_config(display);
     if (config == EGL_NO_CONFIG_KHR) {
@@ -318,6 +492,25 @@ OwnPtr<OpenGLContext> OpenGLContext::create(RefPtr<Gfx::SkiaBackendContext> skia
     }
 #    else
     texture_target = EGL_TEXTURE_2D;
+#    endif
+
+#    ifdef USE_VULKAN_DMABUF_IMAGES
+    PFNEGLQUERYDMABUFFORMATSEXTPROC pfn_egl_query_dma_buf_formats_ext = nullptr;
+    PFNEGLQUERYDMABUFMODIFIERSEXTPROC pfn_egl_query_dma_buf_modifiers_ext = nullptr;
+
+    if (!use_cpu_painting_surface) {
+        pfn_egl_query_dma_buf_formats_ext = reinterpret_cast<PFNEGLQUERYDMABUFFORMATSEXTPROC>(eglGetProcAddress("eglQueryDmaBufFormatsEXT"));
+        if (!pfn_egl_query_dma_buf_formats_ext) {
+            dbgln("eglQueryDmaBufFormatsEXT unavailable");
+            return {};
+        }
+
+        pfn_egl_query_dma_buf_modifiers_ext = reinterpret_cast<PFNEGLQUERYDMABUFMODIFIERSEXTPROC>(eglGetProcAddress("eglQueryDmaBufModifiersEXT"));
+        if (!pfn_egl_query_dma_buf_modifiers_ext) {
+            dbgln("eglQueryDmaBufModifiersEXT unavailable");
+            return {};
+        }
+    }
 #    endif
 
     EGLint context_attributes[] = {
@@ -346,25 +539,6 @@ OwnPtr<OpenGLContext> OpenGLContext::create(RefPtr<Gfx::SkiaBackendContext> skia
         return {};
     }
 
-#    ifdef USE_VULKAN_DMABUF_IMAGES
-    PFNEGLQUERYDMABUFFORMATSEXTPROC pfn_egl_query_dma_buf_formats_ext = nullptr;
-    PFNEGLQUERYDMABUFMODIFIERSEXTPROC pfn_egl_query_dma_buf_modifiers_ext = nullptr;
-
-    if (!use_cpu_painting_surface) {
-        pfn_egl_query_dma_buf_formats_ext = reinterpret_cast<PFNEGLQUERYDMABUFFORMATSEXTPROC>(eglGetProcAddress("eglQueryDmaBufFormatsEXT"));
-        if (!pfn_egl_query_dma_buf_formats_ext) {
-            dbgln("eglQueryDmaBufFormatsEXT unavailable");
-            return {};
-        }
-
-        pfn_egl_query_dma_buf_modifiers_ext = reinterpret_cast<PFNEGLQUERYDMABUFMODIFIERSEXTPROC>(eglGetProcAddress("eglQueryDmaBufModifiersEXT"));
-        if (!pfn_egl_query_dma_buf_modifiers_ext) {
-            dbgln("eglQueryDmaBufModifiersEXT unavailable");
-            return {};
-        }
-    }
-#    endif
-
 #    ifdef USE_DIRECTX
     if (!use_cpu_painting_surface) {
         eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, context);
@@ -375,6 +549,18 @@ OwnPtr<OpenGLContext> OpenGLContext::create(RefPtr<Gfx::SkiaBackendContext> skia
             dbgln("Compositor: ANGLE cannot import EGL images; falling back to a CPU painting surface");
             use_cpu_painting_surface = true;
         }
+    }
+#    endif
+
+#    if defined(AK_OS_LINUX) && !defined(AK_OS_ANDROID)
+    if (s_context_counts.is_empty() && eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, context)) {
+        ByteString node = "unavailable"sv;
+#        ifdef USE_VULKAN_DMABUF_IMAGES
+        if (display_node.has_value())
+            node = display_node->to_byte_string();
+#        endif
+        auto const* renderer = reinterpret_cast<char const*>(glGetString(GL_RENDERER));
+        Core::CrashHandler::record_webgl_device(node, renderer ? StringView { renderer, strlen(renderer) } : "unavailable"sv);
     }
 #    endif
 
@@ -392,14 +578,8 @@ OwnPtr<OpenGLContext> OpenGLContext::create(RefPtr<Gfx::SkiaBackendContext> skia
 #    endif
                                                      },
         webgl_version, drawing_buffer_options);
-#else
-    (void)skia_backend_context;
-    (void)webgl_version;
-    return {};
-#endif
 }
 
-#ifdef ENABLE_WEBGL
 u32 OpenGLContext::color_buffer_texture_target() const
 {
     // A CPU painting surface's texture is always a 2D one, even after a fallback from a rectangle-texture config.
@@ -502,7 +682,7 @@ bool OpenGLContext::allocate_d3d_color_buffer(ColorBuffer& color_buffer, Gfx::In
         return false;
     }
 
-    auto painting_surface = Gfx::PaintingSurface::create_from_d3d_texture(*m_skia_backend_context, texture.release_value(), origin);
+    auto painting_surface = Gfx::PaintingSurface::create_from_d3d_texture_also_drawn_from(*m_skia_backend_context, texture.release_value(), origin);
     if (painting_surface.is_error()) {
         dbgln("Compositor: {}", painting_surface.error());
         free_color_buffer(color_buffer);
@@ -836,6 +1016,16 @@ void OpenGLContext::flush_drawing_buffer()
         glFinish();
     else
         eglWaitUntilWorkScheduledANGLE(m_impl->display);
+#    elif defined(USE_DIRECTX)
+    if (!m_impl->uses_cpu_painting_surface && m_impl->drawing_buffer_sync.has_value()) {
+        if (m_impl->drawing_buffer_sync->synchronize(*m_skia_backend_context->direct3d_context().queue()))
+            return;
+        glFinish();
+        m_skia_backend_context->flush_and_submit(*drawing_buffer_surface());
+        m_impl->drawing_buffer_sync.clear();
+        return;
+    }
+    glFinish();
 #    else
     // FIXME: CPU sync for now, but it would be better to export a fence and have Skia wait for it before reading from a
     //        shared surface
@@ -912,6 +1102,7 @@ bool OpenGLContext::allocate_color_buffer(ColorBuffer& color_buffer)
         return false;
     if (!m_drawing_buffer_options.premultiplied_alpha)
         color_buffer.painting_surface->set_holds_unpremultiplied_pixels();
+    color_buffer.painting_surface->set_is_drawn_outside_skia();
     return true;
 }
 

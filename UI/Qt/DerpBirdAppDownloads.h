@@ -6,6 +6,7 @@
 #include <UI/Qt/BrowserWindow.h>
 #include <UI/Qt/RemoteDownloads.h>
 #include <UI/Qt/Tab.h>
+#include <UI/Qt/TabBar.h>
 #include <UI/Qt/WebContentView.h>
 #include <QEvent>
 #include <UI/Qt/Theme.h>
@@ -20,6 +21,10 @@ public:
         , m_host(host)
     {
         host.installEventFilter(this);
+        connect(&m_window.tab_widget(), &TabWidget::current_tab_changed, this, [this] {
+            if (m_surface && m_surface->isVisible())
+                layout();
+        });
     }
 
 private:
@@ -37,6 +42,7 @@ private:
             m_surface = new WebContentView(&m_host, {}, initial);
             m_surface->setFocusPolicy(Qt::ClickFocus);
             m_surface->set_transparent_background(true);
+            m_surface->show_in_page_host_of_its_own();
             m_surface->on_derpbird_request = [this](JsonValue const& data, auto done) {
                 auto type = data.as_object().get_string("type"sv);
                 if (type == "devtools.bootstrap"sv) {
@@ -121,12 +127,15 @@ private:
         if (!m_surface)
             return;
         if (m_visible.is_empty()) {
+            m_surface->set_compositing_above(nullptr);
             m_surface->hide();
             return;
         }
         int width = qBound(1, m_host.width() - 16, 320);
         int height = qBound(1, static_cast<int>(m_visible.size()) * 76, qMax(1, m_host.height() - 16));
         m_surface->setGeometry(qMax(0, m_host.width() - width - 8), 8, width, height);
+        auto* tab = m_window.current_tab();
+        m_surface->set_compositing_above(tab && tab->is_loaded() ? &tab->view() : nullptr);
         m_surface->show();
         m_surface->raise();
     }

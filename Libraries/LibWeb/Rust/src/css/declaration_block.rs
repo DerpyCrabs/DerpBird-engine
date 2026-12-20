@@ -7,15 +7,17 @@
 use crate::css::css_string::CssString;
 use crate::css::ffi_support::{FfiUtf16View, OwnedBox};
 use crate::css::property_metadata::{
-    longhands_for_shorthand, property_is_logical_alias_including_shorthands, property_is_shorthand,
-    property_logical_group, shorthand_has_leaf_longhand,
+    longhands_for_shorthand, property_id, property_is_logical_alias_including_shorthands, property_is_shorthand,
+    property_logical_group, property_name, shorthand_has_leaf_longhand,
 };
+use crate::css::serialize::{serialize_a_css_declaration_block, shorthand_value_of_longhands};
 use crate::css::style::cascade::CascadeOperator;
-use crate::css::style::pipeline::rule_store::BlockCascadeData;
+use crate::css::style::pipeline::rule_store::{BlockCascadeData, StaticBlockCascadeData};
 use crate::css::style_compute::expand_shorthands_with;
 use crate::css::style_value::ContentPayload;
 use crate::css::style_value::{RetainedStyleValueData, StyleValueData};
 use crate::css::style_value_arc::StyleValueArc;
+use ak::Utf16String;
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -61,6 +63,9 @@ pub(crate) fn declaration_operator(value: &StyleValueData) -> CascadeOperator {
         StyleValueData::Keyword {
             keyword: keyword::REVERT_LAYER,
         } => CascadeOperator::RevertLayer,
+        StyleValueData::Keyword {
+            keyword: keyword::REVERT_RULE,
+        } => CascadeOperator::RevertRule,
         _ => CascadeOperator::Declared,
     }
 }
@@ -75,7 +80,7 @@ pub(crate) struct CustomProperty {
 /// operator in bits 12-14.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(transparent)]
-pub(crate) struct DeclarationEntry(u16);
+pub struct DeclarationEntry(u16);
 
 const _: () = assert!(size_of::<DeclarationEntry>() == 2);
 const _: () = assert!(crate::css::property_metadata::LAST_LONGHAND_PROPERTY_ID < DeclarationEntry::IMPORTANT);
@@ -85,6 +90,14 @@ const _: () = assert!((CascadeOperator::LAST as u16) < (1 << (16 - DeclarationEn
 impl DeclarationEntry {
     const IMPORTANT: u16 = 1 << 11;
     const OPERATOR_SHIFT: u16 = 12;
+
+    pub const fn from_raw_bits(bits: u16) -> Self {
+        Self(bits)
+    }
+
+    pub const fn raw_bits(self) -> u16 {
+        self.0
+    }
 
     pub(crate) fn new(property_id: u16, important: bool, operator: CascadeOperator) -> Self {
         assert!(property_id < Self::IMPORTANT, "property id out of range");
@@ -231,7 +244,10 @@ impl<'a> CustomProperties<'a> {
         self.values
     }
 
-    #[cfg(test)]
+    pub(crate) fn entries(self) -> &'a [DeclarationEntry] {
+        self.entries
+    }
+
     pub(crate) fn get(self, index: usize) -> Option<CustomPropertyRef<'a>> {
         Some(CustomPropertyRef {
             name: self.names.get(index)?,
@@ -247,11 +263,15 @@ impl<'a> CustomProperties<'a> {
     }
 }
 
+/// Reference count of a static declaration block that lives for the lifetime of the process.
+pub const IMMORTAL_BLOCK_REFERENCES: u32 = u32::MAX;
+
 /// The start of a declaration block's one allocation: its reference count and the lengths of its
 /// arrays. The values of its properties follow it, then those of its custom properties, then the
 /// names of its custom properties, then the entries of both, last so that the arrays of pointers
 /// need no padding: 16 + 10 bytes per property and 18 per custom property. C++ holds a block by a
 /// pointer at this header, as an opaque type.
+#[repr(C)]
 pub struct DeclarationBlockHeader {
     references: AtomicU32,
     /// Whether any declaration of the block can define a transition.
@@ -266,6 +286,48 @@ pub struct DeclarationBlockHeader {
 }
 
 const _: () = assert!(size_of::<DeclarationBlockHeader>() == 24);
+
+/// A compile-time declaration block matching the exact layout of [`block_layout`]: `D`
+/// declarations, the last `C` of which declare custom properties.
+#[repr(C)]
+#[allow(dead_code, reason = "the arrays are read through the header, which they follow")]
+pub struct StaticDeclarationBlock<const D: usize, const C: usize> {
+    header: DeclarationBlockHeader,
+    values: [StyleValueArc; D],
+    names: [CssString; C],
+    entries: [DeclarationEntry; D],
+}
+
+impl<const D: usize, const C: usize> StaticDeclarationBlock<D, C> {
+    /// A block whose cascade data holds the checks of its `P` longhands, which are the
+    /// declarations that do not declare custom properties.
+    pub const fn new<const P: usize>(
+        declares_transitions: bool,
+        reads_attributes: bool,
+        cascade: &'static StaticBlockCascadeData<P>,
+        values: [StyleValueArc; D],
+        names: [CssString; C],
+        entries: [DeclarationEntry; D],
+    ) -> Self {
+        assert!(D <= u32::MAX as usize && P + C == D);
+        Self {
+            header: DeclarationBlockHeader {
+                references: AtomicU32::new(IMMORTAL_BLOCK_REFERENCES),
+                declares_transitions,
+                reads_attributes,
+                property_count: P as u32,
+                custom_property_count: C as u32,
+                cascade: AtomicPtr::new(std::ptr::from_ref(&cascade.header).cast_mut()),
+            },
+            values,
+            names,
+            entries,
+        }
+    }
+}
+
+// SAFETY: Static declaration blocks are immutable and their refcount is IMMORTAL_BLOCK_REFERENCES.
+unsafe impl<const D: usize, const C: usize> Sync for StaticDeclarationBlock<D, C> {}
 
 /// Where the arrays of a block's allocation start.
 struct BlockLayout {
@@ -334,6 +396,11 @@ impl DeclarationBlockHeader {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.property_count == 0 && self.custom_property_count == 0
+    }
+
+    /// Whether the block is a [`StaticDeclarationBlock`], which is not on the heap.
+    pub(crate) fn is_static(&self) -> bool {
+        self.references.load(Ordering::Relaxed) == IMMORTAL_BLOCK_REFERENCES
     }
 
     /// What the style engine derives from the block, once an engine published it.
@@ -432,6 +499,12 @@ pub(crate) fn prefetch<T>(address: *const T) {
 }
 
 impl SharedDeclarationBlock {
+    pub const fn from_static<const D: usize, const C: usize>(block: &'static StaticDeclarationBlock<D, C>) -> Self {
+        Self {
+            header: NonNull::from_ref(&block.header),
+        }
+    }
+
     pub(crate) fn as_ptr(&self) -> *const DeclarationBlockHeader {
         self.header.as_ptr()
     }
@@ -465,7 +538,11 @@ impl SharedDeclarationBlock {
     /// # Safety
     /// `pointer` must point at the header of a live block.
     unsafe fn increment_count(pointer: *const DeclarationBlockHeader) {
-        let previous = unsafe { &*pointer }.references.fetch_add(1, Ordering::Relaxed);
+        let references = &unsafe { &*pointer }.references;
+        if references.load(Ordering::Relaxed) == IMMORTAL_BLOCK_REFERENCES {
+            return;
+        }
+        let previous = references.fetch_add(1, Ordering::Relaxed);
         if previous > MAXIMUM_BLOCK_REFERENCES {
             std::process::abort();
         }
@@ -511,6 +588,9 @@ impl Clone for SharedDeclarationBlock {
 
 impl Drop for SharedDeclarationBlock {
     fn drop(&mut self) {
+        if self.references.load(Ordering::Relaxed) == IMMORTAL_BLOCK_REFERENCES {
+            return;
+        }
         if self.references.fetch_sub(1, Ordering::Release) != 1 {
             return;
         }
@@ -729,20 +809,19 @@ impl DeclarationBlockBuilder {
         }
     }
 
-    // https://drafts.csswg.org/cssom/#set-a-css-declaration
-    fn set_declaration(&mut self, declaration: DeclaredProperty) -> bool {
+    /// Sets a CSS declaration, returning the declaration written, if any.
+    /// https://drafts.csswg.org/cssom/#set-a-css-declaration
+    fn set_declaration(&mut self, declaration: DeclaredProperty, target: Option<usize>) -> Option<&DeclaredProperty> {
         // NB: This follows the suggested algorithm at https://drafts.csswg.org/cssom/#example-a40690cb.
         // 1. If property is a case-sensitive match for a property name of a CSS declaration in declarations, follow these substeps:
-        if let Some(index) = self
-            .properties
-            .iter()
-            .position(|property| property.property_id == declaration.property_id)
-        {
+        if let Some(index) = target {
             // 1. Let target declaration be such CSS declaration.
             let target_declaration = &self.properties[index];
             // 2. Let needs append be false.
             let mut needs_append = false;
-            if let Some(group) = property_logical_group(declaration.property_id) {
+            if index + 1 < self.properties.len()
+                && let Some(group) = property_logical_group(declaration.property_id)
+            {
                 let is_logical = property_is_logical_alias_including_shorthands(declaration.property_id);
                 // 3. For each declaration in declarations after target declaration:
                 for property in &self.properties[index + 1..] {
@@ -769,13 +848,13 @@ impl DeclarationBlockBuilder {
                     || target_declaration.important != declaration.important;
                 // 4. If needs update is false, then return false.
                 if !needs_update {
-                    return false;
+                    return None;
                 }
                 // 5. Set target declaration’s value to component value list.
                 // 6. If important flag is set, then set target declaration’s important flag, otherwise unset it.
                 self.properties[index] = declaration;
                 // 7. Return true.
-                return true;
+                return Some(&self.properties[index]);
             }
             // 5. Otherwise, remove target declaration from declarations.
             self.properties.remove(index);
@@ -791,11 +870,11 @@ impl DeclarationBlockBuilder {
                 .position(|property| shorthand_has_leaf_longhand(declaration.property_id, property.property_id))
                 .unwrap_or(self.properties.len());
             self.properties.insert(position, declaration);
+            Some(&self.properties[position])
         } else {
             self.properties.push(declaration);
+            self.properties.last()
         }
-        // 3. Return true
-        true
     }
 }
 
@@ -899,45 +978,40 @@ impl MutableDeclarationBlock {
         }
     }
 
+    fn property_index(&self, property_id: u16) -> Option<usize> {
+        if !Self::has_bit(&self.present_properties, property_id) {
+            return None;
+        }
+        self.builder
+            .properties
+            .iter()
+            .position(|property| property.property_id == property_id)
+    }
+
     fn set_declaration(&mut self, declaration: DeclaredProperty) -> bool {
         let property_id = declaration.property_id;
-        if !Self::has_bit(&self.present_properties, property_id) {
-            Self::set_bit(&mut self.present_properties, property_id);
-            self.note_added_declaration(property_id, &declaration.value);
-            if property_is_shorthand(property_id) {
-                self.has_shorthand = true;
-                let position = self
-                    .builder
-                    .properties
-                    .iter()
-                    .position(|property| shorthand_has_leaf_longhand(property_id, property.property_id))
-                    .unwrap_or(self.builder.properties.len());
-                self.builder.properties.insert(position, declaration);
-            } else {
-                self.builder.properties.push(declaration);
-            }
-            return true;
+        let target = self.property_index(property_id);
+        let Some(changed) = self.builder.set_declaration(declaration, target) else {
+            return false;
+        };
+
+        Self::set_bit(&mut self.present_properties, property_id);
+        if property_is_shorthand(property_id) {
+            self.has_shorthand = true;
         }
-        let declares_transition =
-            !self.declares_transitions && crate::css::property_metadata::property_defines_a_css_transition(property_id);
-        let new_reads_attributes = crate::css::style::value_reads_attributes(&declaration.value);
-        let updated = self.builder.set_declaration(declaration);
-        if updated {
-            if property_is_shorthand(property_id) {
-                self.has_shorthand = true;
-            }
-            self.declares_transitions |= declares_transition;
-            if new_reads_attributes {
-                self.reads_attributes = true;
-            } else if self.reads_attributes {
-                self.reads_attributes = self
-                    .builder
-                    .properties
-                    .iter()
-                    .any(|property| crate::css::style::value_reads_attributes(&property.value));
-            }
+        if !self.declares_transitions && crate::css::property_metadata::property_defines_a_css_transition(property_id) {
+            self.declares_transitions = true;
         }
-        updated
+        if !self.reads_attributes {
+            self.reads_attributes = crate::css::style::value_reads_attributes(&changed.value);
+        } else if target.is_some() {
+            self.reads_attributes = self
+                .builder
+                .properties
+                .iter()
+                .any(|property| crate::css::style::value_reads_attributes(&property.value));
+        }
+        true
     }
 
     fn append_declaration(&mut self, declaration: DeclaredProperty) {
@@ -969,15 +1043,7 @@ impl MutableDeclarationBlock {
     }
 
     fn remove_property(&mut self, property_id: u16) -> bool {
-        if !Self::has_bit(&self.present_properties, property_id) {
-            return false;
-        }
-        let Some(index) = self
-            .builder
-            .properties
-            .iter()
-            .position(|property| property.property_id == property_id)
-        else {
+        let Some(index) = self.property_index(property_id) else {
             return false;
         };
         let removed = self.builder.properties.remove(index);
@@ -1099,12 +1165,6 @@ impl OwnerData {
             Self::Mutable(mutable) => mutable.heap_bytes(),
         }
     }
-
-    fn prefetch_header(&self) {
-        if let Self::Shared(data) = self {
-            prefetch(data.as_ptr());
-        }
-    }
 }
 
 struct DeclarationBlockOwner {
@@ -1201,14 +1261,6 @@ impl DeclarationBlock {
         }
     }
 
-    /// Asks for the memory [`Self::is_empty`] reads past the block.
-    fn prefetch_header(&self) {
-        match &*self.state.borrow() {
-            DeclarationBlockState::Immutable(data) => prefetch(data.as_ptr()),
-            DeclarationBlockState::Mutable(owner) => owner.borrow().data.prefetch_header(),
-        }
-    }
-
     #[cfg(test)]
     pub(crate) fn is_immutable(&self) -> bool {
         matches!(&*self.state.borrow(), DeclarationBlockState::Immutable(_))
@@ -1218,8 +1270,11 @@ impl DeclarationBlock {
         self.owner().borrow().identity
     }
 
-    pub(crate) fn replace(&mut self, source: &Self) {
-        let data = source.data();
+    pub(crate) fn replace(&self, source: &Self) {
+        self.replace_data(source.data());
+    }
+
+    fn replace_data(&self, data: SharedDeclarationBlock) {
         let owner = self.owner();
         let mut owner = owner.borrow_mut();
         owner.data = OwnerData::Shared(data);
@@ -1229,7 +1284,7 @@ impl DeclarationBlock {
             .expect("declaration block revision overflow");
     }
 
-    pub(crate) fn remove(&mut self, property_id: u16) -> bool {
+    pub(crate) fn remove(&self, property_id: u16) -> bool {
         if let DeclarationBlockState::Immutable(data) = &*self.state.borrow()
             && !data
                 .properties()
@@ -1241,7 +1296,7 @@ impl DeclarationBlock {
         self.mutate_indexed(|data| data.remove_property(property_id))
     }
 
-    fn mutate_indexed(&mut self, mutation: impl FnOnce(&mut MutableDeclarationBlock) -> bool) -> bool {
+    fn mutate_indexed(&self, mutation: impl FnOnce(&mut MutableDeclarationBlock) -> bool) -> bool {
         let owner = self.owner();
         let mut owner = owner.borrow_mut();
         if !mutation(owner.data.mutable()) {
@@ -1286,11 +1341,6 @@ pub(crate) fn visit_declaration_images(data: &DeclarationBlockHeader, visit: &mu
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_declaration_block_serialize(block: &DeclarationBlock) -> usize {
     crate::css::serialize::sink_into_raw(crate::css::serialize::serialize_a_css_declaration_block(&block.data()))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_declaration_block_prefetch_header(block: &DeclarationBlock) {
-    block.prefetch_header();
 }
 
 #[unsafe(no_mangle)]
@@ -1431,19 +1481,21 @@ pub unsafe extern "C" fn rust_shorthand_value_of_longhands(
         .map_or(std::ptr::null(), |value| StyleValueArc::into_raw(value).cast())
 }
 
-/// The declarations that the declaration stands for: itself for a longhand, and otherwise its longhands.
-unsafe fn declarations_expanding_shorthands(property: &FfiDeclaredProperty) -> Vec<DeclaredProperty> {
-    let important = property.important;
-    let value = RetainedStyleValueData::from_arc(unsafe { retain_value(property.value) });
-    let mut declarations = Vec::new();
-    expand_shorthands_with(property.property_id, &value, false, &mut |property_id, value, _| {
-        declarations.push(DeclaredProperty {
+/// Visit the declaration itself for a longhand, or the longhands a shorthand expands to in order.
+fn for_each_declaration(declaration: DeclaredProperty, mut visit: impl FnMut(DeclaredProperty)) {
+    if !property_is_shorthand(declaration.property_id) {
+        visit(declaration);
+        return;
+    }
+    let important = declaration.important;
+    let value = RetainedStyleValueData::from_arc(declaration.value);
+    expand_shorthands_with(declaration.property_id, &value, false, &mut |property_id, value, _| {
+        visit(DeclaredProperty {
             property_id,
             important,
             value: value.clone().into_arc(),
         });
     });
-    declarations
 }
 
 /// https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-setproperty
@@ -1452,70 +1504,7 @@ pub unsafe extern "C" fn rust_declaration_block_set_expanding_shorthands(
     block: &mut DeclarationBlock,
     property: &FfiDeclaredProperty,
 ) -> bool {
-    if !property_is_shorthand(property.property_id) {
-        let declaration = DeclaredProperty {
-            property_id: property.property_id,
-            important: property.important,
-            value: unsafe { retain_value(property.value) },
-        };
-        return block.mutate_indexed(|data| {
-            let property_id = declaration.property_id;
-            if data.set_declaration(declaration) {
-                data.drop_shorthands_no_longer_pending_in(property_id);
-                return true;
-            }
-            false
-        });
-    }
-    let declarations = unsafe { declarations_expanding_shorthands(property) };
-    block.mutate_indexed(|data| {
-        // 7. Let updated be false.
-        let mut updated = false;
-
-        // 8. If property is a shorthand property, then for each longhand property longhand that property maps to, in
-        //    canonical order, follow these substeps:
-        // 9. Otherwise, let updated be the result of set the CSS declaration property with value component value list,
-        //    with the important flag set if priority is not the empty string, and unset otherwise, and with the list
-        //    of declarations being the declarations.
-        for declaration in declarations {
-            let property_id = declaration.property_id;
-            // 1. Let longhand result be the result of set the CSS declaration longhand with the appropriate value(s)
-            //    from component value list, with the important flag set if priority is not the empty string, and unset
-            //    otherwise, and with the list of declarations being the declarations.
-            // 2. If longhand result is true, let updated be true.
-            if data.set_declaration(declaration) {
-                data.drop_shorthands_no_longer_pending_in(property_id);
-                updated = true;
-            }
-        }
-        updated
-    })
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_declaration_block_append_expanding_shorthands(
-    block: &mut DeclarationBlock,
-    property: &FfiDeclaredProperty,
-) {
-    if !property_is_shorthand(property.property_id) {
-        let declaration = DeclaredProperty {
-            property_id: property.property_id,
-            important: property.important,
-            value: unsafe { retain_value(property.value) },
-        };
-        block.mutate_indexed(|data| {
-            data.append_declaration(declaration);
-            true
-        });
-        return;
-    }
-    let declarations = unsafe { declarations_expanding_shorthands(property) };
-    block.mutate_indexed(|data| {
-        for declaration in declarations {
-            data.append_declaration(declaration);
-        }
-        true
-    });
+    block.set_expanding_shorthands(unsafe { declaration_from_view(property) })
 }
 
 /// https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-removeproperty
@@ -1524,23 +1513,7 @@ pub extern "C" fn rust_declaration_block_remove_expanding_shorthands(
     block: &mut DeclarationBlock,
     property_id: u16,
 ) -> bool {
-    // 4. Let removed be false.
-    let mut removed = false;
-
-    // 5. If property is a shorthand property, for each longhand property longhand that property maps to:
-    if property_is_shorthand(property_id) {
-        for &longhand in longhands_for_shorthand(property_id) {
-            // 1. If longhand is not a property name of a CSS declaration in the declarations, continue.
-            // 2. Remove that CSS declaration and let removed be true.
-            removed |= rust_declaration_block_remove_expanding_shorthands(block, longhand);
-        }
-    }
-    // 6. Otherwise, if property is a case-sensitive match for a property name of a CSS declaration in the declarations,
-    //    remove that CSS declaration and let removed be true.
-    else {
-        removed = block.remove(property_id);
-    }
-    removed
+    block.remove_expanding_shorthands(property_id)
 }
 
 #[unsafe(no_mangle)]
@@ -1548,40 +1521,244 @@ pub unsafe extern "C" fn rust_declaration_block_set_custom(
     block: &mut DeclarationBlock,
     property: &FfiDeclaredProperty,
 ) {
-    let name = CssString::from_utf16(&property.name.to_utf16().unwrap());
-    let declaration = unsafe { declaration_from_view(property) };
-    block.mutate_indexed(|data| {
-        if !data.reads_attributes && crate::css::style::value_reads_attributes(&declaration.value) {
-            data.reads_attributes = true;
-        }
-        data.builder.set_custom_property(name, declaration);
-        true
+    block.set_custom(&property.name.to_utf16().unwrap(), unsafe {
+        declaration_from_view(property)
     });
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_declaration_block_remove_custom(block: &mut DeclarationBlock, name: FfiUtf16View) -> bool {
-    let name = name.to_utf16().unwrap();
-    if let DeclarationBlockState::Immutable(data) = &*block.state.borrow()
-        && !data
-            .custom_properties()
-            .iter()
-            .any(|property| property.name.units() == name)
-    {
-        return false;
+/// What the CSSOM reads and changes of a block, for libweb_bindings_rust.
+impl DeclarationBlock {
+    fn set_expanding_shorthands(&self, declaration: DeclaredProperty) -> bool {
+        self.mutate_indexed(|data| {
+            // 7. Let updated be false.
+            let mut updated = false;
+
+            // 8. If property is a shorthand property, then for each longhand property longhand that property maps to,
+            //    in canonical order, follow these substeps:
+            // 9. Otherwise, let updated be the result of set the CSS declaration property with value component value
+            //    list, with the important flag set if priority is not the empty string, and unset otherwise, and with
+            //    the list of declarations being the declarations.
+            for_each_declaration(declaration, |declaration| {
+                let property_id = declaration.property_id;
+                // 1. Let longhand result be the result of set the CSS declaration longhand with the appropriate
+                //    value(s) from component value list, with the important flag set if priority is not the empty
+                //    string, and unset otherwise, and with the list of declarations being the declarations.
+                // 2. If longhand result is true, let updated be true.
+                if data.set_declaration(declaration) {
+                    data.drop_shorthands_no_longer_pending_in(property_id);
+                    updated = true;
+                }
+            });
+            updated
+        })
     }
-    block.mutate_indexed(|data| {
-        let Some(index) = data
-            .builder
-            .custom_properties
-            .iter()
-            .position(|property| property.name.units() == name)
+
+    fn append_expanding_shorthands(&self, declaration: DeclaredProperty) {
+        self.mutate_indexed(|data| {
+            for_each_declaration(declaration, |declaration| data.append_declaration(declaration));
+            true
+        });
+    }
+
+    fn remove_expanding_shorthands(&self, property_id: u16) -> bool {
+        // 4. Let removed be false.
+        let mut removed = false;
+
+        // 5. If property is a shorthand property, for each longhand property longhand that property maps to:
+        if property_is_shorthand(property_id) {
+            for &longhand in longhands_for_shorthand(property_id) {
+                // 1. If longhand is not a property name of a CSS declaration in the declarations, continue.
+                // 2. Remove that CSS declaration and let removed be true.
+                removed |= self.remove_expanding_shorthands(longhand);
+            }
+        }
+        // 6. Otherwise, if property is a case-sensitive match for a property name of a CSS declaration in the
+        //    declarations, remove that CSS declaration and let removed be true.
         else {
+            removed = self.remove(property_id);
+        }
+        removed
+    }
+
+    fn set_custom(&self, name: &[u16], declaration: DeclaredProperty) {
+        let name = CssString::from_utf16(name);
+        self.mutate_indexed(|data| {
+            if !data.reads_attributes && crate::css::style::value_reads_attributes(&declaration.value) {
+                data.reads_attributes = true;
+            }
+            data.builder.set_custom_property(name, declaration);
+            true
+        });
+    }
+
+    pub(crate) fn remove_custom(&self, name: &[u16]) -> bool {
+        if let DeclarationBlockState::Immutable(data) = &*self.state.borrow()
+            && !data
+                .custom_properties()
+                .iter()
+                .any(|property| property.name.units() == name)
+        {
             return false;
-        };
-        data.builder.custom_properties.remove(index);
+        }
+        self.mutate_indexed(|data| {
+            let Some(index) = data
+                .builder
+                .custom_properties
+                .iter()
+                .position(|property| property.name.units() == name)
+            else {
+                return false;
+            };
+            data.builder.custom_properties.remove(index);
+            true
+        })
+    }
+
+    fn declaration(&self, property_id: u16, name: &[u16]) -> Option<(StyleValueArc, bool)> {
+        let data = self.data();
+        if property_id == property_id::CUSTOM {
+            let property = data
+                .custom_properties()
+                .iter()
+                .find(|property| property.name.units() == name)?;
+            return Some((property.declaration.value.clone(), property.declaration.important));
+        }
+
+        // 1. If property is not a custom property, follow these substeps:
+        //    1. Let property be property converted to ASCII lowercase.
+        //    2. If property is a shorthand property, then follow these substeps:
+        if property_is_shorthand(property_id) {
+            //   1. Let list be a new empty array.
+            let mut list = Vec::new();
+            let mut important = None;
+
+            //   2. For each longhand property longhand that property maps to, in canonical order, follow these
+            //      substeps:
+            for &longhand in longhands_for_shorthand(property_id) {
+                //  1. If longhand is a case-sensitive match for a property name of a CSS declaration in the
+                //     declarations, let declaration be that CSS declaration, or null otherwise.
+                //  2. If declaration is null, then return the empty string.
+                let (value, longhand_important) = self.declaration(longhand, &[])?;
+
+                //  3. Append the declaration to list.
+                if important.is_some_and(|important| important != longhand_important) {
+                    return None;
+                }
+                important = Some(longhand_important);
+                list.push(RetainedStyleValueData::from_arc(value));
+            }
+
+            //   3. If important flags of all declarations in list are same, then return the serialization of list.
+            //   4. Return the empty string.
+            return Some((shorthand_value_of_longhands(property_id, list)?, important?));
+        }
+
+        // 2. If property is a case-sensitive match for a property name of a CSS declaration in the declarations, then
+        //    return the result of invoking serialize a CSS value of that declaration.
+        // 3. Return the empty string.
+        let declaration = data
+            .properties()
+            .iter()
+            .find(|declaration| declaration.property_id == property_id)?;
+        Some((declaration.value.clone(), declaration.important))
+    }
+
+    pub fn cssom_length(&self) -> usize {
+        let data = self.data();
+        data.properties().entries().len() + data.custom_properties().len()
+    }
+
+    /// The name of the declaration at the index, which counts the custom properties first.
+    pub fn cssom_item(&self, index: usize) -> Utf16String {
+        let data = self.data();
+        let custom_properties = data.custom_properties();
+        if let Some(property) = custom_properties.get(index) {
+            return Utf16String::from_utf16(property.name.units());
+        }
+        data.properties()
+            .entries()
+            .get(index - custom_properties.len())
+            .map_or_else(Utf16String::default, |entry| {
+                Utf16String::from_utf8(property_name(entry.property()))
+            })
+    }
+
+    /// https://drafts.csswg.org/cssom/#serialize-a-css-declaration-block
+    pub fn cssom_serialized(&self) -> Utf16String {
+        serialize_a_css_declaration_block(&self.data()).into_utf16_string()
+    }
+
+    /// The value of the declaration that getPropertyValue() serializes, and whether it is important.
+    pub fn cssom_declaration(&self, property_id: u16, name: &Utf16String) -> Option<(RetainedStyleValueData, bool)> {
+        let (value, important) = self.declaration(property_id, &name.to_utf16())?;
+        Some((RetainedStyleValueData::from_arc(value), important))
+    }
+
+    /// https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-setproperty
+    /// Runs steps 7 to 9, and returns whether the declarations were updated.
+    pub fn cssom_set(
+        &self,
+        property_id: u16,
+        name: &Utf16String,
+        value: RetainedStyleValueData,
+        important: bool,
+    ) -> bool {
+        let value = value.into_arc();
+        if property_id != property_id::CUSTOM {
+            return self.set_expanding_shorthands(DeclaredProperty {
+                property_id,
+                important,
+                value,
+            });
+        }
+        let name = name.to_utf16();
+        if self
+            .declaration(property_id, &name)
+            .is_some_and(|(existing, existing_important)| {
+                existing_important == important && existing.as_ref() == value.as_ref()
+            })
+        {
+            return false;
+        }
+        self.set_custom(
+            &name,
+            DeclaredProperty {
+                property_id,
+                important,
+                value,
+            },
+        );
         true
-    })
+    }
+
+    /// Appends the declaration, as setting a value through a StylePropertyMap does.
+    pub fn cssom_append(&self, property_id: u16, name: &Utf16String, value: RetainedStyleValueData) {
+        let declaration = DeclaredProperty {
+            property_id,
+            important: false,
+            value: value.into_arc(),
+        };
+        if property_id != property_id::CUSTOM {
+            self.append_expanding_shorthands(declaration);
+            return;
+        }
+        let name = name.to_utf16();
+        self.remove_custom(&name);
+        self.set_custom(&name, declaration);
+    }
+
+    /// https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-removeproperty
+    /// Runs steps 4 to 6, and returns whether a declaration was removed.
+    pub fn cssom_remove(&self, property_id: u16, name: &Utf16String) -> bool {
+        if property_id == property_id::CUSTOM {
+            return self.remove_custom(&name.to_utf16());
+        }
+        self.remove_expanding_shorthands(property_id)
+    }
+
+    pub fn cssom_clear(&self) {
+        self.replace_data(SharedDeclarationBlock::default());
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -1625,10 +1802,7 @@ mod tests {
             view.important = true;
             assert!(unsafe { rust_declaration_block_set_expanding_shorthands(&mut block, &view) });
             let name = block.data().custom_properties().get(0).unwrap().name.clone();
-            assert!(rust_declaration_block_remove_custom(
-                &mut block,
-                FfiUtf16View::from_utf16(name.units())
-            ));
+            assert!(block.remove_custom(name.units()));
             assert!(block.data().properties().get(0).unwrap().important);
             assert!(block.data().custom_properties().is_empty());
             assert_eq!(crate::css::ffi_stats::CPP_CALLBACK_COUNT.get(), 0);
@@ -1765,6 +1939,7 @@ mod tests {
             ("unset", keyword::UNSET),
             ("revert", keyword::REVERT),
             ("revert-layer", keyword::REVERT_LAYER),
+            ("revert-rule", keyword::REVERT_RULE),
         ] {
             let data = parsed_declarations(&format!("font-synthesis: {source} !important"));
             assert_eq!(data.properties().len(), 4, "{source}");

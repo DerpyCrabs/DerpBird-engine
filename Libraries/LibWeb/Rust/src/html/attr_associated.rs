@@ -18,6 +18,7 @@ use libgc_api::WeakImpl;
 
 use crate::dom::attributes::remove_an_attribute_by_namespace_and_local_name;
 use crate::dom::attributes::set_an_attribute_value;
+use crate::dom::element::as_element;
 use crate::dom::id_map::get_an_element_by_id;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::queries::is_shadow_including_inclusive_descendant_of;
@@ -29,7 +30,6 @@ use crate::stage::MainThread;
 
 /// A content attribute that an IDL attribute of type Element? reflects, for which the element keeps an explicitly set
 /// attr-element.
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReflectedElementAttribute {
     /// https://html.spec.whatwg.org/multipage/popover.html#attr-popovertarget
@@ -41,17 +41,12 @@ pub enum ReflectedElementAttribute {
 const REFLECTED_ELEMENT_ATTRIBUTE_COUNT: usize = 2;
 
 impl ReflectedElementAttribute {
-    /// The local name of the content attribute.
-    const fn local_name(self) -> &'static str {
-        match self {
-            Self::PopoverTarget => "popovertarget",
-            Self::CommandFor => "commandfor",
-        }
-    }
-
     /// The interned local name of the content attribute.
-    fn interned_local_name(self) -> ak::Utf16FlyString {
-        ak::Utf16FlyString::from_utf8(self.local_name())
+    const fn local_name(self) -> ak::Utf16FlyString {
+        match self {
+            Self::PopoverTarget => ak::fly_string!("popovertarget"),
+            Self::CommandFor => ak::fly_string!("commandfor"),
+        }
     }
 }
 
@@ -87,7 +82,7 @@ fn explicitly_set_attr_element(element: NodeRef, attribute: ReflectedElementAttr
 }
 
 /// Whether `attr_element` is a descendant of any of `element`'s shadow-including ancestors.
-fn is_descendant_of_any_shadow_including_ancestor(attr_element: NodeRef, element: NodeRef) -> bool {
+pub(crate) fn is_descendant_of_any_shadow_including_ancestor(attr_element: NodeRef, element: NodeRef) -> bool {
     // NB: attrElement is a descendant of its root, so this holds exactly when that root is a shadow-including ancestor
     //     of element.
     let root = attr_element.root();
@@ -104,13 +99,8 @@ pub(crate) fn get_the_attr_associated_element(
 ) -> Option<NodeRef> {
     // 1. Let element be the result of running reflectedTarget's get the element.
     // 2. Let contentAttributeValue be the result of running reflectedTarget's get the content attribute.
-    let content_attribute_value = attribute_in_no_namespace(
-        element
-            .read(main_thread)
-            .as_element()
-            .expect("an element reflects the attribute"),
-        attribute.local_name(),
-    );
+    let content_attribute_value =
+        attribute_in_no_namespace(as_element(main_thread, element), attribute.local_name().raw_identity());
 
     // 3. If reflectedTarget's explicitly set attr-element is not null:
     if let Some(attr_element) = explicitly_set_attr_element(element, attribute) {
@@ -153,9 +143,8 @@ pub(crate) fn set_the_attr_associated_element(
         clear_explicitly_set_attr_element(main_thread, element, attribute);
 
         // 2. Run this's delete the content attribute.
-        let local_name = attribute.interned_local_name();
-        // SAFETY: The interned local name lives for the call.
-        let borrowed_local_name = unsafe { BorrowedString::from_raw(local_name.raw_identity()) };
+        let local_name = attribute.local_name();
+        let borrowed_local_name = BorrowedString::of(&local_name);
         remove_an_attribute_by_namespace_and_local_name(main_thread, element, None, borrowed_local_name);
 
         // 3. Return.
@@ -163,7 +152,7 @@ pub(crate) fn set_the_attr_associated_element(
     };
 
     // 2. Run this's set the content attribute with the empty string.
-    let local_name = attribute.interned_local_name();
+    let local_name = attribute.local_name();
     set_an_attribute_value(
         main_thread,
         element,

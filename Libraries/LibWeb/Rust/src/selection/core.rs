@@ -6,7 +6,7 @@
 
 //! The state of a selection and the algorithms that change it, https://w3c.github.io/selection-api/#selection-interface
 //!
-//! A selection holds its document, its range, which is a DOM::Range of the C++ code, its direction, and the caret
+//! A selection holds its document, its range, which is a Range of the Rust bindings, its direction, and the caret
 //! state that caret navigation keeps: the affinity of its focus and the preferred inline coordinate of vertical moves.
 //! The Rust bindings embed the core in the Selection object of the IDL, and the document holds that object, so the
 //! editing algorithms read and change the selection of a document without leaving Rust. Making a range and what
@@ -14,6 +14,7 @@
 //! the painted selection and scheduling a selectionchange event, stay behind hooks of the C++ code, in
 //! Selection/Selection.cpp.
 
+use crate::stage::OnMainThread;
 use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
@@ -22,7 +23,7 @@ use libgc_api::Trace;
 
 use crate::dom::hooks;
 use crate::dom::node::NodeCell;
-use crate::dom::node_core::{DOCUMENT_EDITING_HAS_BROWSING_CONTEXT, NodeMember, NodeType};
+use crate::dom::node_core::{NodeMember, NodeType};
 use crate::dom::node_ref::NodeRef;
 use crate::dom::queries::is_shadow_including_inclusive_descendant_of;
 use crate::dom::range::{
@@ -111,10 +112,7 @@ pub(crate) fn selection_object_of(document: NodeRef) -> Option<&'static Selectio
 pub(crate) fn get_selection(document: NodeRef) -> Option<&'static SelectionCore> {
     // The method must return the selection associated with this if this has an associated browsing context, and it must
     // return null otherwise.
-    if !document
-        .document_core()
-        .has_editing_flag(DOCUMENT_EDITING_HAS_BROWSING_CONTEXT)
-    {
+    if !document.document_core().has_browsing_context() {
         return None;
     }
     selection_object_of(document)
@@ -181,9 +179,7 @@ impl SelectionCore {
     /// The core of a new, empty selection of `document`.
     pub fn new(document: &NodeCell) -> Self {
         // SAFETY: The caller passes a live document, on the main thread.
-        let main_thread = unsafe { main_thread() };
-        // SAFETY: Guaranteed by the caller.
-        let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+        let (_, document) = unsafe { main_thread_and_node(document) };
         Self {
             range: WrappableMember::null(),
             document: NodeMember::new(document.pointer()),
@@ -536,7 +532,7 @@ impl SelectionCore {
         }
 
         // 3. Let newRange be a new range and childCount be the number of children of node.
-        let child_count = core::iter::successors(node.first_child(), |child| child.next_sibling()).count();
+        let child_count = node.children().count();
 
         // 4. Set newRange's start to (node, 0).
         // 5. Set newRange's end to (node, childCount).
@@ -601,11 +597,11 @@ impl SelectionCore {
     }
 }
 
-// What the Rust bindings, which hold no main thread token, call on the core of a selection.
+// What the Rust bindings call on the core of a selection, with the proof that they run on the main thread.
 //
 // # Safety
 //
-// Each must be called on the main thread, with the core of a live selection and live nodes and ranges.
+// Each unsafe one must be called with the core of a live selection and live nodes and ranges.
 
 fn node_of(main_thread: &MainThread<'_>, node: &NodeCell) -> NodeRef {
     // SAFETY: The caller passes a live node.
@@ -617,10 +613,8 @@ fn node_of(main_thread: &MainThread<'_>, node: &NodeCell) -> NodeRef {
 /// # Safety
 ///
 /// See above.
-pub unsafe fn anchor(core: &SelectionCore) -> Option<(&NodeCell, u32)> {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The selection's range keeps the node alive.
+pub unsafe fn anchor(cx: impl OnMainThread, core: &SelectionCore) -> Option<(&NodeCell, u32)> {
+    let main_thread = MainThread::of(cx);
     core.anchor_point(&main_thread)
         .map(|(node, offset)| (unsafe { &*core::ptr::from_ref(node.cell()) }, offset))
 }
@@ -630,23 +624,16 @@ pub unsafe fn anchor(core: &SelectionCore) -> Option<(&NodeCell, u32)> {
 /// # Safety
 ///
 /// See above.
-pub unsafe fn focus(core: &SelectionCore) -> Option<(&NodeCell, u32)> {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The selection's range keeps the node alive.
+pub unsafe fn focus(cx: impl OnMainThread, core: &SelectionCore) -> Option<(&NodeCell, u32)> {
+    let main_thread = MainThread::of(cx);
     core.focus_point(&main_thread)
         .map(|(node, offset)| (unsafe { &*core::ptr::from_ref(node.cell()) }, offset))
 }
 
 /// The text the stringifier of a selection whose range is `range` returns, where the range is not collapsed, the
 /// selection is not within a text control, and the layout is up to date.
-///
-/// # Safety
-///
-/// The range must be live, and the call must be made on the main thread.
-pub unsafe fn stringify_range(range: &RangeCell) -> ak::Utf16String {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
+pub fn stringify_range(cx: impl OnMainThread, range: &RangeCell) -> ak::Utf16String {
+    let mut main_thread = MainThread::of(cx);
     crate::editing::clipboard::serialize_selection_as_plain_text(&mut main_thread, range)
 }
 
@@ -655,119 +642,78 @@ pub fn document_cell(core: &SelectionCore) -> NonNull<c_void> {
     NonNull::from(core.document().cell()).cast()
 }
 
-/// # Safety
-///
-/// See above.
-pub unsafe fn is_collapsed(core: &SelectionCore) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
+pub fn is_collapsed(cx: impl OnMainThread, core: &SelectionCore) -> bool {
+    let main_thread = MainThread::of(cx);
     core.is_collapsed_steps(&main_thread)
 }
 
-/// # Safety
-///
-/// See above.
-pub unsafe fn add_range(core: &SelectionCore, range: &RangeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
+pub fn add_range(cx: impl OnMainThread, core: &SelectionCore, range: &RangeCell) {
+    let mut main_thread = MainThread::of(cx);
     core.add_range_steps(&mut main_thread, NonNull::from(range));
 }
 
 /// Whether the range was the selection's, which removeRange() then disassociates.
-///
-/// # Safety
-///
-/// See above.
-pub unsafe fn remove_range(core: &SelectionCore, range: &RangeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
+pub fn remove_range(cx: impl OnMainThread, core: &SelectionCore, range: &RangeCell) -> bool {
+    let mut main_thread = MainThread::of(cx);
     core.remove_range_steps(&mut main_thread, NonNull::from(range))
 }
 
-/// # Safety
-///
-/// See above.
-pub unsafe fn remove_all_ranges(core: &SelectionCore) {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
+pub fn remove_all_ranges(cx: impl OnMainThread, core: &SelectionCore) {
+    let mut main_thread = MainThread::of(cx);
     core.remove_all_ranges(&mut main_thread);
 }
 
-/// # Safety
-///
-/// See above.
-pub unsafe fn collapse(core: &SelectionCore, node: Option<&NodeCell>, offset: u32) -> SelectionResult {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
+pub fn collapse(cx: impl OnMainThread, core: &SelectionCore, node: Option<&NodeCell>, offset: u32) -> SelectionResult {
+    let mut main_thread = MainThread::of(cx);
     let node = node.map(|node| node_of(&main_thread, node));
     core.collapse(&mut main_thread, node, offset)
 }
 
 /// collapseToStart() if `to_start`, otherwise collapseToEnd().
-///
-/// # Safety
-///
-/// See above.
-pub unsafe fn collapse_to(core: &SelectionCore, to_start: bool) -> SelectionResult {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
+pub fn collapse_to(cx: impl OnMainThread, core: &SelectionCore, to_start: bool) -> SelectionResult {
+    let mut main_thread = MainThread::of(cx);
     core.collapse_to(&mut main_thread, to_start)
 }
 
-/// # Safety
-///
-/// See above.
-pub unsafe fn extend(core: &SelectionCore, node: &NodeCell, offset: u32) -> SelectionResult {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
+pub fn extend(cx: impl OnMainThread, core: &SelectionCore, node: &NodeCell, offset: u32) -> SelectionResult {
+    let mut main_thread = MainThread::of(cx);
     let node = node_of(&main_thread, node);
     core.extend(&mut main_thread, node, offset)
 }
 
-/// # Safety
-///
-/// See above.
-pub unsafe fn set_base_and_extent(
+pub fn set_base_and_extent(
+    cx: impl OnMainThread,
     core: &SelectionCore,
     anchor: (&NodeCell, u32),
     focus: (&NodeCell, u32),
 ) -> SelectionResult {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
+    let mut main_thread = MainThread::of(cx);
     let anchor = (node_of(&main_thread, anchor.0), anchor.1);
     let focus = (node_of(&main_thread, focus.0), focus.1);
     core.set_base_and_extent(&mut main_thread, anchor, focus)
 }
 
-/// # Safety
-///
-/// See above.
-pub unsafe fn select_all_children(core: &SelectionCore, node: &NodeCell) -> SelectionResult {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
+pub fn select_all_children(cx: impl OnMainThread, core: &SelectionCore, node: &NodeCell) -> SelectionResult {
+    let mut main_thread = MainThread::of(cx);
     let node = node_of(&main_thread, node);
     core.select_all_children(&mut main_thread, node)
 }
 
-/// # Safety
-///
-/// See above.
-pub unsafe fn contains_node(core: &SelectionCore, node: &NodeCell, allow_partial_containment: bool) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
+pub fn contains_node(
+    cx: impl OnMainThread,
+    core: &SelectionCore,
+    node: &NodeCell,
+    allow_partial_containment: bool,
+) -> bool {
+    let main_thread = MainThread::of(cx);
     let node = node_of(&main_thread, node);
     core.contains_node_steps(&main_thread, node, allow_partial_containment)
 }
 
 /// Whether the node of `point` is in the document tree of the selection's document, as getRangeAt() requires of the
 /// anchor and the focus.
-///
-/// # Safety
-///
-/// See above.
-pub unsafe fn anchor_and_focus_are_in_document_tree(core: &SelectionCore) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
+pub fn anchor_and_focus_are_in_document_tree(cx: impl OnMainThread, core: &SelectionCore) -> bool {
+    let main_thread = MainThread::of(cx);
     let document = core.document();
     let is_in_document_tree = |point: Option<BoundaryPoint>| point.is_some_and(|(node, _)| node.document() == document);
     is_in_document_tree(core.focus_point(&main_thread)) && is_in_document_tree(core.anchor_point(&main_thread))

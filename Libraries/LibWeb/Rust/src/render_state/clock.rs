@@ -38,7 +38,6 @@ use crate::css::style::tree::StyleNodeID;
 use crate::css::transition::HoverTransitions;
 use crate::layout::node_data::{GENERATED_FOR_AFTER, GENERATED_FOR_BEFORE, GENERATED_FOR_MARKER, NodeSlotId};
 use crate::layout::tree_update_marks::{FfiLayoutTreeUpdateMark, layout_tree_update_reuse_reason};
-use crate::layout::used_values::{FfiCssPixelPoint, FfiCssPixelRect};
 use crate::layout::{ClockRound, ClockRoundDeclined, HostStyle, LayoutNodeArena};
 use crate::paint_stage::Presenting;
 use crate::painting::paint_passes::{ClockTickVisualContexts, VisualContextsNeedHost, prepare_for_clock_tick};
@@ -67,7 +66,9 @@ mod render_clock;
 mod selection;
 pub(crate) use hover::PendingPointer;
 pub(crate) use lane::LaneDelivery;
-pub(super) use lane::{LaneSlot, note_host_write, retire_slot, seal_plan, take_lane_report, take_lanes_in};
+pub(super) use lane::{
+    LaneSlot, note_host_write, retire_lanes, retire_slot, seal_plan, take_lane_report, take_lanes_in,
+};
 
 /// What the ticks of a lane sample, sealed at the end of the lane's frame's rendering update.
 pub(crate) struct ClockPlan {
@@ -791,10 +792,11 @@ impl ClockTicks {
         self.pointer_state().waits()
     }
 
-    /// Where the compositor said the pointer went last, and whether that move waits for a tick to hover it, as one.
-    pub(super) fn newest_pointer_and_waits(&self) -> (Option<PendingPointer>, bool) {
-        let pointer = self.pointer_state();
-        (pointer.last(), pointer.waits())
+    /// Takes the pending move, so neither a later tick nor an update replays it. The last position stays, for content
+    /// that moves under the pointer.
+    pub(super) fn take_pointer_for_host(&self) -> (Option<PendingPointer>, bool) {
+        let mut pointer = self.pointer_state();
+        (pointer.last(), pointer.take().is_some())
     }
 
     /// Notes that the host handled the mouse event with the input event id `input_event_id`: no tick hovers an older
@@ -2037,6 +2039,12 @@ pub extern "C" fn document_host_take_in_what_clock_lanes_did(host: &DocumentHost
     host.take_in_what_clock_lanes_did(outer_input_event)
 }
 
+/// Lets go of the frames `host`'s document presented and published, as it is destroyed.
+#[unsafe(no_mangle)]
+pub extern "C" fn document_host_release_frames_of_destroyed_document(host: &DocumentHost) {
+    host.release_frames_of_destroyed_document();
+}
+
 /// Whether the lanes of `host`'s document may hover or run transitions beside the tasks: the last plan the host sealed for
 /// them was one.
 #[unsafe(no_mangle)]
@@ -2112,32 +2120,29 @@ pub extern "C" fn document_host_lane_hover_target_for(
 
 /// What the lane of the frame `host`'s document presented last does, once the lane of a frame presented by then has
 /// come together. For a test.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_clock_lane_state(host: &DocumentHost) -> FfiClockLaneState {
+pub(crate) fn clock_lane_state_for_testing(host: &DocumentHost) -> FfiClockLaneState {
     settle_lanes_for_testing();
     host.clock_ticks().lane_state()
 }
 
 /// Whether the lane of a frame `host`'s document sampled after the one it presented last has yet to come together, once
 /// the lane of a frame presented by then has come together. For a test.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_clock_lane_is_coming(host: &DocumentHost) -> bool {
+pub(crate) fn clock_lane_is_coming_for_testing(host: &DocumentHost) -> bool {
     settle_lanes_for_testing();
     host.clock_ticks().published().awaits_lane
 }
 
 /// Hands the lanes of `host`'s document a tick at `frame_time_nanoseconds`, at which the compositor had scrolled to
-/// `scroll_offset`, if not null, and waits until the Render thread has run the jobs handed to it before, the tick
+/// `scroll_offset`, if any, and waits until the Render thread has run the jobs handed to it before, the tick
 /// among them, and the Paint thread the recording of the frame the tick presents. For a test, whose clock ticks only
 /// where it injects them.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_inject_clock_tick(
+pub(crate) fn inject_clock_tick_for_testing(
     host: &DocumentHost,
     frame_time_nanoseconds: i64,
-    scroll_offset: Option<&FfiScrollOffset>,
+    scroll_offset: Option<FfiScrollOffset>,
 ) {
     settle_lanes_for_testing();
-    let scroll_offsets = scroll_offset.map_or(&[][..], std::slice::from_ref);
+    let scroll_offsets = scroll_offset.as_slice();
     host.clock_ticks().tick(frame_time_nanoseconds, scroll_offsets);
     settle_lanes_for_testing();
 }
@@ -2156,32 +2161,24 @@ pub(super) fn settle_lanes_for_testing() {
     settle_paint();
 }
 
-/// Writes the color the box of `element` showed in the last frame a tick of a lane of `host`'s document presented to
-/// `color`, as `0xAARRGGBB`, or that of its pseudo-element `generated_for` names where that is not 0, and answers whether
-/// a tick restyled the box in it. For a test.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_presented_color(
-    host: &DocumentHost,
-    element: u32,
-    generated_for: u8,
-    color: &mut u32,
-) -> bool {
+/// The color the box of `element` showed in the last frame a tick of a lane of `host`'s document presented, as
+/// `0xAARRGGBB`, or that of its pseudo-element `generated_for` names where that is not 0, if a tick restyled the box in
+/// it. For a test.
+pub(crate) fn presented_color_for_testing(host: &DocumentHost, element: StyleNodeID, generated_for: u8) -> Option<u32> {
     super::wait_for_render_side();
-    let Some(presented) =
-        StyleNodeID::from_raw(element).and_then(|element| host.clock_ticks().presented_color(element, generated_for))
-    else {
-        return false;
-    };
-    *color = presented;
-    true
+    host.clock_ticks().presented_color(element, generated_for)
 }
 
 /// Whether the mouse event with the input event id `input_event_id` is older than the newest pointer move `host`'s
 /// document knows of, and notes the id of one that is not, which the host handles: an older event moves neither the
 /// hover nor the pointer.
 #[unsafe(no_mangle)]
-pub extern "C" fn document_host_mouse_event_is_outdated(host: &DocumentHost, input_event_id: u64) -> bool {
-    let outdated = host.mouse_event_is_outdated(input_event_id);
+pub extern "C" fn document_host_mouse_event_is_outdated(
+    host: &DocumentHost,
+    input_event_id: u64,
+    is_wheel_event: bool,
+) -> bool {
+    let outdated = host.mouse_event_is_outdated(input_event_id, is_wheel_event);
     if outdated && hover::logs_hover() {
         ak::warnln!(
             "{} hover lane: mouse event {input_event_id} is older than the newest pointer move",
@@ -2191,94 +2188,66 @@ pub extern "C" fn document_host_mouse_event_is_outdated(host: &DocumentHost, inp
     outdated
 }
 
-/// Writes the properties compositor animations drove on the box of `element` in the last frame a tick of a lane of
-/// `host`'s document presented to `properties`, one bit each in the order of `FfiVisualAnimationTargetKind`, and answers
-/// whether the frame showed the box's border box. For a test.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_presented_compositor_animation_properties(
+/// The properties compositor animations drove on the box of `element` in the last frame a tick of a lane of `host`'s
+/// document presented, one bit each in the order of `FfiVisualAnimationTargetKind`, if the frame showed the box's border
+/// box. For a test.
+pub(crate) fn presented_compositor_animation_properties_for_testing(
     host: &DocumentHost,
-    element: u32,
-    properties: &mut u32,
-) -> bool {
+    element: StyleNodeID,
+) -> Option<u32> {
     super::wait_for_render_side();
-    let Some(presented) = StyleNodeID::from_raw(element)
-        .and_then(|element| host.clock_ticks().presented_compositor_animation_properties(element))
-    else {
-        return false;
-    };
-    *properties = presented;
-    true
+    host.clock_ticks().presented_compositor_animation_properties(element)
 }
 
-/// Calls `push` with `context` for every node the selection highlights, in the state the host paints, or where
-/// `presented`, in the fork the lane of `host`'s document shows, if it has one: the node's style node, its selection
-/// state, where the selection starts and ends, and the background and text colors of its `::selection` styles. For a
-/// test.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_selection_for_testing(
-    host: &DocumentHost,
-    presented: bool,
-    context: *mut std::ffi::c_void,
-    push: extern "C" fn(*mut std::ffi::c_void, u32, u8, usize, usize, u32, u32),
-) {
+/// The nodes the selection highlights, in the state the host paints, or where `presented`, in the fork the lane of
+/// `host`'s document shows, if it has one. For a test.
+pub(crate) fn selection_for_testing(host: &DocumentHost, presented: bool) -> Vec<selection::SelectionRowForTesting> {
     let document = host.clock_ticks().document;
-    let rows = super::on_render_side(0, move || {
+    super::on_render_side(0, move || {
         presented
             .then(|| lane::selection_shown_for_testing(document))
             .flatten()
             .unwrap_or_else(|| super::owner::with_state(document, None, |state| selection::rows_for_testing(state)))
-    });
-    for (node, state, start, end, background, text) in rows {
-        push(context, node, state, start, end, background, text);
-    }
+    })
 }
 
-/// Writes the opacity the effect nodes of the box of `element` gave it in the last frame a tick of a lane of `host`'s
-/// document presented to `opacity`, and answers whether the frame showed the box's border box. For a test.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_presented_opacity(host: &DocumentHost, element: u32, opacity: &mut f32) -> bool {
+/// The opacity the effect nodes of the box of `element` gave it in the last frame a tick of a lane of `host`'s document
+/// presented, if the frame showed the box's border box. For a test.
+pub(crate) fn presented_opacity_for_testing(host: &DocumentHost, element: StyleNodeID) -> Option<f32> {
     super::wait_for_render_side();
-    let Some(presented) =
-        StyleNodeID::from_raw(element).and_then(|element| host.clock_ticks().presented_opacity(element))
-    else {
-        return false;
-    };
-    *opacity = presented;
-    true
+    host.clock_ticks().presented_opacity(element)
 }
 
-/// Writes the scroll position of `element` the last frame a tick presented was recorded with to `offset`, in CSS
-/// pixels, and answers whether that frame had a scroll node for the element. For a test.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_presented_scroll_offset(
-    host: &DocumentHost,
-    element: u32,
-    offset: &mut FfiCssPixelPoint,
-) -> bool {
+/// The scroll position of `element` the last frame a tick presented was recorded with, in CSS pixels, if that frame had
+/// a scroll node for the element. For a test.
+pub(crate) fn presented_scroll_offset_for_testing(host: &DocumentHost, element: StyleNodeID) -> Option<CssPixelPoint> {
     super::wait_for_render_side();
-    let Some(presented) =
-        StyleNodeID::from_raw(element).and_then(|element| host.clock_ticks().presented_scroll_offset(element))
-    else {
-        return false;
-    };
-    *offset = presented.into();
-    true
+    host.clock_ticks().presented_scroll_offset(element)
 }
 
-/// Writes the border box of `element` in the last frame a tick of a lane of `host`'s document presented to `rect`, and
-/// answers whether a tick presented one. For a test.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_presented_border_box(
-    host: &DocumentHost,
-    element: u32,
-    rect: &mut FfiCssPixelRect,
-) -> bool {
+/// The border box of `element` in the last frame a tick of a lane of `host`'s document presented, if a tick presented
+/// one. For a test.
+pub(crate) fn presented_border_box_for_testing(host: &DocumentHost, element: StyleNodeID) -> Option<CssPixelRect> {
     super::wait_for_render_side();
-    let Some(presented) =
-        StyleNodeID::from_raw(element).and_then(|element| host.clock_ticks().presented_border_box(element))
-    else {
-        return false;
-    };
-    *rect = presented.into();
-    true
+    host.clock_ticks().presented_border_box(element)
+}
+
+#[test]
+fn a_leave_the_host_took_before_a_tick_is_not_owed_again() {
+    let host = super::TestHost::new();
+    let host = host.host();
+    host.clock_ticks().pointer_state().moved(
+        PendingPointer {
+            position: None,
+            buttons: 0,
+            scrolled_since_frame: false,
+            input_event_id: 1,
+        },
+        true,
+    );
+
+    host.take_clock_lanes_in(1, 1);
+    assert!(host.take_hover_events_owed().unwrap().pointer.is_none());
+    host.take_clock_lanes_in(2, 1);
+    assert!(host.take_hover_events_owed().is_none());
 }

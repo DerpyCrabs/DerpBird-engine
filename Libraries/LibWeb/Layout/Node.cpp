@@ -7,18 +7,16 @@
  */
 
 #include <LibWeb/CSS/StyleComputer.h>
-#include <LibWeb/CSS/StyleValues/AbstractImageStyleValue.h>
 #include <LibWeb/CSS/StyleValues/CursorStyleValue.h>
-#include <LibWeb/CSS/StyleValues/ImageStyleValue.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/Text.h>
 #include <LibWeb/HTML/HTMLElement.h>
 #include <LibWeb/HTML/NavigableContainer.h>
-#include <LibWeb/Layout/Box.h>
+#include <LibWeb/Layout/LayoutRustBridge.h>
 #include <LibWeb/Layout/Node.h>
 #include <LibWeb/Layout/NodeArena.h>
-#include <LibWeb/PaintTiming/PaintTiming.h>
+#include <LibWeb/Page/Page.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Painting/PaintFacts.h>
 #include <LibWeb/Painting/ScrollSnap.h>
@@ -38,7 +36,7 @@ u8 Node::dom_paint_facts_of(DOM::Node const* node)
     u8 facts = 0;
     if (node->is_inert())
         facts |= static_cast<u8>(RustFFI::DomPaintFact::Inert);
-    if (node->is_editable_or_editing_host())
+    if (node->may_be_editable_or_editing_host() && node->is_editable_or_editing_host())
         facts |= static_cast<u8>(RustFFI::DomPaintFact::EditableOrEditingHost);
     if (node->inside_blocking_wheel_event_handler())
         facts |= static_cast<u8>(RustFFI::DomPaintFact::InsideBlockingWheelEventHandler);
@@ -90,14 +88,14 @@ RustFFI::DocumentHost* Node::document_host() const
     return m_arena->host();
 }
 
-Box const* Node::containing_block() const
+NodeWithStyle const* Node::containing_block() const
 {
-    return static_cast<Box const*>(containing_block_node_if_live());
+    return static_cast<NodeWithStyle const*>(containing_block_node_if_live());
 }
 
-Box* Node::containing_block()
+NodeWithStyle* Node::containing_block()
 {
-    return static_cast<Box*>(containing_block_node_if_live());
+    return static_cast<NodeWithStyle*>(containing_block_node_if_live());
 }
 
 bool NodeWithStyle::is_positioned() const
@@ -136,47 +134,6 @@ NodeWithStyle::NodeWithStyle(DOM::Document& document, BindToPreparedArenaSlot bi
     m_has_layout_derived_style = RustFFI::layout_row_style_is_derived(document_host(), slot);
 }
 
-NodeWithStyle::ImageObserver::ImageObserver(NodeWithStyle& owner, NonnullRefPtr<CSS::ImageStyleValue const> image)
-    : CSS::ImageStyleValue::Client(owner.document(), *image)
-    , m_owner(owner)
-    , m_image(move(image))
-{
-}
-
-NodeWithStyle::ImageObserver::~ImageObserver()
-{
-    image_style_value_finalize();
-}
-
-void NodeWithStyle::ImageObserver::image_style_value_did_update(CSS::ImageStyleValue&)
-{
-    VERIFY(m_owner);
-    Painting::push_layer_image_paint_facts(*m_owner);
-    report_to_paint_timing_if_available();
-}
-
-void NodeWithStyle::ImageObserver::set_observes_background_image_of(DOM::Element& element, bool reported_to_paint_timing)
-{
-    m_background_image_element = element;
-    m_reported_to_paint_timing = reported_to_paint_timing;
-    report_to_paint_timing_if_available();
-}
-
-// https://w3c.github.io/paint-timing/#sec-modifications-CSS
-void NodeWithStyle::ImageObserver::report_to_paint_timing_if_available()
-{
-    // Whenever an image request in an Element element's associated background image requests becomes completely
-    // available, run the algorithm to process an image that finished loading with element and image request as
-    // inputs.
-    if (!m_background_image_element || m_reported_to_paint_timing || !m_resource)
-        return;
-    auto image_data = decoded_image_data();
-    if (!image_data)
-        return;
-    m_reported_to_paint_timing = true;
-    PaintTiming::process_an_image_that_finished_loading(*m_background_image_element, PaintTiming::image_request_info(Utf16String::from_utf8(m_resource->key().url.serialize()), image_data));
-}
-
 NodeWithStyle::~NodeWithStyle()
 {
     // NB: The arena destroys a shell only after it has freed the shell's row, which destroyed the
@@ -184,110 +141,21 @@ NodeWithStyle::~NodeWithStyle()
     //     by slot, and asking would reach whichever row holds the slot next.
 }
 
-void NodeWithStyle::clear_image_observers()
-{
-    delete static_cast<ImageObserverSlots*>(RustFFI::document_host_replace_image_observers(document_host(), slot_id(this), nullptr));
-}
-
-void NodeWithStyle::rebuild_image_observers(Vector<RefPtr<CSS::CursorStyleValue const>> cursor_style_values)
-{
-    auto observer_for = [&](CSS::AbstractImageStyleValue const* abstract_image) -> OwnPtr<ImageObserver> {
-        if (!abstract_image)
-            return nullptr;
-        auto const* image_to_observe = abstract_image->selected_image_style_value();
-        if (!image_to_observe)
-            return nullptr;
-        return make<ImageObserver>(*this, *image_to_observe);
-    };
-
-    // NB: A background image the old observers told paint timing of is not told of again.
-    auto background_image_was_reported_to_paint_timing = [&](CSS::ImageStyleValue const& image) {
-        auto const* old_observers = image_observers();
-        if (!old_observers)
-            return false;
-        for (auto const& old_observer : old_observers->background_layers) {
-            if (old_observer && &old_observer->image() == &image && old_observer->reported_to_paint_timing())
-                return true;
-        }
-        return false;
-    };
-
-    auto* background_image_element = as_if<DOM::Element>(dom_node());
-    if (!background_image_element && is_generated_for_pseudo_element())
-        background_image_element = pseudo_element_generator().ptr();
-
-    auto new_observers = make<ImageObserverSlots>();
-    new_observers->background_images = Vector<RefPtr<CSS::AbstractImageStyleValue const>> { background_images() };
-    new_observers->mask_images = Vector<RefPtr<CSS::AbstractImageStyleValue const>> { mask_images() };
-    new_observers->border_image_source_value = border_image_source();
-    new_observers->mask_border_source_value = mask_border_source();
-    for (auto const& image : background_images()) {
-        auto observer = observer_for(image.ptr());
-        if (observer && background_image_element)
-            observer->set_observes_background_image_of(*background_image_element, background_image_was_reported_to_paint_timing(observer->image()));
-        new_observers->background_layers.append(move(observer));
-    }
-    for (auto const& image : mask_images())
-        new_observers->mask_layers.append(observer_for(image.ptr()));
-    for (auto const& cursor_style_value : cursor_style_values)
-        new_observers->cursors.append(cursor_style_value ? observer_for(&cursor_style_value->image()) : nullptr);
-    new_observers->border_image_source = observer_for(border_image_source());
-    new_observers->mask_border_source = observer_for(mask_border_source());
-    new_observers->list_style_image = observer_for(list_style_image());
-    new_observers->cursor_style_values = move(cursor_style_values);
-    // TODO: Observe other <image> accepting properties once we support them.
-
-    // Register the new observers before the old ones unregister so a shared resource is never dropped and refetched.
-    delete static_cast<ImageObserverSlots*>(RustFFI::document_host_replace_image_observers(document_host(), slot_id(this), new_observers.leak_ptr()));
-}
-
-NodeWithStyle::ImageObserverSlots const* NodeWithStyle::image_observers() const
-{
-    return static_cast<ImageObserverSlots const*>(RustFFI::document_host_image_observers(document_host(), slot_id(this)));
-}
-
 ReadonlySpan<RefPtr<CSS::CursorStyleValue const>> NodeWithStyle::cursor_style_values() const
 {
-    if (auto const* observers = image_observers())
-        return observers->cursor_style_values;
-    return {};
+    if (!m_cursor_style_values.has_value()) {
+        Vector<RefPtr<CSS::CursorStyleValue const>> values;
+        values.ensure_capacity(cursor().size());
+        for (auto const& cursor_data : cursor())
+            values.unchecked_append(CSS::ComputedValues::InheritedUIValues::cursor_style_value(cursor_data));
+        m_cursor_style_values = move(values);
+    }
+    return *m_cursor_style_values;
 }
 
-static NodeWithStyle::ImageObserver const* image_observer_at(Vector<OwnPtr<NodeWithStyle::ImageObserver>> const& observers, size_t index)
+void NodeWithStyle::clear_style_value_caches()
 {
-    if (index >= observers.size())
-        return nullptr;
-    return observers[index].ptr();
-}
-
-NodeWithStyle::ImageObserver const* NodeWithStyle::background_image_observer(size_t layer_index) const
-{
-    auto const* observers = image_observers();
-    return observers ? image_observer_at(observers->background_layers, layer_index) : nullptr;
-}
-
-NodeWithStyle::ImageObserver const* NodeWithStyle::mask_image_observer(size_t layer_index) const
-{
-    auto const* observers = image_observers();
-    return observers ? image_observer_at(observers->mask_layers, layer_index) : nullptr;
-}
-
-NodeWithStyle::ImageObserver const* NodeWithStyle::cursor_image_observer(size_t cursor_index) const
-{
-    auto const* observers = image_observers();
-    return observers ? image_observer_at(observers->cursors, cursor_index) : nullptr;
-}
-
-NodeWithStyle::ImageObserver const* NodeWithStyle::border_image_source_observer() const
-{
-    auto const* observers = image_observers();
-    return observers ? observers->border_image_source.ptr() : nullptr;
-}
-
-NodeWithStyle::ImageObserver const* NodeWithStyle::mask_border_source_observer() const
-{
-    auto const* observers = image_observers();
-    return observers ? observers->mask_border_source.ptr() : nullptr;
+    m_cursor_style_values.clear();
 }
 
 }
@@ -304,39 +172,56 @@ bool style_record_installed_by_render_state(NodeWithStyle const& node, CSS::Styl
 // build would otherwise lay out a box of one kind by the style of another. The element holds the new record from now
 // on, so the box pins the one it keeps until the build replaces it. A record the render side installed in the box
 // already passed its own check.
-bool NodeWithStyle::keeps_style_until_rebuilt(CSS::StyleRecordID style_record_identity, CSS::InstalledStyle const* known_style)
+bool NodeWithStyle::keeps_style_until_rebuilt(CSS::InstalledStyle const& style)
 {
-    if (!m_style_record || m_has_layout_derived_style || style_record_installed_by_render_state(*this, style_record_identity))
+    if (!m_style_record || m_has_layout_derived_style)
         return false;
-    // OPTIMIZATION: A caller that holds the style of the record hands it over, sparing a round trip to the engine for
-    //               each element whose style changes, as each animated element's does in each frame.
-    auto const style = known_style ? *known_style : document().style_computer().install_style(held_read(), style_record_identity);
     if (!style || RustFFI::layout_box_can_show_style(kind(), m_style_record, style.groups()))
         return false;
     pin_style_record_for_cxx_consumers();
     return true;
 }
 
-void NodeWithStyle::apply_style(CSS::StyleRecordID style_record_identity)
+static Painting::StyleHoldsImageValues style_holds_image_values(CSS::InstalledStyle const& style)
 {
-    if (keeps_style_until_rebuilt(style_record_identity))
-        return;
+    return has_flag(style.dependency_flags(), CSS::StyleRecordDependencyFlag::HoldsImageValues) ? Painting::StyleHoldsImageValues::Yes : Painting::StyleHoldsImageValues::No;
+}
+
+void NodeWithStyle::apply_style(CSS::InstalledStyle const& style)
+{
+    apply_style(style, StyleImages::Update);
+}
+
+// NB: refresh_computed_style() already published the composition to a box that follows its element. An inherited
+//     property like color still has to reach anonymous descendants before the next animation frame. A box that
+//     derives its own style also needs to derive it again.
+void NodeWithStyle::apply_animated_style(CSS::InstalledStyle const& style, CSS::StyleEngineFFI::FfiAnimationInvalidation const& invalidation)
+{
+    if (invalidation.requires_layout_node_style_application || has_layout_derived_style())
+        apply_style(style, invalidation.requires_style_resource_update ? StyleImages::Update : StyleImages::Unchanged);
+    else if (invalidation.requires_style_resource_update)
+        attach_style_resources();
+}
+
+// Keep the incoming record across viewport propagation and inheritance by anonymous boxes.
+void NodeWithStyle::apply_style(CSS::InstalledStyle style, StyleImages images)
+{
+    auto const style_record_identity = style.record();
     // The render side installed the record in this node's row ahead of the host, with everything below that follows
     // from it in the layout tree: the node adopts it as its own.
     bool const installed_by_render_state = style_record_installed_by_render_state(*this, style_record_identity);
     bool const changes_published_record = m_style_record_identity != style_record_identity || m_has_layout_derived_style;
-    m_background_images.clear();
-    m_mask_images.clear();
-    m_border_image_source.clear();
-    m_mask_border_source.clear();
-    m_list_style_image.clear();
+    // When the box already holds this record, the display check would compare the record with itself.
+    if (changes_published_record && !installed_by_render_state && keeps_style_until_rebuilt(style))
+        return;
+    clear_style_value_caches();
     m_style_record_identity = style_record_identity;
     // OPTIMIZATION: Installing the DOM record already published a followed layout node's record. Applying its
     //               rendering consequences need not enqueue the same record again.
     if (installed_by_render_state)
-        adopt_style_record_installed_by_render_state();
+        adopt_style_record_installed_by_render_state(style);
     else if (changes_published_record)
-        publish_style_record_to_node_data();
+        publish_style_record_to_node_data(style);
     else
         did_update_style_record();
     release_pinned_style_record();
@@ -350,7 +235,13 @@ void NodeWithStyle::apply_style(CSS::StyleRecordID style_record_identity)
     // such as size containment arriving on a kept layout node.
     if (!installed_by_render_state)
         RustFFI::render_state_reinherit_anonymous_descendants(document_host(), slot_id(this), display().is_table_inside());
-    attach_style_resources();
+    // Viewport propagation and anonymous box inheritance can give the box a different record.
+    if (images == StyleImages::Unchanged && !changes_published_record && !m_has_layout_derived_style && (!element || !element->is_viewport_propagation_source()))
+        Painting::push_paint_facts_after_style_attach(*this);
+    else if (style.groups() == m_style_record)
+        attach_style_resources(m_style_record_identity, style_holds_image_values(style));
+    else
+        attach_style_resources();
     // A pseudo layout node can outlive replacement of the DOM pseudo's record until the layout
     // tree is rebuilt. Root its record across that gap, including metadata-only style changes that
     // keep the existing layout node.
@@ -358,18 +249,11 @@ void NodeWithStyle::apply_style(CSS::StyleRecordID style_record_identity)
         pin_style_record_for_cxx_consumers();
 }
 
-static bool style_record_holds_image_values(Layout::BegunRead const& read, CSS::StyleComputer const& style_computer, CSS::StyleRecordID style_record)
-{
-    return has_flag(style_computer.install_style(read, style_record).dependency_flags(), CSS::StyleRecordDependencyFlag::HoldsImageValues);
-}
-
 void NodeWithStyle::attach_style_resources()
 {
-    // The style engine notes at publication whether a record holds an <image> anywhere this node would load and
-    // observe one. Nearly every style holds none, and that answer is one flag read; the walk below stays for the
-    // styles that do.
-    auto holds_image_values = style_record_holds_image_values(held_read(), document().style_computer(), m_style_record_identity);
-    attach_style_resources(m_style_record_identity, holds_image_values ? Painting::StyleHoldsImageValues::Yes : Painting::StyleHoldsImageValues::No);
+    // A box can carry a style of its own. Without the record's image flag, ask the groups the box holds.
+    auto holds_image_values = CSS::StyleEngineFFI::style_engine_groups_hold_image_values(m_style_record) ? Painting::StyleHoldsImageValues::Yes : Painting::StyleHoldsImageValues::No;
+    attach_style_resources(m_style_record_identity, holds_image_values);
 }
 
 void NodeWithStyle::attach_style_resources(CSS::StyleRecordID style_record, Painting::StyleHoldsImageValues holds_image_values)
@@ -377,35 +261,13 @@ void NodeWithStyle::attach_style_resources(CSS::StyleRecordID style_record, Pain
     // What another record holds says nothing of this node's.
     if (style_record != m_style_record_identity)
         return attach_style_resources();
-    if (holds_image_values == Painting::StyleHoldsImageValues::No) {
-        clear_image_observers();
-        Painting::push_paint_facts_after_style_attach(*this, Painting::StyleHoldsImageValues::No);
-        return;
-    }
-
-    auto load_image = [&](CSS::AbstractImageStyleValue const* image) {
-        if (image)
-            const_cast<CSS::AbstractImageStyleValue&>(*image).load_any_resources(*this);
-    };
-
-    for (auto const& image : background_images())
-        load_image(image.ptr());
-    for (auto const& image : mask_images())
-        load_image(image.ptr());
-    load_image(border_image_source());
-    load_image(mask_border_source());
-    Vector<RefPtr<CSS::CursorStyleValue const>> cursor_style_values;
-    cursor_style_values.ensure_capacity(cursor().size());
-    for (auto const& cursor_data : cursor()) {
-        auto cursor_style_value = CSS::ComputedValues::InheritedUIValues::cursor_style_value(cursor_data);
-        if (cursor_style_value)
-            load_image(&cursor_style_value->image());
-        cursor_style_values.unchecked_append(move(cursor_style_value));
-    }
-    load_image(list_style_image());
-
-    rebuild_image_observers(move(cursor_style_values));
-    Painting::push_paint_facts_after_style_attach(*this, Painting::StyleHoldsImageValues::Yes);
+    auto& document = this->document();
+    auto* background_image_element = as_if<DOM::Element>(dom_node());
+    if (!background_image_element && is_generated_for_pseudo_element())
+        background_image_element = pseudo_element_generator().ptr();
+    auto const* style = holds_image_values == Painting::StyleHoldsImageValues::Yes ? m_style_record : nullptr;
+    RustFFI::layout_attach_style_images(document_host(), slot_id(this), style, &document, &document.css_image_resources(), document.page().client().device_pixels_per_css_pixel(), background_image_element);
+    Painting::push_paint_facts_after_style_attach(*this);
 }
 
 void NodeWithStyle::refresh_style_from_arena(CSS::StyleRecordID record, CSS::ComputedValuesFFI::StyleRecordGroups const* payloads, bool derived, bool should_attach_resources)
@@ -414,11 +276,7 @@ void NodeWithStyle::refresh_style_from_arena(CSS::StyleRecordID record, CSS::Com
     m_style_record_identity = record;
     m_style_record = payloads;
     m_has_layout_derived_style = derived;
-    m_background_images.clear();
-    m_mask_images.clear();
-    m_border_image_source.clear();
-    m_mask_border_source.clear();
-    m_list_style_image.clear();
+    clear_style_value_caches();
     did_update_style_record();
     if (should_attach_resources)
         attach_style_resources();
@@ -457,20 +315,17 @@ void NodeWithStyle::set_style_record_identity(CSS::InstalledStyle const& style)
         return;
     }
 
-    if (keeps_style_until_rebuilt(style_record_identity, &style))
+    bool const installed_by_render_state = style_record_installed_by_render_state(*this, style_record_identity);
+    if (!installed_by_render_state && keeps_style_until_rebuilt(style))
         return;
 
     bool should_repin_style_record = m_style_record_pinned_for_cxx_consumers;
-    m_background_images.clear();
-    m_mask_images.clear();
-    m_border_image_source.clear();
-    m_mask_border_source.clear();
-    m_list_style_image.clear();
+    clear_style_value_caches();
     m_style_record_identity = style_record_identity;
-    if (style_record_installed_by_render_state(*this, style_record_identity))
-        adopt_style_record_installed_by_render_state(&style);
+    if (installed_by_render_state)
+        adopt_style_record_installed_by_render_state(style);
     else
-        publish_style_record_to_node_data(&style);
+        publish_style_record_to_node_data(style);
     release_pinned_style_record();
     if (should_repin_style_record)
         pin_style_record_for_cxx_consumers();
@@ -498,25 +353,23 @@ void NodeWithStyle::release_pinned_style_record()
     m_style_record_pinned_for_cxx_consumers = false;
 }
 
-static Node const* scroll_snap_container_of(NodeWithStyle const& node)
+static Node const* scroll_snap_container_of(NodeWithStyle const& node, DOM::Element const* element)
 {
-    auto const& read = node.held_read();
     // The scroll snap properties specified on the root element apply to the viewport rather than to its own box.
-    if (node.is_viewport() || (node.dom_node() && node.dom_node() == node.document().document_element()))
-        return node.document().unsafe_layout_node(read);
+    if (node.is_viewport() || (element && element->is_document_element()))
+        return node.document().unsafe_layout_node(node.held_read());
     if (!node.is_scroll_container())
         return nullptr;
     return &node;
 }
 
-void NodeWithStyle::publish_style_record_to_node_data(CSS::InstalledStyle const* known_style)
+void NodeWithStyle::publish_style_record_to_node_data(CSS::InstalledStyle const& style)
 {
     // A row the render side styled is never published with another record behind its back.
     if constexpr (LIBWEB_CHECK_RENDER_STATE_INSTALLS) {
         auto const installed = RustFFI::render_state_installed_style_record(document_host(), slot_id(this));
         VERIFY(installed == 0 || installed == m_style_record_identity.value());
     }
-    auto const style = known_style ? *known_style : document().style_computer().install_style(held_read(), m_style_record_identity);
     VERIFY(style);
     m_style_record = style.groups();
     RustFFI::render_state_set_node_style(document_host(), slot_id(this), m_style_record_identity.value(), style.groups());
@@ -524,9 +377,8 @@ void NodeWithStyle::publish_style_record_to_node_data(CSS::InstalledStyle const*
     did_update_style_record();
 }
 
-void NodeWithStyle::adopt_style_record_installed_by_render_state(CSS::InstalledStyle const* known_style)
+void NodeWithStyle::adopt_style_record_installed_by_render_state(CSS::InstalledStyle const& style)
 {
-    auto const style = known_style ? *known_style : document().style_computer().install_style(held_read(), m_style_record_identity);
     VERIFY(style);
     m_style_record = style.groups();
     m_has_layout_derived_style = false;
@@ -535,7 +387,8 @@ void NodeWithStyle::adopt_style_record_installed_by_render_state(CSS::InstalledS
 
 void NodeWithStyle::did_update_style_record()
 {
-    if (auto const* element = as_if<DOM::Element>(dom_node()); element && (element->has_style(CSS::PseudoElement::Selection) || element->has_style(CSS::PseudoElement::SearchText) || element->has_style(CSS::PseudoElement::SearchTextCurrent) || element->has_style(CSS::PseudoElement::SpellingError) || element->custom_highlight_styles()))
+    auto const* element = as_if<DOM::Element>(dom_node());
+    if (element && (element->has_style(CSS::PseudoElement::Selection) || element->has_style(CSS::PseudoElement::SearchText) || element->has_style(CSS::PseudoElement::SearchTextCurrent) || element->has_style(CSS::PseudoElement::SpellingError) || element->custom_highlight_styles()))
         Painting::push_highlight_pseudo_styles(*element);
 
     if (style_group<CSS::ComputedValues::MiscInteractionValues>().scroll_snap_strictness_value() != CSS::ScrollSnapStrictness::None)
@@ -543,34 +396,18 @@ void NodeWithStyle::did_update_style_record()
 
     // NB: The root element's style can be published before the layout tree gives the document a viewport to snap
     //     with, and is published again once building the layout tree binds this node's style record.
-    auto const* snap_container = scroll_snap_container_of(*this);
+    auto const* snap_container = scroll_snap_container_of(*this, element);
     if (!snap_container)
         return;
 
     // A style change can make a box a snap container without the paint tree being built again, so the box registers
     // itself here as well as when it is built.
-    if (Painting::is_scroll_snap_container(*snap_container)) {
-        document().register_scroll_snap_container(*snap_container);
+    if (Painting::is_scroll_snap_container(*snap_container, Painting::RegisterScrollSnapContainer::Yes))
         return;
-    }
 
     // A box that does not snap is snapped to no snap areas, so that a scroll it is given while it does not snap is not
     // undone by a re-snap once it snaps again.
-    document().forget_snapped_areas_of_scroll_container(*snap_container);
-}
-
-bool overflow_value_makes_box_a_scroll_container(CSS::Overflow overflow)
-{
-    switch (overflow) {
-    case CSS::Overflow::Clip:
-    case CSS::Overflow::Visible:
-        return false;
-    case CSS::Overflow::Auto:
-    case CSS::Overflow::Hidden:
-    case CSS::Overflow::Scroll:
-        return true;
-    }
-    VERIFY_NOT_REACHED();
+    DOM::RustFFI::rust_css_forget_snapped_areas(&document(), snap_container->document_host(), &snap_container->held_read(), slot_id(snap_container));
 }
 
 bool NodeWithStyle::is_scroll_container() const
@@ -579,8 +416,10 @@ bool NodeWithStyle::is_scroll_container() const
     if (is_viewport())
         return true;
 
-    return overflow_value_makes_box_a_scroll_container(overflow_x())
-        || overflow_value_makes_box_a_scroll_container(overflow_y());
+    auto makes_scroll_container = [](CSS::Overflow overflow) {
+        return (RustFFI::SCROLL_CONTAINER_OVERFLOW_KEYWORDS & (1u << to_underlying(overflow))) != 0;
+    };
+    return makes_scroll_container(overflow_x()) || makes_scroll_container(overflow_y());
 }
 
 DOM::Node const* Node::dom_node() const

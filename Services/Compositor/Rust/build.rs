@@ -70,7 +70,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         ("EncodedValue", "AK::ReadonlyBytes"),
         ("FfiRasterPainter", "Compositing::RustFFI::FfiRasterPainter"),
         ("CanvasId", "Compositing::CanvasId"),
-        ("DisplayListCommandType", "Compositing::DisplayListCommandType"),
+        ("Canvas2DColorSpace", "Compositing::Canvas2DColorSpace"),
+        ("IntPoint", "Gfx::IntPoint"),
         (
             "Web_Bindings_PredefinedColorSpace",
             "Web::Bindings::PredefinedColorSpace",
@@ -81,6 +82,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         ("WeakPresentableSurface", "Compositor::FfiWeakPresentableSurface"),
         ("PresentableSurfacePool", "Compositor::FfiPresentableSurfacePool"),
         ("NativeHandle", "Core::Handle::NativeType"),
+        ("VideoFrame", "LadybirdMediaRustVideoFrame"),
+        ("FfiTransportHandle", "LadybirdIPCTransportHandle"),
     ] {
         config.export.rename.insert(rust_name.to_string(), cpp_name.to_string());
     }
@@ -93,6 +96,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             "PresentableSurfacePool",
             "NativeHandle",
             "FfiReceivedMessageBytes",
+            "VideoFrame",
+            "FfiTransportHandle",
         ]
         .map(String::from),
     );
@@ -116,6 +121,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             "LibIPC/RawAttachment.h",
             "LibCompositing/RustFFI.h",
             "LibIPC/RawMessage.h",
+            "LibIPC/TransportHandleFFI.h",
+            "Compositor/RustVideoFrame.h",
             "LibWebCommon/Bindings/PredefinedColorSpace.h",
         ]
         .map(String::from),
@@ -135,6 +142,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "src/surfaces/painting_surface.rs",
         "src/surfaces/presentable_surface.rs",
         "src/webgl/host.rs",
+        "src/video_presentation.rs",
     ] {
         println!("cargo:rerun-if-changed={source}");
         sources.push(manifest_dir.join(source));

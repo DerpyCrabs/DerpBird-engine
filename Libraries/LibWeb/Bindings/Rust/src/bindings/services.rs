@@ -14,28 +14,11 @@ unsafe extern "C" {
     /// main world of its agent.
     pub(crate) fn web_bindings_wrapper_world(host_defined: *mut c_void, is_main_world: *mut bool) -> *mut c_void;
 
-    /// Pushes a new element queue onto the custom element reactions stack of the agent of the main thread, and answers
-    /// that stack, an HTML::CustomElementReactionsStack, which lives as long as the agent.
-    pub(crate) fn web_bindings_push_element_queue() -> *mut c_void;
-
-    /// Pops the element queue from the stack that web_bindings_push_element_queue() answered, and invokes the custom
-    /// element reactions in it.
-    pub(crate) fn web_bindings_pop_element_queue_and_invoke_reactions(reactions_stack: *mut c_void);
-
     /// Whether the settings object exposes the [Experimental] member with the name, which is ASCII.
     pub(crate) fn web_bindings_settings_object_exposes_experimental_member(
         settings_object: *mut c_void,
         name: ak::Span<'_, u8>,
     ) -> bool;
-
-    /// Runs the steps with the context while an execution context of the settings object's realm is on the stack, as
-    /// an HTML::TemporaryExecutionContext puts it there, with callbacks enabled if `callbacks_enabled`.
-    pub(crate) fn web_bindings_with_temporary_execution_context(
-        settings_object: *mut c_void,
-        callbacks_enabled: bool,
-        context: *mut c_void,
-        steps: unsafe extern "C" fn(*mut c_void),
-    );
 
     /// Whether the Bindings::Wrappable implements the interface, a Web::Bindings::InterfaceName of an interface that
     /// LibWeb implements in C++.
@@ -49,9 +32,6 @@ unsafe extern "C" {
 
     /// The relevant settings object of the node document of the node, an HTML::EnvironmentSettingsObject.
     pub(crate) fn web_bindings_relevant_settings_object_of_node_document(node: *mut c_void) -> *mut c_void;
-
-    /// The node document of the node, a DOM::Document.
-    pub(crate) fn web_bindings_node_document(node: *mut c_void) -> *mut c_void;
 
     /// The raw word of the AK::Utf16String that encoding-parsing-and-serializing the URL `url`, the raw word of an
     /// AK::Utf16String, relative to the node document of the node results in, whose reference passes to the caller, or

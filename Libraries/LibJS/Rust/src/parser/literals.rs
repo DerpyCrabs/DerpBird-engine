@@ -11,6 +11,7 @@ use crate::utf16::Utf16View;
 use ak::Utf16String;
 pub use libjs_parser::escapes::EscapeMode;
 use libjs_parser::escapes::decode_escape_sequences;
+use num_bigint::BigInt;
 use num_bigint::BigUint;
 use num_traits::ToPrimitive;
 
@@ -31,6 +32,13 @@ pub(crate) enum StringLiteralText<'t> {
 }
 
 impl StringLiteralText<'_> {
+    pub(crate) fn into_string(self) -> Utf16String {
+        match self {
+            Self::Source(text) => text.into(),
+            Self::Processed(text) => text,
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn view(&self) -> Utf16View<'_> {
         match self {
@@ -89,6 +97,23 @@ pub(crate) fn raw_template_value(raw: Utf16View<'_>) -> Utf16String {
         i += 1;
     }
     Utf16String::from_utf16(&result)
+}
+
+/// Parses the source text of a BigInt literal, including its `n`.
+pub(crate) fn parse_bigint_literal(literal: Utf16View<'_>) -> BigInt {
+    let literal = literal.to_utf8();
+    let digits = literal.trim_end_matches('n').as_bytes();
+    let (radix, digits) = match digits {
+        [b'0', b'b' | b'B', digits @ ..] => (2, digits),
+        [b'0', b'o' | b'O', digits @ ..] => (8, digits),
+        [b'0', b'x' | b'X', digits @ ..] => (16, digits),
+        _ => (10, digits),
+    };
+    BigInt::parse_bytes(digits, radix).expect("the lexer only accepts valid BigInts")
+}
+
+pub(crate) fn bigint_property_key(literal: Utf16View<'_>) -> Utf16String {
+    Utf16String::from_utf8(&parse_bigint_literal(literal).to_string())
 }
 
 pub(crate) fn parse_numeric_value(value: Utf16View<'_>) -> f64 {

@@ -7,6 +7,7 @@
 //! Internals, the interface through which tests reach into the engine.
 
 use core::ffi::c_void;
+use core::fmt::Display;
 use core::ptr::NonNull;
 
 use ak::{Utf16FlyString, Utf16String};
@@ -17,17 +18,33 @@ use libjs_rust::api::{
 };
 use libweb_rust::dom::bindings::HookException;
 use libweb_rust::dom::node::NodeCell;
+use libweb_rust::dom::render_state_testing;
 
+use crate::animations::animation_timeline::{AnyAnimationTimeline, timeline_object_of_record};
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::{CppInterface, UsvString, window_proxy_cell, window_proxy_from_object};
+use crate::bindings::cpp_cell::vm_of_cell;
 use crate::bindings::dom_node::{hook_exception, wrap_node_in_realm};
 use crate::bindings::environment_settings_object::settings_object_of_realm;
+use crate::bindings::global_object::{CppWindow, realm_window_associated_document, window_cell_of_global_object};
 use crate::bindings::interface::Ref;
-use crate::bindings::world::{self, BrandedCallContext, StoredValue, ToWorldValue, ValueOfOtherWorlds};
+use crate::bindings::interface::{Inherits, allocate, with_temporary_execution_context};
+use crate::bindings::world::{self, BrandedCallContext, StoredPromise, StoredValue, ToWorldValue, ValueOfOtherWorlds};
+use crate::bindings::world_realms::principal_realm_of_window;
 use crate::bindings::wrapper::wrap_wrappable_in_realm;
+use crate::dom::html_collection::AnyHTMLCollection;
+use crate::dom::node_iterator::node_of_wrapper;
+use crate::geometry::dom_point_read_only::DOMPointReadOnly;
+use crate::geometry::dom_rect::DOMRect;
+use crate::html::animation_frame_callbacks::web_html_global_scope_has_animation_frame_callbacks;
 use crate::html::devtools_object_table::{DebuggerObjectProperties, LoggedObjects, OwnedObjectTable, PropertiesError};
 use crate::html::environments::realm_execution_context_of_cell;
 use crate::html::scripts::javascript_state_of;
+use crate::html::timers::{GlobalTimersRef, timers_of, timers_of_window_if_any};
+use crate::html::window_proxy::web_html_window_proxy_window;
+use crate::internals::internal_animation_timeline::InternalAnimationTimeline;
+use crate::notifications_api::notification::Notification;
+use crate::service_worker::service_worker::ServiceWorker;
 use crate::web_assembly::is_object_of_webassembly;
 use crate::web_rtc::rtc_encoded_audio_frame::{self, RTCEncodedAudioFrame};
 use crate::web_rtc::rtc_encoded_video_frame::{self, RTCEncodedVideoFrame};
@@ -35,8 +52,30 @@ use crate::webdriver::json::{
     ErrorSlot, Json, JsonBuilder, JsonCloneSteps, JsonNode, JsonNodeSteps, js_value_of_json_nodes, json_clone_steps,
     json_node_steps,
 };
+use libweb_rust::dom::collection::has_valid_cache;
+use libweb_rust::dom::node_directory::live_node_from_unique_id;
+use libweb_rust::web_animations::{TimelineDescription, TimelineRecordRef};
 
 unsafe extern "C" {
+    /// Has the page client of the window make the request of a test with the arguments, AK::Utf16Strings that the
+    /// caller gives up, and gives up the answer, an AK::Utf16String.
+    fn web_page_client_make_request_for_testing(
+        window: NonNull<c_void>,
+        action: ak::Span<'_, u8>,
+        arguments: ak::Span<'_, usize>,
+    ) -> usize;
+
+    /// Has the page client of the window make the request of a test that the browser answers later, with the action
+    /// and the argument, AK::Utf16Strings that the caller gives up. The answer, an AK::Utf16String that the callee
+    /// gives up, calls back with the cell, which lives until then.
+    fn web_page_client_request_extension_change_for_testing(
+        window: NonNull<c_void>,
+        action: usize,
+        argument: usize,
+        cell: *mut c_void,
+        on_answer: unsafe extern "C" fn(*mut c_void, usize),
+    );
+
     /// The RealmExecutionContext cell of the realm that the window of the Internals object has in the world of the
     /// name, which the window keeps alive.
     fn web_internals_world_realm_execution_context(internals: *mut c_void, world_name: usize) -> NonNull<c_void>;
@@ -63,17 +102,6 @@ unsafe extern "C" {
     /// Whether the wrappable, a global object, is a Window whose associated document has been destroyed.
     fn web_internals_window_has_destroyed_document(global: NonNull<c_void>) -> bool;
 
-    fn web_internals_active_timer_count(internals: *mut c_void, window: NonNull<c_void>) -> u64;
-
-    /// Writes the IDs of the active timers of the window to `ids`, up to `capacity` of them, and returns how many there
-    /// are.
-    fn web_internals_active_timer_ids(
-        internals: *mut c_void,
-        window: NonNull<c_void>,
-        ids: *mut i32,
-        capacity: usize,
-    ) -> usize;
-
     fn web_internals_compare_layout_tree_with_full_rebuild(
         internals: *mut c_void,
         context: *mut c_void,
@@ -81,7 +109,6 @@ unsafe extern "C" {
     );
     fn web_internals_style_engine_counters(internals: *mut c_void, context: *mut c_void, steps: JsonNodeSteps);
     fn web_internals_style_memory_report(internals: *mut c_void, context: *mut c_void, steps: JsonNodeSteps);
-    fn web_internals_layout_memory_report(internals: *mut c_void, context: *mut c_void, steps: JsonNodeSteps);
 
     /// Lends the scrolling state of the compositor to the steps, and returns the document that it names, if any.
     fn web_internals_compositor_scroll_state(
@@ -131,8 +158,6 @@ unsafe extern "C" {
         steps: JsonNodeSteps,
     ) -> bool;
 
-    /// The node with the unique ID, or null if there is none.
-    fn web_internals_node_with_unique_id(node_id: i64) -> *const NodeCell;
     /// The cell of the DevTools objects of the Internals object, or null before the bindings give it one.
     fn web_internals_devtools_objects(internals: *mut c_void) -> *mut c_void;
     /// Gives the Internals object the cell of its DevTools objects, which it keeps alive.
@@ -176,7 +201,7 @@ fn lent_report<R>(
         if !node_keys.is_empty() && value.is_object() {
             let object = value.as_object();
             if object.is_array_exotic_object() {
-                let length = get_own(cx, object, &PropertyKey::from_utf8("length")).as_f64();
+                let length = get_own(cx, object, const { &PropertyKey::from_constant_string("length") }).as_f64();
                 for index in 0..length as u64 {
                     let item = get_own(cx, object, &PropertyKey::from_number(index));
                     replace_node_ids(cx, item.as_object(), node_keys);
@@ -215,9 +240,9 @@ fn replace_node_ids(cx: &BrandedCallContext<'_>, object: Gc<Object>, node_keys: 
         if !node_id.is_number() {
             continue;
         }
-        // SAFETY: C++ returns a live node or null.
-        let node = match unsafe { web_internals_node_with_unique_id(node_id.as_f64() as i64).as_ref() } {
-            Some(node) => Value::from_object(wrap_node_in_realm(cx.realm(), node)),
+        let node = match live_node_from_unique_id(cx, node_id.as_f64() as i64) {
+            // SAFETY: The node directory names only live nodes.
+            Some(node) => Value::from_object(wrap_node_in_realm(cx.realm(), unsafe { node.as_ref() })),
             None => Value::NULL,
         };
         object
@@ -281,14 +306,31 @@ pub(crate) fn style_memory_report<'w>(
 }
 
 pub(crate) fn layout_memory_report<'w>(
-    this: &CppInterface,
+    _this: &CppInterface,
     cx: &mut BrandedCallContext<'w>,
 ) -> WebIdlResult<world::Value<'w>> {
-    let internals = this.cell().as_ptr();
-    // SAFETY: The Internals object is live, and the steps outlive the call.
-    let (report, ()) = report(cx, |context, steps| unsafe {
-        web_internals_layout_memory_report(internals, context, steps);
-    });
+    let memory = render_state_testing::layout_memory(&*cx, associated_document(cx));
+    let vm = cx.vm();
+    let define = |object: Gc<Object>, name: &str, value: usize| {
+        object
+            .create_data_property_or_throw(vm, &PropertyKey::from_utf8(name), Value::from_f64(value as f64))
+            .expect("CreateDataPropertyOrThrow does not throw on a new ordinary object");
+    };
+    let owners = Object::create(vm, cx.realm(), None);
+    for (name, bytes) in memory.owners {
+        define(owners, name, bytes);
+    }
+    let report = Object::create(vm, cx.realm(), None);
+    report
+        .create_data_property_or_throw(
+            vm,
+            const { &PropertyKey::from_constant_string("owners") },
+            Value::from_object(owners),
+        )
+        .expect("CreateDataPropertyOrThrow does not throw on a new ordinary object");
+    define(report, "slots", memory.slots);
+    define(report, "liveRows", memory.live_rows);
+    define(report, "layoutNodes", memory.layout_nodes);
     Ok(of_world_of_call(cx, report))
 }
 
@@ -766,34 +808,61 @@ fn window_of_object(object: Gc<Object>) -> Option<NonNull<c_void>> {
 
 /// The number of active timers of the window of the object, a WindowProxy or a Window.
 pub(crate) fn active_timer_count<'w>(
-    this: &CppInterface,
-    _cx: &mut BrandedCallContext<'w>,
+    _this: &CppInterface,
+    cx: &mut BrandedCallContext<'w>,
     object: world::Object<'w>,
 ) -> WebIdlResult<u64> {
-    let Some(window) = window_of_object(object.raw()) else {
-        return Ok(0);
-    };
-    // SAFETY: The Internals object and the window are live.
-    Ok(unsafe { web_internals_active_timer_count(this.cell_ptr().as_ptr(), window) })
+    Ok(timers_of_window_object(cx.vm(), object.raw()).map_or(0, |timers| timers.active_timer_count() as u64))
 }
 
 /// The IDs of the active timers of the window of the object, a WindowProxy or a Window.
 pub(crate) fn active_timer_ids<'w>(
-    this: &CppInterface,
-    _cx: &mut BrandedCallContext<'w>,
+    _this: &CppInterface,
+    cx: &mut BrandedCallContext<'w>,
     object: world::Object<'w>,
 ) -> WebIdlResult<Vec<i32>> {
-    let Some(window) = window_of_object(object.raw()) else {
-        return Ok(Vec::new());
-    };
-    let internals = this.cell_ptr().as_ptr();
-    // SAFETY: The Internals object and the window are live.
-    let count = unsafe { web_internals_active_timer_count(internals, window) };
-    let mut ids = vec![0; count as usize];
-    // SAFETY: As above, and `ids` has room for `count` IDs.
-    let written = unsafe { web_internals_active_timer_ids(internals, window, ids.as_mut_ptr(), ids.len()) };
-    ids.truncate(written);
-    Ok(ids)
+    Ok(timers_of_window_object(cx.vm(), object.raw()).map_or_else(Vec::new, |timers| timers.active_timer_ids()))
+}
+
+/// The timers of the window of the object, a WindowProxy or a Window, if it has one that armed any.
+fn timers_of_window_object(vm: &Vm, object: Gc<Object>) -> Option<GlobalTimersRef> {
+    let window = window_of_object(object)?;
+    // SAFETY: The object keeps its window alive.
+    timers_of_window_if_any(vm, &unsafe { CppWindow::from_raw(window.as_ptr()) })
+}
+
+/// The timers of the Window of the Internals object.
+fn timers_of_internals_window(cx: &BrandedCallContext<'_>) -> GlobalTimersRef {
+    // NB: The realm of the call is that of the Internals object, whose relevant global object is its window.
+    let vm = cx.vm();
+    timers_of(vm, settings_object_of_realm(vm, cx.realm()).global_object())
+}
+
+/// Sets the interval between the wake-ups that the timers of the window wait for while its document is hidden.
+pub(crate) fn set_hidden_document_timer_wake_up_interval(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+    milliseconds: f64,
+) -> WebIdlResult<()> {
+    timers_of_internals_window(cx).set_hidden_document_timer_wake_up_interval(milliseconds);
+    Ok(())
+}
+
+/// Sets the interval between the rarer wake-ups of the chained timers of the window once its document has been hidden
+/// for the grace period, and the grace periods for a document that had or had not finished loading as it hid.
+pub(crate) fn set_hidden_document_intensive_timer_throttling(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+    wake_up_interval: f64,
+    grace_period_once_loaded: f64,
+    grace_period_while_loading: f64,
+) -> WebIdlResult<()> {
+    timers_of_internals_window(cx).set_hidden_document_intensive_timer_throttling(
+        wake_up_interval,
+        grace_period_once_loaded,
+        grace_period_while_loading,
+    );
+    Ok(())
 }
 
 /// Defines the internals property of the global object of the realm, a Window, whose value is the wrapper in the realm
@@ -859,4 +928,967 @@ pub(crate) fn evaluate_in_world(
         Ok(value) => Ok(ValueOfOtherWorlds::new(for_world_of_call(value))),
         Err(throw) => Err(Throw::new(for_world_of_call(throw.value())).into()),
     }
+}
+
+/// The associated Document of the window of the Internals object.
+fn associated_document<'c>(cx: &'c BrandedCallContext<'_>) -> &'c NodeCell {
+    // SAFETY: The window keeps its associated Document alive across the call.
+    unsafe {
+        &*realm_window_associated_document(cx.realm())
+            .cast_const()
+            .cast::<NodeCell>()
+    }
+}
+
+pub(crate) fn take_layout_trace(_this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
+    Ok(Utf16String::from_utf8(&render_state_testing::take_layout_trace(
+        cx,
+        associated_document(cx),
+    )))
+}
+
+pub(crate) fn begin_display_list_trace(_this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+    render_state_testing::set_recording_trace_enabled(cx, associated_document(cx), true);
+    Ok(())
+}
+
+pub(crate) fn take_display_list_trace(_this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
+    let document = associated_document(cx);
+    render_state_testing::set_recording_trace_enabled(cx, document, false);
+    Ok(Utf16String::from_utf8(&render_state_testing::take_recording_traces(
+        cx, document,
+    )))
+}
+
+pub(crate) fn begin_visual_context_trace(_this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+    render_state_testing::begin_visual_context_trace(cx, associated_document(cx));
+    Ok(())
+}
+
+pub(crate) fn take_visual_context_trace(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+) -> WebIdlResult<Utf16String> {
+    Ok(render_state_testing::take_visual_context_trace(
+        cx,
+        associated_document(cx),
+    ))
+}
+
+pub(crate) fn style_self_check(_this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<Vec<Utf16String>> {
+    Ok(render_state_testing::style_self_check(cx, associated_document(cx))
+        .iter()
+        .map(|line| Utf16String::from_utf8(line))
+        .collect())
+}
+
+pub(crate) fn begin_style_trace(_this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+    render_state_testing::begin_style_trace(cx, associated_document(cx));
+    Ok(())
+}
+
+pub(crate) fn take_style_trace(_this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
+    Ok(render_state_testing::take_style_trace(cx, associated_document(cx)))
+}
+
+pub(crate) fn html_collection_has_valid_cache(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+    collection: AnyHTMLCollection,
+) -> WebIdlResult<bool> {
+    let collection = match &collection {
+        AnyHTMLCollection::HTMLCollection(collection) => collection.collection(),
+        AnyHTMLCollection::HTMLFormControlsCollection(collection) => collection.parent().collection(),
+        AnyHTMLCollection::HTMLOptionsCollection(collection) => collection.parent().collection(),
+    };
+    Ok(has_valid_cache(cx, collection))
+}
+
+pub(crate) fn create_internal_animation_timeline(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+) -> WebIdlResult<Ref<InternalAnimationTimeline>> {
+    let record = TimelineRecordRef::new(
+        NonNull::from(associated_document(cx)).cast(),
+        TimelineDescription::Internal,
+    );
+    let AnyAnimationTimeline::InternalAnimationTimeline(timeline) = timeline_object_of_record(cx.vm(), &record) else {
+        unreachable!("the record is of an internal timeline");
+    };
+    Ok(timeline)
+}
+
+pub(crate) fn has_animation_frame_callbacks(_this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
+    let window = window_cell_of_global_object(cx.realm().global_object()).expect("the global object is a Window");
+    // SAFETY: The global object keeps its Window alive.
+    Ok(web_html_global_scope_has_animation_frame_callbacks(unsafe {
+        window.cast().as_ref()
+    }))
+}
+
+pub(crate) fn web_content_process_id(_this: &CppInterface, _cx: &BrandedCallContext<'_>) -> WebIdlResult<i32> {
+    Ok(std::process::id() as i32)
+}
+
+pub(crate) fn is_window_in_this_process(
+    _this: &CppInterface,
+    _cx: &BrandedCallContext<'_>,
+    window: CppInterface,
+) -> WebIdlResult<bool> {
+    // SAFETY: The WindowProxy object keeps its WindowProxy alive.
+    Ok(!unsafe { web_html_window_proxy_window(window_proxy_cell(window)) }.is_null())
+}
+
+pub(crate) fn force_parallel_layout(_this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+    render_state_testing::force_parallel_layout(cx, associated_document(cx));
+    Ok(())
+}
+
+pub(crate) fn verify_reused_layouts(_this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+    render_state_testing::verify_reused_layouts(cx, associated_document(cx));
+    Ok(())
+}
+
+pub(crate) fn panic_render_state_for_testing(_this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+    render_state_testing::panic_render_state(cx, associated_document(cx));
+    Ok(())
+}
+
+pub(crate) fn discard_decoded_image_frames(_this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<u64> {
+    Ok(libweb_rust::html::bitmap_image::discard_all_discardable_frames(cx) as u64)
+}
+
+/// The time `frame_time_ms` milliseconds after the time origin of the window of the Internals object, in nanoseconds.
+fn frame_time_nanoseconds(cx: &BrandedCallContext<'_>, frame_time_ms: f64) -> i64 {
+    let frame_time = settings_object_of_realm(cx.vm(), cx.realm()).time_origin() + frame_time_ms;
+    (frame_time * 1_000_000.0) as i64
+}
+
+pub(crate) fn inject_clock_tick(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+    frame_time_ms: f64,
+    viewport_scroll_y: Option<f64>,
+) -> WebIdlResult<()> {
+    let document = associated_document(cx);
+    let scroll_offset = viewport_scroll_y.map(|y| (document, 0.0, y));
+    render_state_testing::inject_clock_tick(cx, document, frame_time_nanoseconds(cx, frame_time_ms), scroll_offset);
+    Ok(())
+}
+
+pub(crate) fn inject_clock_tick_scrolling_element(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+    frame_time_ms: f64,
+    scroller: CppInterface,
+    x: f64,
+    y: f64,
+) -> WebIdlResult<()> {
+    let scroller = node_of_wrapper(scroller);
+    let scroll_offset = Some((scroller.cell(), x, y));
+    render_state_testing::inject_clock_tick(
+        cx,
+        associated_document(cx),
+        frame_time_nanoseconds(cx, frame_time_ms),
+        scroll_offset,
+    );
+    Ok(())
+}
+
+pub(crate) fn inject_hover_pointer_left(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+    frame_time_ms: f64,
+) -> WebIdlResult<()> {
+    render_state_testing::inject_pointer_left(cx, associated_document(cx), frame_time_nanoseconds(cx, frame_time_ms));
+    Ok(())
+}
+
+pub(crate) fn inject_pointer_rests_on_moving_content(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+    frame_time_ms: f64,
+) -> WebIdlResult<()> {
+    render_state_testing::inject_pointer_rest(cx, associated_document(cx), frame_time_nanoseconds(cx, frame_time_ms));
+    Ok(())
+}
+
+pub(crate) fn clock_lane_state(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+    document: CppInterface,
+) -> WebIdlResult<Utf16String> {
+    Ok(Utf16String::from_utf8(render_state_testing::clock_lane_state(
+        cx,
+        node_of_wrapper(document).cell(),
+    )))
+}
+
+pub(crate) fn clock_lane_is_coming(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+    document: CppInterface,
+) -> WebIdlResult<bool> {
+    Ok(render_state_testing::clock_lane_is_coming(
+        cx,
+        node_of_wrapper(document).cell(),
+    ))
+}
+
+pub(crate) fn presented_color(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+    element: CppInterface,
+    pseudo_element: Option<Utf16String>,
+) -> WebIdlResult<Option<Utf16String>> {
+    Ok(render_state_testing::presented_color(
+        cx,
+        node_of_wrapper(element).cell(),
+        pseudo_element.as_ref(),
+    ))
+}
+
+pub(crate) fn presented_selection(_this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
+    Ok(render_state_testing::selection(cx, associated_document(cx), true))
+}
+
+pub(crate) fn painted_selection(_this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
+    Ok(render_state_testing::selection(cx, associated_document(cx), false))
+}
+
+pub(crate) fn presented_border_box(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+    element: CppInterface,
+) -> WebIdlResult<Option<Ref<DOMRect>>> {
+    Ok(
+        render_state_testing::presented_border_box(cx, node_of_wrapper(element).cell()).map(|rect| {
+            allocate(cx.vm(), |_| {
+                DOMRect::new(
+                    rect.x.to_double(),
+                    rect.y.to_double(),
+                    rect.width.to_double(),
+                    rect.height.to_double(),
+                )
+            })
+        }),
+    )
+}
+
+pub(crate) fn presented_scroll_offset(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+    scroller: CppInterface,
+) -> WebIdlResult<Option<Ref<DOMPointReadOnly>>> {
+    Ok(
+        render_state_testing::presented_scroll_offset(cx, node_of_wrapper(scroller).cell()).map(|offset| {
+            allocate(cx.vm(), |_| {
+                DOMPointReadOnly::new(offset.x.to_double(), offset.y.to_double(), 0.0, 1.0)
+            })
+        }),
+    )
+}
+
+pub(crate) fn presented_compositor_animations(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+    element: CppInterface,
+) -> WebIdlResult<Option<Vec<Utf16String>>> {
+    Ok(
+        render_state_testing::presented_compositor_animations(cx, node_of_wrapper(element).cell())
+            .map(|properties| properties.into_iter().map(Utf16String::from_utf8).collect()),
+    )
+}
+
+pub(crate) fn presented_opacity(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+    element: CppInterface,
+) -> WebIdlResult<Option<f64>> {
+    Ok(render_state_testing::presented_opacity(cx, node_of_wrapper(element).cell()).map(f64::from))
+}
+
+/// The Window of the Internals object, as the start of its cell.
+fn window(cx: &BrandedCallContext<'_>) -> NonNull<c_void> {
+    window_cell_of_global_object(cx.realm().global_object())
+        .expect("the global object of the realm is a Window")
+        .cast()
+}
+
+/// The text of a number or a boolean that a request of a test takes as an argument.
+fn text(value: impl Display) -> Utf16String {
+    Utf16String::from_utf8(&value.to_string())
+}
+
+/// Has the browser carry out the request of a test, named by the action, with the arguments, and gives its answer, see
+/// PageClient::page_did_make_request_for_testing().
+fn request<const N: usize>(cx: &BrandedCallContext<'_>, action: &str, arguments: [Utf16String; N]) -> Utf16String {
+    let arguments = arguments.map(Utf16String::into_raw);
+    // SAFETY: The window is live, the callee takes the arguments, and it gives up the answer.
+    unsafe {
+        Utf16String::from_raw_owned(web_page_client_make_request_for_testing(
+            window(cx),
+            ak::Span::new(action.as_bytes()),
+            ak::Span::new(&arguments),
+        ))
+    }
+}
+
+/// A promise in the realm of the window of the Internals object that the answer of the browser to a request of a test
+/// resolves, with an execution context of that realm on the stack.
+#[derive(Trace)]
+struct PendingAnswer {
+    realm: Gc<Realm>,
+    promise: StoredPromise,
+}
+
+static PENDING_ANSWER_CLASS: EmbedderClass<PendingAnswer> = EmbedderClass::new("PendingAnswer");
+
+impl EmbedderValue for PendingAnswer {
+    const CLASS: &'static EmbedderClass<Self> = &PENDING_ANSWER_CLASS;
+}
+
+impl PendingAnswer {
+    fn new(cx: &BrandedCallContext<'_>) -> Self {
+        // SAFETY: The window is live.
+        let realm = unsafe { principal_realm_of_window(window(cx)) };
+        Self {
+            realm,
+            promise: StoredPromise::create(cx.vm(), realm),
+        }
+    }
+
+    fn resolve(&self, vm: &Vm, answer: Utf16String) {
+        with_temporary_execution_context(self.realm, || self.promise.resolve(vm, answer));
+    }
+}
+
+unsafe extern "C" fn did_answer(pending: *mut c_void, answer: usize) {
+    // SAFETY: LibWeb passes the cell that ask() made, which it kept alive, and gives up the answer.
+    let (vm, pending, answer) = unsafe {
+        (
+            vm_of_cell(pending),
+            &*pending.cast::<EmbedderCell<PendingAnswer>>(),
+            Utf16String::from_raw_owned(answer),
+        )
+    };
+    pending.resolve(vm, answer);
+}
+
+/// Has the browser carry out the request of a test that it answers later, and gives the promise that its answer
+/// resolves, as script of the world of the call sees it, see PageClient::page_did_request_extension_change_for_testing().
+fn ask<'w>(cx: &BrandedCallContext<'w>, action: &str, argument: Utf16String) -> world::Promise<'w> {
+    ask_with_action(cx, Utf16String::from_utf8(action), argument)
+}
+
+fn ask_with_action<'w>(cx: &BrandedCallContext<'w>, action: Utf16String, argument: Utf16String) -> world::Promise<'w> {
+    let pending = PendingAnswer::new(cx);
+    let promise = pending.promise;
+    let pending = PENDING_ANSWER_CLASS.allocate(cx.vm(), |_| pending);
+    // SAFETY: The window and the cell are live, the callee takes the strings, and the function that it hands the page
+    //         client keeps the cell alive until the answer calls back.
+    unsafe {
+        web_page_client_request_extension_change_for_testing(
+            window(cx),
+            action.into_raw(),
+            argument.into_raw(),
+            pending.as_ptr().cast(),
+            did_answer,
+        );
+    }
+    promise.load(cx)
+}
+
+pub(crate) fn answer_next_extension_permission_prompt<'w>(
+    _this: &CppInterface,
+    cx: &mut BrandedCallContext<'w>,
+    id: Utf16String,
+    answer: Utf16String,
+) -> WebIdlResult<world::Promise<'w>> {
+    let prefix = Utf16String::from_utf8("permission-");
+    let action = Utf16String::from_units_concatenation([prefix.as_units(), answer.as_units()]);
+    Ok(ask_with_action(cx, action, id))
+}
+
+pub(crate) fn change_history_for_testing<'w>(
+    _this: &CppInterface,
+    cx: &mut BrandedCallContext<'w>,
+    action: Utf16String,
+    json: Utf16String,
+) -> WebIdlResult<world::Promise<'w>> {
+    if !["history-visit", "history-remove", "bookmarks-set", "sessions-close"]
+        .iter()
+        .any(|known| action == *known)
+    {
+        let pending = PendingAnswer::new(cx);
+        pending.resolve(cx.vm(), Utf16String::from_utf8("Unknown action"));
+        return Ok(pending.promise.load(cx));
+    }
+    Ok(ask_with_action(cx, action, json))
+}
+
+pub(crate) fn set_test_timeout(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+    milliseconds: f64,
+) -> WebIdlResult<()> {
+    request(cx, "set-test-timeout", [text(milliseconds)]);
+    Ok(())
+}
+
+pub(crate) fn copy_selection(_this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+    request(cx, "copy-selection", []);
+    Ok(())
+}
+
+pub(crate) fn cut_selection(_this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+    request(cx, "cut-selection", []);
+    Ok(())
+}
+
+pub(crate) fn paste_from_clipboard(_this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+    request(cx, "paste-from-clipboard", []);
+    Ok(())
+}
+
+pub(crate) fn expire_cookies_with_time_offset(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+    seconds: i64,
+) -> WebIdlResult<()> {
+    request(cx, "expire-cookies-with-time-offset", [text(seconds)]);
+    Ok(())
+}
+
+pub(crate) fn simulate_worker_request_server_connection_loss(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+) -> WebIdlResult<()> {
+    request(cx, "simulate-worker-request-server-connection-loss", []);
+    Ok(())
+}
+
+pub(crate) fn terminate_service_worker(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+    worker: Ref<ServiceWorker>,
+) -> WebIdlResult<()> {
+    request(cx, "terminate-service-worker", [text(worker.id()), text(false)]);
+    Ok(())
+}
+
+pub(crate) fn kill_service_worker_process(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+    worker: Ref<ServiceWorker>,
+) -> WebIdlResult<()> {
+    request(cx, "terminate-service-worker", [text(worker.id()), text(true)]);
+    Ok(())
+}
+
+pub(crate) fn reload_stored_service_worker_registrations(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+) -> WebIdlResult<()> {
+    request(cx, "reload-stored-service-worker-registrations", []);
+    Ok(())
+}
+
+pub(crate) fn set_browser_zoom(_this: &CppInterface, cx: &BrandedCallContext<'_>, factor: f64) -> WebIdlResult<()> {
+    request(cx, "set-browser-zoom", [text(factor)]);
+    Ok(())
+}
+
+pub(crate) fn set_device_pixel_ratio(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+    ratio: f64,
+) -> WebIdlResult<()> {
+    request(cx, "set-device-pixel-ratio", [text(ratio)]);
+    Ok(())
+}
+
+pub(crate) fn dump_ui_process_session_history(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+) -> WebIdlResult<Utf16String> {
+    Ok(request(cx, "ui-process-session-history", []))
+}
+
+pub(crate) fn dump_ui_process_session_history_without_update(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+) -> WebIdlResult<Utf16String> {
+    Ok(request(cx, "ui-process-session-history", []))
+}
+
+pub(crate) fn capture_session_history_snapshot(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+) -> WebIdlResult<bool> {
+    Ok(request(cx, "capture-session-history-snapshot", []) == "true")
+}
+
+pub(crate) fn restore_captured_session_history_snapshot(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+) -> WebIdlResult<bool> {
+    Ok(request(cx, "restore-session-history-snapshot", []) == "true")
+}
+
+pub(crate) fn record_reported_session_history(_this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
+    Ok(request(cx, "record-reported-session-history", []) == "true")
+}
+
+pub(crate) fn dump_reported_session_history(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+) -> WebIdlResult<Utf16String> {
+    Ok(request(cx, "reported-session-history", []))
+}
+
+pub(crate) fn dump_site_isolation_process_tree(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+) -> WebIdlResult<Utf16String> {
+    Ok(request(cx, "site-isolation-process-tree", []))
+}
+
+pub(crate) fn crash_remote_frame_processes(_this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+    request(cx, "crash-remote-frame-processes", []);
+    Ok(())
+}
+
+pub(crate) fn close_tab_through_ui_process(_this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+    request(cx, "close-tab", []);
+    Ok(())
+}
+
+pub(crate) fn stop_loading_through_ui_process(_this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+    request(cx, "stop-loading", []);
+    Ok(())
+}
+
+pub(crate) fn reload_through_ui_process(_this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+    request(cx, "reload", [text(false)]);
+    Ok(())
+}
+
+pub(crate) fn reload_bypassing_cache_through_ui_process(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+) -> WebIdlResult<()> {
+    request(cx, "reload", [text(true)]);
+    Ok(())
+}
+
+pub(crate) fn traverse_history_through_ui_process(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+    delta: i32,
+) -> WebIdlResult<()> {
+    request(cx, "traverse-history-by-delta", [text(delta)]);
+    Ok(())
+}
+
+pub(crate) fn set_next_permission_prompt_outcome(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+    name: Utf16String,
+    outcome: Utf16String,
+    held: bool,
+) -> WebIdlResult<()> {
+    request(cx, "set-next-permission-prompt-outcome", [name, outcome, text(held)]);
+    Ok(())
+}
+
+pub(crate) fn set_paste_popup_answer(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+    answer: Utf16String,
+    reads: u32,
+) -> WebIdlResult<()> {
+    request(cx, "set-paste-confirmation-answer", [answer, text(reads)]);
+    Ok(())
+}
+
+pub(crate) fn set_system_microphone_authorization(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+    authorization: Utf16String,
+    answer: Utf16String,
+    held: bool,
+) -> WebIdlResult<()> {
+    request(
+        cx,
+        "set-system-microphone-authorization",
+        [authorization, answer, text(held)],
+    );
+    Ok(())
+}
+
+pub(crate) fn release_system_microphone_answer(_this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+    request(cx, "release-system-microphone-answer", []);
+    Ok(())
+}
+
+pub(crate) fn microphone_state(_this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
+    Ok(request(cx, "microphone-state", []))
+}
+
+pub(crate) fn set_system_camera_authorization(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+    authorization: Utf16String,
+    answer: Utf16String,
+    held: bool,
+) -> WebIdlResult<()> {
+    request(
+        cx,
+        "set-system-camera-authorization",
+        [authorization, answer, text(held)],
+    );
+    Ok(())
+}
+
+pub(crate) fn release_system_camera_answer(_this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+    request(cx, "release-system-camera-answer", []);
+    Ok(())
+}
+
+pub(crate) fn camera_state(_this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
+    Ok(request(cx, "camera-state", []))
+}
+
+pub(crate) fn release_held_permission_prompt(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+    waiters: u32,
+) -> WebIdlResult<()> {
+    request(cx, "release-held-permission-prompt", [text(waiters)]);
+    Ok(())
+}
+
+pub(crate) fn virtual_authenticator_command_for_testing(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+    command: Utf16String,
+    parameters: Utf16String,
+) -> WebIdlResult<Utf16String> {
+    Ok(request(cx, "virtual-authenticator-command", [command, parameters]))
+}
+
+pub(crate) fn notifications_state_for_testing(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+) -> WebIdlResult<Utf16String> {
+    Ok(request(cx, "notifications-state", []))
+}
+
+pub(crate) fn extension_popup_state(_this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
+    Ok(request(cx, "extension-popup-state", []))
+}
+
+pub(crate) fn click_notification_for_testing(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+    notification: Ref<Notification>,
+) -> WebIdlResult<()> {
+    request(cx, "click-notification", [text(notification.id.get())]);
+    Ok(())
+}
+
+pub(crate) fn click_notification_by_id_for_testing(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+    browser_notification_id: u64,
+) -> WebIdlResult<()> {
+    request(cx, "click-notification-by-id", [text(browser_notification_id)]);
+    Ok(())
+}
+
+pub(crate) fn dismiss_notification_for_testing(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+    notification: Ref<Notification>,
+) -> WebIdlResult<()> {
+    request(cx, "dismiss-notification", [text(notification.id.get())]);
+    Ok(())
+}
+
+pub(crate) fn hold_next_notification_show_for_testing(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+) -> WebIdlResult<()> {
+    request(cx, "hold-next-notification-show", []);
+    Ok(())
+}
+
+pub(crate) fn fail_held_notification_show_for_testing(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+) -> WebIdlResult<()> {
+    request(cx, "fail-held-notification-show", []);
+    Ok(())
+}
+
+pub(crate) fn tab_is_playing_audio(_this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
+    Ok(request(cx, "tab-is-playing-audio", []) == "true")
+}
+
+pub(crate) fn tab_is_heard_playing_audio(_this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
+    Ok(request(cx, "tab-is-heard-playing-audio", []) == "true")
+}
+
+pub(crate) fn tab_is_using_microphone(_this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
+    Ok(request(cx, "tab-is-using-microphone", []) == "true")
+}
+
+pub(crate) fn tab_is_capturing_video(_this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
+    Ok(request(cx, "tab-is-capturing-video", []) == "true")
+}
+
+pub(crate) fn tab_is_capturing_audio(_this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
+    Ok(request(cx, "tab-is-capturing-audio", []) == "true")
+}
+
+pub(crate) fn report_audio_capture_of_unknown_page(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+    capturing: bool,
+) -> WebIdlResult<()> {
+    request(cx, "report-audio-capture", [text(u64::MAX), text(capturing)]);
+    Ok(())
+}
+
+pub(crate) fn report_audio_capture_of_page(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+    page_id: u64,
+    capturing: bool,
+) -> WebIdlResult<()> {
+    request(cx, "report-audio-capture", [text(page_id), text(capturing)]);
+    Ok(())
+}
+
+pub(crate) fn retire_picture_in_picture_window(_this: &CppInterface, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
+    request(cx, "retire-picture-in-picture-window", []);
+    Ok(())
+}
+
+pub(crate) fn set_system_visibility_state(
+    _this: &CppInterface,
+    cx: &BrandedCallContext<'_>,
+    state: Utf16String,
+) -> WebIdlResult<()> {
+    request(cx, "set-system-visibility-state", [state]);
+    Ok(())
+}
+
+pub(crate) fn load_test_extension<'w>(
+    _this: &CppInterface,
+    cx: &mut BrandedCallContext<'w>,
+    name: Utf16String,
+) -> WebIdlResult<world::Promise<'w>> {
+    Ok(ask(cx, "load", name))
+}
+
+pub(crate) fn unload_extension<'w>(
+    _this: &CppInterface,
+    cx: &mut BrandedCallContext<'w>,
+    id: Utf16String,
+) -> WebIdlResult<world::Promise<'w>> {
+    Ok(ask(cx, "unload", id))
+}
+
+pub(crate) fn set_extension_private_browsing_allowed<'w>(
+    _this: &CppInterface,
+    cx: &mut BrandedCallContext<'w>,
+    id: Utf16String,
+    allowed: bool,
+) -> WebIdlResult<world::Promise<'w>> {
+    Ok(ask(cx, if allowed { "allow-private" } else { "deny-private" }, id))
+}
+
+pub(crate) fn extension_uninstall_url<'w>(
+    _this: &CppInterface,
+    cx: &mut BrandedCallContext<'w>,
+    id: Utf16String,
+) -> WebIdlResult<world::Promise<'w>> {
+    Ok(ask(cx, "uninstall-url", id))
+}
+
+pub(crate) fn forget_extension_and_load_again<'w>(
+    _this: &CppInterface,
+    cx: &mut BrandedCallContext<'w>,
+    id: Utf16String,
+) -> WebIdlResult<world::Promise<'w>> {
+    Ok(ask(cx, "forget-and-load", id))
+}
+
+pub(crate) fn restart_extension_as_at_browser_start<'w>(
+    _this: &CppInterface,
+    cx: &mut BrandedCallContext<'w>,
+    id: Utf16String,
+) -> WebIdlResult<world::Promise<'w>> {
+    Ok(ask(cx, "restart-at-start", id))
+}
+
+pub(crate) fn start_extension_background_page<'w>(
+    _this: &CppInterface,
+    cx: &mut BrandedCallContext<'w>,
+    id: Utf16String,
+) -> WebIdlResult<world::Promise<'w>> {
+    Ok(ask(cx, "start-background", id))
+}
+
+pub(crate) fn extension_request_held_at_start<'w>(
+    _this: &CppInterface,
+    cx: &mut BrandedCallContext<'w>,
+) -> WebIdlResult<world::Promise<'w>> {
+    Ok(ask(cx, "wait-held", Utf16String::default()))
+}
+
+pub(crate) fn no_extension_event_waits_for_request<'w>(
+    _this: &CppInterface,
+    cx: &mut BrandedCallContext<'w>,
+    url: UsvString,
+) -> WebIdlResult<world::Promise<'w>> {
+    Ok(ask(cx, "wait-no-event", url.into()))
+}
+
+pub(crate) fn click_extension_action<'w>(
+    _this: &CppInterface,
+    cx: &mut BrandedCallContext<'w>,
+    id: Utf16String,
+) -> WebIdlResult<world::Promise<'w>> {
+    Ok(ask(cx, "click-action", id))
+}
+
+pub(crate) fn extension_action_state<'w>(
+    _this: &CppInterface,
+    cx: &mut BrandedCallContext<'w>,
+    id: Utf16String,
+) -> WebIdlResult<world::Promise<'w>> {
+    Ok(ask(cx, "action-state", id))
+}
+
+pub(crate) fn extension_background_page_loaded<'w>(
+    _this: &CppInterface,
+    cx: &mut BrandedCallContext<'w>,
+    id: Utf16String,
+) -> WebIdlResult<world::Promise<'w>> {
+    Ok(ask(cx, "wait", id))
+}
+
+pub(crate) fn report_window_for_testing<'w>(
+    _this: &CppInterface,
+    cx: &mut BrandedCallContext<'w>,
+    report: Utf16String,
+) -> WebIdlResult<world::Promise<'w>> {
+    Ok(ask(cx, "window-report", report))
+}
+
+pub(crate) fn window_request_for_testing<'w>(
+    _this: &CppInterface,
+    cx: &mut BrandedCallContext<'w>,
+) -> WebIdlResult<world::Promise<'w>> {
+    Ok(ask(cx, "window-request", Utf16String::default()))
+}
+
+pub(crate) fn answer_window_request_for_testing<'w>(
+    _this: &CppInterface,
+    cx: &mut BrandedCallContext<'w>,
+    answer: Utf16String,
+) -> WebIdlResult<world::Promise<'w>> {
+    Ok(ask(cx, "window-request-done", answer))
+}
+
+pub(crate) fn hold_tab_placement_for_testing<'w>(
+    _this: &CppInterface,
+    cx: &mut BrandedCallContext<'w>,
+) -> WebIdlResult<world::Promise<'w>> {
+    Ok(ask(cx, "tab-placement-hold", Utf16String::default()))
+}
+
+pub(crate) fn release_tab_placement_for_testing<'w>(
+    _this: &CppInterface,
+    cx: &mut BrandedCallContext<'w>,
+    tab_id: Utf16String,
+) -> WebIdlResult<world::Promise<'w>> {
+    Ok(ask(cx, "tab-placement-release", tab_id))
+}
+
+pub(crate) fn extension_menu_items_for_testing<'w>(
+    _this: &CppInterface,
+    cx: &mut BrandedCallContext<'w>,
+    context: Utf16String,
+) -> WebIdlResult<world::Promise<'w>> {
+    Ok(ask(cx, "menu-items", context))
+}
+
+pub(crate) fn extension_menu_item_click_for_testing<'w>(
+    _this: &CppInterface,
+    cx: &mut BrandedCallContext<'w>,
+    id: u64,
+    modifiers: u32,
+) -> WebIdlResult<world::Promise<'w>> {
+    Ok(ask(cx, "menu-click", text(format_args!("{id} {modifiers}"))))
+}
+
+pub(crate) fn before_unload_prompt_requested<'w>(
+    _this: &CppInterface,
+    cx: &mut BrandedCallContext<'w>,
+    origin: Utf16String,
+) -> WebIdlResult<world::Promise<'w>> {
+    Ok(ask(cx, "beforeunload-prompted", origin))
+}
+
+pub(crate) fn hold_before_unload_prompts<'w>(
+    _this: &CppInterface,
+    cx: &mut BrandedCallContext<'w>,
+    origin: Utf16String,
+) -> WebIdlResult<world::Promise<'w>> {
+    Ok(ask(cx, "beforeunload-hold", origin))
+}
+
+pub(crate) fn wait_for_before_unload_prompt<'w>(
+    _this: &CppInterface,
+    cx: &mut BrandedCallContext<'w>,
+    origin: Utf16String,
+) -> WebIdlResult<world::Promise<'w>> {
+    Ok(ask(cx, "beforeunload-wait", origin))
+}
+
+pub(crate) fn answer_before_unload_prompt<'w>(
+    _this: &CppInterface,
+    cx: &mut BrandedCallContext<'w>,
+    origin: Utf16String,
+    accept: bool,
+) -> WebIdlResult<world::Promise<'w>> {
+    Ok(ask(
+        cx,
+        if accept {
+            "beforeunload-accept"
+        } else {
+            "beforeunload-refuse"
+        },
+        origin,
+    ))
+}
+
+pub(crate) fn open_extension_popup<'w>(
+    _this: &CppInterface,
+    cx: &mut BrandedCallContext<'w>,
+    extension_id: Utf16String,
+) -> WebIdlResult<world::Promise<'w>> {
+    Ok(ask(cx, "open-popup", extension_id))
+}
+
+pub(crate) fn extension_popup_state_change<'w>(
+    _this: &CppInterface,
+    cx: &mut BrandedCallContext<'w>,
+    state: Utf16String,
+) -> WebIdlResult<world::Promise<'w>> {
+    Ok(ask(cx, "popup-state-change", state))
 }

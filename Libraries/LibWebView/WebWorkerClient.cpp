@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibHTTP/Method.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/AudioServerControlClient.h>
 #include <LibWebView/BlobURLStore.h>
@@ -11,6 +12,7 @@
 #include <LibWebView/CanonicalEnvironmentSettingsObject.h>
 #include <LibWebView/CookieJar.h>
 #include <LibWebView/ExtensionRegistry.h>
+#include <LibWebView/ExtensionWebRequests.h>
 #include <LibWebView/FileSystemStore.h>
 #include <LibWebView/HSTSStore.h>
 #include <LibWebView/HelperProcess.h>
@@ -66,6 +68,7 @@ void WebWorkerClient::die()
     remove_blob_url_entries();
     release_file_system_handles();
     IndexedDBRegistry::the().remove_owner(*this);
+    ExtensionWebRequests::requester_did_close(m_resource_requester_id);
     if (auto session = m_session.strong_ref())
         session->service_worker_registry->service_worker_process_did_exit(m_agent_id);
     WorkerAgentManager::the().worker_did_die(m_agent_id);
@@ -80,11 +83,13 @@ void WebWorkerClient::die()
 void WebWorkerClient::did_close_worker()
 {
     forget_inside_settings_of_closing_worker();
+    ExtensionWebRequests::requester_did_close(m_resource_requester_id);
     WorkerAgentManager::the().worker_did_close(m_agent_id);
 }
 
 void WebWorkerClient::did_close_shared_worker()
 {
+    ExtensionWebRequests::requester_did_close(m_resource_requester_id);
     WorkerAgentManager::the().shared_worker_did_close(m_agent_id);
 }
 
@@ -265,26 +270,44 @@ Messages::WebWorkerClient::DidRequestBlobUrlEntryResponse WebWorkerClient::did_r
 // A worker of a process that hosts an extension's pages may load each of the extension's files. Any other worker may
 // load only the web-accessible files of extensions. The response does not tell a file the worker may not load from
 // one that does not exist.
-void WebWorkerClient::did_request_extension_resource(URL::URL url, i32 request_id)
+void WebWorkerClient::did_request_extension_resource(URL::URL url, ByteString method, Optional<URL::URL> url_that_redirected, ByteString web_request_type, i32 request_id)
 {
     if (!m_inside_settings)
         return;
 
     auto extension = Application::extension_registry().extension_for_url(url);
-    // FIXME: Let extensions run in private sessions once the user can allow them to.
-    if (!extension || is_private() == IsPrivate::Yes) {
+    // NB: A worker of a private session loads only the files of extensions that run in private sessions.
+    if (!extension || !HTTP::is_method(method) || !extension->may_run_in(is_private())) {
         async_handle_extension_resource_return(request_id, {}, {});
         return;
     }
     auto access = m_host && m_host->hosted_extension() == extension ? ExtensionResourceAccess::All : ExtensionResourceAccess::WebAccessibleOnly;
-    extension->read_resource_in_background(url.serialize_path(), access, [client = NonnullRefPtr { *this }, request_id](Optional<ExtensionResource> resource) {
+    ExtensionResourceRequester requester { .origin = m_inside_settings->origin() };
+    // NB: The process can only narrow what it loads by naming the URL that redirected, as a page's can.
+    if (url_that_redirected.has_value() && !extension->narrow_access_after_redirect(url.serialize_path(), *url_that_redirected, access, requester)) {
+        async_handle_extension_resource_return(request_id, {}, {});
+        return;
+    }
+    // NB: A worker has no document that the Hub knows, so it is told of as one of no document, as RequestServer tells of
+    //     its other requests.
+    ExtensionWebRequest web_request { .id = 0, .url = url, .method = move(method), .resource_type = move(web_request_type), .document_url = {}, .request_headers = {}, .status_code = {}, .response_headers = {}, .from_cache = false, .tab_id = {}, .redirect_url = {}, .error = {}, .frame_id = 0, .parent_frame_id = -1, .is_of_background_page = false };
+    web_request.is_private = is_private() == IsPrivate::Yes;
+    ExtensionWebRequests::will_load_extension_resource(move(web_request), m_resource_requester_id, [client = NonnullRefPtr { *this }, extension = extension.release_nonnull(), path = url.serialize_path(), access, requester, request_id](bool may_load) {
         if (!client->is_open())
             return;
-        if (!resource.has_value()) {
+        if (!may_load) {
             client->async_handle_extension_resource_return(request_id, {}, {});
             return;
         }
-        client->async_handle_extension_resource_return(request_id, move(resource->data), move(resource->response_headers));
+        extension->read_resource_in_background(path, access, requester, [client, request_id](Optional<ExtensionResource> resource) {
+            if (!client->is_open())
+                return;
+            if (!resource.has_value()) {
+                client->async_handle_extension_resource_return(request_id, {}, {});
+                return;
+            }
+            client->async_handle_extension_resource_return(request_id, move(resource->data), move(resource->response_headers));
+        });
     });
 }
 
@@ -344,14 +367,9 @@ void WebWorkerClient::did_release_image_decoder()
         ImageDecoderManager::the().process_did_release_decoder(child_id(), *generation);
 }
 
-Messages::WebWorkerClient::RequestCompositorConnectionResponse WebWorkerClient::request_compositor_connection()
+void WebWorkerClient::request_compositor_connection()
 {
-    auto handle = Application::the().connect_new_compositor_canvas_client();
-    if (handle.is_error()) {
-        warnln("Unable to connect a worker to the compositor: {}", handle.error());
-        return { Optional<IPC::TransportHandle> {}, 0 };
-    }
-    return { handle.release_value(), Application::the().compositor_generation() };
+    Application::the().connect_worker_to_compositor(*this);
 }
 
 void WebWorkerClient::did_post_broadcast_channel_message(Web::HTML::PostedBroadcastChannelMessage message)

@@ -112,10 +112,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "allocation_replay"
+version = "0.1.0"
+dependencies = [
+ "ak",
+ "ladybird_build_support",
+ "liballocator",
+ "libc",
+ "rustc-demangle",
+]
+
+[[package]]
 name = "allocator-api2"
 version = "0.2.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
+
+[[package]]
+name = "allocator_derive"
+version = "0.1.0"
+dependencies = [
+ "quote",
+ "syn 2.0.117",
+]
 
 [[package]]
 name = "alsa"
@@ -635,8 +654,10 @@ dependencies = [
  "ladybird_allocator",
  "ladybird_build_support",
  "libcompositing_rust",
+ "libcore_rust",
  "libgfx_rust",
  "libipc_rust",
+ "libmedia_rust",
  "rustc-demangle",
  "serde_json",
  "windows 0.62.2",
@@ -1355,6 +1376,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fuzz_matroska_reader"
+version = "0.1.0"
+dependencies = [
+ "ak",
+ "ladybird_allocator",
+ "libmedia_rust",
+ "rustc-demangle",
+]
+
+[[package]]
 name = "fuzz_wasm_parser"
 version = "0.1.0"
 dependencies = [
@@ -1501,6 +1532,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f"
 dependencies = [
  "digest 0.11.3",
+]
+
+[[package]]
+name = "hub_service"
+version = "0.1.0"
+dependencies = [
+ "ak",
+ "ladybird_allocator",
+ "ladybird_build_support",
+ "libc",
+ "libcore_rust",
+ "libgfx_rust",
+ "libipc_rust",
+ "rustc-demangle",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1910,6 +1956,9 @@ dependencies = [
 [[package]]
 name = "ladybird_allocator"
 version = "0.1.0"
+dependencies = [
+ "liballocator",
+]
 
 [[package]]
 name = "ladybird_build_support"
@@ -1951,6 +2000,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "09edd9e8b54e49e587e4f6295a7d29c3ea94d469cb40ab8ca70b288248a81db2"
 
 [[package]]
+name = "liballocator"
+version = "0.1.0"
+dependencies = [
+ "allocator-api2",
+ "allocator_derive",
+ "arrayvec",
+]
+
+[[package]]
+name = "libaudio_rust"
+version = "0.1.0"
+dependencies = [
+ "ak",
+ "ladybird_build_support",
+ "libcore_rust",
+ "libipc_rust",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.190"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1965,11 +2033,11 @@ dependencies = [
  "foldhash 0.2.0",
  "ladybird_allocator",
  "ladybird_build_support",
+ "libcore_rust",
  "libgfx_rust",
  "libipc_rust",
  "rustc-demangle",
  "serde_json",
- "smallvec",
 ]
 
 [[package]]
@@ -1983,6 +2051,11 @@ dependencies = [
 [[package]]
 name = "libcore_rust"
 version = "0.1.0"
+dependencies = [
+ "ak",
+ "libc",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "libcrypto_rust"
@@ -2005,10 +2078,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "libfetch_rust"
+version = "0.1.0"
+dependencies = [
+ "adblock",
+ "ak",
+ "base64",
+ "cbindgen",
+ "ladybird_allocator",
+ "ladybird_build_support",
+ "libcrypto_rust",
+ "libhttp_rust",
+ "liburl_rust",
+ "rustc-demangle",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "libgc_api"
 version = "0.1.0"
 dependencies = [
  "ak",
+ "indexmap",
  "libgc_api_macros",
 ]
 
@@ -2039,6 +2131,7 @@ dependencies = [
  "crossbeam-deque",
  "ladybird_allocator",
  "ladybird_build_support",
+ "liballocator",
  "libc",
  "rustc-demangle",
  "windows-sys 0.61.2",
@@ -2053,6 +2146,7 @@ dependencies = [
  "hashbrown 0.17.1",
  "ladybird_allocator",
  "ladybird_build_support",
+ "liballocator",
  "libcompress_rust",
  "libipc_rust",
  "png",
@@ -2070,6 +2164,7 @@ dependencies = [
  "ladybird_build_support",
  "libc",
  "libcrypto_rust",
+ "liburl_rust",
  "rustc-demangle",
 ]
 
@@ -2094,6 +2189,7 @@ dependencies = [
  "ladybird_allocator",
  "ladybird_build_support",
  "libc",
+ "libcore_rust",
  "libipc_rust_macros",
  "rustc-demangle",
  "windows-sys 0.61.2",
@@ -2129,6 +2225,7 @@ dependencies = [
  "flapc",
  "iced-x86",
  "libc",
+ "libjs_abi",
  "libjs_runtime_macros",
 ]
 
@@ -2164,6 +2261,7 @@ dependencies = [
  "indexmap",
  "ladybird_allocator",
  "ladybird_build_support",
+ "liballocator",
  "libc",
  "libcompress_rust",
  "libcore_rust",
@@ -2180,6 +2278,7 @@ dependencies = [
  "num-integer",
  "num-traits",
  "rustc-demangle",
+ "smallvec",
 ]
 
 [[package]]
@@ -2197,6 +2296,65 @@ name = "libm"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
+
+[[package]]
+name = "libmedia_rust"
+version = "0.1.0"
+dependencies = [
+ "ak",
+ "ladybird_build_support",
+ "libaudio_rust",
+ "libc",
+ "libcore_rust",
+ "libipc_rust",
+]
+
+[[package]]
+name = "libmedia_test_demuxer"
+version = "0.1.0"
+dependencies = [
+ "ak",
+ "ladybird_allocator",
+ "libmedia_rust",
+ "libmediadecoders_rust",
+ "rustc-demangle",
+]
+
+[[package]]
+name = "libmedia_vocabulary_headers"
+version = "0.1.0"
+dependencies = [
+ "cbindgen",
+ "ladybird_build_support",
+]
+
+[[package]]
+name = "libmediaclient_rust"
+version = "0.1.0"
+dependencies = [
+ "ak",
+ "cbindgen",
+ "ladybird_build_support",
+ "libaudio_rust",
+ "libcore_rust",
+ "libipc_rust",
+ "libmedia_rust",
+ "libmediadecoders_rust",
+]
+
+[[package]]
+name = "libmediadecoders_rust"
+version = "0.1.0"
+dependencies = [
+ "ak",
+ "ladybird_build_support",
+ "libaudio_rust",
+ "libc",
+ "libcore_rust",
+ "libipc_rust",
+ "libmedia_rust",
+ "windows 0.62.2",
+]
 
 [[package]]
 name = "libregex_compiler"
@@ -2309,15 +2467,22 @@ version = "0.1.0"
 dependencies = [
  "ak",
  "encoding_rs",
+ "indexmap",
  "ladybird_allocator",
+ "liballocator",
+ "libaudio_rust",
  "libcompositing_rust",
  "libcompress_rust",
+ "libcore_rust",
  "libcrypto_rust",
+ "libfetch_rust",
  "libgc_api",
  "libgfx_rust",
  "libhttp_rust",
  "libipc_rust",
  "libjs_rust",
+ "libmedia_rust",
+ "libmediaclient_rust",
  "libtextcodec_rust",
  "libunicode_rust",
  "liburl_rust",
@@ -2327,19 +2492,7 @@ dependencies = [
  "libwebcommon_rust",
  "rustc-demangle",
  "serde_json",
-]
-
-[[package]]
-name = "libweb_content_blocker_rust"
-version = "0.1.0"
-dependencies = [
- "adblock",
- "ak",
- "ladybird_allocator",
- "ladybird_build_support",
- "rustc-demangle",
- "serde",
- "serde_json",
+ "smallvec",
 ]
 
 [[package]]
@@ -2347,7 +2500,7 @@ name = "libweb_html_tokenizer"
 version = "0.1.0"
 dependencies = [
  "ak",
- "ladybird_build_support",
+ "liballocator",
 ]
 
 [[package]]
@@ -2359,14 +2512,23 @@ dependencies = [
  "chardetng",
  "encoding_rs",
  "foldhash 0.2.0",
+ "getrandom 0.4.2",
  "hashbrown 0.17.1",
+ "indexmap",
  "ladybird_allocator",
  "ladybird_build_support",
+ "libaudio_rust",
  "libcompositing_rust",
  "libcompress_rust",
+ "libcore_rust",
  "libgc_api",
  "libgfx_rust",
  "libipc_rust",
+ "libjs_abi",
+ "libmedia_rust",
+ "libmediaclient_rust",
+ "libregex_compiler",
+ "libregex_rust",
  "libtextcodec_rust",
  "liburl_rust",
  "libweb_html_tokenizer",
@@ -2379,12 +2541,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "libweb_rust_ffi_headers"
+version = "0.1.0"
+dependencies = [
+ "cbindgen",
+ "ladybird_build_support",
+ "serde_json",
+]
+
+[[package]]
 name = "libwebcommon_rust"
 version = "0.1.0"
 dependencies = [
  "ak",
  "ladybird_allocator",
  "ladybird_build_support",
+ "libfetch_rust",
  "libhttp_rust",
  "libipc_rust",
  "liburl_rust",
@@ -2404,11 +2576,13 @@ name = "libwebview_rust"
 version = "0.1.0"
 dependencies = [
  "ak",
+ "base64",
  "getrandom 0.4.2",
  "ladybird_allocator",
  "ladybird_build_support",
  "libcompress_rust",
  "libcrypto_rust",
+ "libhttp_rust",
  "liburl_rust",
  "libwebcommon_rust",
  "rustc-demangle",
@@ -2469,6 +2643,22 @@ checksum = "d89e7ee0cfbedfc4da3340218492196241d89eefb6dab27de5df917a6d2e78cf"
 dependencies = [
  "cfg-if",
  "digest 0.10.7",
+]
+
+[[package]]
+name = "mediaserver_service"
+version = "0.1.0"
+dependencies = [
+ "ak",
+ "ladybird_allocator",
+ "ladybird_build_support",
+ "libaudio_rust",
+ "libcore_rust",
+ "libipc_rust",
+ "libmedia_rust",
+ "libmediadecoders_rust",
+ "rustc-demangle",
+ "videodecoderserver_service",
 ]
 
 [[package]]
@@ -3274,11 +3464,13 @@ dependencies = [
  "ladybird_allocator",
  "ladybird_build_support",
  "libc",
+ "libcore_rust",
  "libcrypto_rust",
  "libdns_rust",
  "libhttp_rust",
  "libipc_rust",
  "liburl_rust",
+ "libwebcommon_rust",
  "libwebsocket_rust",
  "rustc-demangle",
  "serde_json",
@@ -3683,9 +3875,9 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "siphasher"
-version = "1.0.4"
+version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
+checksum = "54b968a05db2b6e4775083dace666558c5ebb5fce602385006c48dfe8d68454e"
 
 [[package]]
 name = "slab"
@@ -4084,6 +4276,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
+name = "ua_stylesheet_compiler"
+version = "0.1.0"
+dependencies = [
+ "ak",
+ "libweb_rust",
+]
+
+[[package]]
 name = "ucd-parse"
 version = "0.1.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4175,6 +4375,20 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "videodecoderserver_service"
+version = "0.1.0"
+dependencies = [
+ "ak",
+ "ladybird_allocator",
+ "ladybird_build_support",
+ "libcore_rust",
+ "libipc_rust",
+ "libmedia_rust",
+ "libmediadecoders_rust",
+ "rustc-demangle",
+]
 
 [[package]]
 name = "waitgroup"

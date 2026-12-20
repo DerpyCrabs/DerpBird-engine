@@ -7,13 +7,9 @@
 //! Builds computed style group payloads directly from a drive's computed
 //! longhand table.
 //!
-//! One call replaces the per-group marshalling loops the C++ style consumer
-//! used to run: for every applied group it gathers the group's values from
-//! the table (with a sparse override span for effective values the table does
-//! not hold, like the animated overlay), resolves the color and opacity
-//! sidecars natively, and runs the existing group builders, so the sharing
-//! rules - adopt the parent's payload on equality, fall back to the process's
-//! default payload - are exactly the ones the marshalled calls used.
+//! Read each field from the longhand table or the animated overlay and resolve its
+//! color or number as needed. Group builders can share an equal payload with the
+//! parent or use the process default.
 
 use crate::css::style::ViewLonghands;
 use crate::css::style_value::{
@@ -44,9 +40,8 @@ use crate::css::computed_value_types::{
     RetainedWillChangePropertyList, SVGResetValues, StyleColor, TransformValues,
 };
 use crate::css::computed_values::{
-    GroupFieldKind, GroupReads, GroupShares, GroupValueEntry, GroupValueLayout, GroupValues, LonghandID,
-    MAX_GROUP_FIELD_COUNT, build_sizing_group, build_style_group, build_svg_reset_group_payload,
-    group_field_descriptors, rust_build_alignment_group, rust_build_grid_group, rust_build_surround_group,
+    GroupBuilder, GroupReads, GroupShares, GroupValueLayout, GroupValues, LonghandID, build_sizing_group,
+    build_svg_reset_group_payload, rust_build_alignment_group, rust_build_grid_group, rust_build_surround_group,
     rust_build_text_reset_group,
 };
 use crate::css::css_enums::keyword;
@@ -139,9 +134,6 @@ pub(crate) enum LonghandSource<'a> {
     },
 }
 
-/// The gathered entries of one group, which has at most `MAX_GROUP_FIELD_COUNT` fields.
-type GroupValueEntries<'a> = smallvec::SmallVec<[GroupValueEntry<'a>; MAX_GROUP_FIELD_COUNT]>;
-
 /// The first value of a gap decoration list: the multicol column rule paints with a single width, style and color.
 fn first_gap_decoration_value(mut value: &RetainedStyleValueData) -> &RetainedStyleValueData {
     loop {
@@ -158,7 +150,7 @@ fn first_gap_decoration_value(mut value: &RetainedStyleValueData) -> &RetainedSt
 }
 
 impl<'a> LonghandSource<'a> {
-    fn handle(&self, property_id: u16) -> &'a RetainedStyleValueData {
+    pub(super) fn handle(&self, property_id: u16) -> &'a RetainedStyleValueData {
         let handle = self.unmapped_handle(property_id);
         match property_id {
             property_id::COLUMN_RULE_COLOR | property_id::COLUMN_RULE_STYLE | property_id::COLUMN_RULE_WIDTH => {
@@ -168,7 +160,7 @@ impl<'a> LonghandSource<'a> {
         }
     }
 
-    fn unmapped_handle(&self, property_id: u16) -> &'a RetainedStyleValueData {
+    pub(super) fn unmapped_handle(&self, property_id: u16) -> &'a RetainedStyleValueData {
         match self {
             Self::Longhands {
                 longhands,
@@ -200,20 +192,13 @@ impl<'a> LonghandSource<'a> {
         }
     }
 
-    fn effective_zoom(&self) -> f32 {
-        match self {
-            Self::Longhands { longhands, .. } => longhands.effective_zoom(),
-            Self::Values { values, .. } => values.facts().effective_zoom(),
-        }
-    }
-
     /// What a style holding these values holds as bits beside its groups.
     pub(crate) fn style_bits(&self) -> crate::css::computed_value_types::StyleBits {
         match self {
-            Self::Longhands { .. } => crate::css::computed_value_types::StyleBits::of_values(
-                |property| self.handle(property),
-                self.effective_zoom(),
-            ),
+            Self::Longhands {
+                longhands,
+                animated_overlay,
+            } => longhands.style_bits(*animated_overlay),
             Self::Values { values, .. } => values.style_bits(),
         }
     }
@@ -343,6 +328,7 @@ pub(crate) fn group_holds_current_color_for_its_reader(property: u16, data: Opti
             | property_id::BORDER_LEFT_COLOR
             | property_id::OUTLINE_COLOR
             | property_id::COLUMN_RULE_COLOR
+            | property_id::ROW_RULE_COLOR
             | property_id::TEXT_DECORATION_COLOR
             | property_id::BACKGROUND_COLOR
             | property_id::STOP_COLOR
@@ -397,9 +383,8 @@ pub(crate) fn style_color(data: &StyleValueData, input: &ColorResolutionInput) -
     to_color(data, input).map(|color| StyleColor::rgba(packed_color(color)))
 }
 
-/// The resolved color the C++ sidecar loops produced for one color-kind
-/// field, or None when the value needs the C++ path.
-fn resolved_color(input: &ColorResolutionInput, property: u16, data: &StyleValueData) -> Option<u32> {
+/// Resolve a computed color for a field that needs its numeric value.
+pub(super) fn resolved_color(input: &ColorResolutionInput, property: u16, data: &StyleValueData) -> Option<u32> {
     // The element's own color is resolved by the caller against the incoming
     // context (whose currentcolor is the parent's), not re-resolved here.
     if property == property_id::COLOR {
@@ -416,11 +401,8 @@ fn resolved_color(input: &ColorResolutionInput, property: u16, data: &StyleValue
     to_color(data, input).map(packed_color)
 }
 
-/// The resolved number for opacity-normalized and superellipse fields, whose
-/// computed values wrap an absolutized plain number - or, for superellipse
-/// corner shapes, a calculation resolvable without context, matching the C++
-/// number_from_style_value the population path used.
-fn resolved_wrapped_number(data: &StyleValueData) -> Option<f64> {
+/// The number inside a normalized opacity or a superellipse corner shape.
+pub(super) fn resolved_wrapped_number(data: &StyleValueData) -> Option<f64> {
     let inner = match data {
         StyleValueData::OpacityValue { value } => value.data(),
         StyleValueData::Superellipse { parameter } => parameter.data(),
@@ -433,58 +415,7 @@ fn resolved_wrapped_number(data: &StyleValueData) -> Option<f64> {
     }
 }
 
-/// Gathers one group's descriptor entries from the table, resolving the
-/// color and number sidecars the descriptor kinds ask for.
-fn gather_group_entries<'a>(
-    group_index: usize,
-    values: &LonghandSource<'a>,
-    input: &ColorResolutionInput,
-    used_color_scheme: u8,
-) -> Option<GroupValueEntries<'a>> {
-    let descriptors = group_field_descriptors(group_index);
-    assert!(descriptors.len() <= MAX_GROUP_FIELD_COUNT);
-    let mut entries = GroupValueEntries::new();
-    for descriptor in descriptors {
-        // NB: A retained value is held as it is, so a gap decoration list keeps all of its values.
-        let handle = match descriptor.kind {
-            GroupFieldKind::RetainedData => values.unmapped_handle(descriptor.property_id),
-            _ => values.handle(descriptor.property_id),
-        };
-        let data = handle.optional_data()?;
-        let mut entry = GroupValueEntry {
-            data: handle,
-            resolved_color: 0,
-            has_resolved_color: false,
-            resolved_number: 0.0,
-            has_resolved_number: false,
-        };
-        match descriptor.kind {
-            GroupFieldKind::Color | GroupFieldKind::HeldColor | GroupFieldKind::HeldColorOrKeyword(_) => {
-                if let Some(color) = resolved_color(input, descriptor.property_id, data) {
-                    entry.resolved_color = color;
-                    entry.has_resolved_color = true;
-                }
-            }
-            GroupFieldKind::ResolvedF32 | GroupFieldKind::ResolvedF64 => {
-                if let Some(number) = resolved_wrapped_number(data) {
-                    entry.resolved_number = number;
-                    entry.has_resolved_number = true;
-                }
-            }
-            GroupFieldKind::ResolvedU8 => {
-                // The only resolved-u8 field is the used color-scheme.
-                entry.resolved_number = f64::from(used_color_scheme);
-                entry.has_resolved_number = true;
-            }
-            _ => {}
-        }
-        entries.push(entry);
-    }
-    Some(entries)
-}
-
-/// Builds one descriptor-driven group through `build_style_group`,
-/// gathering the entries from the table instead of a marshalled span.
+/// Build a group whose descriptors account for all its fields.
 fn build_generic_group(
     group_index: usize,
     values: &LonghandSource,
@@ -492,10 +423,13 @@ fn build_generic_group(
     used_color_scheme: u8,
     parent: GroupShares<'_>,
 ) -> *const c_void {
-    let Some(entries) = gather_group_entries(group_index, values, input, used_color_scheme) else {
+    let Some(builder) = GroupBuilder::from_values(group_index, values, input, used_color_scheme) else {
         return std::ptr::null();
     };
-    build_style_group(group_index, &entries, parent)
+    if builder.needs_fill {
+        return std::ptr::null();
+    }
+    builder.finish(parent)
 }
 
 fn build_surround_group(values: &LonghandSource, parent: GroupShares<'_>) -> *const c_void {
@@ -981,8 +915,7 @@ pub(crate) fn angle_unit_index(name: &str) -> usize {
         .expect("the angle unit table names every unit")
 }
 
-/// The C++ Angle::to_radians: the ratio between the value's unit and rad,
-/// times the value.
+/// Convert to radians using the ratio between the two units.
 pub(crate) fn angle_value_to_radians(value: f64, unit: u8) -> f64 {
     let rad = angle_unit_index("rad");
     if unit as usize == rad {
@@ -1061,6 +994,11 @@ fn length_to_px_unrounded(data: &StyleValueData) -> f64 {
 
 /// The C++ Length::absolute_length_to_px: the unrounded pixels quantized to
 /// CSSPixels.
+/// A length in pixels for a transform matrix, unsnapped and clamped to the finite range of a float.
+fn transform_length_px(data: &StyleValueData) -> f32 {
+    length_to_px_unrounded(data).clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32
+}
+
 fn length_to_css_pixels(data: &StyleValueData) -> CssPixels {
     CssPixels::nearest_value_for(length_to_px_unrounded(data))
 }
@@ -1162,7 +1100,7 @@ pub(crate) fn transformation_to_matrix(
         match parameters[index] {
             TRANSFORM_PARAMETER_ANGLE => transform_angle_radians(data) as f32,
             TRANSFORM_PARAMETER_LENGTH | TRANSFORM_PARAMETER_LENGTH_NONE | TRANSFORM_PARAMETER_LENGTH_PERCENTAGE => {
-                length_to_css_pixels(data).to_float()
+                transform_length_px(data)
             }
             TRANSFORM_PARAMETER_NUMBER | TRANSFORM_PARAMETER_NUMBER_PERCENTAGE => transform_number(data) as f32,
             _ => unreachable!("the parameter table holds only known parameter types"),
@@ -1466,10 +1404,7 @@ fn lower_transformation(data: &StyleValueData) -> ComputedResolvedTransform {
         if axis_needs_reference_box(index) {
             return (0.0, ComputedStyleValueHandle::from_retained(value));
         }
-        (
-            length_to_css_pixels(value.data()).to_float(),
-            ComputedStyleValueHandle::empty(),
-        )
+        (transform_length_px(value.data()), ComputedStyleValueHandle::empty())
     };
     let translate_entry =
         |x: (f32, ComputedStyleValueHandle), y: (f32, ComputedStyleValueHandle), z: f32| ComputedResolvedTransform {
@@ -1491,7 +1426,7 @@ fn lower_transformation(data: &StyleValueData) -> ComputedResolvedTransform {
         }
         functions::TRANSLATE3D => {
             if values.len() == 3 && (axis_needs_reference_box(0) || axis_needs_reference_box(1)) {
-                let z = length_to_css_pixels(values[2].data()).to_float();
+                let z = transform_length_px(values[2].data());
                 return translate_entry(lower_axis(0), lower_axis(1), z);
             }
         }
@@ -1517,7 +1452,7 @@ fn build_transform_group(
     used_color_scheme: u8,
     parent: GroupShares<'_>,
 ) -> *const c_void {
-    let Some(entries) = gather_group_entries(group_index::TRANSFORM, values, input, used_color_scheme) else {
+    let Some(builder) = GroupBuilder::from_values(group_index::TRANSFORM, values, input, used_color_scheme) else {
         return std::ptr::null();
     };
 
@@ -1590,9 +1525,7 @@ fn build_transform_group(
     let perspective_origin_x = position_offset(edge_x);
     let perspective_origin_y = position_offset(edge_y);
 
-    crate::css::computed_values::build_group_payload_with_rust_fill(
-        group_index::TRANSFORM,
-        &entries,
+    builder.finish_with(
         |payload: &mut TransformValues| {
             payload.transformations = transform_list;
             payload.resolved_transforms = RetainedComputedResolvedTransformList::from_vec(resolved);
@@ -1840,7 +1773,7 @@ fn build_effects_group(
     used_color_scheme: u8,
     parent: GroupShares<'_>,
 ) -> *const c_void {
-    let Some(entries) = gather_group_entries(group_index::EFFECTS, values, input, used_color_scheme) else {
+    let Some(builder) = GroupBuilder::from_values(group_index::EFFECTS, values, input, used_color_scheme) else {
         return std::ptr::null();
     };
 
@@ -1882,9 +1815,7 @@ fn build_effects_group(
         filter_list: backdrop_list,
         operations: RetainedComputedFilterOperationList::from_vec(backdrop_operations),
     };
-    crate::css::computed_values::build_group_payload_with_rust_fill(
-        group_index::EFFECTS,
-        &entries,
+    builder.finish_with(
         |payload: &mut EffectsValues| {
             payload.filter = filter;
             payload.backdrop_filter = backdrop_filter;
@@ -1949,7 +1880,7 @@ fn build_background_group(
     used_color_scheme: u8,
     parent: GroupShares<'_>,
 ) -> *const c_void {
-    let Some(entries) = gather_group_entries(group_index::BACKGROUND, values, input, used_color_scheme) else {
+    let Some(builder) = GroupBuilder::from_values(group_index::BACKGROUND, values, input, used_color_scheme) else {
         return std::ptr::null();
     };
     let retained = |property| ComputedStyleValueHandle::from_retained(values.handle(property));
@@ -1967,9 +1898,7 @@ fn build_background_group(
         .and_then(crate::css::css_enums::keyword_to_background_box)
         .expect("a computed background-clip keyword maps to its enum");
 
-    crate::css::computed_values::build_group_payload_with_rust_fill(
-        group_index::BACKGROUND,
-        &entries,
+    builder.finish_with(
         |payload: &mut BackgroundValues| {
             payload.background_color = background_color;
             payload.background_color_style_value = retained(property_id::BACKGROUND_COLOR);
@@ -1995,13 +1924,11 @@ fn build_mask_group(
     used_color_scheme: u8,
     parent: GroupShares<'_>,
 ) -> *const c_void {
-    let Some(entries) = gather_group_entries(group_index::MASK, values, input, used_color_scheme) else {
+    let Some(builder) = GroupBuilder::from_values(group_index::MASK, values, input, used_color_scheme) else {
         return std::ptr::null();
     };
     let retained = |property| ComputedStyleValueHandle::from_retained(values.handle(property));
-    crate::css::computed_values::build_group_payload_with_rust_fill(
-        group_index::MASK,
-        &entries,
+    builder.finish_with(
         |payload: &mut MaskValues| {
             payload.mask_image = retained(property_id::MASK_IMAGE);
             payload.mask_type = retained(property_id::MASK_TYPE);
@@ -2032,22 +1959,13 @@ fn build_border_group(
     used_color_scheme: u8,
     parent: GroupShares<'_>,
 ) -> *const c_void {
-    let generic = build_generic_group(group_index::BORDER, values, input, used_color_scheme, parent);
-    if !generic.is_null() {
-        return generic;
-    }
-    let Some(entries) = gather_group_entries(group_index::BORDER, values, input, used_color_scheme) else {
+    let Some(builder) = GroupBuilder::from_values(group_index::BORDER, values, input, used_color_scheme) else {
         return std::ptr::null();
     };
+    if !builder.needs_fill {
+        return builder.finish(parent);
+    }
     let retained = |property| ComputedStyleValueHandle::from_retained(values.handle(property));
-    let has_noninitial_border_radii = [
-        property_id::BORDER_BOTTOM_LEFT_RADIUS,
-        property_id::BORDER_BOTTOM_RIGHT_RADIUS,
-        property_id::BORDER_TOP_LEFT_RADIUS,
-        property_id::BORDER_TOP_RIGHT_RADIUS,
-    ]
-    .into_iter()
-    .any(|property| !border_radius_is_initial(values.value(property).expect("a border radius has a computed value")));
     let side = |style_property: u16, width_property: u16, color_property: u16| {
         let style_keyword = values
             .value(style_property)
@@ -2060,14 +1978,9 @@ fn build_border_group(
                 .value(width_property)
                 .expect("a computed border width has a value"),
         );
-        crate::css::computed_value_types::ComputedBorderSide {
-            color: style_color(
-                values
-                    .value(color_property)
-                    .expect("a computed border color has a value"),
-                input,
-            )
-            .expect("a computed border color resolves in Rust"),
+        let color = values.handle(color_property);
+        let side = crate::css::computed_value_types::ComputedBorderSide {
+            color: style_color(color.data(), input).expect("a computed border color resolves in Rust"),
             line_style,
             // LineStyle::None and LineStyle::Hidden.
             width: if line_style == 0 || line_style == 1 {
@@ -2075,62 +1988,60 @@ fn build_border_group(
             } else {
                 computed_width
             },
-        }
+        };
+        (side, computed_width, ComputedStyleValueHandle::from_retained(color))
     };
 
-    crate::css::computed_values::build_group_payload_with_rust_fill(
-        group_index::BORDER,
-        &entries,
+    builder.finish_with(
         |payload: &mut BorderValues| {
-            payload.border_left = side(
+            (
+                payload.border_left,
+                payload.border_left_computed_width,
+                payload.border_left_color_style_value,
+            ) = side(
                 property_id::BORDER_LEFT_STYLE,
                 property_id::BORDER_LEFT_WIDTH,
                 property_id::BORDER_LEFT_COLOR,
             );
-            payload.border_top = side(
+            (
+                payload.border_top,
+                payload.border_top_computed_width,
+                payload.border_top_color_style_value,
+            ) = side(
                 property_id::BORDER_TOP_STYLE,
                 property_id::BORDER_TOP_WIDTH,
                 property_id::BORDER_TOP_COLOR,
             );
-            payload.border_right = side(
+            (
+                payload.border_right,
+                payload.border_right_computed_width,
+                payload.border_right_color_style_value,
+            ) = side(
                 property_id::BORDER_RIGHT_STYLE,
                 property_id::BORDER_RIGHT_WIDTH,
                 property_id::BORDER_RIGHT_COLOR,
             );
-            payload.border_bottom = side(
+            (
+                payload.border_bottom,
+                payload.border_bottom_computed_width,
+                payload.border_bottom_color_style_value,
+            ) = side(
                 property_id::BORDER_BOTTOM_STYLE,
                 property_id::BORDER_BOTTOM_WIDTH,
                 property_id::BORDER_BOTTOM_COLOR,
-            );
-            payload.border_left_color_style_value = retained(property_id::BORDER_LEFT_COLOR);
-            payload.border_top_color_style_value = retained(property_id::BORDER_TOP_COLOR);
-            payload.border_right_color_style_value = retained(property_id::BORDER_RIGHT_COLOR);
-            payload.border_bottom_color_style_value = retained(property_id::BORDER_BOTTOM_COLOR);
-            payload.border_left_computed_width = length_to_css_pixels(
-                values
-                    .value(property_id::BORDER_LEFT_WIDTH)
-                    .expect("border-left-width has a computed value"),
-            );
-            payload.border_top_computed_width = length_to_css_pixels(
-                values
-                    .value(property_id::BORDER_TOP_WIDTH)
-                    .expect("border-top-width has a computed value"),
-            );
-            payload.border_right_computed_width = length_to_css_pixels(
-                values
-                    .value(property_id::BORDER_RIGHT_WIDTH)
-                    .expect("border-right-width has a computed value"),
-            );
-            payload.border_bottom_computed_width = length_to_css_pixels(
-                values
-                    .value(property_id::BORDER_BOTTOM_WIDTH)
-                    .expect("border-bottom-width has a computed value"),
             );
             payload.border_bottom_left_radius = retained(property_id::BORDER_BOTTOM_LEFT_RADIUS);
             payload.border_bottom_right_radius = retained(property_id::BORDER_BOTTOM_RIGHT_RADIUS);
             payload.border_top_left_radius = retained(property_id::BORDER_TOP_LEFT_RADIUS);
             payload.border_top_right_radius = retained(property_id::BORDER_TOP_RIGHT_RADIUS);
-            payload.has_noninitial_border_radii = has_noninitial_border_radii;
+            payload.has_noninitial_border_radii = [
+                &payload.border_bottom_left_radius,
+                &payload.border_bottom_right_radius,
+                &payload.border_top_left_radius,
+                &payload.border_top_right_radius,
+            ]
+            .into_iter()
+            .any(|radius| !border_radius_is_initial(radius.data().expect("a border radius has a computed value")));
             payload.border_image_source = retained(property_id::BORDER_IMAGE_SOURCE);
             payload.border_shape = retained(property_id::BORDER_SHAPE);
             payload.border_image_slice = retained(property_id::BORDER_IMAGE_SLICE);
@@ -2202,7 +2113,7 @@ fn build_inherited_svg_group(
     used_color_scheme: u8,
     parent: GroupShares<'_>,
 ) -> *const c_void {
-    let Some(entries) = gather_group_entries(group_index::INHERITED_SVG, values, input, used_color_scheme) else {
+    let Some(builder) = GroupBuilder::from_values(group_index::INHERITED_SVG, values, input, used_color_scheme) else {
         return std::ptr::null();
     };
 
@@ -2279,12 +2190,15 @@ fn build_inherited_svg_group(
         .and_then(keyword_of)
         .and_then(crate::css::css_enums::keyword_to_baseline_metric);
 
-    crate::css::computed_values::build_group_payload_with_rust_fill(
-        group_index::INHERITED_SVG,
-        &entries,
+    builder.finish_with(
         |payload: &mut InheritedSVGValues| {
+            let retained = |property| ComputedStyleValueHandle::from_retained(values.handle(property));
+
             payload.fill = lower_svg_paint(values, property_id::FILL, input);
             payload.stroke = lower_svg_paint(values, property_id::STROKE, input);
+            payload.marker_start = retained(property_id::MARKER_START);
+            payload.marker_mid = retained(property_id::MARKER_MID);
+            payload.marker_end = retained(property_id::MARKER_END);
             payload.stroke_dasharray = RetainedComputedSvgDashList::from_vec(dashes);
             payload.stroke_dashoffset = lower_svg_length_percentage_or_number(values, property_id::STROKE_DASHOFFSET);
             payload.stroke_width = lower_svg_length_percentage_or_number(values, property_id::STROKE_WIDTH);
@@ -2306,24 +2220,15 @@ fn build_inherited_list_table_group(
     used_color_scheme: u8,
     parent: GroupShares<'_>,
 ) -> *const c_void {
-    let generic = build_generic_group(
-        group_index::INHERITED_LIST_TABLE,
-        values,
-        input,
-        used_color_scheme,
-        parent,
-    );
-    if !generic.is_null() {
-        return generic;
-    }
-    let Some(entries) = gather_group_entries(group_index::INHERITED_LIST_TABLE, values, input, used_color_scheme)
+    let Some(builder) = GroupBuilder::from_values(group_index::INHERITED_LIST_TABLE, values, input, used_color_scheme)
     else {
         return std::ptr::null();
     };
+    if !builder.needs_fill {
+        return builder.finish(parent);
+    }
 
-    crate::css::computed_values::build_group_payload_with_rust_fill(
-        group_index::INHERITED_LIST_TABLE,
-        &entries,
+    builder.finish_with(
         |payload: &mut InheritedListTableValues| {
             let retained = |property| ComputedStyleValueHandle::from_retained(values.handle(property));
             payload.list_style_type = retained(property_id::LIST_STYLE_TYPE);
@@ -2356,17 +2261,14 @@ fn build_content_group(
     used_color_scheme: u8,
     parent: GroupShares<'_>,
 ) -> *const c_void {
-    let generic = build_generic_group(group_index::CONTENT, values, input, used_color_scheme, parent);
-    if !generic.is_null() {
-        return generic;
-    }
-    let Some(entries) = gather_group_entries(group_index::CONTENT, values, input, used_color_scheme) else {
+    let Some(builder) = GroupBuilder::from_values(group_index::CONTENT, values, input, used_color_scheme) else {
         return std::ptr::null();
     };
+    if !builder.needs_fill {
+        return builder.finish(parent);
+    }
 
-    crate::css::computed_values::build_group_payload_with_rust_fill(
-        group_index::CONTENT,
-        &entries,
+    builder.finish_with(
         |payload: &mut ContentValues| {
             let retained = |property| ComputedStyleValueHandle::from_retained(values.handle(property));
             payload.content = retained(property_id::CONTENT);
@@ -2387,7 +2289,7 @@ fn build_inherited_ui_group(
     used_color_scheme: u8,
     parent: GroupShares<'_>,
 ) -> *const c_void {
-    let Some(entries) = gather_group_entries(group_index::INHERITED_UI, values, input, used_color_scheme) else {
+    let Some(builder) = GroupBuilder::from_values(group_index::INHERITED_UI, values, input, used_color_scheme) else {
         return std::ptr::null();
     };
 
@@ -2479,9 +2381,7 @@ fn build_inherited_ui_group(
     let color_schemes =
         RetainedUtf16FlyStringList::from_vec(schemes.as_slice().iter().map(|name| name.to_fly_string()).collect());
 
-    crate::css::computed_values::build_group_payload_with_rust_fill(
-        group_index::INHERITED_UI,
-        &entries,
+    builder.finish_with(
         |payload: &mut InheritedUIValues| {
             payload.caret_color = caret_color;
             payload.accent_color = accent_color;
@@ -2553,7 +2453,7 @@ fn build_inherited_text_group(
     used_color_scheme: u8,
     parent: GroupShares<'_>,
 ) -> *const c_void {
-    let Some(entries) = gather_group_entries(group_index::INHERITED_TEXT, values, input, used_color_scheme) else {
+    let Some(builder) = GroupBuilder::from_values(group_index::INHERITED_TEXT, values, input, used_color_scheme) else {
         return std::ptr::null();
     };
 
@@ -2616,9 +2516,7 @@ fn build_inherited_text_group(
         font_relative_length_to_css_pixels(underline_offset_data, input)
     };
 
-    crate::css::computed_values::build_group_payload_with_rust_fill(
-        group_index::INHERITED_TEXT,
-        &entries,
+    builder.finish_with(
         |payload: &mut InheritedTextValues| {
             payload.text_shadow = RetainedComputedShadowList::from_vec(text_shadows);
             payload.text_underline_position = ComputedTextUnderlinePosition {
@@ -2660,18 +2558,14 @@ fn build_misc_layout_group(
     let native_appearance_disabled = values.native_appearance_disabled();
     let user_agent_margin_sides = values.user_agent_margin_sides();
 
-    // NB: The generic builder only decodes property values, which leaves native_appearance_disabled and
-    //     user_agent_margin_sides at their defaults.
-    if !native_appearance_disabled && user_agent_margin_sides == 0 {
-        let generic = build_generic_group(group_index::MISC_LAYOUT, values, input, used_color_scheme, parent);
-        if !generic.is_null() {
-            return generic;
-        }
-    }
-
-    let Some(entries) = gather_group_entries(group_index::MISC_LAYOUT, values, input, used_color_scheme) else {
+    let Some(builder) = GroupBuilder::from_values(group_index::MISC_LAYOUT, values, input, used_color_scheme) else {
         return std::ptr::null();
     };
+    // NB: The generic builder only decodes property values, which leaves native_appearance_disabled and
+    //     user_agent_margin_sides at their defaults.
+    if !native_appearance_disabled && user_agent_margin_sides == 0 && !builder.needs_fill {
+        return builder.finish(parent);
+    }
 
     let resolve_length = |data: &StyleValueData| -> Option<CssPixels> {
         let pixels = match data {
@@ -2751,9 +2645,7 @@ fn build_misc_layout_group(
     let outline_color = group_color(property_id::OUTLINE_COLOR);
     let column_rule_color = group_color(property_id::COLUMN_RULE_COLOR);
 
-    crate::css::computed_values::build_group_payload_with_rust_fill(
-        group_index::MISC_LAYOUT,
-        &entries,
+    builder.finish_with(
         |payload: &mut MiscLayoutValues| {
             let retained = |property| ComputedStyleValueHandle::from_retained(values.handle(property));
             payload.outline_offset_style_value = retained(property_id::OUTLINE_OFFSET);
@@ -2791,17 +2683,14 @@ fn build_misc_interaction_group(
         .animated_overlay()
         .map_or(&[][..], |overlay| overlay.implicit_will_change.as_slice());
 
-    // NB: The generic builder only decodes property values, which leaves implicit_will_change empty.
-    if implicit_will_change.is_empty() {
-        let generic = build_generic_group(group_index::MISC_INTERACTION, values, input, used_color_scheme, parent);
-        if !generic.is_null() {
-            return generic;
-        }
-    }
-
-    let Some(entries) = gather_group_entries(group_index::MISC_INTERACTION, values, input, used_color_scheme) else {
+    let Some(builder) = GroupBuilder::from_values(group_index::MISC_INTERACTION, values, input, used_color_scheme)
+    else {
         return std::ptr::null();
     };
+    // NB: The generic builder only decodes property values, which leaves implicit_will_change empty.
+    if implicit_will_change.is_empty() && !builder.needs_fill {
+        return builder.finish(parent);
+    }
 
     let Some(StyleValueData::ScrollbarGutter {
         value: scrollbar_gutter,
@@ -2856,9 +2745,7 @@ fn build_misc_interaction_group(
         None => unreachable!("the table holds scroll-snap-type"),
     };
 
-    crate::css::computed_values::build_group_payload_with_rust_fill(
-        group_index::MISC_INTERACTION,
-        &entries,
+    builder.finish_with(
         |payload: &mut MiscInteractionValues| {
             let retained = |property| ComputedStyleValueHandle::from_retained(values.handle(property));
             payload.scroll_margin = ComputedLengthBox::from_data(
@@ -2996,13 +2883,12 @@ fn build_anchor_group(
     used_color_scheme: u8,
     parent: GroupShares<'_>,
 ) -> *const c_void {
-    let generic = build_generic_group(group_index::ANCHOR, values, input, used_color_scheme, parent);
-    if !generic.is_null() {
-        return generic;
-    }
-    let Some(entries) = gather_group_entries(group_index::ANCHOR, values, input, used_color_scheme) else {
+    let Some(builder) = GroupBuilder::from_values(group_index::ANCHOR, values, input, used_color_scheme) else {
         return std::ptr::null();
     };
+    if !builder.needs_fill {
+        return builder.finish(parent);
+    }
 
     let custom_idents = |property| {
         let mut names = Vec::new();
@@ -3154,12 +3040,7 @@ fn build_anchor_group(
         position_visibility_anchors_visible: anchors_visible,
         position_visibility_no_overflow: no_overflow,
     };
-    crate::css::computed_values::build_group_payload_with_rust_fill(
-        group_index::ANCHOR,
-        &entries,
-        |payload: &mut AnchorValues| *payload = built,
-        parent,
-    )
+    builder.finish_with(|payload: &mut AnchorValues| *payload = built, parent)
 }
 
 /// The keyword code of a slot that must hold an enum keyword.
@@ -3521,12 +3402,7 @@ unsafe fn build_font_group(
         math_depth_value: retained(property_id::MATH_DEPTH),
         font_size_value: retained(property_id::FONT_SIZE),
     };
-    crate::css::computed_values::build_group_payload_with_rust_fill(
-        group_index::FONT,
-        &[],
-        |payload: &mut FontValues| *payload = built,
-        parent,
-    )
+    crate::css::computed_values::share_or_publish_group_payload(group_index::FONT, built, parent)
 }
 
 /// Builds the animation group from the canonical Rust longhand values.
@@ -3536,7 +3412,7 @@ fn build_animation_group(
     used_color_scheme: u8,
     parent: GroupShares<'_>,
 ) -> *const c_void {
-    let Some(entries) = gather_group_entries(group_index::ANIMATION, values, input, used_color_scheme) else {
+    let Some(builder) = GroupBuilder::from_values(group_index::ANIMATION, values, input, used_color_scheme) else {
         return std::ptr::null();
     };
     let retained = |property| ComputedStyleValueHandle::from_retained(values.handle(property));
@@ -3550,9 +3426,7 @@ fn build_animation_group(
         };
         matches!(item.data(), StyleValueData::Time { value, .. } if *value == 0.0)
     };
-    crate::css::computed_values::build_group_payload_with_rust_fill(
-        group_index::ANIMATION,
-        &entries,
+    builder.finish_with(
         |payload: &mut AnimationValues| {
             payload.animation_name = retained(property_id::ANIMATION_NAME);
             payload.animation_composition = retained(property_id::ANIMATION_COMPOSITION);

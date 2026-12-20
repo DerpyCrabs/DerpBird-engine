@@ -27,6 +27,7 @@ use crate::snapshot::CellId;
 use crate::snapshot::HelperOperand;
 use crate::snapshot::HelperResult;
 use crate::snapshot::Intrinsic;
+use crate::snapshot::keyed_feedback_bits;
 use crate::snapshot::value_feedback;
 use ak::ZoneVec;
 
@@ -506,6 +507,11 @@ impl<'a> GraphBuilder<'a, '_> {
             .and_then(|feedback| feedback.monomorphic_builtin(builtin))
             .is_some_and(|target| self.graph.constant_value(callee) == Some(self.boxed_object(target)));
         let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
+        // A successful charCodeAt on a flat string returns an int32 without running user code.
+        // Keep that knowledge through character scans until this call site needs the fallback.
+        if is_builtin && character == StringCharacter::CodeUnit {
+            self.exit_instead_of_slow_path(&mut slow_paths);
+        }
         if !is_builtin {
             self.branch_to_slow_path(&mut slow_paths, BranchCondition::Builtin(builtin), &[callee], true);
         }
@@ -833,6 +839,59 @@ impl<'a> GraphBuilder<'a, '_> {
         );
         let result = self.emit(Op::BoxInt32, &[product], Some(Repr::Tagged));
         self.write(dst, result)?;
+        Ok(Some(Flow::Continue))
+    }
+
+    pub(super) fn try_build_is_nan(&mut self, instruction: &Instruction) -> Result<Option<Flow>, CompileFailure> {
+        let Instruction::Call {
+            call_feedback,
+            dst,
+            callee,
+            arguments,
+            ..
+        } = *instruction
+        else {
+            return Ok(None);
+        };
+        let Some((target, intrinsic @ (Intrinsic::GlobalIsNaN | Intrinsic::NumberIsNaN))) = self
+            .call_feedback(call_feedback)
+            .and_then(|feedback| feedback.monomorphic_intrinsic())
+        else {
+            return Ok(None);
+        };
+        let Some(&argument) = arguments.first() else {
+            return Ok(None);
+        };
+        if self.holds_virtual_arguments(argument) || !self.may_speculate(ExitKind::BadCallTarget) {
+            return Ok(None);
+        }
+        let value = self.read_value(argument)?;
+        if intrinsic == Intrinsic::GlobalIsNaN
+            && (!self.may_speculate(ExitKind::BadType) || !self.may_be_number(&[value]))
+        {
+            return Ok(None);
+        }
+        self.check_callee(callee, target)?;
+        let result = if self.int32_value_of(value).is_some() {
+            self.typed_constant(0, Repr::Bool)
+        } else if intrinsic == Intrinsic::GlobalIsNaN || self.float64_value_of(value).is_some() {
+            // The global function applies ToNumber. Exit before coercing a non-number.
+            let number = self.number(value);
+            self.emit(
+                Op::Float64Compare {
+                    comparison: Comparison::StrictlyInequals,
+                },
+                &[number, number],
+                Some(Repr::Bool),
+            )
+        } else {
+            // Number.isNaN never coerces its argument. Only the canonical NaN has these bits.
+            let value = self.tagged(value);
+            let nan = self.constant(crate::ir::value::CANONICAL_NAN);
+            self.emit(Op::TaggedEquals { equal: true }, &[value, nan], Some(Repr::Bool))
+        };
+        let boolean = self.emit(Op::BoxBool, &[result], Some(Repr::Tagged));
+        self.write(dst, boolean)?;
         Ok(Some(Flow::Continue))
     }
 
@@ -1186,6 +1245,15 @@ impl<'a> GraphBuilder<'a, '_> {
         if builtin_realm != Some(realm) {
             return Ok(None);
         }
+        if intrinsic == Intrinsic::ObjectKeys
+            && let Some(flow) = self.try_build_keys_length(instruction)?
+        {
+            return Ok(Some(flow));
+        }
+        // The helper concatenates two arrays. Extra arguments are observable.
+        if intrinsic == Intrinsic::ArrayPrototypeConcat && arguments.len() != 1 {
+            return Ok(None);
+        }
         // NB: Calls without a required argument pass undefined, which the
         //     slow path converts.
         let passes_required_arguments = call
@@ -1220,7 +1288,11 @@ impl<'a> GraphBuilder<'a, '_> {
             };
             inputs.push(input);
         }
-        let result = self.emit(Op::CallIntrinsic { intrinsic }, &inputs, Some(call.result.repr()));
+        let result = if intrinsic == Intrinsic::ObjectIs {
+            self.emit(Op::SameValue, &inputs[1..], Some(Repr::Bool))
+        } else {
+            self.emit(Op::CallIntrinsic { intrinsic }, &inputs, Some(call.result.repr()))
+        };
         self.release_node_list(inputs);
         let result = match call.result {
             HelperResult::Int32 => self.emit(Op::BoxInt32, &[result], Some(Repr::Tagged)),
@@ -1232,6 +1304,97 @@ impl<'a> GraphBuilder<'a, '_> {
             .join_slow_paths(slow_paths, Some(result))
             .expect("calls have a value");
         self.write(*dst, result)?;
+        Ok(Some(Flow::Continue))
+    }
+
+    /// Compute Object.keys(obj).length without allocating the array when the length
+    /// is its only use. In a comparison another array length can be read first.
+    /// Guard both loads at the call, before writing either destination, so a failed
+    /// check resumes at Object.keys with the original frame.
+    fn try_build_keys_length(&mut self, instruction: &Instruction) -> Result<Option<Flow>, CompileFailure> {
+        let Instruction::Call {
+            call_feedback,
+            dst: keys,
+            callee,
+            this_value,
+            arguments: [object],
+            ..
+        } = *instruction
+        else {
+            return Ok(None);
+        };
+        let index = self.function.instruction_index;
+        let Some(block) = self.function.cfg.block_for_pc(self.function.pc) else {
+            return Ok(None);
+        };
+        let end = self.function.cfg.blocks[block].instructions.end;
+        let next = &self.function.instructions[index + 1..end];
+        let Some(first) = next.first() else {
+            return Ok(None);
+        };
+        let Instruction::GetLength { base, dst, .. } = first.instruction else {
+            return Ok(None);
+        };
+        let (skip, length) = if base == keys {
+            (1, dst)
+        } else {
+            let Some(second) = next.get(1) else {
+                return Ok(None);
+            };
+            let Instruction::GetLength {
+                base: other,
+                dst: length,
+                ..
+            } = second.instruction
+            else {
+                return Ok(None);
+            };
+            if other != keys
+                || dst == keys
+                || self.holds_virtual_arguments(base)
+                || self.keyed_feedback_bits(&first.instruction) != Some(keyed_feedback_bits::MAGICAL_LENGTH)
+            {
+                return Ok(None);
+            }
+            (2, length)
+        };
+        // An argument slot can also be observed through the arguments object.
+        if keys.raw() >= self.function.layout.registers_and_locals_count {
+            return Ok(None);
+        }
+        if length != keys {
+            let live = self.live_out(index + skip);
+            let escapes = live.contains(keys.raw() as usize);
+            self.release_slot_set(live);
+            if escapes {
+                return Ok(None);
+            }
+        }
+        if !self.instruction_has_run(&next[skip - 1])
+            || self.holds_virtual_arguments(this_value)
+            || self.holds_virtual_arguments(*object)
+            || !self.may_speculate(ExitKind::Overflow)
+            || !self.may_speculate(ExitKind::BadType)
+            || self.checked_intrinsic_callee(call_feedback, callee)?.is_none()
+        {
+            return Ok(None);
+        }
+        let receiver = self.read(this_value)?;
+        let argument = self.read(*object)?;
+        let count = self.emit(
+            Op::CallIntrinsic {
+                intrinsic: Intrinsic::ObjectKeysLength,
+            },
+            &[receiver, argument],
+            Some(Repr::Int32),
+        );
+        let count = self.emit_checked(Op::CheckNonNegativeInt32, &[count], Some(Repr::Int32));
+        let boxed = self.emit(Op::BoxInt32, &[count], Some(Repr::Tagged));
+        if skip == 2 {
+            self.build_checked_array_length(dst, base)?;
+        }
+        self.write(length, boxed)?;
+        self.function.skipped_instructions = skip;
         Ok(Some(Flow::Continue))
     }
 

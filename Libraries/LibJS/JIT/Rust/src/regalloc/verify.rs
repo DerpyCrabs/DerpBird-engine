@@ -546,7 +546,7 @@ impl Verifier<'_, '_> {
             if !matches!(location, Location::Register(_)) && !reads_input_anywhere {
                 self.error(format_args!("{context}: input {index} is not in a register"));
             }
-            if let InputConstraint::Fixed(register) = self.registers.resolve(lowering.inputs.get(index), false)
+            if let InputConstraint::Fixed(register) = self.registers.resolve(lowering.inputs.get(index), || false)
                 && *location != Location::Register(self.registers.fixed(register))
             {
                 self.error(format_args!("{context}: input {index} is not in its fixed register"));
@@ -566,8 +566,7 @@ impl Verifier<'_, '_> {
         }
         let clobbered = match lowering.clobbers {
             Clobbers::CallerSaved => self.registers.caller_saved(),
-            Clobbers::Floats => self.registers.allocatable(super::RegisterClass::Float),
-            Clobbers::Nothing => super::RegisterMask::default(),
+            Clobbers::Unsaved | Clobbers::Nothing => super::RegisterMask::default(),
         };
         for register in clobbered.iter() {
             state.remove(Location::Register(register));
@@ -582,6 +581,21 @@ impl Verifier<'_, '_> {
             }
         } else {
             self.check_exit_values(state, node_id, context);
+        }
+
+        // A helper that saves registers can lose any caller-saved register the allocation did not
+        // mark as live across it. Inputs and exit values have already been read.
+        if lowering.clobbers == Clobbers::Unsaved {
+            for register in self.registers.caller_saved_gprs.iter() {
+                if !allocation.live_gprs.contains(crate::asm::Gpr(register)) {
+                    state.remove(Location::Register(register));
+                }
+            }
+            for register in self.registers.caller_saved_fprs.iter() {
+                if !allocation.live_fprs.contains(crate::asm::Fpr(register)) {
+                    state.remove(Location::Register(register + super::FPR_BASE));
+                }
+            }
         }
 
         match (node.repr.is_some(), allocation.output) {

@@ -21,7 +21,6 @@
 #include <LibWeb/HTML/ImageBitmap.h>
 #include <LibWeb/HTML/MessagePort.h>
 #include <LibWeb/WebIDL/DOMException.h>
-#include <LibWeb/WebIDL/QuotaExceededError.h>
 
 #if !defined(AK_OS_WINDOWS)
 #    include <fcntl.h>
@@ -744,6 +743,14 @@ TEST_CASE(image_bitmap_transfer_protects_against_backing_truncation)
     record.shared_buffers[0].bytes().copy_to({ backing.data<u8>(), backing.size() });
     record.shared_buffers[0] = move(backing);
 #    endif
+#    if defined(AK_OS_MACOS)
+    // macOS refuses a regular file as an anonymous buffer.
+    auto deserialized = Web::Bindings::structured_deserialize_with_transfer_for_testing(settings, record, "transferredForTesting"_utf16_fly_string);
+    EXPECT(deserialized.is_error());
+    if (deserialized.is_error())
+        Web::WebIDL::discard_exception(deserialized.release_error());
+    return;
+#    endif
     auto buffer = record.shared_buffers[0];
     EXPECT_EQ(transfer_data_holder_bytes(record.transfer_data_holders[0].buffer())[0], image_bitmap_transfer_type);
     EXPECT_EQ(deserialize_transferred_values(settings, record), 1u);
@@ -823,26 +830,27 @@ TEST_CASE(file_api_serializables_encode_to_frozen_bytes)
         expect_storage_encoding(blob, serializable_storage_record("Blob"sv, 1, body));
     }
 
-    auto file = Web::FileAPI::File::create("data"sv.bytes(), "f.txt"_utf16, {});
     {
+        // NB: The global object of a principal realm has the interface objects.
+        auto file = create_test_value(principal_test_settings(), "new File(['data'], 'f.txt', { lastModified: 1234 })"sv);
         Vector<u8> body;
         append_storage_string(body, ""sv); // default type
         append_storage_bytes(body, "data"sv.bytes());
         append_storage_string(body, "f.txt"sv);
-        append_storage_signed_leb128(body, file->last_modified());
+        append_storage_signed_leb128(body, 1234);
         expect_storage_encoding(file, serializable_storage_record("File"sv, 1, body));
     }
 
     {
         auto list = Web::FileAPI::FileList::create();
-        list->add_file(file);
+        list->add_file(Web::FileAPI::File::create("data"sv.bytes(), "f.txt"_utf16, {}, 1234));
         Vector<u8> body;
         append_storage_leb128(body, 1);
         Vector<u8> file_body;
         append_storage_string(file_body, ""sv);
         append_storage_bytes(file_body, "data"sv.bytes());
         append_storage_string(file_body, "f.txt"sv);
-        append_storage_signed_leb128(file_body, file->last_modified());
+        append_storage_signed_leb128(file_body, 1234);
         frozen_serializable_value(body, "File"sv, 1, file_body);
         expect_storage_encoding(list, serializable_storage_record("FileList"sv, 1, body));
     }
@@ -860,7 +868,7 @@ TEST_CASE(webidl_serializables_encode_to_frozen_bytes)
     }
 
     {
-        auto error = Web::WebIDL::QuotaExceededError::create("over"_utf16);
+        auto error = create_test_value(test_settings(), "new QuotaExceededError(\"over\")"sv);
         Vector<u8> body;
         append_storage_string(body, "QuotaExceededError"sv);
         append_storage_string(body, "over"sv);

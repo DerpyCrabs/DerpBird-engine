@@ -4,14 +4,8 @@
 #include <LibJS/Runtime/Realm.h>
 #include <LibWeb/Page/DerpBirdScriptBindings.h>
 #include <LibWeb/Page/DerpBirdValueKey.h>
-#include <LibWeb/WebIDL/QuotaExceededError.h>
 
 namespace Web {
-
-inline JS::Completion derpbird_dom_error(JS::Realm& realm, WebIDL::DOMException& exception)
-{
-    return JS::throw_completion(derpbird_wrap(realm, exception));
-}
 
 // Use Ladybird's stable LBSC storage envelope/version (not its IPC format).
 // This retains undefined, UTF-16 code units, numeric edge cases and object graphs.
@@ -23,8 +17,8 @@ inline JS::ThrowCompletionOr<String> encode_derpbird_value_key(JS::VM& vm, JS::V
     auto string = TRY(key.to_utf16_string(vm));
     auto encoded = DerpBirdValueKey::encode(string.utf16_view());
     if (encoded.is_error() && encoded.error().is_errno() && encoded.error().code() == E2BIG)
-        return derpbird_dom_error(*vm.current_realm(), *WebIDL::QuotaExceededError::create("Userscript key exceeds its encoded storage quota"_utf16));
-    return TRY_OR_THROW_OOM(vm, move(encoded));
+        return derpbird_throw_dom_exception(*derpbird_js_current_realm(), "QuotaExceededError"sv, "Userscript key exceeds its encoded storage quota"_utf16);
+    return derpbird_try_or_throw_oom(*derpbird_js_current_realm(), move(encoded));
 }
 
 inline constexpr size_t derpbird_max_value_bytes = 1024 * 1024;
@@ -40,17 +34,17 @@ inline JS::ThrowCompletionOr<ByteBuffer> encode_derpbird_value(JS::Realm& realm,
             else
                 result = ByteBuffer::copy(data, size);
         });
-    TRY(JS::HostABI::completion_from_abi<void>(completion));
+    TRY(derpbird_completion_from_abi<void>(completion));
     if (result.is_error() && result.error().code() == E2BIG)
-        return derpbird_dom_error(realm, *WebIDL::QuotaExceededError::create("Userscript value exceeds 1 MiB"_utf16));
-    return TRY_OR_THROW_OOM(realm.vm(), move(result));
+        return derpbird_throw_dom_exception(realm, "QuotaExceededError"sv, "Userscript value exceeds 1 MiB"_utf16);
+    return derpbird_try_or_throw_oom(realm, move(result));
 }
 
 inline JS::ThrowCompletionOr<JS::Value> decode_derpbird_value(JS::VM&, ReadonlyBytes bytes, JS::Realm& target_realm)
 {
     if (bytes.size() > derpbird_max_value_bytes)
-        return derpbird_dom_error(target_realm, *WebIDL::QuotaExceededError::create("Stored userscript value exceeds 1 MiB"_utf16));
-    return JS::HostABI::completion_from_abi<JS::Value>(derpbird_deserialize_value(target_realm, bytes.data(), bytes.size()));
+        return derpbird_throw_dom_exception(target_realm, "QuotaExceededError"sv, "Stored userscript value exceeds 1 MiB"_utf16);
+    return derpbird_completion_from_abi<JS::Value>(derpbird_deserialize_value(target_realm, bytes.data(), bytes.size()));
 }
 
 }

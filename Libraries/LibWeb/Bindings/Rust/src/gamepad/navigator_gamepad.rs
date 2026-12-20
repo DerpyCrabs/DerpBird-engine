@@ -25,6 +25,7 @@ use crate::gamepad::gamepad_event::{GamepadEvent, GamepadEventInit};
 use crate::permissions_policy::permissions_policy::PolicyControlledFeature;
 
 unsafe extern "C" {
+    fn web_gamepad_check_for_connected_gamepads(window: *mut c_void);
     fn web_gamepad_did_start_using_gamepads(window: *mut c_void);
 }
 
@@ -78,7 +79,7 @@ pub(crate) fn fire_a_gamepad_event(vm: &Vm, window: &CppWindow, event_name: &str
         gamepad: Some(gamepad),
     };
     let event = GamepadEvent::create(vm, window.realm(), &Utf16String::from_utf8(event_name), event_init);
-    window.as_event_target().dispatch_event(event.event());
+    window.as_event_target().dispatch_event(event);
 }
 
 pub(crate) struct NotAllowedToUseGamepads;
@@ -282,6 +283,11 @@ pub(crate) fn handle_gamepad_updated(vm: &Vm, window: &CppWindow, state: Gamepad
         gamepad.set_latest_state(update.state);
         Gamepad::update_gamepad_state(gamepad, vm);
     });
+}
+
+pub(crate) fn check_for_connected_gamepads(window: &CppWindow) {
+    // SAFETY: The Window is live.
+    unsafe { web_gamepad_check_for_connected_gamepads(window.as_ptr()) };
 }
 
 pub(crate) fn handle_gamepad_disconnected(vm: &Vm, window: &CppWindow, handle: u32) {

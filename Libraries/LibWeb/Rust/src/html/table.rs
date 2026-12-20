@@ -11,8 +11,8 @@ use core::ops::ControlFlow;
 
 use crate::css::style::boundary::StyleChange;
 use crate::css::style::tree::TableSpans;
-use crate::dom::hooks;
-use crate::dom::hooks::CreatedElementName;
+use crate::dom::element_factory;
+use crate::dom::element_factory::CreatedElementName;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
@@ -58,11 +58,6 @@ fn is_cell(node: NodeRef) -> bool {
     node.class_id() == NodeClassId::HTMLTableCellElement
 }
 
-/// The children of `parent`, in tree order.
-fn children(parent: NodeRef) -> impl Iterator<Item = NodeRef> {
-    core::iter::successors(parent.first_child(), |child| child.next_sibling())
-}
-
 /// The children of `parent`, in reverse tree order.
 fn children_in_reverse(parent: NodeRef) -> impl Iterator<Item = NodeRef> {
     core::iter::successors(parent.last_child(), |child| child.previous_sibling())
@@ -105,7 +100,7 @@ fn rows_of_child<T>(
             .filter(|&row| is_row(row))
             .try_for_each(steps)
     } else {
-        children(child).filter(|&row| is_row(row)).try_for_each(steps)
+        child.children().filter(|&row| is_row(row)).try_for_each(steps)
     }
 }
 
@@ -124,7 +119,7 @@ pub(crate) fn for_each_row<T>(
     // in tree order.
     // NB: A section is any element with the section's local name, whatever its namespace.
     for group in [RowGroup::Head, RowGroup::Body, RowGroup::Foot] {
-        for child in children(table) {
+        for child in table.children() {
             if let ControlFlow::Break(value) = rows_of_child(main_thread, group, child, false, &mut steps) {
                 return Some(value);
             }
@@ -182,12 +177,12 @@ fn index_in_rows_of_table(main_thread: &MainThread<'_>, table: NodeRef, row: Nod
 
 /// The number of the children of `parent` that `matches` matches.
 fn count_children(parent: NodeRef, matches: fn(NodeRef) -> bool) -> i32 {
-    children(parent).filter(|&child| matches(child)).count() as i32
+    parent.children().filter(|&child| matches(child)).count() as i32
 }
 
 /// The `index`th child of `parent` that `matches` matches, if any.
 fn child_at(parent: NodeRef, matches: fn(NodeRef) -> bool, index: i32) -> Option<NodeRef> {
-    children(parent).filter(|&child| matches(child)).nth(index as usize)
+    parent.children().filter(|&child| matches(child)).nth(index as usize)
 }
 
 /// The last child of `parent` that `matches` matches, if any.
@@ -220,17 +215,19 @@ fn pre_insert_element(
 fn create_a_table_element(main_thread: &mut MainThread<'_>, table: NodeRef, local_name: CreatedElementName) -> NodeRef {
     // To create a table element given a table element tableElement and a string localName, return the result of
     // creating an element given tableElement's node document, localName, and the HTML namespace.
-    hooks::create_html_element(main_thread, table.document(), local_name)
+    element_factory::create_html_element(main_thread, table.document(), local_name)
 }
 
 /// The first child of `table` that is a caption element, if any.
 fn first_caption(table: NodeRef) -> Option<NodeRef> {
-    children(table).find(|child| child.class_id() == NodeClassId::HTMLTableCaptionElement)
+    table
+        .children()
+        .find(|child| child.class_id() == NodeClassId::HTMLTableCaptionElement)
 }
 
 /// The first child of `table` that is a table section element whose local name is `local_name`, if any.
 fn first_section(main_thread: &MainThread<'_>, table: NodeRef, local_name: &str) -> Option<NodeRef> {
-    children(table).find(|&child| {
+    table.children().find(|&child| {
         child.class_id() == NodeClassId::HTMLTableSectionElement && has_local_name(main_thread, child, local_name)
     })
 }
@@ -292,7 +289,7 @@ pub(crate) fn t_head(main_thread: &MainThread<'_>, table: NodeRef) -> Option<Nod
 /// caption element nor a colgroup element, if any.
 fn child_before_new_thead(main_thread: &MainThread<'_>, table: NodeRef) -> Option<NodeRef> {
     // NB: Only children that are HTML elements are looked at.
-    children(table).find(|&child| {
+    table.children().find(|&child| {
         child.class_id().is_a(NodeClassId::HTMLElement)
             && child.class_id() != NodeClassId::HTMLTableCaptionElement
             && !(child.class_id() == NodeClassId::HTMLTableColElement && has_local_name(main_thread, child, "colgroup"))
@@ -531,7 +528,7 @@ fn insert_child_into(
 
     // 2. Let table row be the result of creating an element given this element's node document, "tr", and the HTML
     //    namespace.
-    let child = hooks::create_html_element(main_thread, parent.document(), local_name);
+    let child = element_factory::create_html_element(main_thread, parent.document(), local_name);
 
     // 3. If index is −1 or equal to the number of items in the rows collection, then append table row to this element.
     if index == -1 || Some(index) == length {
@@ -706,7 +703,7 @@ pub(crate) fn cell_index(cell: NodeRef) -> i32 {
 /// Publishes the spans the attributes of `element` give it, under its identity, which table fixup reads before the build
 /// that stamps the element's row is over: a td or th element's colspan and rowspan, and a col or colgroup element's
 /// span. Every other element spans one of each and publishes nothing.
-fn publish_spans(main_thread: &MainThread<'_>, element: NodeRef) {
+pub(crate) fn publish_spans(main_thread: &MainThread<'_>, element: NodeRef) {
     let class = element.class_id();
     let element = element.read(main_thread);
     let Some(node) = element.core().style_node_id() else {
@@ -719,10 +716,10 @@ fn publish_spans(main_thread: &MainThread<'_>, element: NodeRef) {
     let value = |name| attribute(attributes, name).map(|value| value.units());
     let (column_span, row_span) = match class {
         NodeClassId::HTMLTableCellElement => (
-            table_cell_column_span(value("colspan")),
-            table_cell_row_span(value("rowspan")),
+            table_cell_column_span(value(ak::fly_string_raw!("colspan"))),
+            table_cell_row_span(value(ak::fly_string_raw!("rowspan"))),
         ),
-        NodeClassId::HTMLTableColElement => (table_column_span(value("span")), 1),
+        NodeClassId::HTMLTableColElement => (table_column_span(value(ak::fly_string_raw!("span"))), 1),
         _ => return,
     };
     let spans = TableSpans {
@@ -741,8 +738,6 @@ fn publish_spans(main_thread: &MainThread<'_>, element: NodeRef) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_table_publish_spans(element: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (main_thread, element) = unsafe { main_thread_and_node(element) };
     publish_spans(&main_thread, element);
 }

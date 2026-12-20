@@ -457,6 +457,7 @@ SVGAElement
 SVGAngle
 SVGAnimateElement
 SVGAnimateMotionElement
+SVGAnimateTransformElement
 SVGAnimatedAngle
 SVGAnimatedBoolean
 SVGAnimatedEnumeration
@@ -567,6 +568,7 @@ SpeechGrammar
 SpeechGrammarList
 SpeechRecognition
 SpeechRecognitionAlternative
+SpeechRecognitionErrorEvent
 SpeechRecognitionEvent
 SpeechRecognitionPhrase
 SpeechRecognitionResult
@@ -698,6 +700,9 @@ uniqueID
 uniqueLocalhostHostname
 uniqueTestHostname
 webkitRTCPeerConnection
+webkitSpeechGrammarList
+webkitSpeechRecognition
+webkitSpeechRecognitionEvent
 webkitURL
 wheelTargetToString
 withCollectedWrapper

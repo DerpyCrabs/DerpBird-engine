@@ -122,7 +122,7 @@ fn record_depends_on_viewport_metrics(installed: &InstalledRecord) -> bool {
 }
 
 /// Whether a box styled with `record` opens or closes quotes in `content`.
-fn record_opens_or_closes_quotes(record: &Record) -> bool {
+pub(super) fn record_opens_or_closes_quotes(record: &Record) -> bool {
     crate::css::computed_value_views::ComputedValuesView::of(&record.payloads).content_opens_or_closes_quotes()
 }
 
@@ -279,12 +279,12 @@ impl InstalledRecords {
             .then_some(id)
     }
 
-    pub(super) fn hold(&mut self, id: InstalledRecordID) {
-        self.hold_times(id, 1);
+    pub(super) fn hold(&mut self, id: InstalledRecordID) -> &InstalledRecord {
+        self.hold_times(id, 1)
     }
 
     /// Holds the record `times` times, as many calls of [`Self::hold`] would.
-    pub(super) fn hold_times(&mut self, id: InstalledRecordID, times: u32) {
+    pub(super) fn hold_times(&mut self, id: InstalledRecordID, times: u32) -> &InstalledRecord {
         let entry = self.slots[id.slot.index()]
             .as_mut()
             .filter(|_| self.generations[id.slot.index()] == id.generation)
@@ -296,6 +296,7 @@ impl InstalledRecords {
             .holders
             .checked_add(times)
             .expect("installed style record holder overflow");
+        entry
     }
 
     pub(super) fn release(&mut self, id: InstalledRecordID) {

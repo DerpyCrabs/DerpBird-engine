@@ -26,7 +26,7 @@ use crate::embedding::error::error_data_from_host_hook;
 use crate::embedding::hooks::lend_property_key_to_abi;
 use crate::embedding::host::class_table::{
     bool_completion_from_hook, completion_without_result_from_hook, copy_host_class_flags_into_object,
-    get_cache_metadata_into_abi, host_class_from_abi, host_class_into_abi, lend_object_to_hook, lookup_phase_into_abi,
+    get_cache_metadata_into_abi, host_class_from_abi, lend_object_to_hook, lookup_phase_into_abi,
     optional_object_completion_from_hook, set_cache_metadata_into_abi,
 };
 use crate::embedding::host::host_array::{HostArray, as_host_array};
@@ -106,6 +106,9 @@ fn host_object_methods(table: &'static JSHostClass) -> ObjectMethods {
     }
     if hooks.get_own_property.is_some() {
         methods.internal_get_own_property = get_own_property_through_hook;
+        if hooks.has_own_index.is_some() {
+            methods.has_own_index = Some(has_own_index_through_hook);
+        }
     }
     if hooks.define_own_property.is_some() {
         methods.internal_define_own_property = define_own_property_through_hook;
@@ -150,7 +153,7 @@ fn host_object_methods(table: &'static JSHostClass) -> ObjectMethods {
     if hooks_answer_instead_of_the_shape
         || table.has_flag(JS_HOST_CLASS_NOT_ELIGIBLE_FOR_OWN_PROPERTY_ENUMERATION_FAST_PATH)
     {
-        methods.eligible_for_own_property_enumeration_fast_path = |_| false;
+        methods.eligible_for_own_property_enumeration_fast_path = Some(|_| false);
     }
     if hooks.error_data.is_some() {
         methods.error_data = error_data_through_hook;
@@ -162,6 +165,11 @@ fn host_object_methods(table: &'static JSHostClass) -> ObjectMethods {
             "a host class has a get_indexed_value hook or a [[Get]] hook"
         );
         methods.internal_get = get_through_indexed_value_hook;
+        // Classes with both indexed hooks use indexed storage for the remaining indices. We can
+        // combine HasProperty and Get as long as neither operation has to call another hook.
+        if methods.has_own_index.is_some() && hooks.has_property.is_none() && hooks.get_prototype_of.is_none() {
+            methods.get_own_index = Some(get_own_index_through_hook);
+        }
     }
     methods
 }
@@ -305,12 +313,28 @@ pub(super) fn call_define_own_property_hook(
     bool_completion_from_hook(completion)
 }
 
+fn has_own_index_through_hook(object: &Object, key: &PropertyKey) -> bool {
+    let hook = hooks_of(object)
+        .has_own_index
+        .expect("the class has a has_own_index hook");
+    // SAFETY: The hook takes an object of its class and an array index.
+    unsafe { hook(lend_object_to_hook(object), key.as_number()) }
+}
+
 fn has_property_through_hook(object: &Object, _vm: &Vm, key: &PropertyKey) -> ThrowCompletionOr<bool> {
     let hook = hooks_of(object)
         .has_property
         .expect("the class has a [[HasProperty]] hook");
     // SAFETY: The hook takes an object of its class and a key.
     bool_completion_from_hook(unsafe { hook(lend_object_to_hook(object), lend_property_key_to_abi(key)) })
+}
+
+fn get_own_index_through_hook(object: &Object, index: u32) -> ThrowCompletionOr<Value> {
+    let hook = hooks_of(object)
+        .get_indexed_value
+        .expect("the class has a get_indexed_value hook");
+    // SAFETY: The hook takes an object of its class and an index.
+    completion_from_abi(unsafe { hook(lend_object_to_hook(object), index) })
 }
 
 /// [[Get]] of a class with a get_indexed_value hook: the hook's value for an array index it answers, and otherwise
@@ -324,11 +348,7 @@ fn get_through_indexed_value_hook(
     phase: PropertyLookupPhase,
 ) -> ThrowCompletionOr<Value> {
     if key.is_number() {
-        let hook = hooks_of(object)
-            .get_indexed_value
-            .expect("the class has a get_indexed_value hook");
-        // SAFETY: The hook takes an object of its class and an index.
-        let value = completion_from_abi(unsafe { hook(lend_object_to_hook(object), key.as_number()) })?;
+        let value = get_own_index_through_hook(object, key.as_number())?;
         if !value.is_empty() {
             return Ok(value);
         }
@@ -718,41 +738,4 @@ pub unsafe extern "C" fn js_host_object_create(
             NonNull::new(host_data_or_null),
         ))
     }
-}
-
-/// host_class_of(): the host class of an object of any host kind, or null for any other object. Main thread only.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_host_object_host_class_of(object: *mut JSObject) -> *const JSHostClass {
-    // SAFETY: See the module documentation.
-    let object = unsafe { cell_from_abi::<JSObject>(object) };
-    host_class_of(&object).map_or(core::ptr::null(), host_class_into_abi)
-}
-
-/// is_host_instance_of(): whether the host class of the object is `host_class` or derives from it through
-/// JSHostClass::parent, false for an object of no host kind. Main thread only.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_host_object_is_host_instance_of(
-    object: *mut JSObject,
-    host_class: *const JSHostClass,
-) -> bool {
-    // SAFETY: See the module documentation.
-    let (object, host_class) = unsafe { (cell_from_abi::<JSObject>(object), host_class_from_abi(host_class)) };
-    is_host_instance_of(&object, host_class)
-}
-
-/// host_data_of(): the companion cell of a host object of any kind, or null, also for an object of no host kind.
-/// Main thread only.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_host_object_host_data_of(object: *mut JSObject) -> *mut c_void {
-    // SAFETY: See the module documentation.
-    let object = unsafe { cell_from_abi::<JSObject>(object) };
-    host_data_of(&object).map_or(core::ptr::null_mut(), NonNull::as_ptr)
-}
-
-/// set_host_data(): replaces the companion cell of a host object of any kind with `host_data_or_null`, which the object
-/// then keeps alive. Main thread only.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn js_host_object_set_host_data(host_object: *mut JSObject, host_data_or_null: *mut c_void) {
-    // SAFETY: See the module documentation.
-    unsafe { set_host_data(&cell_from_abi::<JSObject>(host_object), NonNull::new(host_data_or_null)) };
 }

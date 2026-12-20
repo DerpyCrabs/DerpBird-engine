@@ -19,7 +19,6 @@
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WorkerGlobalScope.h>
 #include <LibWeb/Page/Page.h>
-#include <LibWeb/ServiceWorker/Clients.h>
 #include <LibWeb/ServiceWorker/ServiceWorker.h>
 #include <LibWeb/ServiceWorker/ServiceWorkerContainer.h>
 #include <LibWeb/ServiceWorker/ServiceWorkerGlobalScope.h>
@@ -77,7 +76,6 @@ bool web_service_worker_global_scope_is_installing(HTML::EnvironmentSettingsObje
 bool web_service_worker_response_is_blocked_by_cross_origin_resource_policy(HTML::EnvironmentSettingsObject* settings_object, Fetch::Infrastructure::ResponseView*);
 
 // Defined on the Rust side.
-void* web_rust_service_worker_container_of_service_worker_client(HTML::EnvironmentSettingsObject&);
 void web_rust_service_worker_job_settled(u64 request_id, u8 kind, FfiServiceWorkerRegistrationSnapshot const*, bool boolean);
 void web_rust_service_worker_registration_lookup_finished(u64 request_id, ReadonlySpan<FfiServiceWorkerRegistrationSnapshot>);
 void web_rust_service_worker_registration_state_changed(u64 registration_id, u8 target, FfiServiceWorkerDescriptor const*);
@@ -99,7 +97,6 @@ void web_rust_service_worker_navigation_preload_settled(u64 request_id, bool suc
 void web_rust_service_worker_clients_matched(u64 request_id, ReadonlySpan<FfiServiceWorkerClientSnapshot>);
 void web_rust_service_worker_claim_finished(u64 request_id, bool succeeded);
 void web_rust_service_worker_client_navigated(u64 request_id, u8 error, FfiServiceWorkerClientSnapshot const*);
-void* web_rust_service_worker_create_clients(HTML::EnvironmentSettingsObject&);
 void* web_rust_service_worker_registration_object(HTML::EnvironmentSettingsObject&, FfiServiceWorkerRegistrationSnapshot const*);
 void* web_rust_service_worker_service_worker_object(HTML::EnvironmentSettingsObject&, FfiServiceWorkerDescriptor const*);
 }
@@ -107,11 +104,6 @@ void* web_rust_service_worker_service_worker_object(HTML::EnvironmentSettingsObj
 static Page& page_of(HTML::EnvironmentSettingsObject& settings)
 {
     return settings.page();
-}
-
-GC::Ref<ServiceWorkerContainer> ServiceWorkerContainer::of_service_worker_client(HTML::EnvironmentSettingsObject& settings)
-{
-    return *static_cast<ServiceWorkerContainer*>(web_rust_service_worker_container_of_service_worker_client(settings));
 }
 
 void web_service_worker_service_worker_client(HTML::EnvironmentSettingsObject* settings_object, void* ctx, void (*on_client)(void*, ReadonlyBytes, URL::FFI::FfiOrigin const*))
@@ -522,11 +514,6 @@ void set_on_extended_event_left_set(void* ctx, void (*on_extended_event_left_set
 ServiceWorkerId service_worker_id(ServiceWorker const& worker)
 {
     return web_rust_service_worker_id(&worker);
-}
-
-GC::Ref<Clients> create_clients(HTML::EnvironmentSettingsObject& settings)
-{
-    return *static_cast<Clients*>(web_rust_service_worker_create_clients(settings));
 }
 
 struct SerializedClientSnapshotStrings {

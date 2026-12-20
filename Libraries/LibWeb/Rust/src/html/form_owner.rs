@@ -28,11 +28,12 @@ use libgc_api::Trace;
 use libgc_api::WeakImpl;
 use smallvec::SmallVec;
 
+use crate::dom::collection::CollectionAttributeType;
+use crate::dom::collection::collection_state_changed;
 use crate::dom::element_core::ELEMENT_IS_FORM_ASSOCIATED_CUSTOM;
 use crate::dom::element_kind_facts::HTML_ELEMENT_IS_FORM_ASSOCIATED;
 use crate::dom::element_kind_facts::HTML_ELEMENT_IS_LISTED;
 use crate::dom::element_kind_facts::ladybird_html_element_categories;
-use crate::dom::hooks;
 use crate::dom::id_map::get_an_element_by_id;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
@@ -44,10 +45,12 @@ use crate::dom::rare_extras::ensure_rare_extras;
 use crate::dom::rare_extras::rare_extras;
 use crate::dom::slots::NodeListField;
 use crate::dom::strings::units_hash;
+use crate::html::custom_element_reactions::enqueue_a_form_associated_callback_reaction;
 use crate::html::form_controls::is_submit_button;
 use crate::html::form_controls::update_face_disabled_state;
 use crate::html::presentational_hints::attribute;
 use crate::html::presentational_hints::has_attribute;
+use crate::html::radio_button_group::update_radio_button_group_registration_if_needed;
 use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
@@ -418,7 +421,7 @@ fn has_form_attribute(main_thread: &MainThread<'_>, element: NodeRef) -> bool {
     element
         .read(main_thread)
         .as_element()
-        .is_some_and(|element| has_attribute(element, "form"))
+        .is_some_and(|element| has_attribute(element, ak::fly_string_raw!("form")))
 }
 
 /// The parent of a subtree whose insertion steps are running, and the nearest inclusive ancestor of it that is a form
@@ -458,10 +461,10 @@ fn form_attribute_value<'a>(main_thread: &'a MainThread<'_>, element: NodeRef) -
     if element.subtree_name_filter() & form_name_filter_bit == 0 {
         return None;
     }
-    Some(attribute(element, "form")?.units())
+    Some(attribute(element, ak::fly_string_raw!("form"))?.units())
 }
 
-/// Associates `element` with `form`, or with no form, and tells C++ where that changed its form owner.
+/// Associates `element` with `form`, or with no form.
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-form-association
 fn associate(main_thread: &mut MainThread<'_>, element: NodeRef, form: Option<NodeRef>) {
     let old_form = form_owner(element);
@@ -471,7 +474,10 @@ fn associate(main_thread: &mut MainThread<'_>, element: NodeRef, form: Option<No
         if let Some(old_form) = old_form {
             crate::html::form::remove_past_names_of_associated_element(old_form, element);
         }
-        hooks::form_owner_changed(main_thread, element, old_form);
+        collection_state_changed(main_thread, element, CollectionAttributeType::FormControls);
+        if element.class_id() == NodeClassId::HTMLInputElement {
+            update_radio_button_group_registration_if_needed(main_thread, element);
+        }
     }
 }
 
@@ -544,7 +550,7 @@ fn reset_form_owner_during(
     //         However, this is not specified as algorithmic steps, so we have to do this ourselves.
     //         Spec issue: https://github.com/whatwg/html/issues/12169
     if is_form_associated_custom_element(element) {
-        hooks::enqueue_form_associated_callback_reaction(main_thread, element, new_form);
+        enqueue_a_form_associated_callback_reaction(main_thread, element, new_form);
     }
 
     // NB: The element may have been the default button of its old form, and may be that of its new one.
@@ -638,9 +644,7 @@ fn reset_form_owners_of_elements_with_form_attribute(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_form_owner(element: &NodeCell) -> *const NodeCell {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (_, element) = unsafe { main_thread_and_node(element) };
     form_owner(element).map_or(core::ptr::null(), |form| form.cell() as *const NodeCell)
 }
 
@@ -653,9 +657,7 @@ pub unsafe extern "C" fn rust_html_form_owner(element: &NodeCell) -> *const Node
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_form_associated_elements(form: &NodeCell, count: &mut usize) -> *const NodeMember {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The form is live.
-    let form = unsafe { NodeRef::from_cell(form, &main_thread) };
+    let (_, form) = unsafe { main_thread_and_node(form) };
     match form_lists(form) {
         Some(lists) => {
             *count = lists.associated_elements.len();
@@ -668,20 +670,6 @@ pub unsafe extern "C" fn rust_html_form_associated_elements(form: &NodeCell, cou
     }
 }
 
-/// The default button of `form`, for C++.
-///
-/// # Safety
-///
-/// The form must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_form_default_button(form: &NodeCell) -> *const NodeCell {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The form is live.
-    let form = unsafe { NodeRef::from_cell(form, &main_thread) };
-    default_button(form).map_or(core::ptr::null(), |button| button.cell() as *const NodeCell)
-}
-
 /// Moves the form-associated elements in the inclusive subtree of `root`, which a move took to another place, to their
 /// new places in the associated elements of their forms, for C++.
 ///
@@ -691,9 +679,7 @@ pub unsafe extern "C" fn rust_html_form_default_button(form: &NodeCell) -> *cons
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_reposition_associated_elements_after_move(root: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The node is live.
-    let root = unsafe { NodeRef::from_cell(root, &main_thread) };
+    let (mut main_thread, root) = unsafe { main_thread_and_node(root) };
     for (form, moved_elements) in associated_elements_by_form(root) {
         reposition_moved_associated_elements(&mut main_thread, form, &moved_elements);
     }
@@ -707,9 +693,7 @@ pub unsafe extern "C" fn rust_html_reposition_associated_elements_after_move(roo
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_submit_button_state_changed(element: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
     submit_button_state_changed(&mut main_thread, element);
 }
 
@@ -727,9 +711,7 @@ pub unsafe extern "C" fn rust_html_form_associated_element_was_inserted(
     nearest_inclusive_form_ancestor_of_parent: RawNullableNodeRef,
 ) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
     let subtree_insertion = Option::<NodeRef>::from(subtree_insertion_parent).map(|parent| SubtreeInsertion {
         parent,
         nearest_inclusive_form_ancestor_of_parent: nearest_inclusive_form_ancestor_of_parent.into(),
@@ -746,9 +728,7 @@ pub unsafe extern "C" fn rust_html_form_associated_element_was_inserted(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_form_associated_element_was_removed(element: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
     removing_steps(&mut main_thread, element);
     update_face_disabled_state(&mut main_thread, element);
 }
@@ -761,9 +741,7 @@ pub unsafe extern "C" fn rust_html_form_associated_element_was_removed(element: 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_form_associated_element_was_moved(element: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
+    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
     moving_steps(&mut main_thread, element);
     update_face_disabled_state(&mut main_thread, element);
 }
@@ -795,23 +773,6 @@ pub(crate) fn form_attribute_changed(main_thread: &mut MainThread<'_>, element: 
     reset_form_owner(main_thread, element);
 }
 
-/// Resets the form owner of `element`, a form-associated custom element that was just upgraded, for C++.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_reset_form_owner_after_upgrade(element: &NodeCell) {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
-    // NB: The element was not form-associated yet when its form attribute was set, so it is not among the elements
-    //     with a form attribute, whose form owners change with the IDs of the document's elements. This keeps it there
-    //     as it resets its form owner.
-    form_attribute_changed(&mut main_thread, element, true);
-}
-
 /// Resets the form owners of the elements with a form attribute of `document`, whose elements' IDs changed, for C++.
 ///
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#association-of-controls-and-forms:category-listed-4
@@ -828,9 +789,7 @@ pub unsafe extern "C" fn rust_html_reset_form_owner_after_upgrade(element: &Node
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_reset_form_owners_of_elements_with_form_attribute(document: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The document is live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
     reset_form_owners_of_elements_with_form_attribute(&mut main_thread, document, |_| true);
 }
 
@@ -848,28 +807,14 @@ pub unsafe extern "C" fn rust_html_reset_form_owners_after_subtree_move(
     moved_ids: bool,
 ) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The nodes are live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
     // SAFETY: See above.
     let subtree = unsafe { NodeRef::from_cell(subtree, &main_thread) };
     // NB: An ID-less control can gain a form owner when it enters a different tree scope. Descendants in a nested
     //     shadow tree keep their scope, so only ordinary descendants need this additional reset.
     reset_form_owners_of_elements_with_form_attribute(&mut main_thread, document, |element| {
-        moved_ids || (root_changed && is_inclusive_ancestor(subtree, element))
+        moved_ids || (root_changed && subtree.is_inclusive_ancestor_of(element))
     });
-}
-
-/// Whether `ancestor` is an inclusive ancestor of `node`.
-fn is_inclusive_ancestor(ancestor: NodeRef, node: NodeRef) -> bool {
-    let mut current = Some(node);
-    while let Some(inclusive_ancestor) = current {
-        if inclusive_ancestor == ancestor {
-            return true;
-        }
-        current = inclusive_ancestor.parent();
-    }
-    false
 }
 
 /// Associates `element`, which the HTML parser creates, with `form`, the element pointed to by the form element

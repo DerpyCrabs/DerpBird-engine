@@ -8,6 +8,7 @@
 
 #include <AK/Function.h>
 #include <AK/HashMap.h>
+#include <AK/HashTable.h>
 #include <AK/JsonObject.h>
 #include <AK/NonnullRefPtr.h>
 #include <AK/RefCounted.h>
@@ -24,6 +25,7 @@
 #include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/Forward.h>
+#include <LibWebView/PageCoverHold.h>
 
 namespace WebView {
 
@@ -94,6 +96,23 @@ public:
     // https://html.spec.whatwg.org/multipage/dom.html#completely-loaded
     bool is_completely_loaded() const { return m_completely_loaded; }
     void set_completely_loaded() { m_completely_loaded = true; }
+    bool has_dispatched_dom_content_loaded() const { return m_has_dispatched_dom_content_loaded; }
+    void set_has_dispatched_dom_content_loaded() { m_has_dispatched_dom_content_loaded = true; }
+    // Whether extensions were told that the document completely loaded, which they are once, as it is active.
+    bool extensions_were_told_of_completion() const { return m_extensions_were_told_of_completion; }
+    void set_extensions_were_told_of_completion() { m_extensions_were_told_of_completion = true; }
+    // The URL updates of an initial about:blank document that came before extensions were told of its load, which they
+    // are told of right after it. Only the first few are kept, as a page could make any number of them.
+    struct URLUpdateBeforeCompletion {
+        URL::URL url;
+        bool is_fragment { false };
+    };
+    void keep_url_update_before_completion(URLUpdateBeforeCompletion update)
+    {
+        if (m_url_updates_before_completion.size() < 16)
+            m_url_updates_before_completion.append(move(update));
+    }
+    Vector<URLUpdateBeforeCompletion> take_url_updates_before_completion() { return move(m_url_updates_before_completion); }
 
     // https://w3c.github.io/pointerlock/#dom-element-requestpointerlock
     // Whether the document has previously released a successful pointer lock with exitPointerLock(), and has not
@@ -118,6 +137,11 @@ public:
 
     RefPtr<WebContentPage> const& host() const { return m_host; }
     void set_host(RefPtr<WebContentPage>);
+
+    RefPtr<PartitionedRequestServerClient> const& navigation_client() const { return m_navigation_client; }
+    void set_navigation_client(RefPtr<PartitionedRequestServerClient>);
+
+    void set_page_cover_hold(RefPtr<PageCoverHold> hold) { m_page_cover_hold = move(hold); }
 
     bool is_top_level() const;
 
@@ -149,9 +173,22 @@ public:
             callback();
         }
     }
+
+    // Whether the browser made the document's content, as it does for an error page or the PDF viewer.
+    bool is_the_browsers_own() const { return m_is_the_browsers_own; }
+    void set_is_the_browsers_own() { m_is_the_browsers_own = true; }
     // The UUID of the WebExtension whose page this is, if its origin is that of an extension: a document created from
     // one of its URLs, or one that inherited the origin of such a document.
     Optional<String> const& extension_uuid() const { return m_extension_uuid; }
+
+    // The serial of the last extension that had loaded as the document got its content scripts, or as it was created if
+    // it got none from the browser, so that no extension that loaded later counts its scripts as its own.
+    u64 extension_load_serial() const { return m_extension_load_serial; }
+    String const& content_script_precursor() const { return m_content_script_precursor; }
+    void set_content_script_precursor(String origin) { m_content_script_precursor = move(origin); }
+    // The load serials of the extensions whose content scripts the document got from the browser, if it got any.
+    Optional<HashTable<u64>> const& extensions_with_content_scripts() const { return m_extensions_with_content_scripts; }
+    void did_get_content_scripts(HashTable<u64> extensions_with_content_scripts);
 
     void make_active();
 
@@ -172,11 +209,20 @@ private:
     Web::PermissionsPolicy::PermissionsPolicy m_permissions_policy { Web::PermissionsPolicy::PermissionsPolicy::empty_permissions_policy() };
     Web::ReferrerPolicy::ReferrerPolicy m_iframe_referrer_policy { Web::ReferrerPolicy::ReferrerPolicy::EmptyString };
     bool m_completely_loaded { false };
+    bool m_has_dispatched_dom_content_loaded { false };
+    bool m_extensions_were_told_of_completion { false };
+    Vector<URLUpdateBeforeCompletion> m_url_updates_before_completion;
     u32 m_unload_counter { 0 };
     bool m_is_local_file_content { false };
+    bool m_is_the_browsers_own { false };
     Optional<String> m_web_ui_host;
     Optional<String> m_extension_uuid;
+    String m_content_script_precursor;
+    u64 m_extension_load_serial { 0 };
+    Optional<HashTable<u64>> m_extensions_with_content_scripts;
     RefPtr<WebContentPage> m_host;
+    RefPtr<PartitionedRequestServerClient> m_navigation_client;
+    RefPtr<PageCoverHold> m_page_cover_hold;
 };
 
 }

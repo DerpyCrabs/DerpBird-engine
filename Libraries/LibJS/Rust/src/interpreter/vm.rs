@@ -38,7 +38,6 @@ use crate::gc::foreign::ForeignCellSlot;
 use crate::gc::gc_ref_cell::GcRefCell;
 use crate::gc::gc_ref_cell::ref_cell_for_trace;
 use crate::gc::heap::Heap;
-use crate::gc::heap_function::HeapFunction;
 use crate::gc::root::{MarkedVec, Root, RootSet};
 use crate::gc::sweep::Sweep;
 use crate::gc::visitor::Visitor;
@@ -65,11 +64,9 @@ use crate::runtime::accessor::NativeAccessorRecords;
 use crate::runtime::agent::AgentRecord;
 use crate::runtime::array_buffer::{ArrayBuffer, ZeroFillNewBytes};
 use crate::runtime::big_int::SignedBigInteger;
-use crate::runtime::common_property_names::CommonPropertyNames;
 use crate::runtime::completion::{Must, Throw, ThrowCompletionOr};
 use crate::runtime::cyclic_module::{CyclicModule, promise_of};
 use crate::runtime::declarative_environment::DeclarativeEnvironment;
-use crate::runtime::ecmascript_function_object::as_ecmascript_function_object;
 use crate::runtime::environment_coordinate::EnvironmentCoordinate;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_data::{ErrorDataCell, StackFrameSyntax};
@@ -85,14 +82,14 @@ use crate::runtime::module::{Module, finish_loading_imported_module};
 use crate::runtime::module_loading::{ImportedModulePayload, ImportedModuleReferrer};
 use crate::runtime::module_request::ModuleRequest;
 use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
-use crate::runtime::object::IntrinsicAccessor;
+use crate::runtime::object::NativeIntrinsicAccessor;
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::promise::{Promise, PromiseState, RejectionOperation};
+use crate::runtime::promise_jobs::PromiseJob;
 use crate::runtime::property_key::PropertyKey;
-use crate::runtime::reference::{BaseType, Reference};
+use crate::runtime::reference::Reference;
 use crate::runtime::regexp_prototype::RegexCache;
 use crate::runtime::shape::{ConstructShapeCache, PrototypeTransitionCache};
-use crate::runtime::shared_function_instance_data::SharedFunctionInstanceData;
 use crate::runtime::source_text_module::SourceTextModule;
 use crate::runtime::symbol::{self, GlobalSymbolRegistry, Symbol, enumerate_well_known_symbols};
 use crate::runtime::synthetic_module::parse_json_module;
@@ -211,7 +208,7 @@ impl Drop for NativeFunctionTableMemory {
 /// The intrinsic accessors of each object that still has any, by the object's address.
 pub type IntrinsicAccessorMap = HashMap<
     Gc<Object>,
-    HashMap<Utf16FlyString, IntrinsicAccessor, foldhash::fast::RandomState>,
+    HashMap<Utf16FlyString, NativeIntrinsicAccessor, foldhash::fast::RandomState>,
     foldhash::fast::RandomState,
 >;
 
@@ -248,7 +245,7 @@ pub type HostPromiseRejectionTracker = fn(&Vm, Gc<Promise>, RejectionOperation);
 pub type HostCallJobCallback = fn(&Vm, Gc<JobCallback>, Value, &[Value]) -> ThrowCompletionOr<Value>;
 
 /// HostEnqueuePromiseJob ( job, realm ), which hosts may override.
-pub type HostEnqueuePromiseJob = fn(&Vm, Gc<HeapFunction>, Option<Gc<Realm>>);
+pub type HostEnqueuePromiseJob = fn(&Vm, PromiseJob, Option<Gc<Realm>>);
 
 /// HostMakeJobCallback ( callback ), which hosts may override.
 pub type HostMakeJobCallback = fn(&Vm, Gc<FunctionObject>) -> Gc<JobCallback>;
@@ -355,7 +352,7 @@ pub(crate) fn default_host_promise_rejection_tracker(vm: &Vm, promise: Gc<Promis
     vm.promise_rejection_tracker(promise, operation);
 }
 
-pub(crate) fn default_host_enqueue_promise_job(vm: &Vm, job: Gc<HeapFunction>, realm: Option<Gc<Realm>>) {
+pub(crate) fn default_host_enqueue_promise_job(vm: &Vm, job: PromiseJob, realm: Option<Gc<Realm>>) {
     vm.enqueue_promise_job(job, realm);
 }
 
@@ -386,7 +383,7 @@ pub(crate) fn default_host_system_utc_epoch_nanoseconds(_: &Vm, _: &Object) -> S
 #[derive(Trace)]
 pub struct JobQueues {
     header: CellHeader,
-    promise_jobs: GcRefCell<VecDeque<Gc<HeapFunction>>>,
+    promise_jobs: GcRefCell<VecDeque<PromiseJob>>,
     finalization_registry_cleanup_jobs: GcRefCell<Vec<Gc<FinalizationRegistry>>>,
     // Ephemerons must be visited during marking, not by the VM's root-gathering visitor.
     async_waits: GcRefCell<Vec<crate::runtime::async_wait::PendingWait>>,
@@ -694,7 +691,6 @@ pub struct Vm {
         RefCell<HashMap<Gc<Object>, Gc<IndexedDictionary>, foldhash::fast::RandomState>>,
     roots: RootSet,
 
-    pub names: CommonPropertyNames,
     /// The fly strings of short ASCII strings that became property keys before they had storage, found by a hash of
     /// their characters. Every collection empties this cache, so that it keeps no fly string alive for long.
     characters_to_atom_cache: RefCell<Box<[CharactersToAtomCacheEntry; CHARACTERS_TO_ATOM_CACHE_SIZE]>>,
@@ -733,9 +729,6 @@ pub struct Vm {
     /// properties: the writable own data properties they change and the properties they add, by shape and name (see
     /// put_by_value_with_keyed_store_cache()).
     keyed_property_store_cache: KeyedPropertyLookupCache,
-    /// An empty cache that PutByValue fills for one put at a time, to find out how to remember it in the keyed
-    /// property store cache.
-    keyed_property_store_scratch_cache: PropertyLookupCache,
     host_ensure_can_add_private_element: Cell<HostEnsureCanAddPrivateElement>,
     host_get_code_for_eval: Cell<HostGetCodeForEval>,
     host_ensure_can_compile_strings: Cell<HostEnsureCanCompileStrings>,
@@ -838,6 +831,8 @@ impl Vm {
         // NB: Initializes the region cell pointers are relative to.
         let heap_region_base = capi::gc_heap_region_base();
         let primitive_storage_cage_base = crate::runtime::array_buffer::primitive_storage_cage_base();
+        // NB: Hands the interpreter the mask of the cage before it runs any code.
+        crate::gc::primitive_storage::cage_offset_mask();
         let interpreter_stack_memory = InterpreterStackMemory::allocate();
         let native_function_table = NativeFunctionTableMemory::allocate();
         #[cfg_attr(
@@ -857,6 +852,8 @@ impl Vm {
                 execution_generation: Cell::new(0),
                 primitive_storage_cage_base: Cell::new(primitive_storage_cage_base),
                 heap_region_base: Cell::new(heap_region_base),
+                // SAFETY: LibGC sets up the card table before any heap and never moves it.
+                card_table: Cell::new(unsafe { libgc_api::capi::gc_card_table }),
                 native_function_table_data: Cell::new(native_function_table.as_ptr()),
                 debugger: Cell::new(core::ptr::null_mut()),
                 execution_context_stack_entries: Cell::new(Vec::<ExecutionContextStackEntry>::as_mut_ptr(
@@ -869,6 +866,7 @@ impl Vm {
                 keyed_property_lookup_cache_entries: Cell::new(core::ptr::null()),
                 dispatch_tables: [const { Cell::new(core::ptr::null()) }; DISPATCH_TABLE_COUNT],
                 current_realm: Cell::new(None),
+                utf16_static_string_data: ak::static_string_data_address(),
             },
             jit_native_stack_limit: AtomicUsize::new(0),
             interrupt_requested: AtomicBool::new(false),
@@ -885,7 +883,6 @@ impl Vm {
             native_function_indices: RefCell::new(HashMap::new()),
             function_indexed_dictionaries: RefCell::default(),
             roots: RootSet::default(),
-            names: CommonPropertyNames::new(),
             string_to_atom_cache: RefCell::new(Box::new(core::array::from_fn(|_| StringToAtomCacheEntry::default()))),
             characters_to_atom_cache: RefCell::new(Box::new(core::array::from_fn(|_| {
                 CharactersToAtomCacheEntry::default()
@@ -927,7 +924,6 @@ impl Vm {
             prototype_transition_cache: Box::new(PrototypeTransitionCache::new()),
             construct_shape_cache: Box::new(ConstructShapeCache::new()),
             keyed_property_store_cache: KeyedPropertyLookupCache::new(),
-            keyed_property_store_scratch_cache: PropertyLookupCache::new(),
             host_ensure_can_add_private_element: Cell::new(default_host_ensure_can_add_private_element),
             host_get_code_for_eval: Cell::new(default_host_get_code_for_eval),
             host_ensure_can_compile_strings: Cell::new(default_host_ensure_can_compile_strings),
@@ -1105,6 +1101,12 @@ impl Vm {
     /// The address below which did_reach_stack_space_limit().
     pub fn native_stack_limit(&self) -> usize {
         self.head.native_stack_limit.get()
+    }
+
+    pub fn did_reach_jit_native_stack_limit(&self) -> bool {
+        let marker = 0u8;
+        let current = core::ptr::from_ref(&marker) as usize;
+        current < self.jit_native_stack_limit.load(Ordering::Relaxed)
     }
 
     /// Stops script on this VM for good. This and interrupt_requested() are the only methods of a VM that any thread
@@ -2052,6 +2054,7 @@ impl Vm {
         self.keyed_property_lookup_cache.remove_dead_entries(sweep);
         self.prototype_transition_cache.remove_dead_entries(sweep);
         self.construct_shape_cache.remove_dead_entries(sweep);
+        self.json_stringify_cache.remove_dead_entries();
         self.keyed_property_store_cache.remove_dead_entries(sweep);
         self.jit.dependents.remove_dead_entries(self, sweep);
     }
@@ -2103,19 +2106,6 @@ impl Vm {
 
     pub fn keyed_property_store_cache(&self) -> &KeyedPropertyLookupCache {
         &self.keyed_property_store_cache
-    }
-
-    pub fn keyed_property_store_scratch_cache(&self) -> &PropertyLookupCache {
-        &self.keyed_property_store_scratch_cache
-    }
-
-    /// Stores the value the running frame returns and clears its exception, for the slow paths that leave the
-    /// interpreter on a suspension.
-    pub fn do_return(&self, value: Value) {
-        let value = if value.is_empty() { Value::UNDEFINED } else { value };
-        let context = self.running_execution_context_ref();
-        context.register(libjs_abi::register::RETURN_VALUE).set(value);
-        context.register(libjs_abi::register::EXCEPTION).set(Value::EMPTY);
     }
 
     /// The executable of the running execution context.
@@ -2269,29 +2259,19 @@ impl Vm {
         {
             return;
         }
-        self.run_queued_promise_jobs_impl(|| false);
-    }
-
-    /// The native Await shim cannot suspend its Rust stack, so it must be able to drive an already-running queue
-    /// while waiting for its promise to settle. Leave later jobs queued once the await can resume.
-    pub(crate) fn run_queued_promise_jobs_for_await(&self, is_settled: impl Fn() -> bool) {
-        self.run_queued_promise_jobs_impl(is_settled);
-    }
-
-    fn run_queued_promise_jobs_impl(&self, should_stop: impl Fn() -> bool) {
-        let was_running_promise_jobs = self.running_promise_jobs.replace(true);
+        self.running_promise_jobs.set(true);
         let job_queues = self.job_queues();
-        while !should_stop() && !self.interrupt_requested() {
+        while !self.interrupt_requested() {
             let Some(job) = job_queues.promise_jobs.borrow_mut(self).pop_front() else {
                 break;
             };
-            let _ = HeapFunction::call(job, self);
+            let _ = job.run(self);
         }
-        self.running_promise_jobs.set(was_running_promise_jobs);
+        self.running_promise_jobs.set(false);
     }
 
     // 9.5.4 HostEnqueuePromiseJob ( job, realm ), https://tc39.es/ecma262/#sec-hostenqueuepromisejob
-    pub fn enqueue_promise_job(&self, job: Gc<HeapFunction>, _realm: Option<Gc<Realm>>) {
+    pub fn enqueue_promise_job(&self, job: PromiseJob, _realm: Option<Gc<Realm>>) {
         // An implementation of HostEnqueuePromiseJob must conform to the requirements in 9.5 as well as the following:
         // - FIXME: If realm is not null, each time job is invoked the implementation must perform implementation-defined steps such that execution is prepared to evaluate ECMAScript code at the time of job's invocation.
         // - FIXME: Let scriptOrModule be GetActiveScriptOrModule() at the time HostEnqueuePromiseJob is invoked. If realm is not null, each time job is invoked the implementation must perform implementation-defined steps
@@ -2579,7 +2559,7 @@ impl Vm {
     }
 
     /// push_execution_context_checking_stack_space() of a suspended context that resumes, such as that of a generator.
-    #[inline]
+    #[inline(always)]
     pub fn push_resumed_execution_context_checking_stack_space(
         &self,
         context: NonNull<ExecutionContext>,
@@ -2624,19 +2604,6 @@ impl Vm {
         // SAFETY: The VM stays at this address until it is dropped, which clears the pointer, and nothing on the
         //         thread runs past the drop of its VM.
         unsafe { &*vm }
-    }
-
-    /// Calls `callback` with the VM whose heap is the default heap of this thread, if it has one. The VM is only
-    /// borrowed for the call, so that no reference to it outlives the VM.
-    #[cfg(feature = "jit")]
-    pub(crate) fn with_vm_of_this_thread_if_any(callback: impl FnOnce(&Vm)) {
-        let vm = VM_OF_THIS_THREAD.get();
-        if vm.is_null() {
-            return;
-        }
-        // SAFETY: The VM stays at this address until it is dropped, which clears the pointer, and it is not dropped
-        //         during the call, which runs on its thread.
-        callback(unsafe { &*vm });
     }
 
     /// The VM whose heap `cell` lives in.
@@ -2694,17 +2661,6 @@ impl Vm {
     pub fn active_function_object(&self) -> Option<Gc<FunctionObject>> {
         self.running_execution_context_ref().function.get()
     }
-
-    pub fn active_shared_function_data(&self) -> Option<Gc<SharedFunctionInstanceData>> {
-        let function = self.active_function_object()?;
-        if let Some(ecmascript_function) = as_ecmascript_function_object(function) {
-            return Some(ecmascript_function.shared_data());
-        }
-        if let Some(native_javascript_backed_function) = function.downcast::<NativeJavaScriptBackedFunction>() {
-            return Some(native_javascript_backed_function.shared_data());
-        }
-        None
-    }
 }
 
 impl Vm {
@@ -2742,11 +2698,7 @@ impl Vm {
             // 1. If envRecord is null, then
             let Some(current) = environment else {
                 // a. Return the Reference Record { [[Base]]: unresolvable, [[ReferencedName]]: name, [[Strict]]: strict, [[ThisValue]]: empty }.
-                return Ok(Reference::with_base_type(
-                    BaseType::Unresolvable,
-                    PropertyKey::from(name),
-                    strict,
-                ));
+                return Ok(Reference::new(None, name, strict, None));
             };
 
             // 2. Let exists be ? envRecord.HasBinding(name).
@@ -2762,12 +2714,7 @@ impl Vm {
                 });
 
                 // a. Return the Reference Record { [[Base]]: envRecord, [[ReferencedName]]: name, [[Strict]]: strict, [[ThisValue]]: empty }.
-                return Ok(Reference::with_base_environment(
-                    current,
-                    name,
-                    strict,
-                    environment_coordinate,
-                ));
+                return Ok(Reference::new(Some(current), name, strict, environment_coordinate));
             }
 
             // 4. Let outer be envRecord.[[OuterEnv]].
@@ -2907,6 +2854,7 @@ unsafe extern "C" fn sweep(context: *mut c_void) {
     if vm.heap.get().is_some_and(Heap::is_returning_memory_to_system) {
         crate::source_text::park_all_source_texts();
         vm.regex_cache.clear();
+        vm.json_parse_cache.release_idle_memory();
         ak::release_idle_thread_memory();
     } else {
         crate::source_text::park_idle_source_texts();

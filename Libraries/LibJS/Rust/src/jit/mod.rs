@@ -9,6 +9,7 @@
 //! for compile jobs, the compile threads, installing the code, and entering and leaving it.
 
 pub mod allocation;
+pub mod big_int_operations;
 pub mod calls;
 pub mod code;
 pub mod compile_queue;
@@ -73,16 +74,19 @@ fn executable_of(frame: &ExecutionContext) -> Gc<Executable> {
     Executable::from_head(frame.executable.get().expect("the frame runs an executable"))
 }
 
-/// The frames above `frame` on the running frame's chain of callers, innermost first, or `None` if `frame` is not on
-/// it.
-fn frames_above(vm: &Vm, frame: NonNull<ExecutionContext>) -> Option<Vec<NonNull<ExecutionContext>>> {
-    let mut frames = Vec::new();
+/// Visits the frames above `frame` on the running frame's chain of callers, innermost first. Returns `None` if
+/// the walk reaches the end of the chain without finding `frame`. The visitor must leave the chain intact.
+fn visit_frames_above(
+    vm: &Vm,
+    frame: NonNull<ExecutionContext>,
+    mut visit: impl FnMut(NonNull<ExecutionContext>),
+) -> Option<()> {
     let mut running = NonNull::new(vm.head.running_execution_context.get());
     while let Some(current) = running {
         if current == frame {
-            return Some(frames);
+            return Some(());
         }
-        frames.push(current);
+        visit(current);
         running = NonNull::new(frame_of(current).caller_frame.get());
     }
     None
@@ -241,9 +245,6 @@ impl JitState {
         let stress_exit_countdown = Box::new(Cell::new(0));
         if options.stress_exits != 0 {
             stress_exit_countdown.set(stress_random.between(1, options.stress_exits));
-        }
-        if options.uses_hints() {
-            hints::note_hints_are_used();
         }
         Self {
             options,

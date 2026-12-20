@@ -22,14 +22,14 @@ pub(crate) mod literals;
 use libjs_parser::base;
 use libjs_parser::columns;
 use libjs_parser::intern;
-use libjs_parser::resolve;
 use libjs_parser::unit;
 
+use crate::ast::CapturedName;
 use crate::ast::Name;
 use crate::ast::NameTable;
 use crate::ast::Position;
 use crate::ast::ProgramType;
-use crate::ast::ScopeTable;
+use crate::ast::Resolution;
 use crate::ast::SyntaxTree;
 use crate::ast::TreeView;
 use crate::host::RegexError;
@@ -42,18 +42,15 @@ use base::Mode;
 use base::OutOfStack;
 use base::Parser;
 use base::RegexCheckError;
-use base::SOURCE_PADDING;
 use columns::Ast;
 use columns::AstColumns;
 use columns::FunctionIndexBuilder;
-use columns::function_flag;
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::AtomicU8;
 use core::sync::atomic::AtomicU64;
 use core::sync::atomic::AtomicUsize;
 use core::sync::atomic::Ordering;
 pub(crate) use enclosing::EnclosingCode;
-pub(crate) use enclosing::OuterResolutions;
 pub(crate) use enclosing::outer_entry;
 use intern::Interner;
 use kept::FunctionIndex;
@@ -132,6 +129,8 @@ pub struct ScriptData {
     pub(crate) default_constructor_parameter_name: Name,
     /// The undeclared names that something in a `with` uses, which are not simply globals, sorted.
     global_names_used_in_with: Vec<u32>,
+    /// What the top level declares and a function captures, sorted by name.
+    captured_names_of_program: Vec<CapturedName>,
     /// Filled in when the first function gets parsed again, for the ones after it.
     reparse_context: Mutex<Option<ReparseContext>>,
     /// The collections since a function was last parsed again with the reparse context.
@@ -203,11 +202,11 @@ impl ScriptData {
             + self.names.memory_size()
             + self.positions.lines.memory_size()
             + self.global_names_used_in_with.capacity() * size_of::<u32>()
+            + self.captured_names_of_program.capacity() * size_of::<CapturedName>()
             + self.retained_code_size.load(Ordering::Relaxed)
     }
 
-    /// A tree of `columns` with the node `root`, for a sweep, which goes by the summary of the first parse: nothing
-    /// in it is resolved.
+    /// A tree of `columns` with the node `root`, for a sweep, which goes by the summary of the first parse.
     pub(crate) fn tree_of_rows<'t>(self: &Arc<Self>, columns: AstColumns<'t>, root: u32) -> SyntaxTree<'t> {
         SyntaxTree {
             script: self.clone(),
@@ -219,12 +218,8 @@ impl ScriptData {
                 is_strict_mode: false,
                 has_top_level_await: false,
                 eval_referenced_private_names: &[],
-                resolutions: &[],
-                scopes: ScopeTable::default(),
-                program_scope_row: 0,
-                function_scope_rows: &[],
+                annexb_function_names: &[],
             },
-            outer_resolutions: None,
         }
     }
 
@@ -275,10 +270,7 @@ impl ScriptData {
         }
     }
 
-    /// Bytes after a function are real source, so that it can be read in place. What the lexer sees of a function that
-    /// comes too close to the end of the source for that gets copied, with the padding that the end of the source has
-    /// to have.
-    fn reparse_code_units<'z, U: Unit + Default>(
+    fn reparse_code_units<'z, U: Unit>(
         &self,
         zone: &'z Zone,
         context: &mut ReparseContext,
@@ -294,7 +286,6 @@ impl ScriptData {
         let length = (self.index.end[row_index] - self.index.start[row_index]) as usize;
         let whole_function_nodes = length / 3 + 16;
         let estimated_nodes = whole_function_nodes.min(1 << 16);
-        let needs_padding = self.index.flags[row_index] & function_flag::REACHES_SOURCE_END != 0;
         let name_count = context.names.len();
         let mut parser = Parser::for_reparsing(
             zone,
@@ -303,7 +294,7 @@ impl ScriptData {
             &mut context.name_states,
             context.stamp,
             self.index.view(),
-            u32_from_usize(source.len()),
+            source,
             estimated_nodes,
             validate_regex,
         );
@@ -311,19 +302,6 @@ impl ScriptData {
         parser.tracks_scopes = false;
         parser.marks = true;
         parser.inline_argument_limit = inline_argument_limit;
-        // SAFETY: The source outlives the parse, and the first parse found out that the lexer stays clear of its end
-        //         unless the tail is what it reads.
-        unsafe {
-            if needs_padding {
-                let first_read = self.index.params_start[row_index] as usize;
-                let mut tail = ZoneVec::with_capacity_in(source.len() - first_read + SOURCE_PADDING, zone);
-                tail.extend_from_slice(&source[first_read..]);
-                tail.resize(tail.capacity(), U::default());
-                parser.set_reparse_source(tail.as_ptr(), u32_from_usize(first_read), u32_from_usize(source.len()));
-            } else {
-                parser.set_reparse_source(source.as_ptr(), 0, u32_from_usize(source.len()));
-            }
-        }
         parser.stack_limit = stack_limit;
         let node = parser.reparse_function(row.0);
         let error = parser.err.take();
@@ -352,14 +330,27 @@ impl ScriptData {
         self.global_names_used_in_with.binary_search(&name.0).is_ok()
     }
 
-    /// What the resolver reads of this source.
-    fn resolver_view(&self) -> resolve::ScriptView<'_> {
-        resolve::ScriptView {
-            index: self.index.view(),
-            default_export_name: self.default_export_name,
-            is_module: self.program_type == ProgramType::Module,
-            global_names_used_in_with: &self.global_names_used_in_with,
+    /// What `name` means in a function at the top level of the program, if it is free there.
+    pub(crate) fn resolution_in_program(&self, name: Name) -> Resolution {
+        let captured = self
+            .captured_names_of_program
+            .binary_search_by_key(&name.0, |captured| captured.name.0)
+            .ok()
+            .map(|index| self.captured_names_of_program[index]);
+        let mut resolution = Resolution::default();
+        let is_global = match captured {
+            Some(captured) => {
+                if let Some(kind) = captured.kind {
+                    resolution.set_declaration_kind(kind);
+                }
+                self.program_type != ProgramType::Module && !captured.used_in_with
+            }
+            None => !self.is_global_name_used_in_with(name),
+        };
+        if is_global && !self.program_context.has_no_globals {
+            resolution.set_is_global();
         }
+        resolution
     }
 }
 
@@ -581,9 +572,9 @@ fn parse_errors<U: Unit>(
     }]
 }
 
-/// Parses `units`, the code units of `source`, from a copy of them in `zone` that is followed by the padding the lexer
-/// needs. A parse for a compile runs `job` on the tree of the source and the rows of its top level, in the zone.
-fn parse_code_units<'z, U: Unit + Default, R>(
+/// Parses `units`, the code units of `source`. A parse for a compile runs `job` on the tree of the source and
+/// the rows of its top level, in the zone.
+fn parse_code_units<'z, U: Unit, R>(
     zone: &'z Zone,
     source: &ak::Utf16String,
     units: &[U],
@@ -591,26 +582,19 @@ fn parse_code_units<'z, U: Unit + Default, R>(
     purpose: ParsePurpose,
     job: impl FnOnce(&SyntaxTree<'z>, TopLevelRows<'z>) -> R,
 ) -> Result<Option<R>, Vec<ParseError>> {
-    let mut padded = ZoneVec::with_capacity_in(units.len() + SOURCE_PADDING, zone);
-    padded.extend_from_slice(units);
-    padded.resize(units.len() + SOURCE_PADDING, U::default());
-    let padded = padded.into_slice();
-    // SAFETY: The source is followed by the padding.
-    let mut parser = unsafe {
-        Parser::new(
-            zone,
-            &padded[..units.len()],
-            options.program_type == ProgramType::Module,
-            if options.keep_whole_tree {
-                Mode::Full
-            } else {
-                Mode::Lazy
-            },
-            &KeptNames::initial(zone).tables(),
-            validate_regex,
-            vm_stack_limit_of_this_thread(),
-        )
-    };
+    let mut parser = Parser::new(
+        zone,
+        units,
+        options.program_type == ProgramType::Module,
+        if options.keep_whole_tree {
+            Mode::Full
+        } else {
+            Mode::Lazy
+        },
+        &KeptNames::initial(zone).tables(),
+        validate_regex,
+        vm_stack_limit_of_this_thread(),
+    );
     parser.strict |= options.starts_in_strict_mode;
     parser.initiated_by_eval = options.initiated_by_eval;
     parser.add_context(options.program_context().context);
@@ -634,7 +618,6 @@ fn parse_code_units<'z, U: Unit + Default, R>(
         return Ok(None);
     }
     let lines = LineTable::new(zone, units, options.initial_line_number);
-    let stack_limit = parser.stack_limit;
     let index = core::mem::replace(&mut parser.index, FunctionIndexBuilder::with_capacity(zone, 0)).finish();
     let top_level_rows = parser
         .parse_top_level_rows(
@@ -650,6 +633,9 @@ fn parse_code_units<'z, U: Unit + Default, R>(
     let mut global_names_used_in_with = parser.global_names_used_in_with.take();
     global_names_used_in_with.sort_unstable();
     global_names_used_in_with.dedup();
+    let mut captured_names_of_program = parser.captured_names_of_program.take();
+    captured_names_of_program.sort_unstable_by_key(|captured| captured.name.0);
+    let annexb_function_names = parser.annexb_function_names.take().into_slice();
     let eval_referenced_private_names =
         zone.alloc_slice_from_iter(parser.eval_referenced_private_names.iter().map(|&name| Name(name)));
     let script = Arc::new(ScriptData {
@@ -664,6 +650,7 @@ fn parse_code_units<'z, U: Unit + Default, R>(
         default_export_name,
         default_constructor_parameter_name,
         global_names_used_in_with: global_names_used_in_with.to_vec(),
+        captured_names_of_program: captured_names_of_program.to_vec(),
         reparse_context: Mutex::new(None),
         reparse_context_idle_collections: AtomicU8::new(0),
         retains_compiled_functions: AtomicBool::new(false),
@@ -677,43 +664,12 @@ fn parse_code_units<'z, U: Unit + Default, R>(
         is_strict_mode: parser.strict,
         has_top_level_await: options.program_type == ProgramType::Module && parser.has_top_level_await,
         eval_referenced_private_names,
-        resolutions: &[],
-        scopes: ScopeTable::default(),
-        program_scope_row: 0,
-        function_scope_rows: &[],
-    };
-    let resolved = resolve::resolve_program(
-        zone,
-        &view,
-        &script.resolver_view(),
-        &resolve::ResolveOptions {
-            initiated_by_eval: options.initiated_by_eval,
-            suppress_globals: options.suppress_globals,
-            stack_limit,
-        },
-    );
-    let resolved = match resolved {
-        Ok(resolved) => resolved,
-        Err(too_deep) => {
-            let position = script.positions.lines.position(too_deep.position);
-            return Err(vec![ParseError {
-                message: base::RECURSION_LIMIT_MESSAGE.to_owned(),
-                line: position.line,
-                column: position.column,
-            }]);
-        }
+        annexb_function_names,
     };
     let tree = SyntaxTree {
         script,
         source: source.clone(),
-        view: TreeView {
-            resolutions: resolved.resolutions,
-            scopes: resolved.scopes,
-            program_scope_row: resolved.program_scope_row,
-            function_scope_rows: resolved.function_scope_rows,
-            ..view
-        },
-        outer_resolutions: OuterResolutions::of_entries(resolved.outer_entries),
+        view,
     };
     Ok(Some(job(&tree, top_level_rows)))
 }
@@ -733,9 +689,8 @@ fn parse_source<R>(
     })
 }
 
-/// Parses `source` into a tree of its top-level code with its identifiers resolved, and runs `job` on the tree and the
-/// rows of its top level for a sweep. The tree lives only as long as the job of the parse, so `job` is the rest of the
-/// work that needs it.
+/// Parses `source` into a tree of its top-level code, and runs `job` on the tree and the rows of its top level for a
+/// sweep. The tree lives only as long as the job of the parse, so `job` is the rest of the work that needs it.
 pub fn with_parsed_tree<R>(
     source: &ak::Utf16String,
     options: &ParseOptions,

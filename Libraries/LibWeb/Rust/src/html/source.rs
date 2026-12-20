@@ -11,6 +11,7 @@
 //! feeds, and the picture element whose img elements it gives image sources and dimensions to. The img elements keep
 //! their state in C++, which the steps reach through hooks::source_step().
 
+use crate::dom::element::as_element;
 use crate::dom::hooks;
 use crate::dom::hooks::IsSubtreeRoot;
 use crate::dom::hooks::SourceStep;
@@ -18,7 +19,6 @@ use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::strings::BorrowedString;
-use crate::dom::strings::units_equal_ascii;
 use crate::html::media;
 use crate::html::media::NETWORK_EMPTY;
 use crate::html::media::media_core;
@@ -32,11 +32,8 @@ fn invoke_resource_selection_of_parent(main_thread: &mut MainThread<'_>, parent:
         return;
     };
     let has_src = {
-        let element = media_element
-            .read(main_thread)
-            .as_element()
-            .expect("a media element is an element");
-        has_attribute(element, "src")
+        let element = as_element(main_thread, media_element);
+        has_attribute(element, ak::fly_string_raw!("src"))
     };
     if !has_src && media_core(&media_element).network_state.get() == NETWORK_EMPTY {
         media::select_resource(main_thread, media_element);
@@ -141,12 +138,16 @@ pub(crate) fn attribute_change_steps(
     _old_value: Option<BorrowedString>,
     _value_changed: bool,
 ) {
-    let local_name = name.local_name().units();
-    let is_dimension = units_equal_ascii(local_name, "width") || units_equal_ascii(local_name, "height");
+    let local_name = name.local_name().raw_identity();
+    let is_dimension = local_name == ak::fly_string_raw!("width") || local_name == ak::fly_string_raw!("height");
     if !is_dimension
-        && !["srcset", "sizes", "media", "type"]
-            .iter()
-            .any(|attribute| units_equal_ascii(local_name, attribute))
+        && !matches!(
+            local_name,
+            ak::fly_string_raw!("srcset")
+                | ak::fly_string_raw!("sizes")
+                | ak::fly_string_raw!("media")
+                | ak::fly_string_raw!("type")
+        )
     {
         return;
     }

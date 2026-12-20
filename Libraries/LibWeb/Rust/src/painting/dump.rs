@@ -71,7 +71,7 @@ pub(crate) fn push_css_pixel_rect(output: &mut impl Write, rect: CssPixelRect) {
     let _ = output.write_char(']');
 }
 
-fn push_code_point(out: &mut Vec<u8>, code_point: u32) {
+pub(crate) fn push_code_point(out: &mut Vec<u8>, code_point: u32) {
     if code_point < 0x80 {
         out.push(code_point as u8);
     } else if code_point < 0x800 {
@@ -89,7 +89,7 @@ fn push_code_point(out: &mut Vec<u8>, code_point: u32) {
     }
 }
 
-fn push_text_wtf8(out: &mut Vec<u8>, code_units: &[u16]) {
+pub(crate) fn push_text_wtf8(out: &mut Vec<u8>, code_units: &[u16]) {
     crate::css::serialize::for_each_code_point_utf16(code_units, |code_point| push_code_point(out, code_point));
 }
 
@@ -125,25 +125,25 @@ fn dump_fragment(
     out.extend_from_slice(b" from ");
     push_class_name(out, kind);
     out.extend_from_slice(b" start: ");
-    push_usize(out, fragment.start);
+    push_usize(out, fragment.start());
     out.extend_from_slice(b", length: ");
-    push_usize(out, fragment.length_in_code_units);
+    push_usize(out, fragment.length_in_code_units());
     out.extend_from_slice(b", rect: ");
     push_css_pixel_rect(&mut Utf8Sink(out), text_fragment::absolute_rect(layout_arena, fragment));
     out.extend_from_slice(b" baseline: ");
     push_css_pixels(&mut Utf8Sink(out), fragment.baseline);
     out.push(b'\n');
-    if fragment.length_in_code_units > 0 {
+    if fragment.length_in_code_units() > 0 {
         push_indent(out, indent);
         out.extend_from_slice(b"      \"");
         if node_facts::kind_is_text(kind)
             && let Some(content) = layout_arena.rendered_text(fragment.layout_node)
         {
             let end = fragment
-                .start
-                .saturating_add(fragment.length_in_code_units)
+                .start()
+                .saturating_add(fragment.length_in_code_units())
                 .min(content.text.len());
-            let start = fragment.start.min(end);
+            let start = fragment.start().min(end);
             push_text_wtf8(out, &content.text[start..end]);
         }
         out.extend_from_slice(b"\"\n");

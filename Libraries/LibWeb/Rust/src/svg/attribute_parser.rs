@@ -6,7 +6,6 @@
 
 use super::parser::{Input, Parser};
 use crate::css::ffi_support::FfiUtf16View;
-use core::ffi::c_void;
 use libgfx_rust::{AffineTransform, multiply_affine};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -16,9 +15,9 @@ struct NumberPercentage {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Transform {
-    kind: u8,
-    values: [f32; 6],
+pub(crate) struct Transform {
+    pub(super) kind: u8,
+    pub(super) values: [f32; 6],
 }
 
 pub const TRANSFORM_TRANSLATE: u8 = 0;
@@ -198,12 +197,57 @@ fn parse_table_values(input: Input<'_>) -> Vec<f32> {
 /// The number after a comma-wsp, if one follows. A comma no number follows is an error.
 fn parse_optional_comma_whitespace_number(parser: &mut Parser<'_>) -> Result<Option<f32>, ()> {
     parser.parse_whitespace();
+    if parser.done() || parser.current_ascii() == Some(b')') {
+        return Ok(None);
+    }
     if parser.current_ascii() == Some(b',') {
         parser.consume();
         parser.parse_whitespace();
-        return parser.parse_number().map(Some);
     }
-    Ok(parser.parse_number().ok())
+    parser.parse_number().map(Some)
+}
+
+fn transform_arguments(parser: &mut Parser<'_>, kind: u8) -> Option<[f32; 6]> {
+    let mut values = [0.0; 6];
+    values[0] = parser.parse_number().ok()?;
+    match kind {
+        // translate: "translate" wsp* "(" wsp* number ( comma-wsp number )? wsp* ")"
+        TRANSFORM_TRANSLATE => {
+            values[1] = parse_optional_comma_whitespace_number(parser).ok()?.unwrap_or(0.0);
+        }
+        // scale: "scale" wsp* "(" wsp* number ( comma-wsp number )? wsp* ")"
+        TRANSFORM_SCALE => {
+            values[1] = parse_optional_comma_whitespace_number(parser)
+                .ok()?
+                .unwrap_or(values[0]);
+        }
+        // rotate: "rotate" wsp* "(" wsp* number ( comma-wsp number comma-wsp number )? wsp* ")"
+        TRANSFORM_ROTATE => {
+            if let Some(center_x) = parse_optional_comma_whitespace_number(parser).ok()? {
+                values[1] = center_x;
+                parser.parse_optional_comma_whitespace();
+                values[2] = parser.parse_number().ok()?;
+            }
+        }
+        TRANSFORM_SKEW_X | TRANSFORM_SKEW_Y => {}
+        TRANSFORM_MATRIX => {
+            for value in values.iter_mut().skip(1) {
+                parser.parse_optional_comma_whitespace();
+                *value = parser.parse_number().ok()?;
+            }
+        }
+        _ => unreachable!(),
+    }
+
+    Some(values)
+}
+
+pub(super) fn animation_transform(kind: u8, input: &[u16]) -> Option<Transform> {
+    let mut parser = Parser::new(Input::Utf16(input));
+    parser.parse_whitespace();
+    let values = transform_arguments(&mut parser, kind)?;
+    parser.parse_whitespace();
+    parser.done().then_some(Transform { kind, values })
 }
 
 fn parse_transform(input: Input<'_>) -> Option<Vec<Transform>> {
@@ -211,18 +255,18 @@ fn parse_transform(input: Input<'_>) -> Option<Vec<Transform>> {
     let mut transforms = Vec::new();
     parser.parse_whitespace();
     while !parser.done() {
-        let (kind, defaults, parameter_count) = if parser.consume_specific(b"translate") {
-            (TRANSFORM_TRANSLATE, [0.0; 6], 2)
+        let kind = if parser.consume_specific(b"translate") {
+            TRANSFORM_TRANSLATE
         } else if parser.consume_specific(b"scale") {
-            (TRANSFORM_SCALE, [0.0; 6], 2)
+            TRANSFORM_SCALE
         } else if parser.consume_specific(b"rotate") {
-            (TRANSFORM_ROTATE, [0.0; 6], 3)
+            TRANSFORM_ROTATE
         } else if parser.consume_specific(b"skewX") {
-            (TRANSFORM_SKEW_X, [0.0; 6], 1)
+            TRANSFORM_SKEW_X
         } else if parser.consume_specific(b"skewY") {
-            (TRANSFORM_SKEW_Y, [0.0; 6], 1)
+            TRANSFORM_SKEW_Y
         } else if parser.consume_specific(b"matrix") {
-            (TRANSFORM_MATRIX, [0.0; 6], 6)
+            TRANSFORM_MATRIX
         } else {
             return None;
         };
@@ -234,37 +278,7 @@ fn parse_transform(input: Input<'_>) -> Option<Vec<Transform>> {
         parser.consume();
         parser.parse_whitespace();
 
-        let mut values = defaults;
-        values[0] = parser.parse_number().ok()?;
-        match kind {
-            // translate: "translate" wsp* "(" wsp* number ( comma-wsp number )? wsp* ")"
-            TRANSFORM_TRANSLATE => {
-                values[1] = parse_optional_comma_whitespace_number(&mut parser).ok()?.unwrap_or(0.0);
-            }
-            // scale: "scale" wsp* "(" wsp* number ( comma-wsp number )? wsp* ")"
-            TRANSFORM_SCALE => {
-                values[1] = parse_optional_comma_whitespace_number(&mut parser)
-                    .ok()?
-                    .unwrap_or(values[0]);
-            }
-            // rotate: "rotate" wsp* "(" wsp* number ( comma-wsp number comma-wsp number )? wsp* ")"
-            TRANSFORM_ROTATE => {
-                if let Some(center_x) = parse_optional_comma_whitespace_number(&mut parser).ok()? {
-                    values[1] = center_x;
-                    parser.parse_optional_comma_whitespace();
-                    values[2] = parser.parse_number().ok()?;
-                }
-            }
-            TRANSFORM_SKEW_X | TRANSFORM_SKEW_Y => {}
-            TRANSFORM_MATRIX => {
-                for value in values.iter_mut().take(parameter_count).skip(1) {
-                    parser.parse_optional_comma_whitespace();
-                    *value = parser.parse_number().ok()?;
-                }
-            }
-            _ => unreachable!(),
-        }
-
+        let values = transform_arguments(&mut parser, kind)?;
         parser.parse_whitespace();
         if parser.current_ascii() != Some(b')') {
             return None;
@@ -397,7 +411,7 @@ pub struct FfiSvgTransformMatrix {
 
 /// The matrix that the transform functions `transforms` multiply to.
 /// https://svgwg.org/svg2-draft/coords.html#TransformProperty
-fn transform_matrix(transforms: Vec<Transform>) -> AffineTransform {
+pub(super) fn transform_matrix(transforms: impl IntoIterator<Item = Transform>) -> AffineTransform {
     // NB: This rounds as AK::to_radians() does, which multiplies by pi before dividing by 180.
     let to_radians = |degrees: f32| degrees * core::f32::consts::PI / 180.0;
     transforms
@@ -434,29 +448,6 @@ fn with_input<T>(input: FfiUtf16View<'_>, parse: impl FnOnce(Input<'_>) -> T) ->
 /// The value of an <integer>, as SVG parses it.
 pub fn parse_svg_integer(input: &[u16]) -> Option<i32> {
     parse_integer(Input::Utf16(input))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_parse_svg_number(input: FfiUtf16View<'_>, value: &mut f32) -> bool {
-    let Some(parsed_value) = with_input(input, parse_number).flatten() else {
-        return false;
-    };
-    *value = parsed_value;
-    true
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_parse_svg_number_percentage(
-    input: FfiUtf16View<'_>,
-    value: &mut f32,
-    is_percentage: &mut bool,
-) -> bool {
-    let Some(parsed_value) = with_input(input, parse_number_percentage).flatten() else {
-        return false;
-    };
-    *value = parsed_value.value;
-    *is_percentage = parsed_value.is_percentage;
-    true
 }
 
 /// Writes the matrix that the transform list of a ‘transform’ value gives into `matrix`, and returns whether the value
@@ -534,18 +525,6 @@ pub fn parse_svg_transform(input: ak::Utf16StringUnits<'_>) -> Option<Vec<(u8, [
     })
 }
 
-/// # Safety
-/// `context` must be valid for `set_values`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_parse_svg_table_values(
-    input: FfiUtf16View<'_>,
-    context: *mut c_void,
-    set_values: unsafe extern "C" fn(*mut c_void, *const f32, usize),
-) {
-    let values = with_input(input, parse_table_values).unwrap_or_default();
-    unsafe { set_values(context, values.as_ptr(), values.len()) };
-}
-
 fn trim_ascii_whitespace(mut units: &[u16]) -> &[u16] {
     while let [first, rest @ ..] = units
         && is_whitespace(*first)
@@ -564,7 +543,7 @@ fn trim_ascii_whitespace(mut units: &[u16]) -> &[u16] {
 /// all when it doesn't follow the grammar, names an attribute more than once, or holds an attribute value that doesn't
 /// parse.
 /// https://svgwg.org/svg2-draft/linking.html#SVGFragmentIdentifiersDefinitions
-fn parse_view_specification(fragment: &[u16]) -> Option<Option<[f64; 4]>> {
+pub(crate) fn parse_view_specification(fragment: &[u16]) -> Option<Option<[f64; 4]>> {
     // "SVGViewSpec ::= 'svgView(' SVGViewAttributes ')'"
     let prefix = b"svgView(";
     if fragment.len() <= prefix.len()
@@ -615,38 +594,9 @@ fn parse_view_specification(fragment: &[u16]) -> Option<Option<[f64; 4]>> {
     Some(view_box)
 }
 
-/// Whether `fragment` is an SVG view specification, and the view box it gives, if it gives one.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_parse_svg_view_specification(
-    fragment: FfiUtf16View<'_>,
-    has_view_box: &mut bool,
-    min_x: &mut f64,
-    min_y: &mut f64,
-    width: &mut f64,
-    height: &mut f64,
-) -> bool {
-    let fragment: Vec<u16> = match fragment.units() {
-        Some(crate::css::css_tokenizer::TokenizerInput::Latin1(units)) => {
-            units.iter().copied().map(u16::from).collect()
-        }
-        Some(crate::css::css_tokenizer::TokenizerInput::Utf16(units)) => units.to_vec(),
-        None => Vec::new(),
-    };
-    let Some(parsed_view_box) = parse_view_specification(&fragment) else {
-        return false;
-    };
-    *has_view_box = parsed_view_box.is_some();
-    [*min_x, *min_y, *width, *height] = parsed_view_box.unwrap_or_default();
-    true
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_parse_svg_clock_value_in_milliseconds(input: FfiUtf16View<'_>, value: &mut f64) -> bool {
-    let Some(parsed_value) = with_input(input, parse_clock_value_in_milliseconds).flatten() else {
-        return false;
-    };
-    *value = parsed_value;
-    true
+/// The length of a <clock-value> in milliseconds, as SVG parses it.
+pub(crate) fn parse_svg_clock_value_in_milliseconds(input: ak::Utf16StringUnits<'_>) -> Option<f64> {
+    parse_clock_value_in_milliseconds(units_input(input))
 }
 
 #[cfg(test)]

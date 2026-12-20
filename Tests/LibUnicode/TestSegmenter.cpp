@@ -257,6 +257,55 @@ static void expect_ascii_line_segmentation_matches_icu(Utf16String const& string
     EXPECT_EQ(ascii_boundaries, icu_boundaries);
 }
 
+TEST_CASE(next_boundary_inclusive)
+{
+    auto segmenter = Unicode::Segmenter::create(Unicode::SegmenterGranularity::Line);
+    auto check = [&](size_t offset, size_t expected) {
+        EXPECT_EQ(segmenter->next_boundary(offset, Unicode::Segmenter::Inclusive::Yes), expected);
+        EXPECT_EQ(segmenter->current_boundary(), expected);
+    };
+
+    segmenter->set_segmented_text("naïve café déjà vu"_string);
+    check(1, 7);
+    check(7, 7);
+    check(15, 20);
+    check(2, 7);
+    check(21, 22);
+    check(23, 22);
+
+    segmenter->set_segmented_text(u"猫 𠮷 猫"_utf16);
+    check(0, 0);
+    check(1, 2);
+    check(3, 2); // Inside the surrogate pair.
+    check(4, 5);
+    check(6, 6);
+}
+
+TEST_CASE(next_boundary_after_seeking)
+{
+    auto segmenter = Unicode::Segmenter::create(Unicode::SegmenterGranularity::Grapheme);
+    auto check = [&](size_t first, size_t second, size_t end) {
+        EXPECT_EQ(segmenter->next_boundary(0), first);
+        EXPECT_EQ(segmenter->next_boundary(first), second);
+        EXPECT_EQ(segmenter->next_boundary(second), end);
+        EXPECT(!segmenter->next_boundary(end).has_value());
+
+        EXPECT_EQ(segmenter->previous_boundary(second), first);
+        EXPECT_EQ(segmenter->next_boundary(first), second);
+        EXPECT_EQ(segmenter->next_boundary(first), second);
+        EXPECT_EQ(segmenter->current_boundary(), second);
+
+        EXPECT(!segmenter->previous_boundary(0).has_value());
+        EXPECT_EQ(segmenter->next_boundary(0), first);
+    };
+
+    segmenter->set_segmented_text("ä👏🏾猫"_string);
+    check(2, 10, 13);
+
+    segmenter->set_segmented_text(u"ä👏🏾猫"_utf16);
+    check(1, 5, 6);
+}
+
 TEST_CASE(ascii_line_segmentation)
 {
     auto empty_segmenter = Unicode::Segmenter::try_create_for_ascii_line({});
@@ -496,4 +545,15 @@ TEST_CASE(out_of_bounds)
         result = segmenter->previous_boundary(0);
         EXPECT(!result.has_value());
     }
+}
+
+TEST_CASE(text_longer_than_icu_supports)
+{
+    static constexpr size_t MAX_ICU_LENGTH = NumericLimits<i32>::max() - 16;
+
+    // The text is never read, since its length is rejected first.
+    Utf16View text { u"foo", MAX_ICU_LENGTH + 1 };
+
+    auto segmenter = Unicode::Segmenter::create(Unicode::SegmenterGranularity::Grapheme);
+    EXPECT_DEATH("Segmenting text that is too long for ICU", segmenter->set_segmented_text(text));
 }

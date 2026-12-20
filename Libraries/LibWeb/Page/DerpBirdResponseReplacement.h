@@ -6,10 +6,10 @@
 #include <AK/ScopeGuard.h>
 #include <LibJS/Script.h>
 #include <LibJS/Runtime/NativeFunction.h>
-#include <LibJS/Runtime/PrimitiveString.h>
 #include <LibJS/Runtime/Realm.h>
 #include <LibJS/Runtime/VM.h>
 #include <LibWeb/Page/DerpBirdJSONResponseRuntime.h>
+#include <LibWeb/Page/DerpBirdScriptBindings.h>
 
 namespace Web {
 inline ErrorOr<Utf16String> replace_derpbird_json_response(Utf16String, String const&, String const&, u64&);
@@ -46,17 +46,17 @@ inline ErrorOr<Utf16String> replace_derpbird_json_response(Utf16String input, St
     ScopeGuard pop_context = [&] { vm.pop_execution_context(); };
     auto& realm = *context->realm();
     auto& global = realm.global_object();
-    global.define_direct_property("__input"_utf16_fly_string, JS::PrimitiveString::create(vm, move(input)), JS::default_attributes);
-    global.define_direct_property("__kind"_utf16_fly_string, JS::PrimitiveString::create(vm, Utf16String::from_utf8(kind)), JS::default_attributes);
-    global.define_direct_property("__query"_utf16_fly_string, JS::PrimitiveString::create(vm, Utf16String::from_utf8(query)), JS::default_attributes);
+    global.define_direct_property("__input"_utf16_fly_string, derpbird_make_js_string(input), JS::default_attributes);
+    global.define_direct_property("__kind"_utf16_fly_string, derpbird_make_js_string(Utf16String::from_utf8(kind)), JS::default_attributes);
+    global.define_direct_property("__query"_utf16_fly_string, derpbird_make_js_string(Utf16String::from_utf8(query)), JS::default_attributes);
     auto native_regex = JS::NativeFunction::create(realm, GC::create_function(GC::Heap::the(), GC::captures(budget), [](auto& budget, JS::VM& vm) -> JS::ThrowCompletionOr<JS::Value> {
         for (size_t i = 0; i < 4; ++i) {
-            if (!vm.argument(i).is_string()) return vm.throw_completion<JS::TypeError>("Invalid JSON regex input"_utf16);
+            if (!vm.argument(i).is_string()) return derpbird_throw_type_error(*derpbird_js_current_realm(), "Invalid JSON regex input"_utf16);
         }
-        auto input = vm.argument(0).as_string().utf16_string();
-        auto pattern = vm.argument(1).as_string().utf16_string().to_utf8();
-        auto flags = vm.argument(2).as_string().utf16_string().to_utf8();
-        auto substitute = vm.argument(3).as_string().utf16_string().to_utf8();
+        auto input = TRY(vm.argument(0).to_utf16_string(vm));
+        auto pattern = TRY(vm.argument(1).to_utf16_string(vm)).to_utf8();
+        auto flags = TRY(vm.argument(2).to_utf16_string(vm)).to_utf8();
+        auto substitute = TRY(vm.argument(3).to_utf16_string(vm)).to_utf8();
         auto test_only = vm.argument(4).is_boolean() && vm.argument(4).as_bool();
         JsonObject operation;
         operation.set("pattern"sv, move(pattern));
@@ -66,9 +66,9 @@ inline ErrorOr<Utf16String> replace_derpbird_json_response(Utf16String input, St
         JsonArray operations; operations.must_append(move(operation));
         auto input_length = input.length_in_code_units();
         auto result = replace_derpbird_response(move(input), operations, &budget);
-        if (result.is_error()) return vm.throw_completion<JS::TypeError>("JSON regex limit or invalid pattern"_utf16);
+        if (result.is_error()) return derpbird_throw_type_error(*derpbird_js_current_realm(), "JSON regex limit or invalid pattern"_utf16);
         if (test_only) return JS::Value(result.value().length_in_code_units() > input_length);
-        return JS::PrimitiveString::create(vm, result.release_value());
+        return derpbird_make_js_string(result.value());
     }), 5, "__nativeRegex"_utf16_fly_string, GC::Ptr<JS::Realm> { &realm });
     global.define_direct_property("__nativeRegex"_utf16_fly_string, native_regex, JS::default_attributes);
     auto source = Utf16String::from_utf8(derpbird_json_response_runtime);
@@ -76,8 +76,9 @@ inline ErrorOr<Utf16String> replace_derpbird_json_response(Utf16String input, St
     if (script.is_error()) return Error::from_string_literal("Invalid JSON filtering runtime");
     auto result = vm.run(script.value());
     if (result.is_error() || !result.value().is_string()) return Error::from_string_literal("JSON response filtering failed");
-    auto output = result.value().as_string().utf16_string();
-    if (output.length_in_code_units() > 16 * MiB) return Error::from_string_literal("JSON response output limit");
-    return output;
+    auto output = result.value().to_utf16_string(vm);
+    if (output.is_error()) return Error::from_string_literal("JSON response filtering failed");
+    if (output.value().length_in_code_units() > 16 * MiB) return Error::from_string_literal("JSON response output limit");
+    return output.release_value();
 }
 }

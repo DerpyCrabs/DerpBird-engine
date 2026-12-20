@@ -15,13 +15,13 @@
 #include <AK/Span.h>
 #include <AK/Time.h>
 #include <Compositor/Forward.h>
+#include <Compositor/VideoFrameView.h>
 #include <LibCompositing/DisplayList/DisplayListResourceIds.h>
 #include <LibCompositing/Forward.h>
 #include <LibGfx/Forward.h>
 #include <LibGfx/Rect.h>
 #include <LibGfx/Size.h>
 #include <LibMedia/VideoSinkHandle.h>
-#include <LibMediaCodecs/Forward.h>
 
 class SkImage;
 class SkImageFilter;
@@ -84,8 +84,6 @@ public:
     void forget_images_of_image_frames();
     // Drops the image made from the frame of a video sink that is no longer drawn.
     void forget_video_sink(Media::VideoSinkHandle);
-    // Drops the rasters of every SVG image but these, which are the ones that the display list of the context draws.
-    void forget_vector_images_other_than(ReadonlySpan<u64> drawn_vector_image_ids);
 
     enum class ImageRendition {
         Primary,
@@ -94,18 +92,9 @@ public:
     sk_sp<SkImage> image_for_image_frame(Gfx::DecodedImageFrame const&, Compositing::ImageFrameResourceId, RefPtr<Gfx::SkiaBackendContext> const&, ImageRendition = ImageRendition::Primary);
     // The image of the frame that the video sink shows. The image can be larger than the frame, whose visible size is
     // the part of it to draw. When target_physical_size is provided and VSR is enabled, may return a super-resolved image.
-    sk_sp<SkImage> image_for_video_sink(Media::VideoSinkHandle, Media::VideoFrame const&, RefPtr<Gfx::SkiaBackendContext> const&, Gfx::IntSize& visible_size, Gfx::IntSize target_physical_size = {});
-    sk_sp<SkImage> repeated_tile_raster(u64 tile_key, Gfx::IntSize, RefPtr<Gfx::SkiaBackendContext> const&);
-    void add_repeated_tile_raster(u64 tile_key, Gfx::IntSize, RefPtr<Gfx::SkiaBackendContext> const&, sk_sp<SkImage>);
-    // The rasters of an SVG image are made at a raster scale, a power of two of the size its records were recorded at.
-    // Their rects are in the pixels of the image at that scale.
-    sk_sp<SkImage> vector_image_raster(Compositing::DisplayListResourceId, int raster_scale, RefPtr<Gfx::SkiaBackendContext> const&, Gfx::IntRect visible_rect_in_raster_pixels, Gfx::IntRect& raster_rect_in_raster_pixels);
-    bool has_rasterized_vector_image(Compositing::DisplayListResourceId, int raster_scale) const;
-    // Makes room for a raster of the image, which then counts against the budget until it is finished, and answers false
-    // where the rasters in use leave no room for it.
-    bool reserve_vector_image_raster(Compositing::DisplayListResourceId, RefPtr<Gfx::SkiaBackendContext> const&, Gfx::IntRect rect_in_raster_pixels);
-    // Keeps the raster that was reserved, unless it could not be made.
-    sk_sp<SkImage> finish_vector_image_raster(Compositing::DisplayListResourceId, int raster_scale, RefPtr<Gfx::SkiaBackendContext> const&, Gfx::IntRect rect_in_raster_pixels, sk_sp<SkImage>);
+    sk_sp<SkImage> image_for_video_sink(Media::VideoSinkHandle, RetainedVideoFrame const&, RefPtr<Gfx::SkiaBackendContext> const&, Gfx::IntSize& visible_size, Gfx::IntSize target_physical_size = {});
+    // Returns a super-resolved image for the currently cached frame of this video sink when VSR is active and applicable.
+    sk_sp<SkImage> super_resolved_image_for_video_sink(Media::VideoSinkHandle, RefPtr<Gfx::SkiaBackendContext> const&, Gfx::IntSize& visible_size, Gfx::IntSize target_physical_size);
     sk_sp<SkTextBlob> text_blob(Gfx::Font const&, Compositing::FontResourceId, float scale, ReadonlySpan<Compositing::DisplayListGlyph>, u8 font_smoothing, bool uses_lcd_text = false);
 
     sk_sp<SkImageFilter> layer_image_filter(Compositing::ReplayLayer const&, Function<sk_sp<SkImageFilter>()> const& create);
@@ -124,8 +113,6 @@ public:
 private:
     struct ImageFrameImage;
     struct VideoSinkImage;
-    struct RepeatedTileRaster;
-    struct VectorImageRasters;
     struct TextBlob;
     struct ClipPath;
     struct LayerImageFilterCache;
@@ -135,13 +122,6 @@ private:
 
     HashMap<u64, NonnullOwnPtr<ImageFrameImage>> m_image_frame_images;
     HashMap<u64, NonnullOwnPtr<VideoSinkImage>> m_video_sink_images;
-    HashMap<u64, NonnullOwnPtr<RepeatedTileRaster>> m_repeated_tile_rasters;
-    size_t m_repeated_tile_raster_bytes { 0 };
-    MonotonicTime m_repeated_tile_raster_cache_sweep_time { MonotonicTime::now() };
-    HashMap<u64, NonnullOwnPtr<VectorImageRasters>> m_vector_image_rasters;
-    size_t m_vector_image_raster_cache_bytes { 0 };
-    size_t m_vector_image_raster_cache_reserved_bytes { 0 };
-    MonotonicTime m_vector_image_raster_cache_sweep_time { MonotonicTime::now() };
     HashMap<TextBlobCacheKey, NonnullOwnPtr<TextBlob>> m_text_blobs;
     size_t m_text_blob_cache_bytes { 0 };
     MonotonicTime m_text_blob_cache_sweep_time { MonotonicTime::now() };

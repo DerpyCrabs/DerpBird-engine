@@ -17,9 +17,9 @@
 #include <LibWeb/DOM/FragmentSerializationMode.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
+#include <LibWeb/HTML/DocumentReadyState.h>
 #include <LibWeb/HTML/Parser/HTMLEncodingDetection.h>
 #include <LibWeb/HTML/Parser/ParserScriptingMode.h>
-#include <LibWeb/HTML/SanitizerConfiguration.h>
 #include <LibWebCommon/MimeSniff/MimeType.h>
 
 enum class RustFfiHtmlNamespace;
@@ -27,64 +27,38 @@ struct RustFfiHtmlUtf16View;
 
 namespace Web::HTML {
 
-class IncrementalDocumentParser;
 class HTMLParser;
 
 namespace Parser {
 
-struct HtmlParser;
-struct EndState;
-
 extern "C" {
 // Defined in Rust/src/html/the_end.rs.
-void rust_html_the_end_schedule_progress_check(DOM::Document&, EndState const&);
-void rust_html_the_end_cancel(EndState const*);
-void rust_html_the_end_release(EndState const*);
-void rust_html_the_end_visit_edges(EndState const&, GC::Cell::Visitor*);
+void rust_html_the_end_schedule_progress_check(DOM::Document&);
+void rust_html_the_end_cancel(DOM::Document&);
+// NB: Can run script.
+void rust_html_update_the_current_document_readiness(DOM::Document&, DocumentReadyState);
+
+// Defined in Rust/src/html/parser.rs.
+HTMLParser* rust_html_active_parser(DOM::Document const&);
 }
 
 }
-
-// What the document's pending parsing-blocking script waits for, see web_html_parser_pending_parsing_blocking_script().
-enum class PendingParsingBlockingScript : u8 {
-    None,
-    NotReady,
-    Ready,
-};
 
 extern "C" {
-void web_html_parser_did_run(HTMLParser&);
-PendingParsingBlockingScript web_html_parser_pending_parsing_blocking_script(HTMLParser&);
-void web_html_parser_execute_pending_parsing_blocking_script(HTMLParser&);
-void web_html_parser_defer_resume_check(HTMLParser&);
-void web_html_parser_change_throw_on_dynamic_markup_insertion_counter(DOM::Document&, bool increment);
-DOM::Element* web_html_parser_create_element(DOM::Document&, DOM::Node* intended_parent, CustomElementRegistry* registry, size_t local_name, RustFfiHtmlNamespace, u16 const* namespace_uri_ptr, size_t namespace_uri_len, size_t is, bool will_execute_script, SanitizerAction, bool parsing_fragment, bool has_disabled_attribute);
-void web_html_parser_finish_creating_element(DOM::Element&, DOM::Document&, ParserScriptingMode, bool parsing_fragment, bool had_duplicate_attribute);
-void ladybird_html_parser_set_script_source_line(void*, size_t element, size_t source_line_number);
-void ladybird_html_parser_mark_script_already_started(void*, size_t element);
-HTMLParser* web_html_parser_create_for_fragment_parsing(DOM::Document&, ParserScriptingMode, RustFfiHtmlUtf16View input, SanitizerConfiguration const*, Parser::HtmlParser const*& rust_parser, bool& sanitizer_allows_comments);
+void web_html_parser_did_run(DOM::Document&);
+void web_html_parser_did_create_element(DOM::Element&, DOM::Document&, bool parsing_fragment, bool has_disabled_attribute);
+void web_html_parser_set_had_duplicate_attribute(DOM::Element&);
 }
 
-class WEB_API HTMLParser final : public GC::Cell {
-    GC_CELL(HTMLParser, GC::Cell);
-    GC_DECLARE_ALLOCATOR(HTMLParser);
-
+// An HTML parser, which Rust/src/html/parser.rs lays out and allocates.
+class WEB_API HTMLParser final : public GC::ForeignCell {
 public:
-    virtual ~HTMLParser() override;
-
-    static GC::Ref<HTMLParser> create_for_scripting(DOM::Document&);
-    static GC::Ref<HTMLParser> create_with_open_input_stream(DOM::Document&, EncodingConfidence = EncodingConfidence::Irrelevant);
-    static GC::Ref<HTMLParser> create_with_uncertain_encoding(DOM::Document&, ReadonlyBytes input, Optional<MimeSniff::MimeType> maybe_mime_type = {});
+    static GC::Ref<HTMLParser> create_with_uncertain_encoding(DOM::Document&, ReadonlyBytes input);
     static GC::Ref<HTMLParser> create_from_byte_string(DOM::Document&, StringView input, ParserScriptingMode, StringView encoding, EncodingConfidence = EncodingConfidence::Certain);
     static GC::Ref<HTMLParser> create_for_decoded_string(DOM::Document&, Utf16View input, ParserScriptingMode, Utf16View encoding);
 
-    enum class StopAtInsertionPoint {
-        No,
-        Yes,
-    };
-    void run(StopAtInsertionPoint = StopAtInsertionPoint::No);
-    void run(URL::URL const&, StopAtInsertionPoint = StopAtInsertionPoint::No);
-    void run_until_completion(StopAtInsertionPoint = StopAtInsertionPoint::No);
+    void run();
+    void run_and_record_source();
 
     struct ParserlessCompletionToken {
         u64 parser_generation;
@@ -93,50 +67,25 @@ public:
     static void the_end(GC::Ref<DOM::Document>, ParserlessCompletionToken);
     static void the_end(GC::Ref<DOM::Document>, GC::Ptr<HTMLParser>);
 
-    DOM::Document& document();
     enum class AllowDeclarativeShadowRoots {
         No,
         Yes,
     };
 
     static WebIDL::ExceptionOr<GC::Ref<DOM::DocumentFragment>> parse_html_fragment(Variant<GC::Ref<DOM::Element>, GC::Ref<DOM::DocumentFragment>> target, Utf16View markup,
-        AllowDeclarativeShadowRoots = AllowDeclarativeShadowRoots::No, ParserScriptingMode = ParserScriptingMode::Inert, FragmentFastPath = FragmentFastPath::Allow, SanitizerConfiguration const* = nullptr);
+        AllowDeclarativeShadowRoots = AllowDeclarativeShadowRoots::No, ParserScriptingMode = ParserScriptingMode::Inert, FragmentFastPath = FragmentFastPath::Allow);
 
-    // Parses a restricted subset of in-body markup in context. On success, appends the parsed top-level nodes to
-    // top_level_nodes. Their subtrees are linked without running the insertion steps, which inserting each top-level
-    // node into a parent runs for the whole subtree.
-    static bool try_parse_html_fragment_fast_into_detached_nodes(DOM::Element& context, Utf16View, GC::RootVector<GC::Ref<DOM::Node>>& top_level_nodes);
-
-    // Parses a document from markup whose content is in the same subset of in-body markup without a parser, then runs
-    // "the end". Returns false without changing anything when the markup is not in that subset.
+    // Parses a document from markup whose content is in the subset of in-body markup that the fragment fast path takes
+    // without a parser, then runs "the end". Returns false without changing anything when the markup is not in that
+    // subset.
     static bool try_parse_document_fast(DOM::Document&, Utf16View);
-
-    enum class SerializableShadowRoots {
-        No,
-        Yes,
-    };
-    static Utf16String serialize_html_fragment(DOM::Node const&, SerializableShadowRoots, ReadonlySpan<GC::Ref<DOM::ShadowRoot>>, DOM::FragmentSerializationMode = DOM::FragmentSerializationMode::Inner);
-
-    // https://html.spec.whatwg.org/multipage/parsing.html#insertion-point
-    bool is_insertion_point_defined() const;
-    void update_insertion_point();
-    void insert_input_at_insertion_point(Utf16View);
-
-    bool is_input_stream_closed() const;
-    // Inserts an explicit "EOF" character at the end of the input stream.
-    void insert_eof();
-
-    void switch_the_tokenizer_to_the_plaintext_state();
 
     bool streaming_body_is_exhausted() const;
 
     void set_allow_declarative_shadow_roots(AllowDeclarativeShadowRoots);
 
     // https://html.spec.whatwg.org/multipage/parsing.html#parser-sanitizer-configuration
-    SanitizerConfiguration const* sanitizer_configuration() const { return m_sanitizer_configuration.has_value() ? &*m_sanitizer_configuration : nullptr; }
-    void set_sanitizer_configuration(SanitizerConfiguration const&);
-
-    static void prepare_script_element(HTMLOrSVGScriptElement&);
+    void set_sanitizer_configuration(void* configuration);
 
     enum class UpdateReadiness {
         No,
@@ -148,61 +97,16 @@ public:
 
     bool aborted() const;
     bool stopped() const;
-    bool is_paused() const;
-    bool is_script_created() const;
-
-    size_t script_nesting_level() const;
 
     void schedule_resume_check();
-    // The state of the parser, see Rust/src/html/parser.rs.
-    Parser::HtmlParser const* rust_parser() const { return m_rust_parser; }
-
-    // Has "the end" run once the parser stops parsing.
-    void run_the_end_when_parsing_stops();
 
 private:
-    friend void web_html_parser_did_run(HTMLParser&);
-    friend void web_html_parser_execute_pending_parsing_blocking_script(HTMLParser&);
-    friend void web_html_parser_defer_resume_check(HTMLParser&);
-    friend void web_html_parser_change_throw_on_dynamic_markup_insertion_counter(DOM::Document&, bool);
-    friend DOM::Element* web_html_parser_create_element(DOM::Document&, DOM::Node*, CustomElementRegistry*, size_t, RustFfiHtmlNamespace, u16 const*, size_t, size_t, bool, SanitizerAction, bool, bool);
-    friend void web_html_parser_finish_creating_element(DOM::Element&, DOM::Document&, ParserScriptingMode, bool, bool);
-    friend void ladybird_html_parser_set_script_source_line(void*, size_t, size_t);
-    friend void ladybird_html_parser_mark_script_already_started(void*, size_t);
-    friend HTMLParser* web_html_parser_create_for_fragment_parsing(DOM::Document&, ParserScriptingMode, RustFfiHtmlUtf16View, SanitizerConfiguration const*, Parser::HtmlParser const*&, bool&);
+    friend void web_html_parser_did_run(DOM::Document&);
+    friend void web_html_parser_did_create_element(DOM::Element&, DOM::Document&, bool, bool);
+    friend void web_html_parser_set_had_duplicate_attribute(DOM::Element&);
 
     // The badge that the functions above that set up the C++ state of nodes for the parser show.
     static Badge<HTMLParser> badge() { return {}; }
-
-    enum class Kind : u8 {
-        // A parser of the document whose input stream holds the input.
-        WithInput,
-        // A parser of the document whose input stream is open, and empty.
-        WithOpenInputStream,
-        // As WithOpenInputStream, for a script-created parser.
-        ScriptCreated,
-        // A parser for the HTML fragment parsing algorithm whose input stream holds the input, which is not the
-        // document's parser.
-        Fragment,
-    };
-
-    HTMLParser(DOM::Document&, ParserScriptingMode, Kind, Utf16String input, EncodingConfidence);
-
-    virtual void visit_edges(Cell::Visitor&) override;
-    virtual void finalize() override;
-
-    void execute_pending_parsing_blocking_script();
-    void did_run();
-
-    // The input the parser was created with, for the document's source.
-    Utf16String m_source;
-    // The state of the parser, its tokenizer and its tree construction stage, see Rust/src/html/parser.rs.
-    Parser::HtmlParser* m_rust_parser { nullptr };
-
-    // https://html.spec.whatwg.org/multipage/parsing.html#parser-sanitizer-configuration
-    Optional<SanitizerConfiguration> m_sanitizer_configuration;
-
-    GC::Ptr<DOM::Document> m_document;
 };
 
 // https://html.spec.whatwg.org/multipage/common-microsyntaxes.html#rules-for-parsing-dimension-values

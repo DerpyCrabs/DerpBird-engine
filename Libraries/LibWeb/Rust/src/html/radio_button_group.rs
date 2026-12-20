@@ -18,7 +18,7 @@ use core::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-use crate::dom::element::Element;
+use crate::dom::element::as_element;
 use crate::dom::element_core::INPUT_TYPE_STATE_CHECKBOX;
 use crate::dom::element_core::INPUT_TYPE_STATE_RADIO_BUTTON;
 use crate::dom::hooks;
@@ -132,10 +132,6 @@ fn groups_of<'a>(scope: NodeRef) -> &'a RadioButtonGroups {
         .and_then(|extras| extras.rarer())
         .and_then(|rarer| rarer.radio_button_groups.0.get())
         .expect("a scope that radio buttons are registered with has radio button groups")
-}
-
-fn as_element<'a>(main_thread: &'a MainThread<'_>, input: NodeRef) -> Element<'a> {
-    input.read(main_thread).as_element().expect("the node is an element")
 }
 
 pub(crate) fn is_checked(input: NodeRef) -> bool {
@@ -299,7 +295,7 @@ fn add_button(main_thread: &mut MainThread<'_>, scope: NodeRef, input: NodeRef) 
             suffering_from_being_missing: false,
         });
         assert!(group.members.insert(input.pointer()));
-        if has_attribute(as_element(main_thread, input), "required") {
+        if has_attribute(as_element(main_thread, input), ak::fly_string_raw!("required")) {
             group.required_count += 1;
         }
     }
@@ -318,7 +314,7 @@ fn remove_button(main_thread: &mut MainThread<'_>, scope: NodeRef, input: NodeRe
             .get_mut(&name)
             .expect("a registered radio button is in its group");
         assert!(group.members.remove(&input.pointer()));
-        if has_attribute(as_element(main_thread, input), "required") {
+        if has_attribute(as_element(main_thread, input), ak::fly_string_raw!("required")) {
             assert!(group.required_count > 0);
             group.required_count -= 1;
         }
@@ -360,7 +356,7 @@ fn required_state_changed(main_thread: &mut MainThread<'_>, scope: NodeRef, inpu
         let group = groups
             .get_mut(&name)
             .expect("a registered radio button is in its group");
-        if has_attribute(as_element(main_thread, input), "required") {
+        if has_attribute(as_element(main_thread, input), ak::fly_string_raw!("required")) {
             group.required_count += 1;
         } else {
             assert!(group.required_count > 0);
@@ -500,7 +496,7 @@ pub(crate) fn suffering_from_being_missing(main_thread: &MainThread<'_>, input: 
             if is_checked(element) {
                 has_checkedness_false_for_all_elements_in_group = false;
             }
-            if has_attribute(as_element(main_thread, element), "required") {
+            if has_attribute(as_element(main_thread, element), ak::fly_string_raw!("required")) {
                 has_required_element_in_group = true;
             }
         }
@@ -616,22 +612,8 @@ pub(crate) fn legacy_canceled_activation_behavior(main_thread: &mut MainThread<'
 
 unsafe fn input_entry(input: &NodeCell) -> (MainThread<'static>, NodeRef) {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The element is live.
-    let input = unsafe { NodeRef::from_cell(input, &main_thread) };
+    let (main_thread, input) = unsafe { main_thread_and_node(input) };
     (main_thread, input)
-}
-
-/// Sets the checkedness of `input`, an input element, for C++.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_input_set_checkedness(input: &NodeCell, checked: bool) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, input) = unsafe { input_entry(input) };
-    set_checkedness(&mut main_thread, input, checked);
 }
 
 /// Registers `input`, an input element, with the radio button group it is in now, for C++.
@@ -646,14 +628,18 @@ pub unsafe extern "C" fn rust_html_input_update_radio_button_group_registration(
     update_radio_button_group_registration(&mut main_thread, input);
 }
 
+/// Only radio buttons and inputs still registered with a group have a registration to update.
+#[inline]
+pub(crate) fn needs_registration_update(input: NodeRef) -> bool {
+    type_state(input) == INPUT_TYPE_STATE_RADIO_BUTTON || registered_scope(input).is_some()
+}
+
 /// Registers `input`, an input element, with the radio button group it is in now, where it is a radio button or is
 /// registered with a group.
 pub(crate) fn update_radio_button_group_registration_if_needed(main_thread: &mut MainThread<'_>, input: NodeRef) {
-    // NB: An element that is not a radio button and is registered with no group has nothing to update.
-    if type_state(input) != INPUT_TYPE_STATE_RADIO_BUTTON && registered_scope(input).is_none() {
-        return;
+    if needs_registration_update(input) {
+        update_radio_button_group_registration(main_thread, input);
     }
-    update_radio_button_group_registration(main_thread, input);
 }
 
 /// Has the radio button group of `input`, an input element, count its required members anew, after its required

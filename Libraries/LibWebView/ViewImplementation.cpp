@@ -24,6 +24,7 @@
 #include <LibFileSystem/FileSystem.h>
 #include <LibGfx/ImageFormats/PNGWriter.h>
 #include <LibGfx/SharedImageBuffer.h>
+#include <LibURL/InternalURLs.h>
 #include <LibWebCommon/CSS/SystemColor.h>
 #include <LibWebCommon/Geolocation/GeolocationPositionErrorCode.h>
 #include <LibWebCommon/Infra/Strings.h>
@@ -36,8 +37,15 @@
 #include <LibWebView/CanonicalSessionHistoryEntry.h>
 #include <LibWebView/CrashReportOutbox.h>
 #include <LibWebView/CrashReportReview.h>
+#include <LibWebView/ExtensionActions.h>
+#include <LibWebView/ExtensionIdentity.h>
+#include <LibWebView/ExtensionMenus.h>
+#include <LibWebView/ExtensionRegistry.h>
+#include <LibWebView/ExtensionTabs.h>
+#include <LibWebView/ExtensionWebNavigation.h>
 #include <LibWebView/HelperProcess.h>
 #include <LibWebView/HistoryDebug.h>
+#include <LibWebView/PageHost.h>
 #include <LibWebView/PageTranslation.h>
 #include <LibWebView/PermissionManager.h>
 #include <LibWebView/RequestServerManager.h>
@@ -151,10 +159,17 @@ ViewImplementation::ViewImplementation(IsPrivate is_private)
         if (on_tab_indicator_change)
             on_tab_indicator_change(indicator, visible);
     };
+
+    ExtensionTabs::view_did_open(*this);
 }
 
 ViewImplementation::~ViewImplementation()
 {
+    ExtensionIdentity::view_will_close(*this);
+    ExtensionTabs::view_will_close(*this);
+    ExtensionActions::view_will_close(*this);
+    ExtensionMenus::view_will_close(*this);
+    ExtensionWebNavigation::view_will_close(*this);
     stop_counting_as_owned_view();
     Application::the().view_will_be_destroyed(view_id());
     if (m_pending_screenshot_request_id.has_value())
@@ -165,6 +180,13 @@ ViewImplementation::~ViewImplementation()
     // a change in what the tab shows.
     on_url_change = nullptr;
     on_tab_indicator_change = nullptr;
+    // Neither must the requests for credentials of the navigations that end with the view.
+    on_request_authentication = nullptr;
+    on_cancel_authentication_request = nullptr;
+    on_page_cover_change = nullptr;
+    m_authentication_requests.clear();
+    m_shown_authentication_request.clear();
+    m_page_cover_hold_of_the_shown_authentication_request = nullptr;
     // Closing the page ends its WebAuthn ceremonies, which must not reach for a prompt of the frontend either.
     on_request_passkey_choice = nullptr;
     on_request_security_key_prompt = nullptr;
@@ -189,8 +211,8 @@ ViewImplementation::~ViewImplementation()
 
     reset_spell_checking();
 
-    if (m_remote_layer_id.has_value())
-        Application::the().destroy_remote_layer(*m_remote_layer_id);
+    if (m_page_host)
+        m_page_host->remove_view(*this);
 
     // NB: WebDriver BiDi may activate another top-level traversable, which must not be this one that is going away.
     if (!m_window_handle.is_empty() && is_exposed_to_webdriver()) {
@@ -274,6 +296,9 @@ void ViewImplementation::did_update_url()
     if (auto page = traversable().display_page(); page && page->routed_connection())
         page->routed_connection()->update_capture_permissions();
     update_displayed_url();
+    if (is_extension_popup())
+        Application::the().refresh_tab_list();
+    ExtensionTabs::view_did_change(*this);
 }
 
 void ViewImplementation::request_permission_prompt(PermissionPromptRequest request, PermissionPromptCallback on_outcome)
@@ -335,9 +360,15 @@ void ViewImplementation::ignore_pending_permission_prompts()
     auto pending_prompts = move(m_pending_permission_prompts);
     m_held_permission_prompt_for_testing.clear();
     m_held_permission_prompt_release_waiters_for_testing.clear();
+    if (!pending_prompts.is_empty() && on_cancel_permission_prompts) {
+        // Withdraw queued prompts before the visible one so the UI never shows the next prompt.
+        Vector<PermissionPromptRequest, 1> requests;
+        requests.ensure_capacity(pending_prompts.size());
+        for (auto& pending : pending_prompts.in_reverse())
+            requests.unchecked_append(move(pending.request));
+        on_cancel_permission_prompts(requests);
+    }
     for (auto& pending : pending_prompts) {
-        if (on_cancel_permission_prompt)
-            on_cancel_permission_prompt(pending.request);
         for (auto& waiter : pending.waiters)
             waiter(Web::Permissions::PromptOutcome::Ignored);
     }
@@ -535,9 +566,12 @@ void ViewImplementation::did_change_active_document(Badge<CanonicalTraversable>)
     cancel_paste_confirmation();
     report_permission_presence();
     m_permissions_requested_by_page.clear();
-    set_title(Utf16String::from_utf8(url().serialize()));
-    set_favicon({});
-    did_update_url();
+    // NB: Extensions hear of the new URL only together with the title and favicon that no longer are the old document's.
+    ExtensionTabs::change_view(*this, [&] {
+        set_title(Utf16String::from_utf8(url().serialize()));
+        set_favicon({});
+        did_update_url();
+    });
     if (on_find_in_page)
         on_find_in_page(0, {});
 }
@@ -558,8 +592,11 @@ void ViewImplementation::update_displayed_url()
         else if (auto const& current_entry_url = traversable().session_history().current_entry().url; current_entry_url != URL::about_blank())
             displayed_url = current_entry_url;
     }
-    if (m_certificate_warning.has_value() && displayed_url.equals(URL::URL::about("certificate"sv), URL::ExcludeFragment::Yes))
+    if (m_certificate_warning.has_value() && displayed_url.equals(URL::about_certificate(), URL::ExcludeFragment::Yes))
         displayed_url = m_certificate_warning->url;
+    // NB: The page that the view shows is covered, so that it is not taken for the one that asks to sign in.
+    if (m_url_of_the_navigation_that_covers_the_page.has_value())
+        displayed_url = *m_url_of_the_navigation_that_covers_the_page;
     auto displayed_url_without_fragment_directive = displayed_url;
     if (auto const& raw_fragment = displayed_url_without_fragment_directive.fragment(); raw_fragment.has_value()) {
         if (auto position = raw_fragment->find(":~:"sv); position.has_value())
@@ -601,6 +638,7 @@ void ViewImplementation::set_title(Utf16String title)
 
     if (on_title_change)
         on_title_change(m_title);
+    ExtensionTabs::view_did_change(*this);
 }
 
 // A page sets its title and favicon as it starts up, often from script after it loaded, or once its favicon arrived.
@@ -632,8 +670,13 @@ void ViewImplementation::set_favicon(Optional<Gfx::Bitmap const&> favicon, Optio
     if (cause == Web::HTML::FaviconChangeCause::Page && shows_background_activity() && !have_same_pixels(m_favicon.ptr(), new_favicon))
         m_changed_favicon_while_hidden = true;
     m_favicon = new_favicon;
+    if (!new_favicon)
+        m_favicon_url.clear();
+    else if (icon_url.has_value())
+        m_favicon_url = *icon_url;
     if (on_favicon_change)
         on_favicon_change(favicon, icon_url);
+    ExtensionTabs::view_did_change(*this);
 }
 
 // The tab is displayed in a process of its own, whose page starts from a document standing in for the entry of the
@@ -668,67 +711,19 @@ void ViewImplementation::server_did_present_frame_in_remote_layer(Badge<WebConte
     did_present_frame_in_remote_layer(size, device_pixel_ratio);
 }
 
-void ViewImplementation::set_hosts_remote_layer(bool hosts_remote_layer)
+Optional<Web::CompositorContextId> ViewImplementation::compositor_context_id_of_display_page() const
 {
-    if (m_hosts_remote_layer == hosts_remote_layer)
-        return;
-    m_hosts_remote_layer = hosts_remote_layer;
-
-    if (!hosts_remote_layer) {
-        if (auto remote_layer_id = exchange(m_remote_layer_id, {}); remote_layer_id.has_value()) {
-            Application::the().destroy_remote_layer(*remote_layer_id);
-            did_create_remote_layer({});
-        }
-        return;
-    }
-
-    auto remote_layer = Application::the().create_remote_layer();
-    if (!remote_layer.has_value()) {
-        did_create_remote_layer({});
-        return;
-    }
-    m_remote_layer_id = remote_layer->id;
-    update_remote_layer_fit();
-    Application::the().show_context_in_remote_layer(remote_layer->id, page().compositor_context_id());
-    did_create_remote_layer(remote_layer->host_handle);
+    if (!m_top_level_traversable)
+        return {};
+    auto display_page = m_top_level_traversable->display_page();
+    if (!display_page)
+        return {};
+    return display_page->compositor_context_id();
 }
 
 void ViewImplementation::take_frame_snapshot(Function<void(Optional<Gfx::ShareableBitmap>)> callback)
 {
     Application::the().take_frame_snapshot(page().compositor_context_id(), move(callback));
-}
-
-ViewImplementation* ViewImplementation::find_view_showing_remote_layer(u64 remote_layer_id)
-{
-    for (auto& [_, view] : all_views()) {
-        if (view->m_remote_layer_id == remote_layer_id)
-            return view;
-    }
-    return nullptr;
-}
-
-void ViewImplementation::begin_synchronized_resize(u64 token)
-{
-    if (m_remote_layer_id.has_value())
-        Application::the().begin_synchronized_resize(*m_remote_layer_id, token);
-}
-
-void ViewImplementation::await_synchronized_resize_frame(u64 token, Gfx::IntSize size)
-{
-    if (!m_remote_layer_id.has_value()) {
-        did_hold_synchronized_resize_frame(token);
-        return;
-    }
-    Application::the().await_synchronized_resize_frame(*m_remote_layer_id, token, size);
-}
-
-void ViewImplementation::commit_synchronized_resize(u64 token)
-{
-    if (!m_remote_layer_id.has_value()) {
-        did_commit_synchronized_resize(token);
-        return;
-    }
-    Application::the().commit_synchronized_resize(*m_remote_layer_id, token);
 }
 
 void ViewImplementation::set_scales_frames_to_fit(bool scales_frames_to_fit)
@@ -739,27 +734,8 @@ void ViewImplementation::set_scales_frames_to_fit(bool scales_frames_to_fit)
     m_scales_frames_to_fit = scales_frames_to_fit;
     if (has_traversable())
         Application::the().update_compositor_context_scales_frames_to_fit(page().compositor_context_id(), scales_frames_to_fit);
-    update_remote_layer_fit();
-}
-
-// The Compositor fits the frames into the view itself, for a view that scales them to fit.
-void ViewImplementation::update_remote_layer_fit()
-{
-    if (!m_remote_layer_id.has_value())
-        return;
-    Optional<Gfx::IntSize> fit_within;
-    if (m_scales_frames_to_fit && !viewport_size().is_empty())
-        fit_within = viewport_size().to_type<int>();
-    Application::the().set_remote_layer_fit(*m_remote_layer_id, fit_within);
-}
-
-void ViewImplementation::recreate_remote_layer_after_compositor_reconnect(Badge<WebContentClient>)
-{
-    if (!m_hosts_remote_layer)
-        return;
-    m_hosts_remote_layer = false;
-    m_remote_layer_id = {};
-    set_hosts_remote_layer(true);
+    if (m_page_host)
+        m_page_host->fit_of_view_changed({}, *this);
 }
 
 void ViewImplementation::release_backing_store(i32 bitmap_id)
@@ -795,6 +771,7 @@ void ViewImplementation::set_system_visibility_state(Web::HTML::VisibilityState 
     if (visibility_state == Web::HTML::VisibilityState::Visible) {
         m_hidden_since.clear();
         m_discard_requested = false;
+        ExtensionIdentity::view_did_become_visible(*this);
     } else {
         cancel_paste_confirmation();
         start_being_hidden();
@@ -822,7 +799,10 @@ void ViewImplementation::start_being_hidden()
 
 void ViewImplementation::set_current_tab_of_window(bool current_tab_of_window)
 {
+    auto became_current_tab_of_window = current_tab_of_window && !m_current_tab_of_window;
     m_current_tab_of_window = current_tab_of_window;
+    if (became_current_tab_of_window)
+        ExtensionTabs::view_did_become_active(*this);
     if (current_tab_of_window) {
         m_hidden_since.clear();
         m_discard_requested = false;
@@ -1099,6 +1079,7 @@ void ViewImplementation::set_pinned(bool pinned)
         m_discard_requested = false;
         TabDiscarder::did_hide_a_tab();
     }
+    ExtensionTabs::view_did_change(*this);
 }
 
 URL::Origin ViewImplementation::permission_origin() const
@@ -1176,6 +1157,20 @@ void ViewImplementation::load(Web::HTML::PreparedNavigationDescriptor navigation
     if (traversable().has_uncommitted_navigation())
         set_loading_state(true);
     dump_session_history("load"sv);
+}
+
+Optional<ViewImplementation&> ViewImplementation::open_blank_new_tab_for_extension(Web::HTML::ActivateTab activate_tab, IsPrivate is_private)
+{
+    // NB: A background page is in no window, so the tabs it opens go to the active one, unless that is private. A tab
+    //     opens next to this view only if it is as private, and a private tab opens only next to a private view.
+    auto const* related_view = is_extension_background_page() || is_private != m_is_private ? nullptr : this;
+    if (related_view || is_private == IsPrivate::No) {
+        if (auto view = Application::the().open_blank_new_tab(activate_tab, related_view, related_view ? Application::MayBePrivate::Yes : Application::MayBePrivate::No); view.has_value())
+            return view;
+    }
+    if (auto* view = create_view_for_new_tab_or_window(is_private))
+        return *view;
+    return {};
 }
 
 void ViewImplementation::open_url_in_new_tab(URL::URL const& url, Web::HTML::ActivateTab activate_tab)
@@ -1277,7 +1272,7 @@ void ViewImplementation::did_request_certificate_warning(Badge<WebContentPage>, 
     }
 
     m_certificate_warning = move(warning);
-    load(traversable().prepare_navigation(URL::URL::about("certificate"sv), {}, Web::Bindings::NavigationHistoryBehavior::Replace));
+    load(traversable().prepare_navigation(URL::about_certificate(), {}, Web::Bindings::NavigationHistoryBehavior::Replace));
     update_displayed_url();
 }
 
@@ -1334,7 +1329,7 @@ void ViewImplementation::reload(BypassCache bypass_cache)
         return;
     }
 
-    if (m_certificate_warning.has_value() && url().equals(URL::URL::about("certificate"sv), URL::ExcludeFragment::Yes)) {
+    if (m_certificate_warning.has_value() && url().equals(URL::about_certificate(), URL::ExcludeFragment::Yes)) {
         auto const& settings = Application::settings();
         auto const& warning = *m_certificate_warning;
         if (!settings.config_variable_as_bool(ConfigVariableID::OfferToTrustSelfSignedCertificates)
@@ -1413,28 +1408,22 @@ void ViewImplementation::did_end_uncommitted_navigation(StringView reason)
     dump_session_history(reason);
 }
 
-void ViewImplementation::traverse_the_history_by_delta(
-    int delta,
-    CheckForCancelation check_for_cancelation,
-    Function<void()> on_ready)
+void ViewImplementation::traverse_the_history_by_delta(int delta, Function<void()> on_ready)
 {
     if (on_before_browser_initiated_navigation)
         on_before_browser_initiated_navigation();
 
     prepare_for_navigation_after_crash();
-    traversable().traverse_the_history_by_delta(delta, check_for_cancelation, move(on_ready));
+    traversable().traverse_the_history_by_delta(delta, move(on_ready));
 }
 
-void ViewImplementation::traverse_the_history_to_step(
-    i32 step,
-    CheckForCancelation check_for_cancelation,
-    Function<void()> on_ready)
+void ViewImplementation::traverse_the_history_to_step(i32 step, Function<void()> on_ready)
 {
     if (on_before_browser_initiated_navigation)
         on_before_browser_initiated_navigation();
 
     prepare_for_navigation_after_crash();
-    traversable().traverse_the_history_to_step(step, check_for_cancelation, move(on_ready));
+    traversable().traverse_the_history_to_step(step, move(on_ready));
 }
 
 void ViewImplementation::will_apply_history_traversal_step(Web::HTML::CrossProcessId operation_id)
@@ -1476,7 +1465,7 @@ void ViewImplementation::did_not_apply_reload()
 void ViewImplementation::did_commit_history_step()
 {
     // A pending certificate warning belongs to the about:certificate page that shows it.
-    if (m_certificate_warning.has_value() && !url().equals(URL::URL::about("certificate"sv), URL::ExcludeFragment::Yes))
+    if (m_certificate_warning.has_value() && !url().equals(URL::about_certificate(), URL::ExcludeFragment::Yes))
         m_certificate_warning.clear();
 
     did_update_url();
@@ -1524,8 +1513,7 @@ void ViewImplementation::zoom_in()
     m_zoom_level = round_to<int>((m_zoom_level + ZOOM_STEP) * 100) / 100.0;
     update_zoom();
 
-    if (m_is_private == IsPrivate::No)
-        Application::settings().set_zoom_for_host(current_host_for_settings(), m_zoom_level);
+    Application::settings().set_zoom_for_host(current_host_for_settings(), m_zoom_level, m_is_private);
 }
 
 void ViewImplementation::zoom_out()
@@ -1535,8 +1523,7 @@ void ViewImplementation::zoom_out()
     m_zoom_level = round_to<int>((m_zoom_level - ZOOM_STEP) * 100) / 100.0;
     update_zoom();
 
-    if (m_is_private == IsPrivate::No)
-        Application::settings().set_zoom_for_host(current_host_for_settings(), m_zoom_level);
+    Application::settings().set_zoom_for_host(current_host_for_settings(), m_zoom_level, m_is_private);
 }
 
 void ViewImplementation::set_zoom(double zoom_level)
@@ -1550,8 +1537,7 @@ void ViewImplementation::reset_zoom()
     set_zoom(1.0);
     page().async_reset_zoom();
 
-    if (m_is_private == IsPrivate::No)
-        Application::settings().set_zoom_for_host(current_host_for_settings(), m_zoom_level);
+    Application::settings().set_zoom_for_host(current_host_for_settings(), m_zoom_level, m_is_private);
 }
 
 void ViewImplementation::set_display_metadata(Optional<u64> display_id, double maximum_frames_per_second, Optional<float> high_dynamic_range_headroom)
@@ -1646,12 +1632,20 @@ static bool is_activation_triggering_input_event(Web::InputEvent const& event)
     return false;
 }
 
-// NB: The shortcut matches the one EventHandler pastes on.
+// NB: The shortcuts match the ones EventHandler pastes on.
 static bool is_paste_shortcut(Web::InputEvent const& event)
 {
     auto const* key_event = event.get_pointer<Web::KeyEvent>();
-    if (!key_event || key_event->type != Web::KeyEvent::Type::KeyDown || key_event->key != Web::UIEvents::KeyCode::Key_V
-        || (key_event->modifiers & Web::UIEvents::Mod_PlatformCtrl) == 0)
+    if (!key_event || key_event->type != Web::KeyEvent::Type::KeyDown)
+        return false;
+
+    auto held = key_event->modifiers & (Web::UIEvents::Mod_Alt | Web::UIEvents::Mod_Ctrl | Web::UIEvents::Mod_Shift | Web::UIEvents::Mod_Super);
+    if (key_event->key == Web::UIEvents::KeyCode::Key_Insert && held == Web::UIEvents::Mod_Shift)
+        return true;
+    if (key_event->key == Web::UIEvents::KeyCode::Key_Paste && held == 0)
+        return true;
+
+    if (key_event->key != Web::UIEvents::KeyCode::Key_V || (key_event->modifiers & Web::UIEvents::Mod_PlatformCtrl) == 0)
         return false;
 
 #if defined(AK_OS_MACOS)
@@ -1773,8 +1767,20 @@ void ViewImplementation::enqueue_input_event(Web::InputEvent event)
 // Input waits while the compositor decides whether it forwards a key event, so a key it hands back is not overtaken.
 void ViewImplementation::send_queued_input_events()
 {
+    bool awaiting_scroll_change = false;
     bool has_earlier_pinch_yet_to_zoom = false;
     for (size_t index = 0; index < m_pending_input_events.size(); ++index) {
+        auto const& event = m_pending_input_events[index].event;
+        // A middle press may start a scroll, and its release or Escape may end it. Wait for the page to say which
+        // happened before deciding whether a later press ends the scroll.
+        if (auto const* key = event.get_pointer<Web::KeyEvent>(); key && key->type == Web::KeyEvent::Type::KeyDown && key->key == Web::UIEvents::KeyCode::Key_Escape && m_middle_button_scroll.has_value())
+            awaiting_scroll_change = true;
+        if (auto const* mouse = event.get_pointer<Web::MouseEvent>(); mouse && is_mouse_input(*mouse)) {
+            if (awaiting_scroll_change && mouse->type == Web::MouseEvent::Type::MouseDown)
+                return;
+            if (mouse->button == Web::UIEvents::MouseButton::Middle && first_is_one_of(mouse->type, Web::MouseEvent::Type::MouseDown, Web::MouseEvent::Type::MouseUp))
+                awaiting_scroll_change = true;
+        }
         // Pinches in different processes share the tab's visual viewport. A later pinch must not zoom it before an
         // earlier frame has dispatched its wheel event and, if uncanceled, returned for the zoom. A pinch the
         // compositor zoomed for holds back nothing, so a busy page does not hold back the zoom.
@@ -1784,6 +1790,9 @@ void ViewImplementation::send_queued_input_events()
             send_input_event(index);
         if (auto const* pinch_event = m_pending_input_events[index].event.get_pointer<Web::PinchEvent>())
             has_earlier_pinch_yet_to_zoom = !pinch_event->async_zoom_performed_default_action;
+        // The press goes straight to the page. Its release through the compositor could otherwise arrive first.
+        if (auto const* mouse = event.get_pointer<Web::MouseEvent>(); mouse && mouse->ends_middle_button_scroll)
+            return;
         if (m_pending_input_events[index].awaits_compositor_dispatch())
             return;
     }
@@ -1829,7 +1838,7 @@ void ViewImplementation::send_input_event(size_t index)
             else
                 pending.endpoint->async_key_event(event.clone_without_browser_data());
         },
-        [&](Web::MouseEvent const& event) {
+        [&](Web::MouseEvent& event) {
             // The compositor scrolls or drags a scrollbar for the event when it can, then forwards the event to
             // WebContent behind the scroll updates that produced, consumes it, or hands it back for direct dispatch.
             // NB: A locked pointer neither scrolls nor drags a scrollbar, and its events go to the pointer-lock target
@@ -1837,13 +1846,30 @@ void ViewImplementation::send_input_event(size_t index)
             //     The lock is the one held as the event leaves, as an event may wait behind a key event for the
             //     compositor while a lock begins or ends. The event of a lock that ended goes to the page, which drops
             //     it unless it is the release of a button.
-            if (is_mouse_input(event) && m_pointer_lock_holder.has_value() && m_pointer_lock_holder->granted) {
+            bool pointer_locked = is_mouse_input(event) && m_pointer_lock_holder.has_value() && m_pointer_lock_holder->granted;
+            if (pointer_locked)
                 pending.endpoint = m_pointer_lock_holder->page;
+
+            if (event.type == Web::MouseEvent::Type::MouseDown && is_mouse_input(event) && m_middle_button_scroll.has_value()) {
+                auto scroll = m_middle_button_scroll.release_value();
+                auto navigable = traversable().find(scroll.navigable_id);
+                if (navigable.has_value() && scroll.document.ptr() == &navigable->active_document()) {
+                    if (auto host = scroll.document->host(); host && host->is_open()) {
+                        event.ends_middle_button_scroll = true;
+                        pending.user_activation_time.clear();
+                        m_inputs_to_open_links_in_new_tabs.remove_all_matching([&](auto const& input) { return input.event_id == event.id; });
+                        if (host != pending.endpoint)
+                            host->async_end_middle_button_scroll_for_press(scroll.input_event_id);
+                    }
+                }
+            }
+
+            if (pointer_locked) {
                 if (auto root_navigable_id = m_pointer_lock_holder->root_navigable_id; root_navigable_id.has_value())
                     pending.endpoint->async_mouse_event_in_hosted_root(*root_navigable_id, event.clone_without_browser_data());
                 else
                     pending.endpoint->async_mouse_event(event.clone_without_browser_data());
-            } else if (event.locked_pointer_movement.has_value())
+            } else if (event.locked_pointer_movement.has_value() || event.ends_middle_button_scroll)
                 pending.endpoint->async_mouse_event(event.clone_without_browser_data());
             else if (!event.pointer_data.ptr() && pending.endpoint->handle_and_dispatch_mouse_event_in_compositor(event))
                 pending.routed_through_compositor = true;
@@ -2004,6 +2030,15 @@ Web::UIEvents::KeyModifier ViewImplementation::history_traversal_key_modifier()
 #endif
 }
 
+static bool dispatch_extension_command(ViewImplementation& view, Web::KeyEvent const& event)
+{
+    using namespace Web::UIEvents;
+    if (event.type != Web::KeyEvent::Type::KeyDown || !Application::has_extension_registry() || Application::extension_registry().extensions().is_empty())
+        return false;
+    auto shortcut = ExtensionActions::command_shortcut(event);
+    return !shortcut.is_empty() && ExtensionActions::dispatch_command(view, shortcut, event.repeat);
+}
+
 static bool is_history_traversal_key_event(Web::KeyEvent const& event)
 {
     if (event.type != Web::KeyEvent::Type::KeyDown)
@@ -2014,7 +2049,7 @@ static bool is_history_traversal_key_event(Web::KeyEvent const& event)
     return event.modifiers == modifier || event.modifiers == (modifier | Web::UIEvents::Mod_Keypad);
 }
 
-void ViewImplementation::did_finish_handling_input_event(Badge<WebContentPage>, WebContentPage const& reporting_page, u64 event_id, Web::EventResult event_result)
+void ViewImplementation::did_finish_handling_input_event(Badge<WebContentPage>, WebContentPage const& reporting_page, u64 event_id, Web::EventResult event_result, Optional<Web::HTML::CrossProcessId> scrolling_navigable_id)
 {
     // Adjacent events can be handled by different processes, which finish them in no particular order.
     auto index = m_pending_input_events.find_first_index_if([&](auto const& pending) { return Web::input_event_id(pending.event) == event_id; });
@@ -2043,6 +2078,29 @@ void ViewImplementation::did_finish_handling_input_event(Badge<WebContentPage>, 
         pending_input.routed_through_compositor = false;
         send_queued_input_events();
         return;
+    }
+
+    // The focus can move to a navigable in another process while a key event is on its way to the page that had it,
+    // which then drops the event. The page the focus moved to takes the event instead.
+    if (pending_input.event.has<Web::KeyEvent>() && event_result == Web::EventResult::Dropped && !pending_input.redirected_after_focus_moved) {
+        if (auto& host = focused_navigable_host(); &host != pending_input.endpoint.ptr()) {
+            pending_input.redirected_after_focus_moved = true;
+            pending_input.endpoint = host;
+            pending_input.sent = false;
+            pending_input.expects_stale_compositor_answer = pending_input.routed_through_compositor;
+            pending_input.routed_through_compositor = false;
+            send_queued_input_events();
+            return;
+        }
+    }
+
+    if (scrolling_navigable_id.has_value() && pending_input.sent && event_result == Web::EventResult::Handled) {
+        auto const* mouse = pending_input.event.get_pointer<Web::MouseEvent>();
+        if (mouse && is_mouse_input(*mouse) && mouse->type == Web::MouseEvent::Type::MouseDown && mouse->button == Web::UIEvents::MouseButton::Middle && !mouse->ends_middle_button_scroll) {
+            auto navigable = reporting_page.hosted_navigable(*scrolling_navigable_id);
+            if (navigable.has_value() && reporting_page.hosts_active_document_of(*navigable))
+                m_middle_button_scroll = MiddleButtonScroll { event_id, *scrolling_navigable_id, navigable->active_document().make_weak_ptr() };
+        }
     }
 
     auto pending = m_pending_input_events.take(*index);
@@ -2095,6 +2153,9 @@ void ViewImplementation::did_finish_handling_input_event(Badge<WebContentPage>, 
         traverse_the_history_by_delta(key_event->key == Web::UIEvents::KeyCode::Key_Left ? -1 : 1);
         return;
     }
+
+    if (auto const* key = event.get_pointer<Web::KeyEvent>(); key && dispatch_extension_command(*this, *key))
+        return;
 
     // Here we handle events that were not consumed by the WebContent. Propagate the event back
     // to the concrete view implementation.
@@ -2355,6 +2416,11 @@ static void send_global_privacy_control(WebContentPage const& page)
     page.async_set_enable_global_privacy_control(Application::settings().global_privacy_control() == GlobalPrivacyControl::Yes);
 }
 
+static void send_network_prediction_enabled(WebContentPage const& page)
+{
+    page.async_set_network_prediction_enabled(Application::the().network_prediction_enabled());
+}
+
 static void send_offers_to_trust_certificates(WebContentPage const& page)
 {
     auto const& settings = Application::settings();
@@ -2367,8 +2433,8 @@ static void send_offers_to_trust_certificates(WebContentPage const& page)
 // embedding an out-of-process iframe doesn't have.
 static void send_force_dark(WebContentPage const& page)
 {
-    auto const& settings = Application::settings().content_settings();
-    page.async_set_force_dark_settings(settings.enable_force_dark, settings.force_dark_per_host);
+    auto const& settings = Application::settings();
+    page.async_set_force_dark_settings(settings.content_settings().enable_force_dark, settings.force_dark_per_host(page.client().is_private()));
 }
 
 void ViewImplementation::send_preferences_to_page(WebContentPage& page)
@@ -2383,6 +2449,7 @@ void ViewImplementation::send_preferences_to_page(WebContentPage& page)
     send_browsing_behavior(page);
     send_autoplay_settings(page);
     send_global_privacy_control(page);
+    send_network_prediction_enabled(page);
     send_offers_to_trust_certificates(page);
     auto* spell_checker = Application::the().spell_checker();
     page.async_set_spell_checking_available(spell_checker != nullptr);
@@ -2507,31 +2574,17 @@ NonnullRefPtr<Core::Promise<ByteString>> ViewImplementation::selected_text()
     auto request_id = m_next_selection_request_id++;
     m_pending_selected_text_requests.set(request_id, promise);
     auto& host = focused_navigable_host();
+    m_selection_request_pages.set(request_id, host.id());
     host.async_get_selected_text(request_id);
     return promise;
 }
 
-void ViewImplementation::did_receive_selected_text(Badge<WebContentPage>, u64 request_id, ByteString selection)
+void ViewImplementation::did_receive_selected_text(Badge<WebContentPage>, WebContentPage const& answering_page, u64 request_id, ByteString selection)
 {
-    auto promise = m_pending_selected_text_requests.take(request_id);
-    if (!promise.has_value())
+    if (m_selection_request_pages.get(request_id) != answering_page.id())
         return;
-    promise.value()->resolve(move(selection));
-}
-
-NonnullRefPtr<Core::Promise<ByteString>> ViewImplementation::cut_selected_text()
-{
-    auto promise = Core::Promise<ByteString>::construct();
-    auto request_id = m_next_selection_request_id++;
-    m_pending_cut_selected_text_requests.set(request_id, promise);
-    auto& host = focused_navigable_host();
-    host.async_cut_selected_text(request_id);
-    return promise;
-}
-
-void ViewImplementation::did_cut_selected_text(Badge<WebContentPage>, u64 request_id, ByteString selection)
-{
-    auto promise = m_pending_cut_selected_text_requests.take(request_id);
+    m_selection_request_pages.remove(request_id);
+    auto promise = m_pending_selected_text_requests.take(request_id);
     if (!promise.has_value())
         return;
     promise.value()->resolve(move(selection));
@@ -2547,13 +2600,14 @@ NonnullRefPtr<Core::Promise<Optional<String>>> ViewImplementation::selected_text
     });
 }
 
-NonnullRefPtr<Core::Promise<Optional<DictionaryLookup>>> ViewImplementation::selected_text_for_dictionary_lookup()
+NonnullRefPtr<Core::Promise<Optional<DictionaryLookup>>> ViewImplementation::request_dictionary_lookup(Optional<Web::DevicePixelPoint> position)
 {
     auto promise = Core::Promise<Optional<DictionaryLookup>>::construct();
     auto request_id = m_next_selection_request_id++;
-    m_pending_selected_text_for_lookup_requests.set(request_id, promise);
+    m_pending_dictionary_lookup_requests.set(request_id, promise);
     auto& host = focused_navigable_host();
-    host.async_get_selected_text_for_lookup(request_id);
+    m_selection_request_pages.set(request_id, host.id());
+    host.async_get_dictionary_lookup(request_id, position);
 
     return promise->map<Optional<DictionaryLookup>>([](auto& lookup) -> Optional<DictionaryLookup> {
         if (!lookup.has_value())
@@ -2569,33 +2623,15 @@ NonnullRefPtr<Core::Promise<Optional<DictionaryLookup>>> ViewImplementation::sel
     });
 }
 
-void ViewImplementation::did_receive_selected_text_for_lookup(Badge<WebContentPage>, u64 request_id, Optional<DictionaryLookup> lookup)
+void ViewImplementation::did_receive_dictionary_lookup(Badge<WebContentPage>, WebContentPage const& answering_page, u64 request_id, Optional<DictionaryLookup> lookup)
 {
-    auto promise = m_pending_selected_text_for_lookup_requests.take(request_id);
+    if (m_selection_request_pages.get(request_id) != answering_page.id())
+        return;
+    m_selection_request_pages.remove(request_id);
+    auto promise = m_pending_dictionary_lookup_requests.take(request_id);
     if (!promise.has_value())
         return;
     promise.value()->resolve(move(lookup));
-}
-
-NonnullRefPtr<Core::Promise<bool>> ViewImplementation::select_word_for_dictionary_lookup(Gfx::IntPoint widget_position)
-{
-    auto promise = Core::Promise<bool>::construct();
-    auto request_id = m_next_selection_request_id++;
-    m_pending_select_word_for_dictionary_lookup_requests.set(request_id, promise);
-
-    // The word is selected in the page the lookup then asks for the selection, in the viewport of its local root.
-    auto& host = focused_navigable_host();
-    auto position = to_content_position(widget_position).to_type<Web::DevicePixels>() - traversable().focused_navigable_host_offset();
-    host.async_select_word_for_dictionary_lookup(request_id, position);
-    return promise;
-}
-
-void ViewImplementation::did_select_word_for_dictionary_lookup(Badge<WebContentPage>, u64 request_id, bool selected)
-{
-    auto promise = m_pending_select_word_for_dictionary_lookup_requests.take(request_id);
-    if (!promise.has_value())
-        return;
-    promise.value()->resolve(selected);
 }
 
 bool ViewImplementation::look_up_selected_text_at(Gfx::IntPoint widget_position)
@@ -2603,29 +2639,12 @@ bool ViewImplementation::look_up_selected_text_at(Gfx::IntPoint widget_position)
     if (!on_request_dictionary_lookup)
         return false;
 
-    auto weak_this = make_weak_ptr();
-    selected_text_for_dictionary_lookup()->when_resolved([weak_this, widget_position](auto& lookup) {
-        if (!weak_this)
+    auto position = to_content_position(widget_position).to_type<Web::DevicePixels>() - traversable().focused_navigable_host_offset();
+    request_dictionary_lookup(position)->when_resolved([weak_this = make_weak_ptr(), widget_position](auto& lookup) {
+        if (!weak_this || !lookup.has_value())
             return;
-
-        if (lookup.has_value()) {
-            auto lookup_position = lookup->baseline_origin.has_value() ? weak_this->to_widget_position(*lookup->baseline_origin) : widget_position;
-            weak_this->on_request_dictionary_lookup(*lookup, lookup_position);
-            return;
-        }
-
-        weak_this->select_word_for_dictionary_lookup(widget_position)->when_resolved([weak_this, widget_position](bool& selected) {
-            if (!weak_this || !selected)
-                return;
-
-            weak_this->selected_text_for_dictionary_lookup()->when_resolved([weak_this, widget_position](auto& lookup) {
-                if (!weak_this || !lookup.has_value())
-                    return;
-
-                auto lookup_position = lookup->baseline_origin.has_value() ? weak_this->to_widget_position(*lookup->baseline_origin) : widget_position;
-                weak_this->on_request_dictionary_lookup(*lookup, lookup_position);
-            });
-        });
+        auto lookup_position = lookup->baseline_origin.has_value() ? weak_this->to_widget_position(*lookup->baseline_origin) : widget_position;
+        weak_this->on_request_dictionary_lookup(*lookup, lookup_position);
     });
     return true;
 }
@@ -2732,9 +2751,9 @@ void ViewImplementation::request_accessibility_tree()
     page().async_request_accessibility_tree();
 }
 
-void ViewImplementation::perform_accessibility_action(i64 node_id, String action, Optional<double> value)
+void ViewImplementation::perform_accessibility_action(i64 node_id, String action, WebView::AccessibilityActionValue value)
 {
-    page().async_perform_accessibility_action(node_id, move(action), value);
+    page().async_perform_accessibility_action(node_id, move(action), move(value));
 }
 
 void ViewImplementation::start_node_picker(DevTools::DevToolsDelegate::OnNodePickerEvent on_node_picker_event)
@@ -3871,6 +3890,7 @@ void ViewImplementation::set_is_fullscreen(Web::ViewportIsFullscreen is_fullscre
 // NB: Every page of the tab holds the dialog a document of one of them opened.
 void ViewImplementation::alert_closed()
 {
+    traversable().set_dialog_page(nullptr);
     traversable().for_each_hosting_page([&](WebContentPage& page) {
         page.async_alert_closed();
     });
@@ -3878,11 +3898,13 @@ void ViewImplementation::alert_closed()
 
 void ViewImplementation::before_unload_closed(bool accepted)
 {
+    traversable().set_dialog_page(nullptr);
     page().routed_proxy()->async_before_unload_closed(page().id(), accepted);
 }
 
 void ViewImplementation::confirm_closed(bool accepted)
 {
+    traversable().set_dialog_page(nullptr);
     traversable().for_each_hosting_page([&](WebContentPage& page) {
         page.async_confirm_closed(accepted);
     });
@@ -3890,9 +3912,96 @@ void ViewImplementation::confirm_closed(bool accepted)
 
 void ViewImplementation::prompt_closed(Optional<Utf16String> const& response)
 {
+    traversable().set_dialog_page(nullptr);
     traversable().for_each_hosting_page([&](WebContentPage& page) {
         page.async_prompt_closed(response);
     });
+}
+
+Optional<ViewImplementation::AuthenticationRequestId> ViewImplementation::request_authentication(URL::URL const& url, NavigatesTopLevelTraversable navigates_top_level_traversable, Function<void(AuthenticationResult)> on_complete)
+{
+    if (!on_request_authentication)
+        return {};
+    auto id = m_next_authentication_request_id++;
+    m_authentication_requests.append({ id, url, navigates_top_level_traversable, move(on_complete) });
+    show_the_next_authentication_request();
+    return id;
+}
+
+void ViewImplementation::show_the_next_authentication_request()
+{
+    if (m_shown_authentication_request.has_value() || m_authentication_requests.is_empty() || !on_request_authentication)
+        return;
+    auto const& request = m_authentication_requests.first();
+    m_shown_authentication_request = request.id;
+    if (request.navigates_top_level_traversable == NavigatesTopLevelTraversable::Yes)
+        cover_the_page_for_the_shown_authentication_request(request.url);
+    on_request_authentication(request.id, request.url, request.navigates_top_level_traversable);
+}
+
+void ViewImplementation::cover_the_page_for_the_shown_authentication_request(URL::URL const& url)
+{
+    m_url_of_the_navigation_that_covers_the_page = url;
+    update_displayed_url();
+
+    if (auto hold = m_page_cover_hold.strong_ref()) {
+        m_page_cover_hold_of_the_shown_authentication_request = move(hold);
+        return;
+    }
+    auto hold = PageCoverHold::create([weak_this = make_weak_ptr()] {
+        if (!weak_this)
+            return;
+        weak_this->m_url_of_the_navigation_that_covers_the_page.clear();
+        weak_this->update_displayed_url();
+        if (weak_this->on_page_cover_change)
+            weak_this->on_page_cover_change(false);
+    });
+    m_page_cover_hold = hold;
+    m_page_cover_hold_of_the_shown_authentication_request = move(hold);
+    if (on_page_cover_change)
+        on_page_cover_change(true);
+}
+
+void ViewImplementation::cancel_authentication_request(AuthenticationRequestId id)
+{
+    auto index = m_authentication_requests.find_first_index_if([&](auto const& request) { return request.id == id; });
+    if (!index.has_value())
+        return;
+    m_authentication_requests.remove(*index);
+    if (m_shown_authentication_request != id)
+        return;
+
+    m_shown_authentication_request.clear();
+    // The page stays covered if the next request covers it as well.
+    auto page_cover_hold = move(m_page_cover_hold_of_the_shown_authentication_request);
+    if (on_cancel_authentication_request)
+        on_cancel_authentication_request(id);
+    show_the_next_authentication_request();
+}
+
+void ViewImplementation::authentication_closed(AuthenticationRequestId id, Optional<AuthenticationStore::Credentials> credentials)
+{
+    // The UI may close a request that was cancelled before it heard so.
+    if (m_shown_authentication_request != id)
+        return;
+    m_shown_authentication_request.clear();
+    // The steps of the request may keep the page covered.
+    auto page_cover_hold = move(m_page_cover_hold_of_the_shown_authentication_request);
+    auto request = m_authentication_requests.take_first();
+
+    // The requests that wait hear of the credentials first, or the user would be asked once for each of them.
+    Vector<AuthenticationRequest> waiting_requests;
+    if (credentials.has_value())
+        waiting_requests = exchange(m_authentication_requests, {});
+
+    if (credentials.has_value())
+        request.on_complete(credentials.release_value());
+    else
+        request.on_complete(Empty {});
+    for (auto& waiting_request : waiting_requests)
+        waiting_request.on_complete(CredentialsOfAnotherRequest {});
+
+    show_the_next_authentication_request();
 }
 
 // The UI shows one dialog of a kind at a time, so a page asking while another page's is open is told it closed.
@@ -3955,7 +4064,7 @@ void ViewImplementation::file_picker_closed(Vector<Web::HTML::SelectedFile> sele
     target->async_file_picker_closed(move(selected_files));
 }
 
-void ViewImplementation::did_request_select_dropdown(Badge<WebContentPage>, WebContentPage& requesting_page, u64 page_request_id, Gfx::IntPoint content_position, i32 minimum_width, Vector<Web::HTML::SelectItem> items)
+void ViewImplementation::did_request_select_dropdown(Badge<WebContentPage>, WebContentPage& requesting_page, u64 page_request_id, Gfx::IntRect select_rect, float item_font_size, Vector<Web::HTML::SelectItem> items)
 {
     if (another_page_awaits(m_select_dropdown_page, requesting_page)) {
         requesting_page.async_select_dropdown_closed(page_request_id, {});
@@ -3972,7 +4081,7 @@ void ViewImplementation::did_request_select_dropdown(Badge<WebContentPage>, WebC
     m_select_dropdown_page = requesting_page;
     m_select_dropdown_page_request_id = page_request_id;
     if (on_request_select_dropdown)
-        on_request_select_dropdown(m_select_dropdown_request_id, to_widget_position(content_position), minimum_width / device_pixel_ratio(), move(items));
+        on_request_select_dropdown(m_select_dropdown_request_id, { to_widget_position(select_rect.location()), select_rect.size() }, static_cast<float>(item_font_size / device_pixel_ratio()), move(items));
 }
 
 void ViewImplementation::did_close_select_dropdown(Badge<WebContentPage>, WebContentPage& closing_page)
@@ -3999,6 +4108,45 @@ WebContentPage& ViewImplementation::focused_navigable_host() const
 {
     auto host = traversable().focused_navigable_host();
     return host ? *host : page();
+}
+
+void ViewImplementation::copy_selection()
+{
+    auto& host = focused_navigable_host();
+    begin_clipboard_command(host);
+    host.async_copy_selection();
+}
+
+void ViewImplementation::cut_selection()
+{
+    auto& host = focused_navigable_host();
+    begin_clipboard_command(host);
+    host.async_cut_selection();
+}
+
+// NB: A page runs its commands in the order they were sent, and reports each one it ran, so the earliest command of a
+//     page is the one it reports next. An expired command stays until then, for its report not to end a later one.
+void ViewImplementation::begin_clipboard_command(WebContentPage& host)
+{
+    m_clipboard_commands_in_flight.remove_all_matching([](auto const& command) { return !command.host->is_open(); });
+    m_clipboard_commands_in_flight.append({ host, MonotonicTime::now() });
+}
+
+// NB: The user asked for the command, so the page may write the clipboard until it has run it, however long it is busy
+//     first, up to the bound on the delivery of input.
+bool ViewImplementation::is_running_clipboard_command_on(WebContentPage const& page) const
+{
+    auto now = MonotonicTime::now();
+    return any_of(m_clipboard_commands_in_flight, [&](auto const& command) {
+        return command.host.ptr() == &page && now - command.sent_at < longest_user_activation_delivery;
+    });
+}
+
+void ViewImplementation::did_run_clipboard_command(Badge<WebContentPage>, WebContentPage const& page)
+{
+    auto index = m_clipboard_commands_in_flight.find_first_index_if([&](auto const& command) { return command.host.ptr() == &page; });
+    if (index.has_value())
+        m_clipboard_commands_in_flight.remove(*index);
 }
 
 void ViewImplementation::paste_from_clipboard(Web::Clipboard::PasteMode paste_mode)
@@ -4108,7 +4256,9 @@ void ViewImplementation::set_page_mute_state(Web::HTML::MuteState mute_state)
     traversable().for_each_hosting_page([&](WebContentPage& page) {
         page.client().set_audio_playback_mute_state(page.id(), m_mute_state);
     });
-    if (Application::the().on_derpbird_audio_changed) Application::the().on_derpbird_audio_changed(*this);
+    if (Application::the().on_derpbird_audio_changed)
+        Application::the().on_derpbird_audio_changed(*this);
+    ExtensionTabs::view_did_change(*this);
 }
 
 void ViewImplementation::update_audibility()
@@ -4123,7 +4273,9 @@ void ViewImplementation::update_audibility()
     if (!audible && is_playing_audio())
         m_stopped_playing_audio_time = now;
     m_tab_indicators.set_active(TabIndicator::PlayingAudio, audible, now);
-    if (changed && Application::the().on_derpbird_audio_changed) Application::the().on_derpbird_audio_changed(*this);
+    if (changed && Application::the().on_derpbird_audio_changed)
+        Application::the().on_derpbird_audio_changed(*this);
+    ExtensionTabs::view_did_change(*this);
 }
 
 void ViewImplementation::update_microphone_capture()
@@ -4150,6 +4302,7 @@ void ViewImplementation::update_microphone_capture()
         return IterationDecision::Continue;
     });
     m_tab_indicators.set_active(TabIndicator::UsingMicrophone, capturing, MonotonicTime::now());
+    ExtensionTabs::view_did_change(*this);
 }
 
 void ViewImplementation::update_camera_capture()
@@ -4176,6 +4329,7 @@ void ViewImplementation::update_camera_capture()
         return IterationDecision::Continue;
     });
     m_tab_indicators.set_active(TabIndicator::UsingCamera, capturing, MonotonicTime::now());
+    ExtensionTabs::view_did_change(*this);
 }
 
 void ViewImplementation::did_release_page(Badge<CanonicalTraversable>)
@@ -4296,11 +4450,13 @@ void ViewImplementation::update_zoom()
     traversable().for_each_hosting_page([&](WebContentPage& page) {
         page.async_set_zoom_level(m_zoom_level);
     });
+    ExtensionTabs::view_did_change(*this);
 }
 
 void ViewImplementation::apply_zoom_for_current_host()
 {
-    auto zoom_level = Application::settings().zoom_for_host(current_host_for_settings());
+    auto zoom_level = Application::settings().zoom_for_host(current_host_for_settings(), m_is_private);
+    m_zoom_level_of_host = zoom_level;
     if (zoom_level == m_zoom_level)
         return;
 
@@ -4324,7 +4480,8 @@ Gfx::IntRect ViewImplementation::rect_fitting_frame(Gfx::IntSize frame_size, Gfx
 void ViewImplementation::handle_resize()
 {
     page().async_set_viewport(viewport_size(), m_device_pixel_ratio, m_is_fullscreen);
-    update_remote_layer_fit();
+    if (m_page_host)
+        m_page_host->fit_of_view_changed({}, *this);
 
     // The page forwards its new size to the compositor once it has laid it out. Until then, scaling frames to fit needs
     // the compositor to keep presenting them whole at the size they were laid out for.
@@ -4594,6 +4751,7 @@ void ViewImplementation::set_loading_state(bool is_loading)
         m_finished_loading_time = MonotonicTime::now();
     if (on_loading_state_change)
         on_loading_state_change(is_loading);
+    ExtensionTabs::view_did_change(*this);
 }
 
 void ViewImplementation::run_webdriver_content_command(u64 command_id, Web::WebDriver::SessionBrowsingContext browsing_context, String const& name, JsonValue payload, Vector<String> arguments)
@@ -4819,6 +4977,9 @@ void ViewImplementation::prepare_page_for_navigable(WebContentPage& page)
     if (auto focused_navigable_id = traversable().focused_navigable_id(); focused_navigable_id.has_value())
         page.async_set_focused_navigable(*focused_navigable_id);
     page.async_set_document_cookie_version_buffer(m_document_cookie_version_buffer);
+    // NB: Nothing ever renders a background page, in any process that hosts its documents.
+    if (m_is_extension_background_page)
+        page.async_set_page_is_never_rendered(true);
     if (m_debugger_is_attached)
         page.async_attach_debugger();
     // The page's sound plays while it hosts the tab's documents, unless the tab is muted.
@@ -4841,9 +5002,17 @@ void ViewImplementation::prepare_page_for_tab(WebContentPage& page)
     page.async_set_window_handle(m_window_handle);
     if (m_is_extension_background_page)
         page.async_set_top_level_traversable_is_closable_by_script(false);
-    if (m_is_extension_popup)
-        page.async_set_is_extension_popup(true);
+    if (m_is_extension_background_page)
+        page.async_set_extension_view(Web::WebExtensions::ExtensionViewType::BackgroundPage, {}, ExtensionTabs::window_id_of(*this));
+    else if (m_extension_sidebar_window.has_value())
+        page.async_set_extension_view(Web::WebExtensions::ExtensionViewType::Sidebar, {}, m_extension_sidebar_window);
+    else if (m_is_extension_popup)
+        page.async_set_extension_view(Web::WebExtensions::ExtensionViewType::Popup, {}, ExtensionTabs::window_id_of(*this));
+    else if (ExtensionTabs::is_tab(*this))
+        page.async_set_extension_view(Web::WebExtensions::ExtensionViewType::Tab, view_id(), ExtensionTabs::window_id_of(*this));
     Application::the().update_compositor_context_scales_frames_to_fit(page.compositor_context_id(), m_scales_frames_to_fit);
+    if (m_page_host)
+        m_page_host->view_prepared_page({}, page);
     page.async_set_viewport(viewport_size(), m_device_pixel_ratio, m_is_fullscreen);
     Application::the().update_compositor_viewport(page.compositor_context_id(), viewport_size().to_type<int>(), m_device_pixel_ratio);
 }
@@ -4912,9 +5081,8 @@ void ViewImplementation::display_page_changed(RefPtr<WebContentPage> previous_pa
 
     auto compositor_context_id = page.compositor_context_id();
     Application::the().update_compositor_context_scales_frames_to_fit(compositor_context_id, m_scales_frames_to_fit);
-    // The remote layer goes on showing the outgoing page's last frame until the page presents its first one.
-    if (m_remote_layer_id.has_value())
-        Application::the().show_context_in_remote_layer(*m_remote_layer_id, compositor_context_id);
+    if (m_page_host)
+        m_page_host->display_page_of_view_changed({}, *this);
     Application::the().update_compositor_viewport(compositor_context_id, viewport_size().to_type<int>(), m_device_pixel_ratio);
     Application::the().update_compositor_context_visibility(compositor_context_id, traversable().system_visibility_state());
     Application::the().update_compositor_context_presents_from_cpu_memory(compositor_context_id, m_presents_from_cpu_memory);
@@ -5146,6 +5314,7 @@ void ViewImplementation::did_close_browsing_context(Badge<WebContentPage>)
 
 void ViewImplementation::finish_closing_browsing_context()
 {
+    ExtensionIdentity::view_will_close(*this);
     discard_webdriver_input_commands();
     reject_pending_selection_requests();
 
@@ -5157,9 +5326,9 @@ void ViewImplementation::finish_closing_browsing_context()
 
     auto window_handle = move(m_window_handle);
 
-    // Headless views retain their closed children. Remove the view from routing immediately so a command racing
-    // with the close cannot reach the closed page.
+    // Both a headless parent and the UI can retain a closed view. Stop routing commands to it immediately.
     all_views().remove(m_view_id);
+    did_unregister_view_id();
     traversable().discard_pending_host();
     traversable().discard_representing_pages();
 
@@ -5584,6 +5753,7 @@ NonnullRefPtr<Core::Promise<Empty>> ViewImplementation::reset_state_for_testing(
     // automatic rendering before acknowledging the reset.
     traversable().append_history_queue_steps([this](NonnullRefPtr<Core::Promise<Empty>> promise) {
         m_pending_test_state_reset_queue_promise = move(promise);
+        select_dropdown_closed(m_select_dropdown_request_id, {});
         page().reset_state_for_testing();
     });
     return *m_pending_test_state_reset;
@@ -5886,18 +6056,18 @@ Optional<String> ViewImplementation::crash_report_website() const
 
 bool ViewImplementation::force_dark_enabled() const
 {
-    return Application::settings().force_dark_for_host(current_host_for_settings());
+    return Application::settings().force_dark_for_host(current_host_for_settings(), m_is_private);
 }
 
 bool ViewImplementation::can_set_force_dark() const
 {
-    return m_is_private == IsPrivate::No && !current_host_for_settings().is_empty();
+    return !current_host_for_settings().is_empty();
 }
 
 void ViewImplementation::set_force_dark_enabled(bool enabled)
 {
     if (can_set_force_dark())
-        Application::settings().set_force_dark_for_host(current_host_for_settings(), enabled);
+        Application::settings().set_force_dark_for_host(current_host_for_settings(), enabled, m_is_private);
 }
 
 String ViewImplementation::current_host_for_settings() const
@@ -5915,7 +6085,8 @@ void ViewImplementation::languages_changed()
 
 void ViewImplementation::content_settings_changed()
 {
-    apply_zoom_for_current_host();
+    if (Application::settings().zoom_for_host(current_host_for_settings(), m_is_private) != m_zoom_level_of_host)
+        apply_zoom_for_current_host();
     did_change_state();
 
     // The page displaying the tab, and any page chosen to host its next document, host the tab's traversable.
@@ -5928,7 +6099,7 @@ void ViewImplementation::content_settings_changed()
 // tab's own: what applies to the host of the tab's top-level document.
 void ViewImplementation::send_force_dark_to_embedded_page(WebContentPage& page) const
 {
-    page.async_set_force_dark_for_local_roots(Application::settings().force_dark_for_host(current_host_for_settings()));
+    page.async_set_force_dark_for_local_roots(Application::settings().force_dark_for_host(current_host_for_settings(), m_is_private));
 }
 
 void ViewImplementation::send_force_dark_to_embedded_pages() const
@@ -5958,6 +6129,11 @@ void ViewImplementation::permission_settings_changed(Web::Permissions::Permissio
 void ViewImplementation::global_privacy_control_changed()
 {
     traversable().for_each_hosting_page(send_global_privacy_control);
+}
+
+void ViewImplementation::network_prediction_changed()
+{
+    traversable().for_each_hosting_page(send_network_prediction_enabled);
 }
 
 void ViewImplementation::config_variable_changed(ConfigVariableID id)
@@ -6396,11 +6572,18 @@ NonnullRefPtr<Core::Promise<String>> ViewImplementation::request_internal_page_i
     return promise;
 }
 
-void ViewImplementation::did_receive_internal_page_info(Badge<WebContentPage>, PageInfoType, Optional<Core::AnonymousBuffer> const& info)
+void ViewImplementation::did_receive_internal_page_info(Badge<WebContentPage>, PageInfoType, Optional<IPC::BufferCopiedOnReceipt> const& info)
 {
     // A renderer answers a page info request; any other page info it sends is misbehavior.
     if (!m_pending_info_request) {
         page().client().did_misbehave("did_get_internal_page_info"sv, "no page info was requested"sv);
+        return;
+    }
+
+    if (info.has_value() && !info->is_valid()) {
+        // The renderer sent no buffer, or one that this process could not copy.
+        m_pending_info_request->reject(Error::from_string_literal("Unable to copy the page info"));
+        m_pending_info_request = nullptr;
         return;
     }
 
@@ -6431,10 +6614,11 @@ ErrorOr<LexicalPath> ViewImplementation::dump_gc_graph()
     return path;
 }
 
-void ViewImplementation::send_context_menu_request(ContextMenuRequest request, Gfx::IntPoint content_position)
+void ViewImplementation::send_context_menu_request(ContextMenuRequest request, Gfx::IntPoint content_position, Optional<String> const& selected_text, Optional<Web::PageId> selection_page)
 {
     request.widget_position = to_widget_position(content_position);
     request.can_inspect_element = static_cast<bool>(on_inspect_element_request);
+    request.extension_menus = ExtensionMenus::menus_for(*this, request, selected_text, selection_page);
     did_request_context_menu(move(request));
 }
 
@@ -6503,7 +6687,7 @@ void ViewImplementation::request_context_menu_dictionary_lookup(Function<void(Op
         return;
     }
 
-    selected_text_for_dictionary_lookup()->when_resolved([on_complete = move(on_complete)](auto& lookup) mutable {
+    request_dictionary_lookup({})->when_resolved([on_complete = move(on_complete)](auto& lookup) mutable {
         on_complete(lookup);
     });
 }
@@ -6519,9 +6703,8 @@ void ViewImplementation::reject_pending_selection_requests()
     };
 
     reject_requests(m_pending_selected_text_requests);
-    reject_requests(m_pending_selected_text_for_lookup_requests);
-    reject_requests(m_pending_select_word_for_dictionary_lookup_requests);
-    reject_requests(m_pending_cut_selected_text_requests);
+    reject_requests(m_pending_dictionary_lookup_requests);
+    m_selection_request_pages.clear();
 }
 
 SpellChecker::DocumentTag ViewImplementation::spell_document_tag()
@@ -6737,18 +6920,21 @@ void ViewImplementation::did_request_page_context_menu(Badge<WebContentPage>, We
     update_context_menu_misspelling(move(misspelled_word), [weak_this, request_id, content_position, for_input_events_target, makes_link_to_highlight] {
         if (!weak_this || request_id != weak_this->m_context_menu_request_id)
             return;
-        weak_this->request_context_menu_dictionary_lookup([weak_this, request_id, content_position, for_input_events_target, makes_link_to_highlight](auto const& lookup) {
+        // NB: The selected text that extensions see is from the page that the request for it went to, not the page that
+        //     is focused when the answer arrives.
+        auto lookup_page = weak_this->focused_navigable_host().id();
+        weak_this->request_context_menu_dictionary_lookup([weak_this, request_id, content_position, for_input_events_target, makes_link_to_highlight, lookup_page](auto const& lookup) {
             if (!weak_this || request_id != weak_this->m_context_menu_request_id)
                 return;
 
-            auto open_menu = [weak_this, request_id, content_position, for_input_events_target, lookup, makes_link_to_highlight](Optional<String> selected_text) {
+            auto open_menu = [weak_this, request_id, content_position, for_input_events_target, lookup, makes_link_to_highlight](Optional<String> selected_text, Web::PageId selection_page) {
                 if (!weak_this || request_id != weak_this->m_context_menu_request_id)
                     return;
 
                 ContextMenuRequest request;
                 request.kind = ContextMenuKind::Page;
                 request.is_editable = for_input_events_target == Web::ContextMenuForInputEventsTarget::Yes;
-                request.selected_text = move(selected_text);
+                request.selected_text = selected_text;
                 request.dictionary_lookup = lookup;
                 if (lookup.has_value() && weak_this->on_request_dictionary_lookup)
                     request.dictionary_lookup_position = weak_this->to_widget_position(lookup->baseline_origin.value_or(content_position));
@@ -6757,16 +6943,17 @@ void ViewImplementation::did_request_page_context_menu(Badge<WebContentPage>, We
                 request.misspelled_word = weak_this->m_context_menu_misspelled_word;
                 request.spelling_guesses = weak_this->m_spelling_guesses;
                 request.makes_link_to_highlight = makes_link_to_highlight;
-                weak_this->send_context_menu_request(move(request), content_position);
+                weak_this->send_context_menu_request(move(request), content_position, selected_text, selection_page);
             };
 
             if (lookup.has_value()) {
-                open_menu(lookup->text);
+                open_menu(lookup->text, lookup_page);
                 return;
             }
 
-            weak_this->selected_text_with_whitespace_collapsed()->when_resolved([open_menu = move(open_menu)](auto& selected_text) mutable {
-                open_menu(selected_text);
+            auto selection_page = weak_this->focused_navigable_host().id();
+            weak_this->selected_text_with_whitespace_collapsed()->when_resolved([open_menu = move(open_menu), selection_page](auto& selected_text) mutable {
+                open_menu(selected_text, selection_page);
             });
         });
     });
@@ -6784,11 +6971,12 @@ static ByteString compute_context_download_referrer(Web::HTML::PreparedNavigatio
     return {};
 }
 
-void ViewImplementation::did_request_link_context_menu(Badge<WebContentPage>, Gfx::IntPoint content_position, Web::HTML::PreparedNavigationDescriptor navigation, Optional<u64> text_fragment_generation_id)
+void ViewImplementation::did_request_link_context_menu(Badge<WebContentPage>, WebContentPage& requesting_page, Gfx::IntPoint content_position, Web::HTML::PreparedNavigationDescriptor navigation, Optional<u64> text_fragment_generation_id)
 {
     request_text_fragment_url(text_fragment_generation_id);
     prepare_inspect_element(content_position);
-    ++m_context_menu_request_id;
+
+    auto request_id = ++m_context_menu_request_id;
 
     m_context_link_url = navigation.url;
     m_context_link_referrer = compute_context_download_referrer(navigation);
@@ -6797,7 +6985,21 @@ void ViewImplementation::did_request_link_context_menu(Badge<WebContentPage>, Gf
     request.kind = ContextMenuKind::Link;
     request.link_navigation = move(navigation);
     request.makes_link_to_highlight = text_fragment_generation_id.has_value();
-    send_context_menu_request(move(request), content_position);
+    // NB: Extensions see the text that is selected in a link too, while the menu of the link itself does not offer it.
+    //     The menu waits for it only if an extension may show an item for it, and only from the page that asked for the
+    //     menu, which holds the link.
+    if (!ExtensionMenus::shows_selection_items(*this) || &focused_navigable_host() != &requesting_page) {
+        send_context_menu_request(move(request), content_position);
+        return;
+    }
+    auto open_menu = [weak_this = make_weak_ptr(), request_id, request = move(request), content_position, selection_page = requesting_page.id()](Optional<String> selected_text) mutable {
+        if (!weak_this || request_id != weak_this->m_context_menu_request_id)
+            return;
+        weak_this->send_context_menu_request(move(request), content_position, selected_text, selection_page);
+    };
+    selected_text_with_whitespace_collapsed()
+        ->when_resolved([open_menu](auto& selected_text) mutable { open_menu(selected_text); })
+        .when_rejected([open_menu](auto&) mutable { open_menu({}); });
 }
 
 void ViewImplementation::download_url(URL::URL const& url, PromptForPath prompt_for_path, Optional<String> const& image_mime_type)
@@ -6925,13 +7127,12 @@ void ViewImplementation::request_close_preflight(Function<void(bool)> on_complet
     auto request_id = m_next_close_preflight_request_id++;
     auto page_id = page().id();
     m_pending_close_preflight_requests.set(request_id, { page_id, move(on_complete) });
-    page().async_request_close_preflight(request_id);
-}
-
-void ViewImplementation::did_complete_close_preflight(Badge<WebContentPage>, u64 request_id, bool approved)
-{
-    if (auto request = m_pending_close_preflight_requests.take(request_id); request.has_value())
-        request->on_complete(approved);
+    traversable().request_close_preflight([weak_this = make_weak_ptr(), request_id](bool approved) {
+        if (!weak_this)
+            return;
+        if (auto request = weak_this->m_pending_close_preflight_requests.take(request_id); request.has_value())
+            request->on_complete(approved);
+    });
 }
 
 Function<void()> ViewImplementation::prepare_for_close_without_prompting()

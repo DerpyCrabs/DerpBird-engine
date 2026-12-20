@@ -23,7 +23,7 @@ use libcompositing_rust::ipc_types::{
 use libgfx_rust::font::FontHandle;
 use libgfx_rust::image_frame::ImageFrameHandle;
 use libipc_rust::cpp_connection::{FfiThreadSafeMessagePoster, ThreadSafeMessagePoster};
-use libipc_rust::wire::{EndpointMessage, File};
+use libipc_rust::wire::EndpointMessage;
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::marker::PhantomData;
@@ -169,22 +169,22 @@ impl CompositorPoster {
         let descriptor = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(buffer.descriptor) };
         #[cfg(windows)]
         // SAFETY: C++ hands over a descriptor of its own.
-        let descriptor = libipc_rust::transport_windows::OwnedDescriptor::from(unsafe {
+        let descriptor = unsafe {
             <std::os::windows::io::OwnedHandle as std::os::windows::io::FromRawHandle>::from_raw_handle(
                 buffer.descriptor,
             )
-        });
+        };
         Some(Core_AnonymousBuffer {
-            shared_memory: Some((size as u64, File(descriptor))),
+            shared_memory: Some((size as u64, descriptor)),
         })
     }
 
-    /// Stages `fonts` and `image_frames` for the rasterization `token` names into `target_bitmap`, a shareable
-    /// `Gfx::Bitmap`, and answers whether the compositor could still be reached.
+    /// Stages `fonts` and `image_frames` for the rasterization `token` names, into `target_bitmap`, a shareable
+    /// `Gfx::Bitmap`, unless it is null for a snapshot, and answers whether the compositor could still be reached.
     ///
     /// # Safety
     ///
-    /// `target_bitmap` must be live for the call.
+    /// `target_bitmap` must be null or live for the call.
     pub(crate) unsafe fn stage_rasterization(
         &self,
         token: u64,
@@ -195,7 +195,7 @@ impl CompositorPoster {
         let fonts: Vec<*const c_void> = fonts.iter().map(FontHandle::as_raw).collect();
         let image_frames: Vec<*const c_void> = image_frames.iter().map(ImageFrameHandle::as_raw).collect();
         // SAFETY: This holds a reference to the poster, the handles keep the fonts and frames live for the call, in
-        // which C++ takes references of its own, and the caller keeps the bitmap live for it.
+        // which C++ takes references of its own, and the caller keeps any bitmap live for it.
         unsafe {
             web_compositor_stage_rasterization(
                 self.0.as_cpp_poster(),

@@ -6,6 +6,7 @@
 #include <LibTest/TestCase.h>
 #include <LibWebView/HeadlessWebView.h>
 #include <LibWebView/Utilities.h>
+#define DERPBIRD_AUTOMATION_IN_PROCESS 1
 #include <UI/Qt/DerpBirdAutomation.h>
 #include <UI/Qt/DerpBirdDevToolsSession.h>
 #include <QCoreApplication>

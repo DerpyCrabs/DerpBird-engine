@@ -33,6 +33,7 @@ pub(in crate::css::style) use rule_versions::RuleVersionPages;
 mod sheet_occurrences;
 mod staging;
 mod user_agent;
+use super::super::element_declarations::ElementDeclarations;
 use crate::css::declaration_block::DeclarationEntry;
 use crate::css::declaration_block::{DeclarationBlockHeader, SharedDeclarationBlock};
 pub use identities::*;
@@ -233,9 +234,37 @@ type WrittenValueChecks = super::pipeline::compute::WrittenValueChecks;
 /// allocation the block holds: whether any declaration may move layout geometry, then the checks
 /// of each longhand's written value, parallel to the block's values. It depends on the block's
 /// content alone, so every engine publishing the block shares it.
-pub(crate) struct BlockCascadeData {
+#[repr(C)]
+pub struct BlockCascadeData {
     length: u32,
     may_affect_layout_geometry: bool,
+}
+
+impl BlockCascadeData {
+    pub(crate) fn may_affect_layout_geometry(&self) -> bool {
+        self.may_affect_layout_geometry
+    }
+}
+
+/// Compile-time layout matching [`BlockCascadeData`] followed by `N` [`WrittenValueChecks`].
+#[repr(C)]
+pub struct StaticBlockCascadeData<const N: usize> {
+    pub(crate) header: BlockCascadeData,
+    #[allow(dead_code, reason = "read through the header, which the checks follow")]
+    checks: [WrittenValueChecks; N],
+}
+
+impl<const N: usize> StaticBlockCascadeData<N> {
+    pub const fn new(may_affect_layout_geometry: bool, checks: [WrittenValueChecks; N]) -> Self {
+        assert!(N <= u32::MAX as usize);
+        Self {
+            header: BlockCascadeData {
+                length: N as u32,
+                may_affect_layout_geometry,
+            },
+            checks,
+        }
+    }
 }
 
 const _: () = assert!(size_of::<BlockCascadeData>() == 8);
@@ -253,7 +282,7 @@ impl BlockCascadeData {
     }
 
     /// What the cascade reads of `block`.
-    pub(in crate::css::style) fn new(block: &DeclarationBlockHeader) -> std::ptr::NonNull<Self> {
+    pub(crate) fn new(block: &DeclarationBlockHeader) -> std::ptr::NonNull<Self> {
         let properties = block.properties();
         let length = properties.values().len();
         let may_affect_layout_geometry = !block.custom_properties().is_empty()
@@ -284,7 +313,7 @@ impl BlockCascadeData {
     }
 
     /// The checks of each longhand's written value.
-    pub(in crate::css::style) fn checks(&self) -> &[WrittenValueChecks] {
+    pub(crate) fn checks(&self) -> &[WrittenValueChecks] {
         // SAFETY: The allocation holds `length` checks after the header.
         unsafe {
             ak::slice_from_raw_parts(
@@ -380,6 +409,9 @@ impl PartialEq for RuleDeclarations {
     }
 }
 
+/// Sheets in cascade order. Most shadow trees can keep the whole list inline.
+pub(in crate::css::style) type ScopeSheets = smallvec::SmallVec<[SheetID; 4]>;
+
 /// The document's stylesheet program: identities, versions, order, and attachment.
 #[derive(Clone, Default)]
 pub struct RuleStore {
@@ -403,7 +435,7 @@ pub struct RuleStore {
     ///
     /// A constructed sheet commonly has thousands of attachments. Recovering one scope's sheets
     /// by scanning every sheet and every attachment would make adding those scopes quadratic.
-    sheets_by_scope: Column<Vec<SheetID>>,
+    sheets_by_scope: Column<ScopeSheets>,
     /// Qualified layer-name ranks in each tree scope. Important declarations reverse the rank
     /// through the cascade-priority operator rather than maintaining a second order.
     layer_ranks: Column<[Option<HashMap<CascadeLayerID, u32>>; 4]>,
@@ -466,9 +498,17 @@ impl RuleStore {
                 if !sizer.first_sight(std::ptr::from_ref(data)) {
                     return 0;
                 }
-                data.heap_bytes()
-                    + RetainedStyleValueData::slice_from_shared(block.properties().values()).heap_size(sizer)
-                    + RetainedStyleValueData::slice_from_shared(block.custom_properties().values()).heap_size(sizer)
+                let properties = RetainedStyleValueData::slice_from_shared(block.properties().values());
+                let custom_properties = RetainedStyleValueData::slice_from_shared(block.custom_properties().values());
+                if block.is_static() {
+                    // NB: A static block's cascade data and values are static data, not heap. Seeing the values
+                    //     keeps the other owners that hold them from counting them.
+                    for value in properties.iter().chain(custom_properties) {
+                        sizer.first_sight(value.pointer());
+                    }
+                    return 0;
+                }
+                data.heap_bytes() + properties.heap_size(sizer) + custom_properties.heap_size(sizer)
             })
             .sum::<usize>();
         blocks
@@ -508,8 +548,12 @@ impl RuleStore {
                 .flatten()
                 .map(OrderMaintenance::heap_size)
                 .sum::<usize>();
-        let sheets_by_scope =
-            self.sheets_by_scope.heap_size() + self.sheets_by_scope.iter().map(vec_bytes).sum::<usize>();
+        let sheets_by_scope = self.sheets_by_scope.heap_size()
+            + self
+                .sheets_by_scope
+                .iter()
+                .map(crate::heap_size::small_vec_bytes)
+                .sum::<usize>();
         let layer_ranks = self.layer_ranks.heap_size()
             + self
                 .layer_ranks
@@ -697,7 +741,7 @@ impl RuleStore {
     pub fn sheets_in_scope(&self, tree_scope: TreeScopeID) -> &[SheetID] {
         self.sheets_by_scope
             .get(tree_scope.0 as usize)
-            .map_or(&[], Vec::as_slice)
+            .map_or(&[], ScopeSheets::as_slice)
     }
 
     /// The tree scopes with sheets attached, the document first.
@@ -709,52 +753,13 @@ impl RuleStore {
             .map(|(index, _)| TreeScopeID(u32::try_from(index).expect("tree scope identity space exhausted")))
     }
 
-    pub(crate) fn set_sheets_in_scope(&mut self, tree_scope: TreeScopeID, sheets: Vec<SheetID>) {
+    pub(crate) fn set_sheets_in_scope(&mut self, tree_scope: TreeScopeID, sheets: ScopeSheets) {
         let index = tree_scope.0 as usize;
         self.sheet_order.ensure(index);
         self.sheets_by_scope.ensure(index);
         let previous_sheets = std::mem::replace(&mut self.sheets_by_scope[index], sheets);
 
-        // The sheets that stay keep their positions where they keep their order, so that a sheet
-        // arriving or leaving moves the rank of no other: only a reordering ranks them anew.
-        let previous: HashSet<SheetID> = previous_sheets.iter().copied().collect();
-        let current: HashSet<SheetID> = self.sheets_by_scope[index].iter().copied().collect();
-        let kept_before = previous_sheets.iter().filter(|sheet| current.contains(sheet));
-        let kept_after = self.sheets_by_scope[index]
-            .iter()
-            .filter(|sheet| previous.contains(sheet));
-        if self.sheet_order[index].is_some() && kept_before.eq(kept_after) {
-            let order = self.sheet_order[index].as_mut().expect("the scope has an order");
-            for sheet in previous_sheets.iter().filter(|sheet| !current.contains(sheet)) {
-                let attachments = &mut self.sheets[sheet.0 as usize].attachments;
-                if let Some(position) = attachments
-                    .iter()
-                    .position(|attachment| attachment.tree_scope == tree_scope)
-                {
-                    order.remove(attachments.remove(position).order);
-                }
-            }
-            let mut next: Option<OrderToken> = None;
-            for position in (0..self.sheets_by_scope[index].len()).rev() {
-                let sheet = self.sheets_by_scope[index][position];
-                let attachments = &mut self.sheets[sheet.0 as usize].attachments;
-                if previous.contains(&sheet) {
-                    next = attachments
-                        .iter()
-                        .find(|attachment| attachment.tree_scope == tree_scope)
-                        .map(|attachment| attachment.order);
-                    continue;
-                }
-                let token = match next {
-                    Some(before) => order.insert_before(before),
-                    None => order.insert_last(),
-                };
-                attachments.push(Attachment {
-                    tree_scope,
-                    order: token,
-                });
-                next = Some(token);
-            }
+        if self.try_update_sheet_order(tree_scope, &previous_sheets) {
             return;
         }
 
@@ -775,6 +780,54 @@ impl RuleStore {
         }
 
         self.sheet_order[index] = Some(order);
+    }
+
+    /// Keep the ranks of the sheets that stay in the same relative order.
+    /// A new scope, or one where those sheets moved, needs a fresh order.
+    fn try_update_sheet_order(&mut self, tree_scope: TreeScopeID, previous_sheets: &[SheetID]) -> bool {
+        let index = tree_scope.0 as usize;
+        let Some(order) = self.sheet_order[index].as_mut() else {
+            return false;
+        };
+        let sheets = &self.sheets_by_scope[index];
+        let previous: HashSet<SheetID> = previous_sheets.iter().copied().collect();
+        let current: HashSet<SheetID> = sheets.iter().copied().collect();
+        let kept_before = previous_sheets.iter().filter(|sheet| current.contains(sheet));
+        let kept_after = sheets.iter().filter(|sheet| previous.contains(sheet));
+        if kept_before.ne(kept_after) {
+            return false;
+        }
+
+        for sheet in previous_sheets.iter().filter(|sheet| !current.contains(sheet)) {
+            let attachments = &mut self.sheets[sheet.0 as usize].attachments;
+            if let Some(position) = attachments
+                .iter()
+                .position(|attachment| attachment.tree_scope == tree_scope)
+            {
+                order.remove(attachments.remove(position).order);
+            }
+        }
+        let mut next: Option<OrderToken> = None;
+        for &sheet in sheets.iter().rev() {
+            let attachments = &mut self.sheets[sheet.0 as usize].attachments;
+            if previous.contains(&sheet) {
+                next = attachments
+                    .iter()
+                    .find(|attachment| attachment.tree_scope == tree_scope)
+                    .map(|attachment| attachment.order);
+                continue;
+            }
+            let token = match next {
+                Some(before) => order.insert_before(before),
+                None => order.insert_last(),
+            };
+            attachments.push(Attachment {
+                tree_scope,
+                order: token,
+            });
+            next = Some(token);
+        }
+        true
     }
 
     // -- Rules -------------------------------------------------------------------------------
@@ -1341,12 +1394,12 @@ impl RuleStore {
             .is_some_and(|data| data.may_affect_layout_geometry)
     }
 
-    /// The checks of the values the rule's declarations were written with, parallel to them.
-    pub(in crate::css::style) fn written_value_checks_of(
-        &self,
-        rule: RuleID,
-    ) -> &[super::pipeline::compute::WrittenValueChecks] {
-        self.cascade_data_of(rule).map_or(&[], |data| data.checks())
+    /// The declarations, written values and prepared checks of a rule that supplied a winner.
+    pub(in crate::css::style) fn declarations_of(&self, rule: RuleID) -> ElementDeclarations<'_> {
+        let block = self
+            .block_of(rule)
+            .expect("a rule declaring a property holds its block");
+        ElementDeclarations::of_block(block)
     }
 
     pub(in crate::css::style) fn written_value_checks(

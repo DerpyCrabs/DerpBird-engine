@@ -14,10 +14,10 @@ use core::ptr::NonNull;
 
 use ak::{Span, Utf16String};
 use libjs_rust::api::{
-    Array, ConsoleClient, ConsoleClientMethods, ConsoleLogLevel, ConsolePrinterArguments, DEFAULT_ATTRIBUTES,
-    EmbedderCell, EmbedderClass, EmbedderValue, ErrorData, ErrorKind, ErrorType, Gc, MarkedVec, NativeFunction, Object,
-    PropertyAttributes, PropertyKey, ThrowCompletionOr, Trace, Utf16StringBuilder, Utf16View, Value, Vm,
-    new_object_environment,
+    Array, ConsoleClient, ConsoleClientMethods, ConsoleLogLevel, ConsolePrinterArguments, ConsoleTrace,
+    DEFAULT_ATTRIBUTES, EmbedderCell, EmbedderClass, EmbedderValue, ErrorData, ErrorKind, ErrorType, Gc, MarkedVec,
+    NativeFunction, Object, PropertyAttributes, PropertyKey, Realm, ThrowCompletionOr, Trace, Utf16StringBuilder,
+    Utf16View, Value, Vm, new_object_environment,
 };
 use libweb_rust::dom::node_class::NodeClassId;
 
@@ -25,14 +25,17 @@ use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::dom_node::{DomNode, hook_exception, wrap_node_in_realm};
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::global_object::realm_window_associated_document;
-use crate::bindings::interface::with_temporary_execution_context;
+use crate::bindings::interface::{cell_from_abi, with_temporary_execution_context};
 use crate::bindings::world::with_call_context;
+use crate::dom::collection::nodes_of;
 use crate::dom::document::CppDocument;
+use crate::dom::node_list::NodeList;
 use crate::html::devtools_object_table::{
     DebuggerObjectProperties, DebuggerValue, LoggedObjects, OwnedObjectTable, PropertiesError, compact_text,
     preview_text,
 };
 use crate::html::running_scripts::run_a_classic_script;
+use crate::webdriver::bidi::marked_values;
 use crate::webdriver::json::{ErrorSlot, Json, JsonBuilder, JsonCloneSteps, JsonObject, json_clone_steps};
 use libweb_rust::dom::bindings::HookException;
 
@@ -66,6 +69,7 @@ unsafe extern "C" {
         document: *mut c_void,
         level: u8,
         destination: Destination,
+        location: Option<&StackFrame<'_>>,
         context: *mut c_void,
         arguments: JsonCloneSteps,
     );
@@ -90,11 +94,6 @@ unsafe extern "C" {
         on_text: unsafe extern "C" fn(*mut c_void, Span<'_, u8>),
     );
     fn web_html_devtools_console_inspected_node(document: *mut c_void) -> *mut c_void;
-    fn web_html_devtools_console_node_list_items(
-        node_list: *mut c_void,
-        context: *mut c_void,
-        append: unsafe extern "C" fn(*mut c_void, *mut c_void),
-    );
     fn web_dom_parent_node_query_selector(
         exception: *mut HookException,
         node: *mut c_void,
@@ -130,6 +129,10 @@ type DevToolsConsoleRef = Gc<EmbedderCell<DevToolsConsole>>;
 
 static DEVTOOLS_CONSOLE_CLIENT_METHODS: ConsoleClientMethods = ConsoleClientMethods {
     printer,
+    wants_table: |client| {
+        crate::webdriver::bidi::is_active("")
+            || devtools_console_of_client(client).is_some_and(|console| console.takes_messages())
+    },
     add_css_style_to_current_message: |_, _| {},
     report_exception,
     clear: |_| {},
@@ -157,7 +160,11 @@ fn devtools_console_of(document: *mut c_void) -> Option<DevToolsConsoleRef> {
 /// realm the console of the client belongs to.
 fn devtools_console_of_client(client: &ConsoleClient) -> Option<DevToolsConsoleRef> {
     let document = realm_window_associated_document(client.console().realm());
-    devtools_console_of(document).filter(|console| core::ptr::eq(console.client.as_ptr(), client))
+    devtools_console_of(document).filter(|console| {
+        core::ptr::eq(console.client.as_ptr(), client)
+            || !crate::bindings::realm_data::wrapper_world_of(Vm::of_this_thread(), client.console().realm())
+                .is_main_world()
+    })
 }
 
 fn utf8_of(text: Utf16View<'_>) -> String {
@@ -183,7 +190,13 @@ fn stack_frame<'a>(
 }
 
 impl DevToolsConsole {
-    fn send_log(&self, level: ConsoleLogLevel, destination: Destination, arguments: Vec<Json>) {
+    fn send_log(
+        &self,
+        level: ConsoleLogLevel,
+        destination: Destination,
+        arguments: Vec<Json>,
+        location: Option<&StackFrame<'_>>,
+    ) {
         let mut arguments = Some(Json::Array(arguments));
         let mut append_arguments = |builder: &JsonBuilder, _: &ErrorSlot| {
             if let Some(arguments) = arguments.take() {
@@ -194,7 +207,46 @@ impl DevToolsConsole {
         let (context, steps) = json_clone_steps(&mut append_arguments);
         // SAFETY: The document is live, and the steps outlive the call.
         unsafe {
-            web_html_devtools_console_send_log(self.document.as_ptr(), level as u8, destination, context, steps);
+            web_html_devtools_console_send_log(
+                self.document.as_ptr(),
+                level as u8,
+                destination,
+                location,
+                context,
+                steps,
+            );
+        }
+    }
+
+    fn send_trace(&self, trace: &ConsoleTrace) {
+        let strings: Vec<(String, Option<String>)> = trace
+            .stack
+            .iter()
+            .map(|frame| {
+                (
+                    utf8_of(Utf16View::of_string(&frame.function_name)),
+                    frame
+                        .source_file
+                        .as_ref()
+                        .map(|file| utf8_of(Utf16View::of_string(file))),
+                )
+            })
+            .collect();
+        let frames: Vec<StackFrame<'_>> = trace
+            .stack
+            .iter()
+            .zip(&strings)
+            .map(|(frame, (function, file))| stack_frame(Some(function), file.as_deref(), frame.line, frame.column))
+            .collect();
+        let label = utf8_of(Utf16View::of_string(&trace.label));
+        // SAFETY: The document is live, and the label and the frames are lent for the call.
+        unsafe {
+            web_html_devtools_console_send_trace(
+                self.document.as_ptr(),
+                Span::new(label.as_bytes()),
+                frames.as_ptr(),
+                frames.len(),
+            );
         }
     }
 
@@ -273,6 +325,70 @@ pub(crate) fn serialize_console_value(vm: &Vm, value: Value) -> Json {
     Json::String(console_text(vm, value))
 }
 
+pub(crate) fn attach_content_script_console(vm: &Vm, realm: Gc<Realm>) {
+    let console = realm.intrinsics().console_object(vm).console();
+    console.set_client(ConsoleClient::create(vm, console, &CONTENT_SCRIPT_CONSOLE_METHODS));
+}
+
+static CONTENT_SCRIPT_CONSOLE_METHODS: ConsoleClientMethods = ConsoleClientMethods {
+    printer: content_script_printer,
+    wants_table: |_| false,
+    add_css_style_to_current_message: |_, _| {},
+    report_exception,
+    clear: |_| {},
+    end_group,
+};
+
+fn content_script_printer<'vm>(
+    client: &ConsoleClient,
+    vm: &'vm Vm,
+    level: ConsoleLogLevel,
+    arguments: ConsolePrinterArguments<'vm>,
+) -> ThrowCompletionOr<Value> {
+    let Some(console) = devtools_console_of_client(client) else {
+        return Ok(Value::UNDEFINED);
+    };
+    let arguments = match arguments {
+        ConsolePrinterArguments::Values(values) => values
+            .values()
+            .iter()
+            .take(100)
+            .map(|&value| {
+                // FIXME: Give isolated worlds their own object tables for live previews.
+                if value.is_object() {
+                    Json::string(value.as_object().class().class_name())
+                } else {
+                    serialize_console_value(vm, value)
+                }
+            })
+            .collect(),
+        ConsolePrinterArguments::Group(group) => vec![Json::String(Utf16View::of_string(&group.label).to_wtf8())],
+        ConsolePrinterArguments::Trace(trace) => {
+            console.send_trace(&trace);
+            return Ok(Value::UNDEFINED);
+        }
+    };
+    let range = vm.innermost_source_range();
+    let filename = range
+        .as_ref()
+        .map(|range| utf8_of(Utf16View::of_string(range.filename())));
+    let location = range.as_ref().map(|range| {
+        stack_frame(
+            None,
+            filename.as_deref(),
+            Some(range.start.line as usize),
+            Some(range.start.column as usize),
+        )
+    });
+    let level = if level == ConsoleLogLevel::Table {
+        ConsoleLogLevel::Log
+    } else {
+        level
+    };
+    console.send_log(level, Destination::BufferAndClient, arguments, location.as_ref());
+    Ok(Value::UNDEFINED)
+}
+
 // 2.3. Printer(logLevel, args[, options]), https://console.spec.whatwg.org/#printer
 fn printer<'vm>(
     client: &ConsoleClient,
@@ -285,37 +401,8 @@ fn printer<'vm>(
     let argument_values = match arguments {
         ConsolePrinterArguments::Trace(trace) => {
             crate::html::debug_output::output_debug_message(log_level, Utf16View::of_string(&trace.label));
-            let Some(devtools_console) = devtools_console else {
-                return Ok(Value::UNDEFINED);
-            };
-            let strings: Vec<(String, Option<String>)> = trace
-                .stack
-                .iter()
-                .map(|frame| {
-                    (
-                        utf8_of(Utf16View::of_string(&frame.function_name)),
-                        frame
-                            .source_file
-                            .as_ref()
-                            .map(|file| utf8_of(Utf16View::of_string(file))),
-                    )
-                })
-                .collect();
-            let frames: Vec<StackFrame<'_>> = trace
-                .stack
-                .iter()
-                .zip(&strings)
-                .map(|(frame, (function, file))| stack_frame(Some(function), file.as_deref(), frame.line, frame.column))
-                .collect();
-            let label = utf8_of(Utf16View::of_string(&trace.label));
-            // SAFETY: The document is live, and the label and the frames are lent for the call.
-            unsafe {
-                web_html_devtools_console_send_trace(
-                    devtools_console.document.as_ptr(),
-                    Span::new(label.as_bytes()),
-                    frames.as_ptr(),
-                    frames.len(),
-                );
+            if let Some(devtools_console) = devtools_console {
+                devtools_console.send_trace(&trace);
             }
             return Ok(Value::UNDEFINED);
         }
@@ -323,13 +410,14 @@ fn printer<'vm>(
             crate::html::debug_output::output_debug_message(log_level, Utf16View::of_string(&group.label));
             if let Some(devtools_console) = devtools_console {
                 let label = Utf16View::of_string(&group.label).to_wtf8();
-                devtools_console.send_log(log_level, Destination::BufferAndClient, vec![Json::String(label)]);
+                devtools_console.send_log(log_level, Destination::BufferAndClient, vec![Json::String(label)], None);
             }
             return Ok(Value::UNDEFINED);
         }
         ConsolePrinterArguments::Values(values) => values,
     };
     let values = argument_values.values();
+    let is_table = log_level == ConsoleLogLevel::Table && values.first().is_some_and(|value| value.is_object());
 
     const MAX_OUTPUT_LENGTH: usize = 8192;
     const MAX_ARGUMENT_COUNT: usize = 100;
@@ -356,7 +444,9 @@ fn printer<'vm>(
         let utf16_view = Utf16View::of_string(&utf16_text);
         let text_length = utf16_view.length_in_code_units();
         output_builder.append(utf16_view.substring_view(0, text_length.min(remaining)));
-        if value.is_object() && element_summary(value).is_none() {
+        if is_table {
+            buffered_arguments.push(Json::string("Object"));
+        } else if value.is_object() && element_summary(value).is_none() {
             buffered_arguments.push(Json::string(value.as_object().class().class_name()));
         } else {
             buffered_arguments.push(serialized);
@@ -374,14 +464,12 @@ fn printer<'vm>(
         return Ok(Value::UNDEFINED);
     };
 
-    // The console hands a table over as the one object that holds its rows and columns.
-    let is_table = log_level == ConsoleLogLevel::Table && values.first().is_some_and(|value| value.is_object());
-
     // The history keeps primitive values and object summaries, without retaining objects or their properties.
     devtools_console.send_log(
         if is_table { ConsoleLogLevel::Log } else { log_level },
         Destination::BufferOnly,
         buffered_arguments,
+        None,
     );
 
     // A DevTools client that takes the messages gets grips for the objects instead, which it may expand.
@@ -396,7 +484,7 @@ fn printer<'vm>(
     } else {
         devtools_console.logged_objects.serialize_message_arguments(vm, &values)
     };
-    devtools_console.send_log(log_level, Destination::ClientOnly, serialized_arguments);
+    devtools_console.send_log(log_level, Destination::ClientOnly, serialized_arguments, None);
     Ok(Value::UNDEFINED)
 }
 
@@ -566,19 +654,13 @@ fn query_selector_function(vm: &Vm, console: &DevToolsConsoleRef) -> ThrowComple
 
 // $$(selector, element), equivalent to `(element || document).querySelectorAll(selector)`
 fn query_selector_all_function(vm: &Vm, console: &DevToolsConsoleRef) -> ThrowCompletionOr<Value> {
-    unsafe extern "C" fn append(nodes: *mut c_void, node: *mut c_void) {
-        // SAFETY: nodes is the list of the caller, and LibWeb appends live nodes, which the node list keeps alive.
-        unsafe { (*nodes.cast::<Vec<*mut c_void>>()).push(node) };
-    }
-
     let console = this_console(vm, *console)?;
     let node_list = query_selector(vm, &console, true)?;
-    let mut nodes: Vec<*mut c_void> = Vec::new();
-    // SAFETY: The node list is live, and the list of nodes outlives the call.
-    unsafe { web_html_devtools_console_node_list_items(node_list, (&raw mut nodes).cast(), append) };
+    // SAFETY: LibWeb returns the live cell of a NodeList where the call completed normally.
+    let node_list = unsafe { cell_from_abi::<NodeList>(node_list) };
     let wrapped_nodes = MarkedVec::new(vm);
-    for node in nodes {
-        wrapped_nodes.push(wrap_node(&console, node));
+    for node in marked_values(&nodes_of(vm, node_list.collection())) {
+        wrapped_nodes.push(wrap_node(&console, node.as_ptr()));
     }
     let realm = console.binding_object.shape().realm();
     Ok(Value::from_object(Array::create_from_list(vm, realm, &wrapped_nodes)))

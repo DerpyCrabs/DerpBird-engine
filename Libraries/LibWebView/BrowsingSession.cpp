@@ -6,9 +6,11 @@
 
 #include <LibFetch/Fetch/Engine/FetchExecutor.h>
 #include <LibURL/URL.h>
+#include <LibWebView/Application.h>
 #include <LibWebView/BlobURLStore.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/CookieJar.h>
+#include <LibWebView/ExtensionDownloads.h>
 #include <LibWebView/FetchController.h>
 #include <LibWebView/FileSystemStore.h>
 #include <LibWebView/HSTSStore.h>
@@ -76,6 +78,12 @@ BrowsingSession::~BrowsingSession()
 {
     if (on_derpbird_values_close)
         on_derpbird_values_close();
+    // A session that a reset replaced outlives it until its views are gone, and the overrides by then are the new one's.
+    if (m_is_private == IsPrivate::Yes && Application::is_initialized()) {
+        if (!Application::the().another_private_session_is_current(*this))
+            Application::settings().forget_private_host_settings();
+        ExtensionDownloads::private_session_did_end(m_id);
+    }
     if (fetch_executor)
         fetch_executor->shutdown();
     IndexedDBRegistry::the().remove_session(m_id);

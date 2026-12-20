@@ -20,8 +20,13 @@ use std::time::Instant;
 use libgc_api::Trace;
 use libgc_api::WeakImpl;
 
+use crate::css::state_invalidation::invalidate_after_default_state_change;
 use crate::dom::attributes::set_an_attribute_value;
-use crate::dom::element::Element;
+use crate::dom::collection;
+use crate::dom::collection::CollectionCell;
+use crate::dom::collection::CollectionFilter;
+use crate::dom::collection::cached_collection;
+use crate::dom::element::as_element;
 use crate::dom::element_core::FORM_CONSTRUCTING_ENTRY_LIST;
 use crate::dom::element_core::FORM_FIRING_SUBMISSION_EVENTS;
 use crate::dom::element_core::FORM_LOCKED_FOR_RESET;
@@ -60,7 +65,6 @@ use crate::dom::slots::NodeListField;
 use crate::dom::strings::BorrowedString;
 use crate::dom::strings::StringField;
 use crate::dom::strings::units_equal;
-use crate::dom::strings::units_equal_ascii;
 use crate::dom::trace::WrappableMember;
 use crate::html::constraint_validation::is_candidate_for_constraint_validation;
 use crate::html::constraint_validation::satisfies_its_constraints;
@@ -77,22 +81,15 @@ use crate::html::form_owner::reset_form_owner;
 use crate::html::form_submission;
 use crate::html::html_element;
 use crate::html::input_state;
+use crate::html::navigable::UserNavigationInvolvement;
 use crate::html::option::first_ancestor_of_class;
 use crate::html::presentational_hints::attribute_in_no_namespace;
-use crate::html::presentational_hints::equals_ignoring_case;
 use crate::html::presentational_hints::has_attribute;
 use crate::html::select;
+use crate::html::text_control;
 use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!(without_host);
-
-/// The user navigation involvement "activation", as HTML::UserNavigationInvolvement numbers it.
-/// https://html.spec.whatwg.org/multipage/browsing-the-web.html#uni-activation
-pub(crate) const USER_NAVIGATION_INVOLVEMENT_ACTIVATION: u8 = 1;
-
-/// The user navigation involvement "none", as HTML::UserNavigationInvolvement numbers it.
-/// https://html.spec.whatwg.org/multipage/browsing-the-web.html#uni-none
-pub(crate) const USER_NAVIGATION_INVOLVEMENT_NONE: u8 = 2;
 
 /// The states of the method attribute, as FormControlInfrastructure.h numbers them.
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#attr-fs-method
@@ -163,8 +160,6 @@ impl PastNamesField {
 pub struct FormCore {
     /// The DOMTokenList of the relList IDL attribute, from the first time it is read.
     rel_list: WrappableMember,
-    /// The HTMLFormControlsCollection of the elements IDL attribute, from the first time it is read.
-    elements: WrappableMember,
     /// Whether default_button_for_style was set yet.
     #[gc(untraced = "a flag holds no cells")]
     default_button_for_style_initialized: Cell<bool>,
@@ -186,7 +181,6 @@ impl RustPayload for FormCore {
     fn new() -> Self {
         Self {
             rel_list: WrappableMember::null(),
-            elements: WrappableMember::null(),
             default_button_for_style_initialized: Cell::new(false),
             past_names: PastNamesField(Cell::new(core::ptr::null_mut())),
             default_button_for_style: Cell::new(None),
@@ -202,7 +196,7 @@ impl RustPayload for FormCore {
     }
 }
 
-const _: () = assert!(size_of::<FormCore>() == 40);
+const _: () = assert!(size_of::<FormCore>() == 32);
 
 /// The class of the form elements, whose state is a FormCore.
 pub(crate) static PAYLOAD: PayloadClass = payload_class::<FormCore>();
@@ -237,11 +231,6 @@ pub(super) fn planned_navigation(form: NodeRef) -> u64 {
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#planned-navigation
 pub(super) fn set_planned_navigation(form: NodeRef, task_id: u64) {
     form_core(form).planned_navigation.set(task_id);
-}
-
-/// `element` as an element, to read its attributes, for as long as `main_thread` is borrowed.
-pub(super) fn as_element<'a>(main_thread: &'a MainThread<'_>, element: NodeRef) -> Element<'a> {
-    element.read(main_thread).as_element().expect("the node is an element")
 }
 
 /// Whether `element` is an input element whose type attribute is in the Image Button state.
@@ -284,7 +273,7 @@ pub(super) fn collect_submittable_elements(form: NodeRef, list: &mut RootedNodes
 /// Whether `element` is one of the form controls that the elements collection of `form` has: a listed element whose
 /// form owner is `form`, but for input elements in the Image Button state.
 /// https://html.spec.whatwg.org/multipage/forms.html#dom-form-elements
-fn is_form_control(form: NodeRef, element: NodeRef) -> bool {
+pub(crate) fn is_form_control(form: NodeRef, element: NodeRef) -> bool {
     // The elements IDL attribute must return an HTMLFormControlsCollection rooted at the form element's root, whose
     // filter matches listed elements whose form owner is the form element, with the exception of input elements whose
     // type attribute is in the Image Button state, which must, for historical reasons, be excluded from this particular
@@ -293,9 +282,9 @@ fn is_form_control(form: NodeRef, element: NodeRef) -> bool {
 }
 
 /// The insertion steps of form elements.
-pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, form: NodeRef) {
+pub(crate) fn insertion_steps(_main_thread: &mut MainThread<'_>, form: NodeRef) {
     if form.is_connected() {
-        hooks::set_has_form_or_fieldset_element(main_thread, form.document());
+        form.document_core().set_has_form_or_fieldset_element();
     }
     let core = form_core(form);
     set_default_button_for_style(core, default_button(form));
@@ -338,7 +327,7 @@ pub(crate) fn attribute_change_steps(
     _value_changed: bool,
 ) {
     if name.namespace().is_none()
-        && units_equal_ascii(name.local_name().units(), "rel")
+        && name.local_name().raw_identity() == ak::fly_string_raw!("rel")
         && let Some(list) = form_core(form).rel_list.get()
     {
         hooks::dom_token_list_attribute_changed(main_thread, list);
@@ -352,13 +341,8 @@ pub(crate) fn implicitly_submit_form(main_thread: &mut MainThread<'_>, form: Nod
     // button has activation behavior and is not disabled, must cause the user agent to fire a click event at that
     // default button.
     if let Some(default_button) = default_button(form) {
-        if hooks::form_step(
-            main_thread,
-            default_button,
-            FormStep::HasActivationBehavior,
-            None,
-            false,
-        ) && !is_disabled_form_control(main_thread, default_button)
+        if element_steps::activation_behavior_of(main_thread, default_button).is_some()
+            && !is_disabled_form_control(main_thread, default_button)
         {
             html_element::click(main_thread, default_button);
         }
@@ -373,7 +357,7 @@ pub(crate) fn implicitly_submit_form(main_thread: &mut MainThread<'_>, form: Nod
     }
 
     // 2. Submit the form element from the form element itself with userInvolvement set to "activation".
-    submit_form(main_thread, form, form, false, USER_NAVIGATION_INVOLVEMENT_ACTIVATION);
+    submit_form(main_thread, form, form, false, UserNavigationInvolvement::Activation);
 }
 
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#field-that-blocks-implicit-submission
@@ -417,18 +401,17 @@ pub(crate) fn blocks_implicit_submission(type_state: u8) -> bool {
     )
 }
 
-/// The user navigation involvement of `event`, as HTML::UserNavigationInvolvement numbers it.
 /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#event-uni
-pub(crate) fn user_navigation_involvement(event: EventRef) -> u8 {
+pub(crate) fn user_navigation_involvement(event: EventRef) -> UserNavigationInvolvement {
     // For convenience at certain call sites, the user navigation involvement for an Event event is defined as follows:
     // 1. Assert: this algorithm is being called as part of an activation behavior definition.
     // 2. Assert: event's type is "click".
     // 3. If event's isTrusted is initialized to true, then return "activation".
     // 4. Return "none".
     if event.is_trusted() {
-        USER_NAVIGATION_INVOLVEMENT_ACTIVATION
+        UserNavigationInvolvement::Activation
     } else {
-        USER_NAVIGATION_INVOLVEMENT_NONE
+        UserNavigationInvolvement::None
     }
 }
 
@@ -440,13 +423,14 @@ fn no_validate_state(main_thread: &MainThread<'_>, element: NodeRef) -> bool {
     }
 
     // ..., and the element's formnovalidate attribute is present, ...
-    if has_attribute(as_element(main_thread, element), "formnovalidate") {
+    if has_attribute(as_element(main_thread, element), ak::fly_string_raw!("formnovalidate")) {
         return true;
     }
 
     // ... or if the element's form owner's novalidate attribute is present, ...
     // ... and false otherwise.
-    form_owner(element).is_some_and(|form| has_attribute(as_element(main_thread, form), "novalidate"))
+    form_owner(element)
+        .is_some_and(|form| has_attribute(as_element(main_thread, form), ak::fly_string_raw!("novalidate")))
 }
 
 /// The value of the attribute of `element` whose qualified name is `name`, where `element` is a submit button that has
@@ -454,7 +438,7 @@ fn no_validate_state(main_thread: &MainThread<'_>, element: NodeRef) -> bool {
 fn submit_button_override<'a>(
     main_thread: &'a MainThread<'_>,
     element: NodeRef,
-    name: &str,
+    name: usize,
 ) -> Option<&'a StringField> {
     if !is_submit_button(main_thread, element) {
         return None;
@@ -468,11 +452,12 @@ fn action_of(main_thread: &MainThread<'_>, form: NodeRef, element: NodeRef) -> a
     // and has such an attribute, or the value of its form owner's action attribute, if it has one, or else the empty
     // string.
     if is_submit_button(main_thread, element)
-        && let Some(action) = attribute_in_no_namespace(as_element(main_thread, element), "formaction")
+        && let Some(action) =
+            attribute_in_no_namespace(as_element(main_thread, element), ak::fly_string_raw!("formaction"))
     {
         return action.to_utf16_string();
     }
-    attribute_in_no_namespace(as_element(main_thread, form), "action")
+    attribute_in_no_namespace(as_element(main_thread, form), ak::fly_string_raw!("action"))
         .map(StringField::to_utf16_string)
         .unwrap_or_default()
 }
@@ -481,13 +466,13 @@ fn action_of(main_thread: &MainThread<'_>, form: NodeRef, element: NodeRef) -> a
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#form-submission-attributes:attr-fs-method-2
 fn method_attribute_to_method_state(method: &StringField) -> u8 {
     let method = method.units();
-    if equals_ignoring_case(method, "get") {
+    if method.eq_ignore_ascii_case("get") {
         return FORM_METHOD_GET;
     }
-    if equals_ignoring_case(method, "post") {
+    if method.eq_ignore_ascii_case("post") {
         return FORM_METHOD_POST;
     }
-    if equals_ignoring_case(method, "dialog") {
+    if method.eq_ignore_ascii_case("dialog") {
         return FORM_METHOD_DIALOG;
     }
     // The method attribute's invalid value default and missing value default are both the GET state.
@@ -500,10 +485,10 @@ fn method_of(main_thread: &MainThread<'_>, form: NodeRef, element: NodeRef) -> u
     // state; otherwise, it is the form owner's method attribute's state.
     // NB: formmethod is the same as method, except that it has no missing value default, which is why its state is
     //     only taken where it is present.
-    if let Some(method) = submit_button_override(main_thread, element, "formmethod") {
+    if let Some(method) = submit_button_override(main_thread, element, ak::fly_string_raw!("formmethod")) {
         return method_attribute_to_method_state(method);
     }
-    crate::html::presentational_hints::attribute(as_element(main_thread, form), "method")
+    crate::html::presentational_hints::attribute(as_element(main_thread, form), ak::fly_string_raw!("method"))
         .map_or(FORM_METHOD_GET, method_attribute_to_method_state)
 }
 
@@ -511,13 +496,13 @@ fn method_of(main_thread: &MainThread<'_>, form: NodeRef, element: NodeRef) -> u
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#form-submission-attributes:attr-fs-enctype-2
 fn encoding_type_attribute_to_encoding_type_state(encoding_type: &StringField) -> u8 {
     let encoding_type = encoding_type.units();
-    if equals_ignoring_case(encoding_type, "application/x-www-form-urlencoded") {
+    if encoding_type.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
         return FORM_ENCTYPE_URLENCODED;
     }
-    if equals_ignoring_case(encoding_type, "multipart/form-data") {
+    if encoding_type.eq_ignore_ascii_case("multipart/form-data") {
         return FORM_ENCTYPE_FORM_DATA;
     }
-    if equals_ignoring_case(encoding_type, "text/plain") {
+    if encoding_type.eq_ignore_ascii_case("text/plain") {
         return FORM_ENCTYPE_TEXT_PLAIN;
     }
     // The enctype attribute's invalid value default and missing value default are both the
@@ -531,10 +516,10 @@ fn encoding_type_of(main_thread: &MainThread<'_>, form: NodeRef, element: NodeRe
     // attribute's state; otherwise, it is the form owner's enctype attribute's state.
     // NB: formenctype is the same as enctype, except that it has no missing value default, which is why its state is
     //     only taken where it is present.
-    if let Some(encoding_type) = submit_button_override(main_thread, element, "formenctype") {
+    if let Some(encoding_type) = submit_button_override(main_thread, element, ak::fly_string_raw!("formenctype")) {
         return encoding_type_attribute_to_encoding_type_state(encoding_type);
     }
-    crate::html::presentational_hints::attribute(as_element(main_thread, form), "enctype")
+    crate::html::presentational_hints::attribute(as_element(main_thread, form), ak::fly_string_raw!("enctype"))
         .map_or(FORM_ENCTYPE_URLENCODED, encoding_type_attribute_to_encoding_type_state)
 }
 
@@ -546,7 +531,7 @@ pub(crate) fn submit_form(
     form: NodeRef,
     submitter: NodeRef,
     from_submit_binding: bool,
-    user_involvement: u8,
+    user_involvement: UserNavigationInvolvement,
 ) {
     // 1. If form cannot navigate, then return.
     if cannot_navigate(main_thread, form) {
@@ -562,7 +547,7 @@ pub(crate) fn submit_form(
     let form_document = form.document();
 
     // 4. If form document's active sandboxing flag set has its sandboxed forms browsing context flag set, then return.
-    if hooks::form_step(main_thread, form_document, FormStep::IsSandboxedForms, None, false) {
+    if hooks::form_step(main_thread, form_document, FormStep::IsSandboxedForms, None) {
         return;
     }
 
@@ -585,10 +570,15 @@ pub(crate) fn submit_form(
                 collect_submittable_elements(form, fields);
                 for index in 0..fields.len() {
                     let field = fields.get(index);
+                    // NB: Only input, select and textarea elements have a user validity flag.
+                    //     See https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#user-validity
                     if field.class_id() == NodeClassId::HTMLSelectElement {
                         select::set_user_validity(main_thread, field, true);
-                    } else {
-                        hooks::form_step(main_thread, field, FormStep::SetUserValidity, None, true);
+                    } else if matches!(
+                        field.class_id(),
+                        NodeClassId::HTMLInputElement | NodeClassId::HTMLTextAreaElement
+                    ) {
+                        text_control::set_user_validity(main_thread, field, true);
                     }
                 }
             });
@@ -612,9 +602,9 @@ pub(crate) fn submit_form(
         //    submitter attribute initialized to submitterButton, the bubbles attribute initialized to true, and the
         //    cancelable attribute initialized to true.
         if method_of(main_thread, form, submitter) != FORM_METHOD_DIALOG {
-            hooks::form_step(main_thread, form, FormStep::NotifyCredentialSubmission, None, false);
+            hooks::form_step(main_thread, form, FormStep::NotifyCredentialSubmission, None);
         }
-        let should_continue = hooks::form_step(main_thread, form, FormStep::FireSubmitEvent, submitter_button, false);
+        let should_continue = hooks::form_step(main_thread, form, FormStep::FireSubmitEvent, submitter_button);
 
         // 7. Set form's firing submission events to false.
         set_flag(form, FORM_FIRING_SUBMISSION_EVENTS, false);
@@ -632,7 +622,7 @@ pub(crate) fn submit_form(
     }
 
     if from_submit_binding && method_of(main_thread, form, submitter) != FORM_METHOD_DIALOG {
-        hooks::form_step(main_thread, form, FormStep::NotifyCredentialSubmission, None, false);
+        hooks::form_step(main_thread, form, FormStep::NotifyCredentialSubmission, None);
     }
 
     // 6. Let encoding be the result of picking an encoding for the form.
@@ -672,6 +662,10 @@ pub(crate) fn submit_form(
             Some(crate::html::input_extras::selected_coordinate_string(submitter))
         } else if is_submit_button(main_thread, submitter) {
             optional_value(main_thread, submitter)
+        } else if submitter == form {
+            // INTEROP: A form submitted from itself, as by its submit() method, closes the dialog with the empty string
+            //          as its result rather than null, as in other engines.
+            Some(ak::Utf16String::default())
         } else {
             None
         };
@@ -712,10 +706,7 @@ fn optional_value(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<
     if element.class_id() == NodeClassId::HTMLInputElement {
         return input_state::optional_value(main_thread, element);
     }
-    if let Some(form_value) = element_steps::form_value(element.class_id()) {
-        return form_value(main_thread, element);
-    }
-    hooks::form_string(main_thread, element, FormString::OptionalValue)
+    element_steps::form_value(element.class_id()).and_then(|form_value| form_value(main_thread, element))
 }
 
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-form-reset
@@ -733,7 +724,7 @@ pub(crate) fn reset_form(main_thread: &mut MainThread<'_>, form: NodeRef) {
 /// https://html.spec.whatwg.org/multipage/forms.html#dom-form-submit
 pub(crate) fn submit(main_thread: &mut MainThread<'_>, form: NodeRef) {
     // The submit() method steps are to submit this from this, with submitted from submit() method set to true.
-    submit_form(main_thread, form, form, true, USER_NAVIGATION_INVOLVEMENT_NONE);
+    submit_form(main_thread, form, form, true, UserNavigationInvolvement::None);
 }
 
 /// Why requestSubmit() threw.
@@ -770,7 +761,7 @@ pub(crate) fn request_submit(
     };
 
     // 3. Submit this form element, from submitter.
-    submit_form(main_thread, form, submitter, false, USER_NAVIGATION_INVOLVEMENT_NONE);
+    submit_form(main_thread, form, submitter, false, UserNavigationInvolvement::None);
     Ok(())
 }
 
@@ -872,7 +863,7 @@ fn interactively_validate_constraints(main_thread: &mut MainThread<'_>, form: No
             //      agents may report a script error.
             for index in 0..unhandled_invalid_controls.len() {
                 let control = unhandled_invalid_controls.get(index);
-                if hooks::form_step(main_thread, control, FormStep::ShowValidationMessage, None, false) {
+                if hooks::form_step(main_thread, control, FormStep::ShowValidationMessage, None) {
                     break;
                 }
             }
@@ -912,13 +903,13 @@ pub(crate) fn rel_list(main_thread: &mut MainThread<'_>, form: NodeRef) -> NonNu
 }
 
 /// https://html.spec.whatwg.org/multipage/forms.html#dom-form-elements
-pub(crate) fn elements(main_thread: &mut MainThread<'_>, form: NodeRef) -> NonNull<c_void> {
-    if let Some(collection) = form_core(form).elements.get() {
-        return collection;
-    }
-    let collection = hooks::create_form_controls_collection(main_thread, form);
-    form_core(form).elements.set(collection);
-    collection
+pub(crate) fn elements(main_thread: &mut MainThread<'_>, form: NodeRef) -> NonNull<CollectionCell> {
+    // The elements IDL attribute must return an HTMLFormControlsCollection rooted at the form element's root, whose
+    // filter matches listed elements whose form owner is the form element, with the exception of input elements whose
+    // type attribute is in the Image Button state, which must, for historical reasons, be excluded from this particular
+    // collection.
+    // NB: The collection is rooted at the form instead, as it finds its elements among the form's associated elements.
+    cached_collection(main_thread, form, CollectionFilter::FormControls)
 }
 
 /// https://html.spec.whatwg.org/multipage/forms.html#dom-form-length
@@ -926,7 +917,8 @@ pub(crate) fn length(main_thread: &mut MainThread<'_>, form: NodeRef) -> u32 {
     // The length IDL attribute must return the number of nodes represented by the elements collection.
     // NB: The collection keeps its elements until the tree or the form controls change.
     let collection = elements(main_thread, form);
-    hooks::form_controls_collection_length(main_thread, collection)
+    // SAFETY: The form keeps its elements collection.
+    collection::length(main_thread, unsafe { collection.as_ref() }.collection())
 }
 
 /// https://html.spec.whatwg.org/multipage/forms.html#dom-form-item
@@ -934,7 +926,8 @@ pub(crate) fn item(main_thread: &mut MainThread<'_>, form: NodeRef, index: u32) 
     // To determine the value of an indexed property for a form element, the user agent must return the value returned
     // by the item method on the elements collection, when invoked with the given index as its argument.
     let collection = elements(main_thread, form);
-    hooks::form_controls_collection_item(main_thread, collection, index)
+    // SAFETY: The form keeps its elements collection.
+    collection::item(main_thread, unsafe { collection.as_ref() }.collection(), index)
 }
 
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-fs-action
@@ -942,7 +935,7 @@ pub(crate) fn action(main_thread: &mut MainThread<'_>, form: NodeRef) -> ak::Utf
     // The action IDL attribute must reflect the content attribute of the same name, except that on getting, when the
     // content attribute is missing or its value is the empty string, the element's node document's URL must be
     // returned instead.
-    let action = attribute_in_no_namespace(as_element(main_thread, form), "action")
+    let action = attribute_in_no_namespace(as_element(main_thread, form), ak::fly_string_raw!("action"))
         .filter(|action| !action.is_empty())
         .map(StringField::to_utf16_string);
     let Some(action) = action else {
@@ -953,7 +946,7 @@ pub(crate) fn action(main_thread: &mut MainThread<'_>, form: NodeRef) -> ak::Utf
 
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-fs-action
 pub(crate) fn set_action(main_thread: &mut MainThread<'_>, form: NodeRef, value: ak::Utf16String) {
-    let local_name = ak::Utf16FlyString::from_utf8("action");
+    let local_name = ak::fly_string!("action");
     set_an_attribute_value(main_thread, form, local_name.raw_identity(), value, 0, 0);
 }
 
@@ -962,9 +955,12 @@ pub(crate) fn form_action(main_thread: &mut MainThread<'_>, element: NodeRef) ->
     // The formAction IDL attribute must reflect the formaction content attribute, except that on getting, when the
     // content attribute is missing or its value is the empty string, the element's node document's URL must be
     // returned instead.
-    let form_action = crate::html::presentational_hints::attribute(as_element(main_thread, element), "formaction")
-        .filter(|form_action| !form_action.is_empty())
-        .map(StringField::to_utf16_string);
+    let form_action = crate::html::presentational_hints::attribute(
+        as_element(main_thread, element),
+        ak::fly_string_raw!("formaction"),
+    )
+    .filter(|form_action| !form_action.is_empty())
+    .map(StringField::to_utf16_string);
     let Some(form_action) = form_action else {
         return hooks::form_string(main_thread, element.document(), FormString::DocumentUrl).unwrap_or_default();
     };
@@ -973,17 +969,17 @@ pub(crate) fn form_action(main_thread: &mut MainThread<'_>, element: NodeRef) ->
 
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#dom-fs-formaction
 pub(crate) fn set_form_action(main_thread: &mut MainThread<'_>, element: NodeRef, value: ak::Utf16String) {
-    let local_name = ak::Utf16FlyString::from_utf8("formaction");
+    let local_name = ak::fly_string!("formaction");
     set_an_attribute_value(main_thread, element, local_name.raw_identity(), value, 0, 0);
 }
 
 /// The value of the name attribute of `element`, which Element::name() caches in C++.
 pub(super) fn name_attribute<'a>(main_thread: &'a MainThread<'_>, element: NodeRef) -> Option<&'a StringField> {
-    attribute_in_no_namespace(as_element(main_thread, element), "name")
+    attribute_in_no_namespace(as_element(main_thread, element), ak::fly_string_raw!("name"))
 }
 
 /// Whether `element` has an id attribute or a name attribute equal to `name`.
-fn id_or_name_is(main_thread: &MainThread<'_>, element: NodeRef, name: ak::Utf16StringUnits<'_>) -> bool {
+pub(crate) fn id_or_name_is(main_thread: &MainThread<'_>, element: NodeRef, name: ak::Utf16StringUnits<'_>) -> bool {
     as_element(main_thread, element)
         .id()
         .is_some_and(|id| units_equal(id.units(), name))
@@ -993,7 +989,7 @@ fn id_or_name_is(main_thread: &MainThread<'_>, element: NodeRef, name: ak::Utf16
 /// Whether `element` is a candidate of the named property `name` of `form`: a form control, or where `images` is true,
 /// an img element whose form owner is `form`, that has an id or name attribute equal to `name`.
 /// https://html.spec.whatwg.org/multipage/forms.html#dom-form-nameditem
-fn is_named_item_candidate(
+pub(crate) fn is_named_item_candidate(
     main_thread: &MainThread<'_>,
     form: NodeRef,
     element: NodeRef,
@@ -1260,14 +1256,8 @@ pub(crate) fn default_button_state_maybe_changed(
 ) {
     let core = form_core(form);
     let new_default_button = default_button(form);
-    let mut invalidate = |element: NodeRef, previous_state: bool| {
-        hooks::form_step(
-            main_thread,
-            element,
-            FormStep::InvalidateStyleAfterDefaultStateChange,
-            None,
-            previous_state,
-        );
+    let invalidate = |element: NodeRef, previous_state: bool| {
+        invalidate_after_default_state_change(main_thread, element, previous_state);
     };
 
     if !core.default_button_for_style_initialized.get() {
@@ -1346,23 +1336,6 @@ pub unsafe extern "C" fn rust_html_form_set_planned_navigation(form: &NodeCell, 
     set_planned_navigation(form, task_id);
 }
 
-/// Whether `element` is in the elements collection of `form`, for the filter of that collection in C++.
-/// https://html.spec.whatwg.org/multipage/forms.html#dom-form-elements
-///
-/// # Safety
-///
-/// The form and the element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_form_is_form_control(form: &NodeCell, element: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The form is live.
-    let form = unsafe { form_ref(form, &main_thread) };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
-    is_form_control(form, element)
-}
-
 /// The indexed property `index` of `form`, or null where it has none, for the bindings in C++.
 /// https://html.spec.whatwg.org/multipage/forms.html#dom-form-item
 ///
@@ -1376,61 +1349,6 @@ pub unsafe extern "C" fn rust_html_form_item(form: &NodeCell, index: u32) -> *co
     // SAFETY: The form is live.
     let form = unsafe { form_ref(form, &main_thread) };
     item(&mut main_thread, form, index).map_or(core::ptr::null(), |element| element.cell() as *const NodeCell)
-}
-
-/// The named property of `form` whose name is the fly string whose raw word is `name`, for the bindings in C++: the node
-/// to return, or null, with `many` set to 1 where a RadioNodeList of the form controls that are its candidates is to be
-/// returned instead, and to 2 where one of the img elements that are is.
-/// https://html.spec.whatwg.org/multipage/forms.html#dom-form-nameditem
-///
-/// # Safety
-///
-/// The form and the string must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_form_named_item(form: &NodeCell, name: usize, many: &mut u8) -> *const NodeCell {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The form is live.
-    let form = unsafe { form_ref(form, &main_thread) };
-    // SAFETY: The caller lends the string for the call.
-    let name = unsafe { ak::Utf16FlyString::from_raw_borrowed(name) };
-    *many = 0;
-    match named_item(&main_thread, form, &name) {
-        NamedItem::None => core::ptr::null(),
-        NamedItem::One(node) => node.cell() as *const NodeCell,
-        NamedItem::Many { images } => {
-            *many = if images { 2 } else { 1 };
-            core::ptr::null()
-        }
-    }
-}
-
-/// Whether `element` is in the RadioNodeList that the named property of `form` whose name is the string whose raw word
-/// is `name` returns, of img elements where `images` is true, for the filter of that list in C++.
-/// https://html.spec.whatwg.org/multipage/forms.html#dom-form-nameditem
-///
-/// # Safety
-///
-/// The form, the element and the string must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_form_is_named_item_candidate(
-    form: &NodeCell,
-    element: &NodeCell,
-    name: usize,
-    images: bool,
-) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The form is live.
-    let form = unsafe { form_ref(form, &main_thread) };
-    // SAFETY: The element is live.
-    let element = unsafe { NodeRef::from_cell(element, &main_thread) };
-    if element.element_core().is_none() {
-        return false;
-    }
-    // SAFETY: The caller lends the string for the call.
-    let name = unsafe { ak::Utf16String::from_raw_borrowed(name) };
-    is_named_item_candidate(&main_thread, form, element, name.as_units(), images)
 }
 
 /// Whether the fly string whose raw word is `name` is a supported property name of `node`, a node of a shell class with

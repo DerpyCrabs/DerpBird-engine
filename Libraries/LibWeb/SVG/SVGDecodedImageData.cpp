@@ -13,8 +13,6 @@
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/DecodedImageFrame.h>
 #include <LibJS/Runtime/ExternalMemory.h>
-#include <LibMedia/Sinks/AudioOutputFactory.h>
-#include <LibMediaClient/RemotePlaybackManager.h>
 #include <LibTextCodec/Decoder.h>
 #include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/Compositor/CompositorHost.h>
@@ -25,8 +23,8 @@
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/Window.h>
+#include <LibWeb/MediaClient/RemotePlaybackManager.h>
 #include <LibWeb/Page/Page.h>
-#include <LibWeb/Painting/DocumentPaintState.h>
 #include <LibWeb/Painting/PaintableTypes.h>
 #include <LibWeb/Painting/PaintingRustBridge.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
@@ -133,7 +131,7 @@ ScopedSVGImageDocument::~ScopedSVGImageDocument()
 
 NonnullRefPtr<SVGImageDecodePromise> decode_svg_image(GC::Ref<Page> host_page, URL::URL const& url, ReadonlyBytes data)
 {
-    auto encoding = determine_xml_encoding(data, {});
+    auto encoding = determine_xml_encoding(data);
     auto source = TextCodec::decode_to_utf8(data, *TextCodec::decoder_for(encoding), TextCodec::ErrorMode::Fatal);
     if (source.is_error())
         return SVGImageDecodePromise::rejected(source.release_error());
@@ -227,7 +225,6 @@ static Gfx::IntSize raster_size_of(Painting::VectorImageKey const& key)
 
 extern "C" {
 void web_svg_image_sizing(SVGSVGElement& root, DOM::RustFFI::VectorSizing* sizing);
-bool web_svg_image_has_active_view_box(SVGSVGElement const& root);
 Layout::RustFFI::DocumentHost const* web_svg_image_kept_rendering(SVGSVGElement& root, i32 css_width, i32 css_height, float raster_scale, u8 color_scheme);
 Layout::RustFFI::DocumentHost const* web_svg_image_render(SVGSVGElement& root, i32 css_width, i32 css_height, float raster_scale, u8 color_scheme, bool color_scheme_changed);
 Gfx::DecodedImageFrame* web_svg_image_rasterize(SVGSVGElement& root, Layout::RustFFI::DocumentHost const* host, i32 css_width, i32 css_height, u8 color_scheme, i32 width, i32 height);
@@ -257,16 +254,6 @@ void web_svg_image_sizing(SVGSVGElement& root, DOM::RustFFI::VectorSizing* sizin
         absolute_length(sizing_values->width, sizing->has_width, sizing->width);
         absolute_length(sizing_values->height, sizing->has_height, sizing->height);
     }
-    if (auto const& view_box = root.view_box(); view_box.has_value()) {
-        sizing->has_view_box = true;
-        sizing->view_box_width = view_box->width;
-        sizing->view_box_height = view_box->height;
-    }
-}
-
-bool web_svg_image_has_active_view_box(SVGSVGElement const& root)
-{
-    return root.active_view_box().has_value();
 }
 
 Layout::RustFFI::DocumentHost const* web_svg_image_kept_rendering(SVGSVGElement& root, i32 css_width, i32 css_height, float raster_scale, u8 color_scheme)
@@ -292,6 +279,7 @@ Layout::RustFFI::DocumentHost const* web_svg_image_render(SVGSVGElement& root, i
     auto previous_viewport_size = navigable.viewport_size();
     ScopeGuard restore_viewport_size = [&] {
         navigable.set_viewport_size(previous_viewport_size);
+        document.set_needs_media_query_evaluation();
     };
 
     auto previous_device_pixels_per_css_pixel = page_client.device_pixels_per_css_pixel();
@@ -307,6 +295,8 @@ Layout::RustFFI::DocumentHost const* web_svg_image_render(SVGSVGElement& root, i
     }
 
     navigable.set_viewport_size(key.css_size);
+    // NB: The rendering has a color scheme and a device pixel ratio of its own, beside its size.
+    document.set_needs_media_query_evaluation();
     Layout::ForcedReadScope read { document };
     document.update_layout(DOM::UpdateLayoutReason::SVGDecodedImageDataRender);
     if (!document.record_display_list(read, {}, Painting::PaintCommandCacheMode::ReadWrite))
@@ -320,7 +310,8 @@ Layout::RustFFI::DocumentHost const* web_svg_image_render(SVGSVGElement& root, i
     }
 
     // The recording names the document's visual contexts, which the tape of a page that draws the image cannot take
-    // in, so the page draws a raster of it instead.
+    // in, so the page draws a raster of it instead. Only the compositor reads the bitmap, which it fills before it gets
+    // anything that draws it.
     auto* compositor_host = host_compositor_of(document);
     if (!compositor_host)
         return nullptr;
@@ -401,7 +392,7 @@ i8 web_svg_image_classify_for_force_dark(SVGSVGElement& root, i32 css_width, i32
         auto frame = Gfx::DecodedImageFrame::create(*bitmap.value());
         if (frame.is_error())
             return -1;
-        verdict = Compositing::classify_image_frame_for_force_dark(frame.value()) ? 1 : 0;
+        verdict = Compositing::classify_image_frame_for_force_dark(frame.value()).as_image ? 1 : 0;
     }
     Layout::RustFFI::render_state_set_vector_image_force_dark(host, &ffi_key, verdict != 0);
     return verdict;
@@ -496,17 +487,17 @@ void SVGPageClient::request_frame_for(DOM::Document const& document)
         image_data_of_document->did_request_frame();
 }
 
-NonnullRefPtr<Media::AudioOutputFactory> SVGPageClient::create_audio_output_factory()
+Audio::PlaybackGroupId SVGPageClient::audio_context_playback_group()
 {
-    return m_host_page->client().create_audio_output_factory();
+    return m_host_page->client().audio_context_playback_group();
 }
 
-NonnullOwnPtr<MediaClient::RemotePlaybackManager> SVGPageClient::create_media_playback_manager(Media::PlaybackMode mode)
+MediaClient::OwnedRemotePlaybackManager SVGPageClient::create_media_playback_manager(MediaClient::PlaybackMode mode)
 {
     return m_host_page->client().create_media_playback_manager(mode);
 }
 
-void SVGPageClient::rebind_media_playback_manager(MediaClient::RemotePlaybackManager& playback_manager)
+void SVGPageClient::rebind_media_playback_manager(MediaClient::RemotePlaybackManager const& playback_manager)
 {
     m_host_page->client().rebind_media_playback_manager(playback_manager);
 }

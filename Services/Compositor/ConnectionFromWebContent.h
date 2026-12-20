@@ -14,7 +14,8 @@
 #include <Compositor/CompositorWebContentServerEndpoint.h>
 #include <Compositor/RenderClockConnection.h>
 #include <Compositor/VideoFrameHolds.h>
-#include <LibCompositing/DisplayList/DisplayListCommand.h>
+#include <Compositor/VideoPresentationClient.h>
+#include <LibCompositing/DisplayList/DisplayListCommandsGenerated.h>
 #include <LibCompositing/DisplayList/DisplayListResources.h>
 #include <LibCompositing/DisplayList/RegisteredImageFrames.h>
 #include <LibCompositing/DisplayList/RegisteredTypefaces.h>
@@ -22,7 +23,6 @@
 #include <LibGfx/Size.h>
 #include <LibIPC/ConnectionFromClient.h>
 #include <LibImageDecoderClient/Client.h>
-#include <LibMedia/VideoPresentation/VideoPresentationClientConnection.h>
 
 namespace Compositor {
 
@@ -45,8 +45,8 @@ public:
     void create_video_edge(Media::VideoSinkHandle);
     void release_video_edge(Media::VideoSinkHandle);
     void request_animated_image_frames(AnimatedImage::FrameRequest const&);
-    void video_sink_presented_frame(Media::VideoSinkHandle, RefPtr<Media::VideoFrame>, Media::DisplayingVideoSinkFrameCounts);
-    void video_sink_counted_frames(Media::VideoSinkHandle, Media::DisplayingVideoSinkFrameCounts);
+    void video_sink_presented_frame(Media::VideoSinkHandle, Optional<RetainedVideoFrame>, VideoSinkFrameCounts);
+    void video_sink_counted_frames(Media::VideoSinkHandle, VideoSinkFrameCounts);
     void video_sink_frame_freshness_changed(Media::VideoSinkHandle, bool frame_is_up_to_date);
     // The owner of this client's canvases, which are the only ones its contexts may draw.
     Compositing::CanvasSurfaceOwnerId canvas_surface_owner_id() const { return m_canvas_host.canvas_surface_owner_id(); }
@@ -80,7 +80,8 @@ private:
     virtual void release_placeholder_canvas(Compositing::CanvasId) override;
     virtual void commit_placeholder_canvas(Compositing::CanvasId, u64 secret, Optional<Compositing::CanvasId> source_canvas_id, Gfx::IntSize, bool origin_clean) override;
     virtual Messages::CompositorWebContentServer::GetPlaceholderCanvasPixelsResponse get_placeholder_canvas_pixels(Compositing::CanvasId, Gfx::IntRect) override;
-    virtual void stage_rasterization(u64 token, Vector<Compositing::DisplayListFontDescription>, Vector<Compositing::ImageFrameResourceId>, Gfx::ShareableBitmap target_bitmap) override;
+    virtual void stage_rasterization(u64 token, Vector<Compositing::DisplayListFontDescription>, Vector<Compositing::ImageFrameResourceId>, Optional<Gfx::ShareableBitmap> target_bitmap) override;
+    virtual Messages::CompositorWebContentServer::DragImageForTestingResponse drag_image_for_testing(Web::CompositorContextId, Gfx::IntPoint pixel) override;
 
     virtual void synchronize_for_testing() override { }
     virtual ErrorOr<OwnPtr<IPC::MessageBuffer>> handle_raw(IPC::RawMessage&) override;
@@ -100,7 +101,7 @@ private:
     Function<void(ConnectionFromWebContent&)> m_on_death;
 
     // The presentation client end of this WebContent's video presentation channel (connect-only for now).
-    RefPtr<Media::VideoPresentationClientConnection> m_video_presentation_connection;
+    OwnPtr<VideoPresentationClient> m_video_presentation_connection;
     void drop_image_decoder();
 
     RefPtr<ImageDecoderClient::Client> m_image_decoder;

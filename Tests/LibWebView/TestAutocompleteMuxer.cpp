@@ -614,6 +614,44 @@ TEST_CASE(origin_presentation_keeps_the_favicon_and_title_of_the_folded_row)
     EXPECT(results[0].favicon_png.has_value());
 }
 
+TEST_CASE(origin_presentation_keeps_the_eligibility_of_the_folded_row)
+{
+    auto learned = suggestion(WebView::AutocompleteSuggestionSource::Adaptive, "https://example.com/"sv, 930, true);
+    learned.can_be_inline_completed = true;
+
+    auto results = WebView::mux_autocomplete_suggestions(
+        "exam"sv,
+        search("exam"sv, 900, true),
+        { move(learned), history("https://www.example.com/"sv, 950, false) },
+        {},
+        8);
+
+    EXPECT_EQ(results.size(), 2u);
+    EXPECT_EQ(results[0].text, "https://www.example.com/"sv);
+    EXPECT(results[0].can_be_automatically_selected);
+    EXPECT(results[0].can_be_inline_completed);
+}
+
+TEST_CASE(origin_presentation_does_not_fold_an_address_with_credentials)
+{
+    auto learned = suggestion(WebView::AutocompleteSuggestionSource::Adaptive, "https://example.com/"sv, 930, true);
+    learned.can_be_inline_completed = true;
+
+    auto results = WebView::mux_autocomplete_suggestions(
+        "exam"sv,
+        search("exam"sv, 900, true),
+        { move(learned), history("https://user:secret@example.com/"sv, 950, false) },
+        {},
+        8);
+
+    EXPECT_EQ(results.size(), 3u);
+    EXPECT_EQ(results[0].text, "https://example.com/"sv);
+    auto credentials = results.find_if([](auto const& result) { return result.text == "https://user:secret@example.com/"sv; });
+    VERIFY(credentials != results.end());
+    EXPECT(!credentials->can_be_automatically_selected);
+    EXPECT(!credentials->can_be_inline_completed);
+}
+
 TEST_CASE(a_scheme_does_not_disable_origin_diversity)
 {
     auto results = WebView::mux_autocomplete_suggestions(
@@ -632,6 +670,26 @@ TEST_CASE(a_scheme_does_not_disable_origin_diversity)
     EXPECT_EQ(results[0].text, "https://news.example/one"sv);
     EXPECT_EQ(results[1].text, "https://news.example/two"sv);
     EXPECT_EQ(results[2].text, "https://other.example/news"sv);
+}
+
+TEST_CASE(scheme_is_only_ignored_at_the_start_of_a_query)
+{
+    auto results = WebView::mux_autocomplete_suggestions(
+        "news.example/go?to=https://o"sv,
+        {},
+        {
+            history("https://news.example/go?to=https://one.example/"sv, 1000),
+            history("https://news.example/go?to=https://other.example/"sv, 990),
+            history("https://news.example/go?to=https://outside.example/"sv, 980),
+            history("https://other.example/news"sv, 970),
+        },
+        {},
+        3);
+
+    EXPECT_EQ(results.size(), 3u);
+    EXPECT_EQ(results[0].text, "https://news.example/go?to=https://one.example/"sv);
+    EXPECT_EQ(results[1].text, "https://news.example/go?to=https://other.example/"sv);
+    EXPECT_EQ(results[2].text, "https://news.example/go?to=https://outside.example/"sv);
 }
 
 TEST_CASE(presentation_match_ranges_are_case_insensitive_and_merged)

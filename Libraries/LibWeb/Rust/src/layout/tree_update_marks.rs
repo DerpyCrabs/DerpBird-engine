@@ -445,7 +445,7 @@ impl LayoutNodeArena {
         }
         let classification = self.classify_layout_tree_update(row, mark.is_structural_boundary_self_rebuild);
         if classification.marks_partial_relayout_boundary_self_only {
-            self.set_needs_layout_update(row, false);
+            self.relayout_boundary_contents(row);
         } else if mark.is_child_list_insertion {
             // NB: What a child entering or leaving the list invalidates depends on the boxes the build attaches or
             //     drops, which the build's change of the list invalidates.
@@ -729,11 +729,19 @@ impl FfiBoxMarks {
         };
         let is_text = super::node_facts::kind_is_text(kind);
         if self.text_data_changed && is_text {
-            if !arena.text_has_source_range(row) {
+            if arena.text_has_source_range(row) {
+                if let Some(owner) = arena.first_letter_owner_of_split_text(row) {
+                    arena.mark_layout_tree_update(Some(owner), FfiLayoutTreeUpdateMark::CHARACTER_DATA_REPLACE_DATA);
+                }
+            } else if !arena.node_needs_layout_update(row)
+                || arena
+                    .text_content(row)
+                    .is_none_or(|content| content.rendering_key.is_some())
+            {
+                // For unsplit text only a data change clears the key. Until the text is rendered again, the first
+                // such change already enrolled the row and invalidated its ancestors, including intrinsic sizes.
                 arena.invalidate_text_content(row);
                 arena.set_needs_layout_update(row, true);
-            } else if let Some(owner) = arena.first_letter_owner_of_split_text(row) {
-                arena.mark_layout_tree_update(Some(owner), FfiLayoutTreeUpdateMark::CHARACTER_DATA_REPLACE_DATA);
             }
         }
         if self.image_data_changed {
@@ -854,7 +862,7 @@ pub(crate) fn repaint(arena: &mut LayoutNodeArena, row: NodeSlotId, includes_hit
     }
 }
 
-fn queue_marks(host: &DocumentHost, target: MarkedBox, marks: FfiBoxMarks) {
+pub(crate) fn queue_marks(host: &DocumentHost, target: MarkedBox, marks: FfiBoxMarks) {
     if marks.is_empty() {
         return;
     }

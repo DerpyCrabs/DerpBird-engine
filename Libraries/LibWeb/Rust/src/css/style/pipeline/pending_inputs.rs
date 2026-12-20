@@ -148,7 +148,7 @@ impl StyleEngine {
                 return [old, new].into_iter().any(|id| !id.is_none() && moves(Trigger::Id(id)));
             }
             ElementChange::Feature(feature) => feature,
-            ElementChange::Relations(..) | ElementChange::ArrivingFacts => return true,
+            ElementChange::Relations { .. } => return true,
         };
         match feature {
             LocalFeatureKey::Class(class) => moves(Trigger::Class(class)),
@@ -159,20 +159,11 @@ impl StyleEngine {
                     .into_iter()
                     .any(|name| !name.is_none() && moves(Trigger::Attribute(name)))
                     // https://drafts.csswg.org/css-values-5/#attr-notation
-                    || std::iter::once(node)
-                        .chain(self.retained.backing_elements(node, u64::MAX))
-                        .any(|reader| {
-                            live.records.get(reader).is_some_and(|record| record.rare().reads.reads_attributes)
-                                || live
-                                    .records
-                                    .pseudo_element_records(reader)
-                                    .iter()
-                                    .any(|(_, record)| record.rare().reads.reads_attributes)
-                        })
+                    || live.attribute_readers(&self.retained, node).next().is_some()
             }
             LocalFeatureKey::CustomState(state) => moves(Trigger::CustomState(state)),
             LocalFeatureKey::Emptiness => moves(Trigger::Emptiness),
-            LocalFeatureKey::Language => moves(Trigger::Language),
+            LocalFeatureKey::Language => cfg!(target_os = "macos") || moves(Trigger::Language),
             LocalFeatureKey::Directionality => moves(Trigger::Directionality),
             LocalFeatureKey::HeadingLevel => moves(Trigger::Heading),
             LocalFeatureKey::Part(part) => moves(Trigger::Part(part)),
@@ -310,6 +301,28 @@ mod tests {
         let (mut engine, nodes) = document_with_rules(".anchor:has(.inner) { background-color: green; }");
         add_class(&mut engine, nodes[2], "inner");
         assert!(!engine.pending_transaction_may_affect_layout_geometry());
+    }
+
+    #[test]
+    fn cursor_facts_keep_the_installed_styles_of_their_frame() {
+        let (mut engine, nodes) = linear_document();
+        let sheet = add_sheet(&mut engine, TreeScopeID::DOCUMENT);
+        start_live(&mut engine, nodes[0]);
+
+        let before = engine.hover_cursor_facts();
+        assert_eq!(before.text_may_be_selected(nodes[1]), Some(true));
+
+        // Change just the style, leaving all the elements and their attributes in place.
+        add_rules(&mut engine, sheet, ":root { user-select: none; }");
+        run_style_update(&mut engine, nodes[0]);
+        let unselectable = engine.hover_cursor_facts();
+        assert_eq!(unselectable.text_may_be_selected(nodes[1]), Some(false));
+
+        add_rules(&mut engine, sheet, ":root { user-select: text; }");
+        run_style_update(&mut engine, nodes[0]);
+        assert_eq!(engine.hover_cursor_facts().text_may_be_selected(nodes[1]), Some(true));
+        assert_eq!(unselectable.text_may_be_selected(nodes[1]), Some(false));
+        assert_eq!(before.text_may_be_selected(nodes[1]), Some(true));
     }
 
     #[test]

@@ -69,7 +69,7 @@ impl FfiDisplay {
         }
     }
 
-    pub fn outside_and_inside(outside: u8, inside: u8, list_item: bool) -> Self {
+    pub const fn outside_and_inside(outside: u8, inside: u8, list_item: bool) -> Self {
         Self {
             tag: DISPLAY_TAG_OUTSIDE_AND_INSIDE,
             outside,
@@ -91,19 +91,19 @@ impl FfiDisplay {
         }
     }
 
-    pub fn block() -> Self {
+    pub const fn block() -> Self {
         Self::outside_and_inside(DISPLAY_OUTSIDE_BLOCK, DISPLAY_INSIDE_FLOW, false)
     }
 
-    pub fn inline() -> Self {
+    pub const fn inline() -> Self {
         Self::outside_and_inside(DISPLAY_OUTSIDE_INLINE, DISPLAY_INSIDE_FLOW, false)
     }
 
-    pub fn inline_block() -> Self {
+    pub const fn inline_block() -> Self {
         Self::outside_and_inside(DISPLAY_OUTSIDE_INLINE, DISPLAY_INSIDE_FLOW_ROOT, false)
     }
 
-    pub fn flow_root() -> Self {
+    pub const fn flow_root() -> Self {
         Self::outside_and_inside(DISPLAY_OUTSIDE_BLOCK, DISPLAY_INSIDE_FLOW_ROOT, false)
     }
 
@@ -115,17 +115,17 @@ impl FfiDisplay {
         Self::outside_and_inside(DISPLAY_OUTSIDE_INLINE, DISPLAY_INSIDE_TABLE, false)
     }
 
-    pub fn encoded(&self) -> u32 {
+    pub const fn encoded(&self) -> u32 {
         let (first, second, third) = match self.tag {
             DISPLAY_TAG_OUTSIDE_AND_INSIDE => (self.outside, self.inside, self.list_item as u8),
             DISPLAY_TAG_INTERNAL => (self.internal, 0, 0),
             DISPLAY_TAG_BOX => (self.box_value, 0, 0),
-            _ => unreachable!("invalid display tag"),
+            _ => panic!("invalid display tag"),
         };
         self.tag as u32 | (first as u32) << 8 | (second as u32) << 16 | (third as u32) << 24
     }
 
-    pub fn none() -> Self {
+    pub const fn none() -> Self {
         Self {
             tag: DISPLAY_TAG_BOX,
             outside: 0,
@@ -136,7 +136,7 @@ impl FfiDisplay {
         }
     }
 
-    pub fn contents() -> Self {
+    pub const fn contents() -> Self {
         Self {
             tag: DISPLAY_TAG_BOX,
             outside: 0,
@@ -200,6 +200,23 @@ impl FfiDisplay {
         self.tag == DISPLAY_TAG_BOX && self.box_value == DISPLAY_BOX_CONTENTS
     }
 
+    pub(crate) fn blockified(self) -> Self {
+        // https://drafts.csswg.org/css-display-3/#transformations
+        // If a layout-internal box is blockified, its inner display type converts to flow so that it becomes a block container.
+        if self.is_internal() {
+            return Self::block();
+        }
+        assert!(self.is_outside_and_inside());
+        // For legacy reasons, if an inline block box (inline flow-root) is blockified, it becomes a block box
+        // (losing its flow-root nature).
+        let inside = if self.is_inline_block() {
+            DISPLAY_INSIDE_FLOW
+        } else {
+            self.inside
+        };
+        Self::outside_and_inside(DISPLAY_OUTSIDE_BLOCK, inside, self.list_item)
+    }
+
     pub fn is_block_outside(&self) -> bool {
         self.is_outside_and_inside() && self.outside == DISPLAY_OUTSIDE_BLOCK
     }
@@ -216,8 +233,6 @@ impl FfiDisplay {
         self.is_outside_and_inside() && self.list_item
     }
 
-    // FIXME: Implement ruby layout. Until then a ruby container and the boxes inside it hold their contents as inline
-    //        boxes do, so bases and annotations stay in the line, one after the other.
     pub fn is_flow_inside(&self) -> bool {
         (self.is_outside_and_inside() && (self.inside == DISPLAY_INSIDE_FLOW || self.inside == DISPLAY_INSIDE_RUBY))
             || self.is_internal_ruby()

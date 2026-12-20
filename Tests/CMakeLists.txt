@@ -47,6 +47,7 @@ if (NOT WIN32)
     set(rust_test_env
         "CARGO_TARGET_${rust_target_upper}_RUSTFLAGS=${RUSTC_TARGET_FLAGS}"
         "LLVM_LIBC_INCLUDE_DIR=${LLVM_LIBC_INCLUDE_DIR}/llvm-libc"
+        "LADYBIRD_PYTHON=${Python3_EXECUTABLE}"
     )
     # Test binaries link OpenSSL themselves where libcrypto_rust is asked to; see its build script.
     if (OPENSSL_CRYPTO_LIBRARY)
@@ -66,17 +67,24 @@ if (NOT WIN32)
     # The vendored adblock crate omits upstream tests/unit/ files, so --all-targets cannot compile its lib tests.
     set(rust_test_exclusions --exclude adblock)
     set(rust_test_runs_requestserver TRUE)
+    # The MediaServer crate's tests of the C++ it calls into link the libraries of this directory. They are left out
+    # when the directory is empty.
+    set(rust_test_cpp_library_directory "")
     if (ENABLE_ADDRESS_SANITIZER OR ENABLE_MEMORY_SANITIZER OR ENABLE_THREAD_SANITIZER OR ENABLE_UNDEFINED_SANITIZER)
         list(APPEND rust_test_exclusions --exclude requestserver_service)
         set(rust_test_runs_requestserver FALSE)
+    elseif (TARGET LibMediaCodecs)
+        set(rust_test_cpp_library_directory "${CMAKE_BINARY_DIR}")
+        list(APPEND rust_test_env "LADYBIRD_LIBRARY_DIRECTORY=$<TARGET_FILE_DIR:LibMediaCodecs>")
     endif()
+    list(APPEND rust_test_env "LADYBIRD_BUILD_DIRECTORY=${rust_test_cpp_library_directory}")
 
     # --all-targets leaves out doctests. The workspace has none that run, but scheduling them would still make Cargo
     # compile the plain library of every crate, on top of its unit test binary.
     set(rust_workspace_test_command
         "${CMAKE_COMMAND}" -E env
             ${rust_test_env}
-            "CARGO_TARGET_DIR=${CMAKE_BINARY_DIR}/cargo/build"
+            "CARGO_TARGET_DIR=${CMAKE_BINARY_DIR}/cargo/workspace-tests"
             "RUST_ECHO_SERVER_ENDPOINT=${CMAKE_CURRENT_BINARY_DIR}/LibIPC/RustEchoServerEndpoint.rs"
             "${RUST_CARGO}" test --workspace
                 --manifest-path "${LADYBIRD_SOURCE_DIR}/Cargo.toml"
@@ -90,7 +98,7 @@ if (NOT WIN32)
     set(wasm_engine_test_command
         "${CMAKE_COMMAND}" -E env
             ${rust_test_env}
-            "CARGO_TARGET_DIR=${CMAKE_BINARY_DIR}/cargo/build"
+            "CARGO_TARGET_DIR=${CMAKE_BINARY_DIR}/cargo/workspace-tests"
             "${RUST_CARGO}" test
                 --manifest-path "${LADYBIRD_SOURCE_DIR}/Cargo.toml"
                 --target "${RUST_TARGET_TRIPLE}"
@@ -105,7 +113,6 @@ if (NOT WIN32)
             "${RUST_CARGO}" test
                 --manifest-path "${LADYBIRD_SOURCE_DIR}/Libraries/LibJS/Flap/Cargo.toml"
                 --target "${RUST_TARGET_TRIPLE}"
-                --all-targets
     )
 
     set(rust_tests_stamp "${CMAKE_CURRENT_BINARY_DIR}/rust-tests.stamp")
@@ -115,12 +122,12 @@ if (NOT WIN32)
     add_custom_command(
         COMMAND ${rust_workspace_test_command} --no-run --quiet
         COMMAND ${wasm_engine_test_command} --no-run --quiet
-        COMMAND ${flap_test_command} --no-run --quiet
+        COMMAND ${flap_test_command} --all-targets --no-run --quiet
         COMMAND
             "${Python3_EXECUTABLE}" "${rust_tests_merge_depfiles}"
             --output "${rust_tests_depfile}"
             --stamp "${rust_tests_stamp}"
-            --target "${CMAKE_BINARY_DIR}/cargo/build/${RUST_TARGET_TRIPLE}/debug"
+            --target "${CMAKE_BINARY_DIR}/cargo/workspace-tests/${RUST_TARGET_TRIPLE}/debug"
             --target "${CMAKE_BINARY_DIR}/cargo/flap-tests/${RUST_TARGET_TRIPLE}/debug"
         COMMAND ${CMAKE_COMMAND} -E touch "${rust_tests_stamp}"
         DEPENDS
@@ -134,7 +141,6 @@ if (NOT WIN32)
         OUTPUT "${rust_tests_stamp}"
         WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
         COMMENT "Building Rust test binaries"
-        JOB_POOL cargo
         COMMAND_EXPAND_LISTS
     )
     add_custom_target(rust-tests ALL DEPENDS "${rust_tests_stamp}")
@@ -142,10 +148,13 @@ if (NOT WIN32)
     if (rust_test_runs_requestserver)
         add_dependencies(rust-tests AK LibRegex LibUnicode LibURL)
     endif()
+    if (rust_test_cpp_library_directory)
+        add_dependencies(rust-tests LibAudio LibAudioTestSupport LibCore LibMediaCodecs)
+    endif()
 
     add_test(NAME RustWorkspace COMMAND ${rust_workspace_test_command})
     add_test(NAME RustWasmEngine COMMAND ${wasm_engine_test_command})
-    add_test(NAME Flap COMMAND ${flap_test_command})
+    add_test(NAME Flap COMMAND ${flap_test_command} --lib --bins --tests)
     # cargo test already uses every core.
     set_tests_properties(RustWorkspace RustWasmEngine Flap PROPERTIES RUN_SERIAL TRUE)
 endif()

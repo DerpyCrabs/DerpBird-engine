@@ -5,17 +5,13 @@
  */
 
 #include <LibGC/Heap.h>
-#include <LibURL/Parser.h>
-#include <LibWeb/CookieStore/CookieStore.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/Fetch/Infrastructure/FetchAlgorithms.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/Fetching.h>
-#include <LibWeb/HTML/Scripting/ModuleMap.h>
 #include <LibWeb/HTML/Scripting/ModuleScript.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/Page/Page.h>
-#include <LibWeb/ServiceWorker/Clients.h>
 #include <LibWeb/ServiceWorker/EventNames.h>
 #include <LibWeb/ServiceWorker/ServiceWorker.h>
 #include <LibWeb/ServiceWorker/ServiceWorkerContainer.h>
@@ -40,31 +36,11 @@ void ServiceWorkerGlobalScope::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
 
-    visitor.visit(m_cookie_store);
-    visitor.visit(m_clients);
     for (auto const& [url, resource] : m_script_resource_map)
         visitor.visit(resource.response);
     if (m_module_script_resource.has_value())
         visitor.visit(m_module_script_resource->response);
     visitor.visit(m_skip_waiting_promises);
-}
-
-// https://cookiestore.spec.whatwg.org/#ServiceWorkerGlobalScope
-GC::Ref<CookieStore::CookieStore> ServiceWorkerGlobalScope::cookie_store()
-{
-    // The cookieStore getter steps are to return this’s associated CookieStore.
-    if (!m_cookie_store)
-        m_cookie_store = CookieStore::CookieStore::create(relevant_settings_object(*this));
-    return *m_cookie_store;
-}
-
-// https://w3c.github.io/ServiceWorker/#service-worker-global-scope-clients
-GC::Ref<Clients> ServiceWorkerGlobalScope::clients()
-{
-    // The clients getter steps are to return the Clients object that is associated with this.
-    if (!m_clients)
-        m_clients = create_clients(HTML::relevant_settings_object(*this));
-    return *m_clients;
 }
 
 // https://w3c.github.io/ServiceWorker/#service-worker-global-scope-registration
@@ -207,23 +183,8 @@ static bool is_a_bad_import_script_response(Fetch::Infrastructure::ResponseView 
 }
 
 extern "C" {
-// Called by Bindings/Rust/src/service_worker/is_async_module.rs.
-HTML::ModuleScript* web_service_worker_module_map_module_script(HTML::Script&, FlatPtr url, FlatPtr module_type);
-
 // Defined in Bindings/Rust/src/service_worker/is_async_module.rs.
 bool web_rust_service_worker_is_async_module(HTML::ModuleScript&);
-}
-
-// The module script that the module map of the script's settings object holds for the URL, serialized, and the module
-// type, which the caller lends, or null if the map holds none.
-HTML::ModuleScript* web_service_worker_module_map_module_script(HTML::Script& script, FlatPtr url, FlatPtr module_type)
-{
-    auto url_string = Utf16String::from_raw(url);
-    auto parsed_url = URL::Parser::basic_parse(url_string.utf16_view());
-    VERIFY(parsed_url.has_value());
-    auto entry = script.settings_object().module_map().get(*parsed_url, Utf16String::from_raw(module_type));
-    auto const* module_script = entry.has_value() ? entry->get_pointer<GC::Ref<HTML::ModuleScript>>() : nullptr;
-    return module_script ? module_script->ptr() : nullptr;
 }
 
 // https://w3c.github.io/ServiceWorker/#is-async-module
@@ -238,9 +199,8 @@ HTML::PerformTheFetchHook ServiceWorkerGlobalScope::import_scripts_perform_the_f
     // When the importScripts(urls) method is called on a ServiceWorkerGlobalScope object, the user agent must import
     // scripts into worker global scope, given this ServiceWorkerGlobalScope object and urls, and with the following
     // perform the fetch hook steps, given the request request:
-    return GC::create_function(heap(), GC::captures(GC::Ref { *this }), [](auto& self, NonnullRefPtr<Fetch::Infrastructure::Request> request, HTML::TopLevelModule, HTML::ProcessCustomFetchResponse process_custom_fetch_response) -> WebIDL::ExceptionOr<void> {
+    return GC::create_function(heap(), GC::captures(GC::Ref { *this }), [](auto& self, NonnullRefPtr<Fetch::Infrastructure::Request> request, HTML::TopLevelModule, HTML::ProcessCustomFetchResponse process_custom_fetch_response) {
         self->fetch_imported_script(move(request), process_custom_fetch_response, ImportedScriptKind::Classic);
-        return {};
     });
 }
 
@@ -258,13 +218,12 @@ HTML::PerformTheFetchHook ServiceWorkerGlobalScope::module_scripts_perform_the_f
     //     script imports are fetched here.
     // AD-HOC: Their requests have no `Service-Worker` header, matching other engines.
     //         https://github.com/w3c/ServiceWorker/issues/1574
-    return GC::create_function(heap(), GC::captures(GC::Ref { *this }), [](auto& self, NonnullRefPtr<Fetch::Infrastructure::Request> request, HTML::TopLevelModule top_level, HTML::ProcessCustomFetchResponse process_custom_fetch_response) -> WebIDL::ExceptionOr<void> {
+    return GC::create_function(heap(), GC::captures(GC::Ref { *this }), [](auto& self, NonnullRefPtr<Fetch::Infrastructure::Request> request, HTML::TopLevelModule top_level, HTML::ProcessCustomFetchResponse process_custom_fetch_response) {
         if (top_level == HTML::TopLevelModule::Yes) {
             process_custom_fetch_response->function()(self->m_module_script_resource->response, self->m_module_script_resource->body);
-            return {};
+            return;
         }
         self->fetch_imported_script(move(request), process_custom_fetch_response, ImportedScriptKind::Module);
-        return {};
     });
 }
 

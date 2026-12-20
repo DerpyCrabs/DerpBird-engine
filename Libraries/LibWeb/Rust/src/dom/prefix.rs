@@ -31,7 +31,6 @@
 //! | ElementPrefix | animation_subtree_style_generation | DOM::Element::m_animation_subtree_style_generation, a u64 | the animation bookkeeping in Rust |
 //! | ElementPrefix | style_flags | DOM::Element's one-bit flags, from m_is_being_activated to m_style_attribute_awaits_content_security_policy_check | flags Rust reads, in the core |
 //! | ElementPrefix | inline_style | DOM::Element::m_inline_style, a GC::Member<CSS::CSSStyleProperties> | the GC API crate |
-//! | ElementPrefix | lang_value | DOM::Element::m_lang_value, an Optional<Utf16String> | the lang value in the core |
 //!
 //! Each level starts after all of the level above it, padding included, which is where #[repr(C)] places a nested
 //! struct's successor, and where every C++ ABI places the members of a derived class. The Itanium ABI could also place
@@ -67,6 +66,7 @@ use super::node_core::NodePointer;
 use super::node_core::NodeType;
 use super::node_core::TreeVersions;
 use super::slots::ShadowRootCore;
+use super::strings::OptionalStringField;
 use crate::css::style::pipeline::Record;
 
 /// The prefix `P` of the object whose cell starts at `cell`, read for `'a`.
@@ -162,6 +162,8 @@ pub struct WrappablePrefix {
 }
 
 impl WrappablePrefix {
+    pub(super) const CLASS_ID_OFFSET: usize = offset_of!(WrappablePrefix, class_id);
+
     /// The offset of Bindings::Wrappable::m_main_world_wrapper in a wrappable.
     pub(super) const MAIN_WORLD_WRAPPER_OFFSET: usize = offset_of!(WrappablePrefix, main_world_wrapper);
 
@@ -377,19 +379,21 @@ pub struct DocumentPrefix {
 #[repr(C)]
 pub struct ElementPrefix {
     pub(super) parent_node: ParentNodePrefix,
-    animations: OpaqueCxx<u64, 1>,
+    /// Animations::Animatable::m_animations, the element's lists of its animations, or null.
+    pub(super) animations: OpaqueCxx<u64, 1>,
     pub(super) core: ElementCore,
     installed_style: OpaqueCxx<u64, 1>,
     animation_subtree_style_generation: OpaqueCxx<u64, 1>,
     style_flags: OpaqueCxx<u8, 2>,
-    /// DOM::Element::m_custom_element_state, a CustomElementState, which C++ keeps as the element's custom element state
-    /// changes, and which Rust reads and writes as it clones an element.
+    /// DOM::Element::m_custom_element_state, a CustomElementState, which Rust writes, see element.rs, and C++ reads.
     /// https://dom.spec.whatwg.org/#concept-element-custom-element-state
     pub(super) custom_element_state: Cell<u8>,
     /// DOM::Element::m_html_element_state, the state of an HTML::HTMLElement that fits in bits, see the
     /// HTML_ELEMENT_STATE_* masks. Only an HTML element reads or writes it.
     pub(super) html_element_state: Cell<u8>,
     inline_style: OpaqueCxx<u32, 1>,
+    /// DOM::Element::m_lang_value, the cached language of the element, which C++ destroys, and only Rust reads and
+    /// writes, see language.rs.
     lang_value: OpaqueCxx<u64, 1>,
 }
 
@@ -487,6 +491,8 @@ impl ParentNodePrefix {
 
 /// The custom element state that C++ gives a new element, CustomElementState::Undefined.
 pub(super) const CUSTOM_ELEMENT_STATE_UNDEFINED: u8 = 0;
+/// CustomElementState::Failed.
+pub(super) const CUSTOM_ELEMENT_STATE_FAILED: u8 = 1;
 /// CustomElementState::Uncustomized.
 pub(super) const CUSTOM_ELEMENT_STATE_UNCUSTOMIZED: u8 = 2;
 /// CustomElementState::Precustomized.
@@ -539,6 +545,13 @@ impl ElementPrefix {
                 && self.inline_style.holds([0])
                 && self.lang_value.holds([0])
         }
+    }
+
+    /// The cached language of the element.
+    #[inline(always)]
+    pub(super) fn lang_value(&self) -> &OptionalStringField {
+        // SAFETY: The slot holds an AK::Optional<AK::Utf16String>, whose layout an OptionalStringField has.
+        unsafe { &*core::ptr::from_ref(&self.lang_value).cast::<OptionalStringField>() }
     }
 
     /// The record DOM::Element::m_installed_style, a CSS::InstalledStyle, holds a reference to, or none while it holds
@@ -849,9 +862,9 @@ const _: () = assert!(
         && offset_of!(DocumentFragmentPrefix, tree_versions) == 96
         && offset_of!(DocumentFragmentPrefix, core) == 112
 );
-const _: () = assert!(size_of::<ShadowRootPrefix>() == 168 && offset_of!(ShadowRootPrefix, core) == 120);
+const _: () = assert!(size_of::<ShadowRootPrefix>() == 176 && offset_of!(ShadowRootPrefix, core) == 120);
 const _: () = assert!(
-    size_of::<DocumentPrefix>() == 264
+    size_of::<DocumentPrefix>() == 392
         && offset_of!(DocumentPrefix, tree_versions) == 96
         && offset_of!(DocumentPrefix, core) == 112
 );

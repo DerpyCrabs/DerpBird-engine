@@ -14,7 +14,6 @@ use crate::asm::DoubleCondition;
 use crate::asm::Fpr;
 use crate::asm::Gpr;
 use crate::asm::Label;
-use crate::asm::NegativeZero;
 use crate::asm::PortableMacroAssembler;
 use crate::ir::value;
 
@@ -88,10 +87,24 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.jump(if_false);
     }
 
+    /// Compare the tag for equality or inequality. Callers that need the extracted tag must use
+    /// `extract_and_branch_on_tag`, since this may leave `temp` unchanged.
+    pub(super) fn branch_on_tag(&mut self, condition: Condition, value: Gpr, tag: u16, temp: Gpr, target: Label) {
+        const { assert!(value::TAG_SHIFT == 48) };
+        self.masm.branch_high16(condition, value, tag, temp, target);
+    }
+
     /// Branches to `target` where the tag of `value` compares to `tag` by
     /// `condition` (`Equal` or `NotEqual`). Leaves the tag in `temp`, which
     /// may be `value`.
-    pub(super) fn branch_on_tag(&mut self, condition: Condition, value: Gpr, tag: u16, temp: Gpr, target: Label) {
+    pub(super) fn extract_and_branch_on_tag(
+        &mut self,
+        condition: Condition,
+        value: Gpr,
+        tag: u16,
+        temp: Gpr,
+        target: Label,
+    ) {
         self.masm.shr64_imm(temp, value, value::TAG_SHIFT);
         self.masm.branch32_imm(condition, temp, i32::from(tag), target);
     }
@@ -117,8 +130,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let not_int32 = self.masm.new_label();
         let nan = self.masm.new_label();
         let done = self.masm.new_label();
-        self.masm
-            .branch_convert_double_to_int32(scratch, number, not_int32, NegativeZero::Fail);
+        self.masm.branch_convert_double_to_int32(scratch, number, not_int32);
         self.box_int32(dst, scratch);
         self.masm.jump(done);
         self.masm.bind(not_int32);

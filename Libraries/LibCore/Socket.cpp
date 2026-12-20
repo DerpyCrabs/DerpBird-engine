@@ -51,7 +51,7 @@ ErrorOr<SocketHandle> Socket::create_socket(SocketDomain domain, SocketType type
 #endif
 }
 
-ErrorOr<Vector<Variant<IPv4Address, IPv6Address>>> Socket::resolve_host(ByteString const& host, SocketType type, AddressFamily address_family, ByteString* canonical_name)
+ErrorOr<Vector<Variant<IPv4Address, IPv6Address>>> Socket::look_up_host(ByteString const& host, SocketType type, AddressFamily address_family, Optional<ByteString>* canonical_name)
 {
     int socket_type;
     switch (type) {
@@ -90,10 +90,12 @@ ErrorOr<Vector<Variant<IPv4Address, IPv6Address>>> Socket::resolve_host(ByteStri
 
     Vector<Variant<IPv4Address, IPv6Address>> addresses;
 
-    if (canonical_name) *canonical_name = {};
+    if (canonical_name)
+        *canonical_name = {};
     for (auto const& result : results.addresses()) {
-        if (canonical_name && canonical_name->is_empty() && result.ai_canonname)
-            *canonical_name = result.ai_canonname;
+        // NB: POSIX puts the canonical name on the first entry; scan until the first non-null entry.
+        if (canonical_name && !canonical_name->has_value() && result.ai_canonname)
+            *canonical_name = ByteString { result.ai_canonname };
         if (result.ai_family == AF_INET6) {
             auto* socket_address = bit_cast<struct sockaddr_in6*>(result.ai_addr);
             auto address = IPv6Address { socket_address->sin6_addr.s6_addr };
@@ -107,9 +109,14 @@ ErrorOr<Vector<Variant<IPv4Address, IPv6Address>>> Socket::resolve_host(ByteStri
         }
     }
 
+    return addresses;
+}
+
+ErrorOr<Vector<Variant<IPv4Address, IPv6Address>>> Socket::resolve_host(ByteString const& host, SocketType type, AddressFamily address_family, Optional<ByteString>* canonical_name)
+{
+    auto addresses = TRY(look_up_host(host, type, address_family, canonical_name));
     if (addresses.is_empty())
         return Error::from_string_literal("Could not resolve to IPv4 or IPv6 address");
-
     return addresses;
 }
 

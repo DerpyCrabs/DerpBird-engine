@@ -683,7 +683,7 @@ public:
                             }, entry.raw_with_grants);
                     }
                     auto completion = entry.raw_with_grants ? entry.world->run_raw(source.view()) : entry.world->run(source.view());
-                    succeeded = !completion.is_error() && !completion.value().is_abrupt();
+                    succeeded = !completion.is_error() && completion.value().type() == JS::Completion::Type::Normal;
                     if (completion.is_error())
                         warnln("Userscript {} could not execute: {}", entry.id, completion.error());
                     else if (completion.value().is_error())

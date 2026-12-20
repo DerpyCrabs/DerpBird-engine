@@ -15,11 +15,11 @@
 //! and dom::event_handlers compiles those whose value is uncompiled. Script of a wrapper world other than the main one gets
 //! and sets the event handlers of its own world, see dom::event_handlers.
 
+use crate::bindings::world::on_main_thread;
 use core::ffi::c_void;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicPtr, Ordering};
 
-use ak::Utf16FlyString;
 use libjs_rust::api::{Gc, JSHostClass, Object, RawNativeFunctionPointer, Realm, ThrowCompletionOr, Value, Vm};
 use libweb_rust::dom::node_class::NodeClassId;
 
@@ -138,11 +138,6 @@ macro_rules! event_handler_attributes {
 }
 pub(crate) use event_handler_attributes;
 
-/// The raw words of the interned event types that are not short strings, by the numbers of the attributes, which
-/// web_rust_define_event_handler_attribute() interns before it defines the attribute.
-static INTERNED_EVENT_TYPES: [AtomicUsize; EVENT_HANDLER_ATTRIBUTES.len()] =
-    [const { AtomicUsize::new(0) }; EVENT_HANDLER_ATTRIBUTES.len()];
-
 /// The wrapper host classes by the numbers of the attributes whose receiver is EventHandlerReceiver::Object, which
 /// web_rust_define_event_handler_attribute() records before it defines the attribute.
 static HOST_CLASSES: [AtomicPtr<JSHostClass>; EVENT_HANDLER_ATTRIBUTES.len()] =
@@ -151,13 +146,10 @@ static HOST_CLASSES: [AtomicPtr<JSHostClass>; EVENT_HANDLER_ATTRIBUTES.len()] =
 /// The raw word of the interned event type of the attribute of the number.
 #[inline(always)]
 fn event_type<const NUMBER: usize>() -> usize {
-    match const { ak::utf16_short_string_raw(EVENT_HANDLER_ATTRIBUTES[NUMBER].event_type) } {
-        Some(raw) => raw,
-        None => {
-            let raw = INTERNED_EVENT_TYPES[NUMBER].load(Ordering::Relaxed);
-            debug_assert_ne!(raw, 0, "the event type is interned before the attribute is defined");
-            raw
-        }
+    // NB: Every event type is a short string or a static string, so its interned string is a constant.
+    const {
+        ak::utf16_constant_fly_string_raw(EVENT_HANDLER_ATTRIBUTES[NUMBER].event_type)
+            .expect("the event type is in a list of static fly strings")
     }
 }
 
@@ -202,10 +194,10 @@ pub(crate) fn event_handler_getter<const NUMBER: usize>(vm: &Vm) -> ThrowComplet
     let object = this_object::<NUMBER>(vm, SecurityCheckType::Getter)?;
     let owner = const { EVENT_HANDLER_ATTRIBUTES[NUMBER].owner.of_event_target() };
     let world = other_world_of_running_script(vm);
-    // SAFETY: The object and the world are live, the event type is interned for as long as the program runs, and the
-    //         bindings run on the main thread.
+    // SAFETY: The object and the world are live, and the event type is interned for as long as the program runs.
     let value = unsafe {
         event_handlers::event_handler_attribute(
+            on_main_thread(vm),
             &*object.cast::<EventTargetCell>(),
             event_type::<NUMBER>(),
             owner,
@@ -246,10 +238,11 @@ pub(crate) fn event_handler_setter<const NUMBER: usize>(vm: &Vm) -> ThrowComplet
     let owner = const { EVENT_HANDLER_ATTRIBUTES[NUMBER].owner };
     let value = NonNull::new(event_handler_value(vm, value));
     let world = other_world_of_running_script(vm);
-    // SAFETY: The object, the world and the value are live, the event type is interned for as long as the program
-    //         runs, and the bindings run on the main thread.
+    // SAFETY: The object, the world and the value are live, and the event type is interned for as long as the program
+    //         runs.
     unsafe {
         event_handlers::set_event_handler_attribute_of(
+            on_main_thread(vm),
             &*object.cast::<EventTargetCell>(),
             event_type::<NUMBER>(),
             owner.of_event_target(),
@@ -284,15 +277,6 @@ pub(crate) fn define_event_handler_attribute(
     if let EventHandlerReceiver::Object = attribute.receiver {
         let host_class = host_class.expect("the bindings pass the host class of the interface");
         HOST_CLASSES[number].store(core::ptr::from_ref(host_class).cast_mut(), Ordering::Relaxed);
-    }
-    if ak::utf16_short_string_raw(attribute.event_type).is_none() {
-        let interned = &INTERNED_EVENT_TYPES[number];
-        if interned.load(Ordering::Relaxed) == 0 {
-            // NB: The interned string lives for as long as the program does, as its raw word is never released.
-            let event_type = Utf16FlyString::from_utf8(attribute.event_type);
-            interned.store(event_type.raw_identity(), Ordering::Relaxed);
-            core::mem::forget(event_type);
-        }
     }
     let [getter, setter]: [RawNativeFunctionPointer; 2] = EVENT_HANDLER_ATTRIBUTE_ACCESSORS[number];
     define_attribute(vm, realm, object, attribute.name, getter, setter);

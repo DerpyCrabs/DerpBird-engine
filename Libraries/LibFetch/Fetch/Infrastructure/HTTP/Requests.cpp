@@ -314,6 +314,7 @@ NonnullRefPtr<Request> Request::clone() const
     new_request->set_traversable_for_user_prompts(m_traversable_for_user_prompts);
     new_request->set_keepalive(m_keepalive);
     new_request->set_initiator_type(m_initiator_type);
+    new_request->set_redirect_chain_id(m_redirect_chain_id);
     new_request->set_service_workers_mode(m_service_workers_mode);
     new_request->set_initiator(m_initiator);
     new_request->set_destination(m_destination);
@@ -328,6 +329,8 @@ NonnullRefPtr<Request> Request::clone() const
     new_request->set_use_cors_preflight(m_use_cors_preflight);
     new_request->set_credentials_mode(m_credentials_mode);
     new_request->set_use_url_credentials(m_use_url_credentials);
+    new_request->set_authentication(m_authentication);
+    new_request->set_prompts_for_credentials(m_prompts_for_credentials);
     new_request->set_cache_mode(m_cache_mode);
     new_request->set_redirect_mode(m_redirect_mode);
     new_request->set_integrity_metadata(m_integrity_metadata);

@@ -7,6 +7,7 @@
 //! The abstract operations that the runtime's objects, environments and built-ins share.
 
 use core::cell::Cell;
+use core::ptr::NonNull;
 use std::collections::{HashMap, HashSet};
 
 use ak::{ScopeGuard, Utf16FlyString, Utf16String};
@@ -15,26 +16,28 @@ use num_bigint::Sign;
 use num_integer::Integer;
 use num_traits::{Signed, Zero};
 
-use crate::bytecode::executable::{Executable, StaticPropertyLookupCacheSite};
+use crate::bytecode::dump_options::should_dump_bytecode;
+use crate::bytecode::executable::{Executable, PropertyLookupCache, StaticPropertyLookupCacheSite};
+use crate::bytecode::property_access::cached_property_slot;
 use crate::compile::{CompiledEval, EvalContext};
 use crate::gc::class::{Extends, GcCell};
 use crate::gc::defer_gc::DeferGc;
 use crate::gc::gc_ref_cell::GcRefCell;
 use crate::gc::root::MarkedVec;
-use crate::interpreter::run::should_dump_bytecode;
 use crate::interpreter::runtime_functions::unimplemented_runtime_function;
 use crate::interpreter::vm::{CompilationType, EvalMode, Vm};
 use crate::layout::cell::Gc;
 use crate::layout::execution_context::ScriptOrModule;
-use crate::layout::function_object::EcmascriptFunctionObject;
-use crate::layout::function_object::FunctionObject;
+use crate::layout::function_object::{EcmascriptFunctionObject, FunctionObject, RawNativeFunction};
 use crate::layout::value::Value;
+use crate::layout_forward::RawNativeFunctionPointer;
 use crate::runtime::accessor::Accessor;
 use crate::runtime::arguments_object::ArgumentsObject;
 use crate::runtime::big_int::SignedBigInteger;
 use crate::runtime::bound_function::BoundFunction;
 use crate::runtime::canonical_index::{CanonicalIndex, CanonicalIndexType};
-use crate::runtime::completion::{Completion, Must, Throw, ThrowCompletionOr, r#await};
+use crate::runtime::common_property_names::NAMES;
+use crate::runtime::completion::{Completion, Must, Throw, ThrowCompletionOr};
 use crate::runtime::cyclic_module::CyclicModule;
 use crate::runtime::declarative_environment::DeclarativeEnvironment;
 use crate::runtime::ecmascript_function_object::as_ecmascript_function_object;
@@ -48,7 +51,7 @@ use crate::runtime::intrinsics::Intrinsics;
 use crate::runtime::iterator::{IteratorHint, get_iterator, iterator_step_value, try_or_close_iterator};
 use crate::runtime::module_loading::{ImportedModulePayload, ImportedModuleReferrer};
 use crate::runtime::module_request::{ImportAttribute, ModuleRequest};
-use crate::runtime::native_function::NativeFunction;
+use crate::runtime::native_function::{NativeFunction, raw_native};
 use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
 use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, Object, PropertyKind, StackFrameInfo};
 use crate::runtime::object_environment::{IsWithEnvironment, ObjectEnvironment};
@@ -79,8 +82,10 @@ pub fn function_object_as_object(function: Gc<FunctionObject>) -> Gc<Object> {
     function.upcast()
 }
 
+pub const MAX_JS_STRING_LENGTH: u32 = crate::utf16::MAX_STRING_LENGTH as u32;
+
 pub fn max_js_string_length() -> usize {
-    u32::MAX as usize - 1
+    MAX_JS_STRING_LENGTH as usize
 }
 
 pub fn checked_js_string_length_sum(
@@ -120,20 +125,24 @@ pub fn is_constructor(argument: Value) -> bool {
     argument.is_constructor()
 }
 
-/// Allocates the callee's frame on the interpreter stack, as call_impl and construct_impl do, and runs `body` with
-/// it. The frame is freed when `body` returns.
+fn frame_info_for_call(vm: &Vm, function: &Object, arguments_list: &[Value]) -> ThrowCompletionOr<StackFrameInfo> {
+    let mut info = StackFrameInfo {
+        argument_count: u32::try_from(arguments_list.len()).expect("the argument count fits in u32"),
+        ..Default::default()
+    };
+    function.get_stack_frame_info(vm, &mut info)?;
+    Ok(info)
+}
+
+/// Allocates the callee's frame on the interpreter stack and frees it when `body` returns.
+#[inline]
 fn with_callee_context<T>(
     vm: &Vm,
     function: &Object,
     arguments_list: &[Value],
+    stack_frame_info: StackFrameInfo,
     body: impl FnOnce(&crate::layout::execution_context::ExecutionContext) -> ThrowCompletionOr<T>,
 ) -> ThrowCompletionOr<T> {
-    let mut stack_frame_info = StackFrameInfo {
-        argument_count: u32::try_from(arguments_list.len()).expect("the argument count fits in u32"),
-        ..Default::default()
-    };
-    function.get_stack_frame_info(vm, &mut stack_frame_info)?;
-
     let stack = vm.interpreter_stack();
     let stack_mark = stack.top.get();
     let (registers_and_locals_count, constant_count, argument_count) = (
@@ -169,6 +178,18 @@ fn with_callee_context<T>(
     body(callee_context)
 }
 
+/// Calling a raw native function as a getter needs no argument or bytecode slots. Allocate its empty frame directly, keeping
+/// the usual native call boundary even for a getter that runs script or throws.
+pub(crate) fn call_getter(vm: &Vm, getter: Gc<FunctionObject>, receiver: Value) -> ThrowCompletionOr<Value> {
+    let object = function_object_as_object(getter);
+    if let Some(raw) = object.downcast::<RawNativeFunction>() {
+        return with_callee_context(vm, &object, &[], StackFrameInfo::default(), |context| {
+            raw.call_getter(vm, context, receiver)
+        });
+    }
+    call_function_object(vm, getter, receiver, &[])
+}
+
 // 7.3.14 Call ( F, V [ , argumentsList ] ), https://tc39.es/ecma262/#sec-call
 pub fn call(vm: &Vm, function: Value, this_value: Value, arguments_list: &[Value]) -> ThrowCompletionOr<Value> {
     // 1. If argumentsList is not present, set argumentsList to a new empty List.
@@ -196,11 +217,28 @@ pub fn call_function_object(
 
     // 3. Return ? F.[[Call]](V, argumentsList).
     let function = function_object_as_object(function);
-    let Some(internal_call) = function.internal_call_method() else {
-        unimplemented_runtime_function(&format!("[[Call]] of a {}", function.class().name), 0);
+    // OPTIMIZATION: For an already compiled ordinary function that needs neither a new environment nor a
+    //               this binding, the same executable sizes the frame and runs it. Nothing between those
+    //               steps can collect and flush its code. Keep the native caller's execution context boundary.
+    let direct = function
+        .downcast::<EcmascriptFunctionObject>()
+        .filter(|callee| callee.can_inline_call() && !callee.function_environment_needed() && !callee.uses_this())
+        .map(|callee| (callee, callee.inline_call_executable()));
+    let info = match direct {
+        Some((callee, executable)) => callee.frame_info_for_executable(&executable, arguments_list.len()),
+        None => frame_info_for_call(vm, &function, arguments_list)?,
     };
-    with_callee_context(vm, &function, arguments_list, |callee_context| {
-        internal_call(&function, vm, callee_context, this_value)
+    with_callee_context(vm, &function, arguments_list, info, |context| {
+        if let Some((callee, executable)) = direct {
+            callee.prepare_for_ordinary_call(vm, context, None);
+            let result = vm.run_executable(NonNull::from(context), executable, 0);
+            vm.pop_execution_context();
+            return result.map_err(Throw::new);
+        }
+        let Some(internal_call) = function.internal_call_method() else {
+            unimplemented_runtime_function(&format!("[[Call]] of a {}", function.class().name), 0);
+        };
+        internal_call(&function, vm, context, this_value)
     })
 }
 
@@ -221,7 +259,8 @@ pub fn construct(
     let Some(internal_construct) = function.internal_construct_method() else {
         unimplemented_runtime_function(&format!("[[Construct]] of a {}", function.class().name), 0);
     };
-    with_callee_context(vm, &function, arguments_list, |callee_context| {
+    let info = frame_info_for_call(vm, &function, arguments_list)?;
+    with_callee_context(vm, &function, arguments_list, info, |callee_context| {
         internal_construct(&function, vm, callee_context, new_target)
     })
 }
@@ -237,7 +276,7 @@ pub fn length_of_array_like(vm: &Vm, object: &Object) -> ThrowCompletionOr<u64> 
     object
         .get_with_cache(
             vm,
-            &vm.names.length,
+            &NAMES.length,
             vm.static_property_lookup_cache(StaticPropertyLookupCacheSite::LengthOfArrayLike),
         )?
         .to_length(vm)
@@ -321,6 +360,35 @@ fn list_from_array_like<'vm>(
     Ok(list)
 }
 
+pub(crate) static SYMBOL_SPECIES_GETTER: RawNativeFunctionPointer = raw_native!(symbol_species_getter);
+
+// 22.2.5.3 get RegExp [ %Symbol.species% ], https://tc39.es/ecma262/#sec-get-regexp-@@species
+// 23.1.2.5 get Array [ @@species ], https://tc39.es/ecma262/#sec-get-array-@@species
+// 23.2.2.4 get %TypedArray% [ @@species ], https://tc39.es/ecma262/#sec-get-%typedarray%-@@species
+// 24.1.2.3 get Map [ @@species ], https://tc39.es/ecma262/#sec-get-map-@@species
+// 24.2.2.2 get Set [ @@species ], https://tc39.es/ecma262/#sec-get-set-@@species
+// 25.1.5.3 get ArrayBuffer [ @@species ], https://tc39.es/ecma262/#sec-get-arraybuffer-@@species
+// 25.2.4.2 get SharedArrayBuffer [ @@species ], https://tc39.es/ecma262/#sec-sharedarraybuffer-@@species
+// 27.2.4.10 get Promise [ @@species ], https://tc39.es/ecma262/#sec-get-promise-@@species
+#[allow(clippy::unnecessary_wraps, reason = "native functions return a completion")]
+fn symbol_species_getter(vm: &Vm) -> ThrowCompletionOr<Value> {
+    // 1. Return the this value.
+    Ok(vm.this_value())
+}
+
+fn cached_species_getter_is_builtin(vm: &Vm, constructor: Gc<Object>, cache: &PropertyLookupCache) -> bool {
+    if constructor.is_proxy_object() {
+        return false;
+    }
+    let Some(species) = cached_property_slot(constructor, cache, 0) else {
+        return false;
+    };
+    species.is_accessor()
+        && species
+            .as_accessor()
+            .getter_is_raw_native_function(vm, SYMBOL_SPECIES_GETTER)
+}
+
 // 7.3.23 SpeciesConstructor ( O, defaultConstructor ), https://tc39.es/ecma262/#sec-speciesconstructor
 pub fn species_constructor(
     vm: &Vm,
@@ -330,7 +398,7 @@ pub fn species_constructor(
     // 1. Let C be ? Get(O, "constructor").
     let constructor = object.get_with_cache(
         vm,
-        &vm.names.constructor,
+        &NAMES.constructor,
         vm.static_property_lookup_cache(StaticPropertyLookupCacheSite::SpeciesConstructorConstructor),
     )?;
 
@@ -345,11 +413,15 @@ pub fn species_constructor(
     }
 
     // 4. Let S be ? Get(C, @@species).
-    let species = constructor.as_object().get_with_cache(
-        vm,
-        &PropertyKey::from(vm.well_known_symbols().species),
-        vm.static_property_lookup_cache(StaticPropertyLookupCacheSite::SpeciesConstructorSpecies),
-    )?;
+    let cache = vm.static_property_lookup_cache(StaticPropertyLookupCacheSite::SpeciesConstructorSpecies);
+    // OPTIMIZATION: The @@species getter of the builtin constructors returns the this value, so it is not called.
+    let species = if cached_species_getter_is_builtin(vm, constructor.as_object(), cache) {
+        constructor
+    } else {
+        constructor
+            .as_object()
+            .get_with_cache(vm, &PropertyKey::from(vm.well_known_symbols().species), cache)?
+    };
 
     // 5. If S is either undefined or null, return defaultConstructor.
     if species.is_nullish() {
@@ -815,7 +887,7 @@ pub fn get_prototype_from_constructor(
     // 2. Let proto be ? Get(constructor, "prototype").
     let mut prototype = constructor.get_with_cache(
         vm,
-        &vm.names.prototype,
+        &NAMES.prototype,
         vm.static_property_lookup_cache(StaticPropertyLookupCacheSite::GetPrototypeFromConstructorPrototype),
     )?;
 
@@ -884,11 +956,7 @@ pub fn new_call_environment(
     if shared_data.function_environment_has_this_binding() {
         return new_function_environment(vm, function, new_target).upcast();
     }
-    DeclarativeEnvironment::create_with_binding_capacity(
-        vm,
-        function.environment(),
-        shared_data.function_environment_bindings_count(),
-    )
+    DeclarativeEnvironment::create_with_shape(vm, function.environment(), shared_data.function_environment_shape())
 }
 
 // 9.1.2.4 NewFunctionEnvironment ( F, newTarget ), https://tc39.es/ecma262/#sec-newfunctionenvironment
@@ -899,11 +967,11 @@ pub fn new_function_environment(
     new_target: Option<Gc<Object>>,
 ) -> Gc<FunctionEnvironment> {
     // 1. Let env be a new function Environment Record containing no bindings.
-    // NB: With room for the bindings the function's code creates.
+    // OPTIMIZATION: Allocate the statically known bindings of FunctionDeclarationInstantiation here.
     let env = FunctionEnvironment::create(
         vm,
         function.environment(),
-        function.shared_data().function_environment_bindings_count(),
+        function.shared_data().function_environment_shape(),
     );
 
     // 2. Set env.[[FunctionObject]] to F.
@@ -936,8 +1004,8 @@ pub fn new_function_environment_for_native_javascript_backed_function(
     new_target: Option<Gc<Object>>,
 ) -> Gc<FunctionEnvironment> {
     // 1. Let env be a new function Environment Record containing no bindings.
-    // NB: With room for the bindings the function's code creates.
-    let env = FunctionEnvironment::create(vm, None, function.shared_data().function_environment_bindings_count());
+    // OPTIMIZATION: Allocate the statically known bindings of FunctionDeclarationInstantiation here.
+    let env = FunctionEnvironment::create(vm, None, function.shared_data().function_environment_shape());
 
     // 2. Set env.[[FunctionObject]] to F.
     env.set_function_object(function.upcast());
@@ -1250,7 +1318,7 @@ pub fn perform_eval(vm: &Vm, x: Value, strict_caller: CallerMode, direct: EvalMo
     )?;
 
     if should_dump_bytecode() {
-        executable.dump();
+        executable.dump(None);
     }
 
     // 22. Let evalContext be a new ECMAScript code execution context.
@@ -1314,8 +1382,6 @@ pub struct EvalDeclarationData<'vm> {
     pub functions_to_initialize: MarkedVec<'vm, Gc<SharedFunctionInstanceData>>,
     pub declared_function_names: HashSet<Utf16FlyString>,
 
-    pub var_scoped_names: Vec<Utf16FlyString>,
-
     pub annex_b_candidate_names: Vec<Utf16FlyString>,
 
     pub lexical_bindings: Vec<LexicalBinding>,
@@ -1371,12 +1437,8 @@ fn compile_eval(
     let functions_to_initialize = MarkedVec::with_capacity(vm, declarations.functions_to_initialize.len());
     let mut declared_function_names = HashSet::new();
     for function in declarations.functions_to_initialize {
-        let shared_data = SharedFunctionInstanceData::create_from_owned_pending_shared_function_data(
-            vm,
-            function,
-            is_strict,
-            Some(&source_code),
-        );
+        let shared_data =
+            SharedFunctionInstanceData::create_from_owned_description(vm, function, is_strict, Some(&source_code));
         declared_function_names.insert(shared_data.name());
         functions_to_initialize.push(shared_data);
     }
@@ -1385,7 +1447,6 @@ fn compile_eval(
         var_names: declarations.var_names,
         functions_to_initialize,
         declared_function_names,
-        var_scoped_names: declarations.var_scoped_names,
         annex_b_candidate_names: declarations.annex_b_candidate_names,
         lexical_bindings: declarations.lexical_bindings,
         referenced_private_names: private_names,
@@ -1515,7 +1576,7 @@ pub fn eval_declaration_instantiation(
     // 12. For each element variableDecl of variableDecls, do
     //     a. If variableDecl is either a VariableDeclaration, a ForBinding, or a BindingIdentifier, then
     //         i. For each String name of the BoundNames of variableDecl, do
-    for name in &data.var_scoped_names {
+    for name in &data.var_names {
         // 1. If declaredFuncNames does not contain name, then
         if !data.declared_function_names.contains(name) {
             // a. If variableEnv is a Global Environment Record, then
@@ -1871,84 +1932,265 @@ pub fn create_mapped_arguments_object(
     object.upcast()
 }
 
-// 22.1.3.19.1 GetSubstitution ( matched, str, position, captures, namedCaptures, replacementTemplate ), https://tc39.es/ecma262/#sec-getsubstitution
-pub fn get_substitution(
-    vm: &Vm,
-    matched: Utf16View<'_>,
-    str: Utf16View<'_>,
-    position: usize,
-    captures: &[Value],
-    named_captures: Value,
-    replacement_template: Utf16View<'_>,
-) -> ThrowCompletionOr<Utf16String> {
-    // 3. Let result be the empty String.
-    let mut result = Utf16StringBuilder::new();
-    append_substitution(
+/// Check each part as it becomes available when producing the replacement can run user code.
+pub fn append_replacement_part(vm: &Vm, result: &mut Utf16StringBuilder, part: Utf16View<'_>) -> ThrowCompletionOr<()> {
+    checked_js_string_length_sum(
         vm,
-        &mut result,
-        matched,
-        str,
-        position,
-        &CaptureValues(captures),
-        named_captures,
-        replacement_template,
+        result.len(),
+        part.length_in_code_units(),
+        ErrorType::StringSizeMustNotOverflow,
     )?;
-
-    // 6. Return result.
-    Ok(result.to_utf16_string())
+    result.append(part);
+    Ok(())
 }
 
 /// The captures GetSubstitution reads, as values or where they are in the string.
-pub trait SubstitutionCaptures {
+trait SubstitutionCaptures {
     fn count(&self) -> usize;
 
     /// The capture at `index`, or None for undefined.
-    fn capture(&self, vm: &Vm, index: usize) -> ThrowCompletionOr<Option<CaptureText<'_>>>;
+    fn capture(&self, vm: &Vm, index: usize) -> ThrowCompletionOr<Option<SubstitutionPart<'_>>>;
 }
 
-/// The text of a capture, borrowed from the string it was found in or made by ToString.
-pub enum CaptureText<'a> {
+/// A piece of a substitution, borrowed from the input or template, or made by ToString.
+enum SubstitutionPart<'a> {
     View(Utf16View<'a>),
     String(Utf16String),
 }
 
-impl CaptureText<'_> {
+impl SubstitutionPart<'_> {
     fn view(&self) -> Utf16View<'_> {
         match self {
-            CaptureText::View(view) => *view,
-            CaptureText::String(string) => Utf16View::of_string(string),
+            SubstitutionPart::View(view) => *view,
+            SubstitutionPart::String(string) => Utf16View::of_string(string),
         }
     }
 }
 
 /// Captures that are values, as GetSubstitution takes them.
-pub struct CaptureValues<'a>(pub &'a [Value]);
+struct CaptureValues<'a>(&'a [Value]);
 
 impl SubstitutionCaptures for CaptureValues<'_> {
     fn count(&self) -> usize {
         self.0.len()
     }
 
-    fn capture(&self, vm: &Vm, index: usize) -> ThrowCompletionOr<Option<CaptureText<'_>>> {
+    fn capture(&self, vm: &Vm, index: usize) -> ThrowCompletionOr<Option<SubstitutionPart<'_>>> {
         let capture = self.0[index];
         if capture.is_undefined() {
             return Ok(None);
         }
-        Ok(Some(CaptureText::String(capture.to_utf16_string(vm)?)))
+        Ok(Some(SubstitutionPart::String(capture.to_utf16_string(vm)?)))
     }
 }
 
-/// GetSubstitution, appending the result to `result` instead of returning it.
-#[allow(clippy::too_many_arguments)]
-pub fn append_substitution(
+/// The captures of a match that ran natively, as the start and end of each in the string, or -1 for undefined.
+struct CapturePositions<'a> {
+    string: Utf16View<'a>,
+    slots: &'a [i32],
+}
+
+impl SubstitutionCaptures for CapturePositions<'_> {
+    fn count(&self) -> usize {
+        self.slots.len() / 2
+    }
+
+    fn capture(&self, _: &Vm, index: usize) -> ThrowCompletionOr<Option<SubstitutionPart<'_>>> {
+        let (start, end) = (self.slots[index * 2], self.slots[index * 2 + 1]);
+        if start < 0 || end < 0 {
+            return Ok(None);
+        }
+        Ok(Some(SubstitutionPart::View(
+            self.string.substring_view(start as usize, (end - start) as usize),
+        )))
+    }
+}
+
+/// A match and its unnamed captures, all referring to the original input.
+#[derive(Clone)]
+pub struct TemplateMatch<'a> {
+    pub start: usize,
+    pub end: usize,
+    pub capture_slots: &'a [i32],
+}
+
+/// Apply a replacement string to non-observable matches. Only measure the exact result if it could exceed the string
+/// length limit. Reading these matches twice is safe because all captures are slices of the input and there are no
+/// named capture getters or replacer callbacks.
+pub fn replace_with_template<'a>(
     vm: &Vm,
-    result: &mut Utf16StringBuilder,
+    string: Utf16View<'_>,
+    template: Utf16View<'_>,
+    matches: impl ExactSizeIterator<Item = TemplateMatch<'a>> + Clone,
+) -> ThrowCompletionOr<Utf16String> {
+    // NB: Each template code unit contributes at most one copy of the input or a single literal unit.
+    let input_length = string.length_in_code_units();
+    let maximum_length = matches
+        .len()
+        .saturating_mul(template.length_in_code_units())
+        .saturating_mul(input_length.max(1))
+        .saturating_add(input_length);
+    let capacity = if maximum_length > max_js_string_length() {
+        let mut length = 0;
+        for_each_replacement_part(vm, string, template, matches.clone(), |part| {
+            length = checked_js_string_length_sum(
+                vm,
+                length,
+                part.length_in_code_units(),
+                ErrorType::StringSizeMustNotOverflow,
+            )?;
+            Ok(())
+        })?;
+        length
+    } else {
+        // A template can replace the entire input with a single character.
+        0
+    };
+
+    let mut result = Utf16StringBuilder::with_capacity(capacity);
+    for_each_replacement_part(vm, string, template, matches, |part| {
+        result.append(part);
+        Ok(())
+    })?;
+    Ok(result.to_utf16_string())
+}
+
+fn for_each_replacement_part<'a>(
+    vm: &Vm,
+    string: Utf16View<'_>,
+    template: Utf16View<'_>,
+    matches: impl Iterator<Item = TemplateMatch<'a>>,
+    mut append: impl FnMut(Utf16View<'_>) -> ThrowCompletionOr<()>,
+) -> ThrowCompletionOr<()> {
+    let mut next_source_position = 0;
+    for matched in matches {
+        if matched.start < next_source_position {
+            continue;
+        }
+        append(string.substring_view(next_source_position, matched.start - next_source_position))?;
+        get_substitution(
+            vm,
+            string.substring_view(matched.start, matched.end - matched.start),
+            string,
+            matched.start,
+            &CapturePositions {
+                string,
+                slots: matched.capture_slots,
+            },
+            Value::UNDEFINED,
+            template,
+            |part| append(part.view()),
+        )?;
+        next_source_position = matched.end;
+    }
+    append(string.substring_view(
+        next_source_position,
+        string.length_in_code_units() - next_source_position,
+    ))
+}
+
+// 22.1.3.19.1 GetSubstitution, steps 5.g.iii.3-6, https://tc39.es/ecma262/#sec-getsubstitution
+fn get_named_capture(vm: &Vm, named_captures: Value, group_name: Utf16View<'_>) -> ThrowCompletionOr<Utf16String> {
+    // 3. Assert: namedCaptures is an Object.
+    assert!(named_captures.is_object());
+
+    // 4. Let capture be ? Get(namedCaptures, groupName).
+    let capture = named_captures
+        .as_object()
+        .get(vm, &PropertyKey::from(&group_name.to_utf16_string()))?;
+
+    // 5. If capture is undefined, then
+    if capture.is_undefined() {
+        // a. Let refReplacement be the empty String.
+        Ok(Utf16String::default())
+    }
+    // 6. Else,
+    else {
+        // a. Let refReplacement be ? ToString(capture).
+        capture.to_utf16_string(vm)
+    }
+}
+
+/// Append the intervening text and the substitution to the result of @@replace.
+/// Even if the match is ignored or the result is too long, evaluate all named capture getters and conversions.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn append_substitution_with_captures(
+    vm: &Vm,
     matched: Utf16View<'_>,
-    str: Utf16View<'_>,
+    string: Utf16View<'_>,
     position: usize,
-    captures: &impl SubstitutionCaptures,
+    captures: &[Value],
     named_captures: Value,
-    replacement_template: Utf16View<'_>,
+    template: Utf16View<'_>,
+    result: &mut Utf16StringBuilder,
+    prefix: Option<Utf16View<'_>>,
+) -> ThrowCompletionOr<()> {
+    let captures = CaptureValues(captures);
+    let keep_replacement = prefix.is_some();
+    let prefix = prefix.unwrap_or(Utf16View::EMPTY);
+    let mut length = result.len() + prefix.length_in_code_units();
+    let mut deferred = Vec::new();
+    let mut pending = Utf16StringBuilder::new();
+    get_substitution(
+        vm,
+        matched,
+        string,
+        position,
+        &captures,
+        named_captures,
+        template,
+        |part| {
+            if !keep_replacement || length > max_js_string_length() {
+                return Ok(());
+            }
+            let view = part.view();
+            length += view.length_in_code_units();
+            if length > max_js_string_length() {
+                deferred.clear();
+                pending = Utf16StringBuilder::new();
+                return Ok(());
+            }
+
+            // Defer the prefix and large expansions until the getters succeed and the result fits.
+            // Collect the short runs between them in one buffer, with at most one entry in the
+            // list for every 1024 code units of output.
+            if view.length_in_code_units() >= 1024 {
+                deferred.push((pending.len(), part));
+            } else if prefix.is_empty() && deferred.is_empty() {
+                result.append(view);
+            } else {
+                pending.append(view);
+            }
+            Ok(())
+        },
+    )?;
+    if length > max_js_string_length() {
+        return vm.throw_completion(ErrorKind::RangeError, ErrorType::StringSizeMustNotOverflow, &[]);
+    }
+    result.append(prefix);
+    let pending = pending.as_view();
+    let mut start = 0;
+    for (end, part) in deferred {
+        result.append(pending.substring_view(start, end - start));
+        result.append(part.view());
+        start = end;
+    }
+    result.append(pending.substring_view(start, pending.length_in_code_units() - start));
+    Ok(())
+}
+
+// 22.1.3.19.1 GetSubstitution ( matched, str, position, captures, namedCaptures, replacementTemplate ), https://tc39.es/ecma262/#sec-getsubstitution
+// NB: Pass each part of the result to the caller as it is produced.
+#[allow(clippy::too_many_arguments)]
+fn get_substitution<'a>(
+    vm: &Vm,
+    matched: Utf16View<'a>,
+    str: Utf16View<'a>,
+    position: usize,
+    captures: &'a impl SubstitutionCaptures,
+    named_captures: Value,
+    replacement_template: Utf16View<'a>,
+    mut append: impl FnMut(SubstitutionPart<'a>) -> ThrowCompletionOr<()>,
 ) -> ThrowCompletionOr<()> {
     // 1. Let stringLength be the length of str.
     let string_length = str.length_in_code_units();
@@ -1957,7 +2199,7 @@ pub fn append_substitution(
     assert!(position <= string_length);
 
     // 3. Let result be the empty String.
-    // NB: The caller passes the builder of the result.
+    // NB: The caller accumulates the result.
 
     // 4. Let templateRemainder be replacementTemplate.
     let mut template_remainder = replacement_template;
@@ -1967,8 +2209,6 @@ pub fn append_substitution(
         // a. NOTE: The following steps isolate ref (a prefix of templateRemainder), determine refReplacement (its replacement), and then append that replacement to result.
 
         let ref_length;
-        let capture_string;
-        let capture_text;
 
         // b. If templateRemainder starts with "$$", then
         let ref_replacement = if template_remainder.starts_with(Utf16View::Ascii(b"$$")) {
@@ -1976,7 +2216,7 @@ pub fn append_substitution(
             ref_length = 2;
 
             // ii. Let refReplacement be "$".
-            Utf16View::Ascii(b"$")
+            SubstitutionPart::View(Utf16View::Ascii(b"$"))
         }
         // c. Else if templateRemainder starts with "$`", then
         else if template_remainder.starts_with(Utf16View::Ascii(b"$`")) {
@@ -1984,7 +2224,7 @@ pub fn append_substitution(
             ref_length = 2;
 
             // ii. Let refReplacement be the substring of str from 0 to position.
-            str.substring_view(0, position)
+            SubstitutionPart::View(str.substring_view(0, position))
         }
         // d. Else if templateRemainder starts with "$&", then
         else if template_remainder.starts_with(Utf16View::Ascii(b"$&")) {
@@ -1992,7 +2232,7 @@ pub fn append_substitution(
             ref_length = 2;
 
             // ii. Let refReplacement be matched.
-            matched
+            SubstitutionPart::View(matched)
         }
         // e. Else if templateRemainder starts with "$'" (0x0024 (DOLLAR SIGN) followed by 0x0027 (APOSTROPHE)), then
         else if template_remainder.starts_with(Utf16View::Ascii(b"$'")) {
@@ -2008,7 +2248,7 @@ pub fn append_substitution(
             // iv. Let refReplacement be the substring of str from min(tailPos, stringLength).
             // v. NOTE: tailPos can exceed stringLength only if this abstract operation was invoked by a call to the intrinsic @@replace method of %RegExp.prototype% on an object whose "exec" property is not the intrinsic %RegExp.prototype.exec%.
             let tail_start = tail_pos.min(string_length);
-            str.substring_view(tail_start, string_length - tail_start)
+            SubstitutionPart::View(str.substring_view(tail_start, string_length - tail_start))
         }
         // f. Else if templateRemainder starts with "$" followed by 1 or more decimal digits, then
         else if template_remainder.starts_with(Utf16View::Ascii(b"$"))
@@ -2056,21 +2296,19 @@ pub fn append_substitution(
             // viii. If 1 ≤ index ≤ captureLen, then
             if 1 <= index && index <= capture_length {
                 // 1. Let capture be captures[index - 1].
-                capture_text = captures.capture(vm, index - 1)?;
-
-                match &capture_text {
+                match captures.capture(vm, index - 1)? {
                     // 2. If capture is undefined, then
                     // a. Let refReplacement be the empty String.
-                    None => Utf16View::EMPTY,
+                    None => SubstitutionPart::View(Utf16View::EMPTY),
                     // 3. Else,
                     // a. Let refReplacement be capture.
-                    Some(capture) => capture.view(),
+                    Some(capture) => capture,
                 }
             }
             // ix. Else,
             else {
                 // 1. Let refReplacement be ref.
-                template_remainder.substring_view(0, ref_length)
+                SubstitutionPart::View(template_remainder.substring_view(0, ref_length))
             }
         }
         // g. Else if templateRemainder starts with "$<", then
@@ -2086,7 +2324,7 @@ pub fn append_substitution(
                     ref_length = 2;
 
                     // 2. Let refReplacement be ref.
-                    Utf16View::Ascii(b"$<")
+                    SubstitutionPart::View(Utf16View::Ascii(b"$<"))
                 }
                 // iii. Else,
                 Some(greater_than_position) => {
@@ -2094,27 +2332,9 @@ pub fn append_substitution(
                     ref_length = greater_than_position + 1;
 
                     // 2. Let groupName be the substring of templateRemainder from 2 to gtPos.
-                    let group_name = template_remainder
-                        .substring_view(2, greater_than_position - 2)
-                        .to_utf16_string();
+                    let group_name = template_remainder.substring_view(2, greater_than_position - 2);
 
-                    // 3. Assert: namedCaptures is an Object.
-                    assert!(named_captures.is_object());
-
-                    // 4. Let capture be ? Get(namedCaptures, groupName).
-                    let capture = named_captures.as_object().get(vm, &PropertyKey::from(&group_name))?;
-
-                    // 5. If capture is undefined, then
-                    if capture.is_undefined() {
-                        // a. Let refReplacement be the empty String.
-                        Utf16View::EMPTY
-                    }
-                    // 6. Else,
-                    else {
-                        // a. Let refReplacement be ? ToString(capture).
-                        capture_string = capture.to_utf16_string(vm)?;
-                        Utf16View::of_string(&capture_string)
-                    }
+                    SubstitutionPart::String(get_named_capture(vm, named_captures, group_name)?)
                 }
             }
         }
@@ -2124,13 +2344,13 @@ pub fn append_substitution(
             ref_length = 1;
 
             // ii. Let refReplacement be ref.
-            template_remainder.substring_view(0, 1)
+            SubstitutionPart::View(template_remainder.substring_view(0, 1))
         };
 
         // i. Let refLength be the length of ref.
 
         // k. Set result to the string-concatenation of result and refReplacement.
-        result.append(ref_replacement);
+        append(ref_replacement)?;
 
         // j. Set templateRemainder to the substring of templateRemainder from refLength.
         // NOTE: We do this step last because refReplacement may point to templateRemainder.
@@ -2336,43 +2556,21 @@ pub fn get_dispose_method(
     value.get_method(vm, &PropertyKey::from(vm.well_known_symbols().dispose))
 }
 
-// 2.1.7 Dispose ( V, hint, method ), https://tc39.es/proposal-explicit-resource-management/#sec-dispose
-pub fn dispose(
-    vm: &Vm,
-    value: Value,
-    hint: InitializeBindingHint,
-    method: Option<Gc<FunctionObject>>,
-) -> ThrowCompletionOr<Value> {
-    // 1. If method is undefined, let result be undefined.
-    // 2. Else, let result be ? Call(method, V).
-    let result = match method {
-        None => Value::UNDEFINED,
-        Some(method) => call_function_object(vm, method, value, &[])?,
-    };
-
-    // 3. If hint is async-dispose, then
-    if hint == InitializeBindingHint::AsyncDispose {
-        // a. Perform ? Await(result).
-        r#await(vm, result)?;
-    }
-
-    // 4. Return undefined.
-    Ok(Value::UNDEFINED)
-}
-
-// 2.1.8 DisposeResources ( disposeCapability, completion ), https://tc39.es/proposal-explicit-resource-management/#sec-disposeresources
+// 7.5.4 DisposeResources ( disposableResourceStack, completion ), https://tc39.es/ecma262/#sec-disposeresources
 pub fn dispose_resources(
     vm: &Vm,
     dispose_capability: &GcRefCell<DisposeCapability>,
-    mut completion: Completion,
+    completion: Completion,
 ) -> Completion {
     // 1. Let needsAwait be false.
-    let mut needs_await = false;
-
     // 2. Let hasAwaited be false.
-    let mut has_awaited = false;
+    // NB: Every resource here has the sync-dispose kind, so neither changes and no step awaits. Resources that need an
+    //     Await are disposed of by DisposableResourceStack::async_dispose_resources_step().
 
-    // 3. For each element resource of disposeCapability.[[DisposableResourceStack]], in reverse list order, do
+    // 3. Let outputCompletion be completion.
+    let mut output_completion = completion;
+
+    // 4. For each element resource of disposableResourceStack, in reverse List order, do
     // NB: Disposing runs JavaScript, so each resource is copied out of the stack before it is disposed of. Nothing adds
     //     to or takes from the stack meanwhile: a DisposableStack is marked as disposed before its resources are
     //     disposed of, which no JavaScript can undo.
@@ -2392,98 +2590,76 @@ pub fn dispose_resources(
         // a. Let value be resource.[[ResourceValue]].
         let value = resource.resource_value;
 
-        // b. Let hint be resource.[[Hint]].
-        let hint = resource.hint;
+        // b. Let kind be resource.[[Kind]].
+        let kind = resource.hint;
+        assert!(kind == InitializeBindingHint::SyncDispose);
 
         // c. Let method be resource.[[DisposeMethod]].
         let method = resource.dispose_method;
 
-        // d. If hint is sync-dispose and needsAwait is true and hasAwaited is false, then
-        if hint == InitializeBindingHint::SyncDispose && needs_await && !has_awaited {
-            // i. Perform ! Await(undefined).
-            r#await(vm, Value::UNDEFINED).must();
-
-            // ii. Set needsAwait to false.
-            needs_await = false;
-        }
+        // d. If kind is sync-dispose, needsAwait is true, and hasAwaited is false, then
+        //    i. Perform ! Await(undefined).
+        //    ii. Set needsAwait to false.
 
         // e. If method is not undefined, then
         if let Some(method) = method {
             // i. Let result be Completion(Call(method, value)).
             let result = call_function_object(vm, method, value, &[]);
 
-            let mut result = result;
-
-            // ii. If result is a normal completion and hint is async-dispose, then
-            if let Ok(result_value) = result
-                && hint == InitializeBindingHint::AsyncDispose
-            {
-                // 1. Set result to Completion(Await(result.[[Value]])).
-                result = r#await(vm, result_value);
-
-                // 2. Set hasAwaited to true.
-                has_awaited = true;
-            }
+            // ii. If result is a normal completion and kind is async-dispose, then
+            //    1. Set result to Completion(Await(result.[[Value]])).
+            //    2. Set hasAwaited to true.
 
             // iii. If result is a throw completion, then
             if let Err(throw) = result {
-                // 1. If completion is a throw completion, then
-                if completion.is_error() {
+                // 1. If outputCompletion is a throw completion, then
+                if output_completion.is_error() {
                     // a. Set result to result.[[Value]].
-                    let result_value = throw.value();
+                    let result = throw.value();
 
-                    // b. Let suppressed be completion.[[Value]].
-                    let suppressed = completion.value();
+                    // b. Let suppressed be outputCompletion.[[Value]].
+                    let suppressed = output_completion.value();
 
                     // c. Let error be a newly created SuppressedError object.
                     let error =
                         SuppressedError::create(vm, vm.current_realm().expect("DisposeResources runs in a realm"));
 
                     // d. Perform CreateNonEnumerableDataPropertyOrThrow(error, "error", result).
-                    error.create_non_enumerable_data_property_or_throw(vm, &vm.names.error, result_value);
+                    error.create_non_enumerable_data_property_or_throw(vm, &NAMES.error, result);
 
                     // e. Perform CreateNonEnumerableDataPropertyOrThrow(error, "suppressed", suppressed).
-                    error.create_non_enumerable_data_property_or_throw(vm, &vm.names.suppressed, suppressed);
+                    error.create_non_enumerable_data_property_or_throw(vm, &NAMES.suppressed, suppressed);
 
-                    // f. Set completion to ThrowCompletion(error).
+                    // f. Set outputCompletion to ThrowCompletion(error).
                     crate::embedding::completion::log_exception_if_enabled(vm, Value::from_object(error));
-                    completion = Throw::new(Value::from_object(error)).into();
+                    output_completion = Throw::new(Value::from_object(error)).into();
                 }
                 // 2. Else,
                 else {
-                    // a. Set completion to result.
-                    completion = throw.into();
+                    // a. Set outputCompletion to result.
+                    output_completion = throw.into();
                 }
             }
         }
         // f. Else,
         else {
-            // i. Assert: hint is async-dispose.
-            assert!(hint == InitializeBindingHint::AsyncDispose);
-
+            // i. Assert: kind is async-dispose.
             // ii. Set needsAwait to true.
-            needs_await = true;
-
             // iii. NOTE: This can only indicate a case where either null or undefined was the initialized value of an
             //      await using declaration.
+            unreachable!("a sync-dispose resource has a dispose method");
         }
     }
 
-    // 4. If needsAwait is true and hasAwaited is false, then
-    if needs_await && !has_awaited {
-        // a. Perform ! Await(undefined).
-        r#await(vm, Value::UNDEFINED).must();
-    }
+    // 5. If needsAwait is true and hasAwaited is false, then
+    //    a. Perform ! Await(undefined).
 
-    // 5. NOTE: After disposeCapability has been disposed, it will never be used again. The contents of
-    //    disposeCapability.[[DisposableResourceStack]] can be discarded in implementations, such as by garbage
-    //    collection, at this point.
-
-    // 6. Set disposeCapability.[[DisposableResourceStack]] to a new empty List.
+    // 6. NOTE: At this point disposableResourceStack will never be used again. The contents of disposableResourceStack
+    //    can be discarded in implementations, such as by garbage collection.
     dispose_capability.borrow_mut(vm).disposable_resource_stack = None;
 
-    // 7. Return completion.
-    completion
+    // 7. Return ? outputCompletion.
+    output_completion
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2643,7 +2819,7 @@ pub fn perform_import_call(vm: &Vm, specifier: Value, options: Value) -> ThrowCo
 
         // b. Let attributesObj be Completion(Get(options, "with")).
         // c. IfAbruptRejectPromise(attributesObj, promiseCapability).
-        let attributes_obj = try_or_reject!(vm, promise_capability, options.get(vm, &vm.names.with));
+        let attributes_obj = try_or_reject!(vm, promise_capability, options.get(vm, &NAMES.with));
 
         // d. If attributesObj is not undefined, then
         if !attributes_obj.is_undefined() {
@@ -2883,7 +3059,7 @@ pub fn get_rounding_mode_option(vm: &Vm, options: &Object, fallback: RoundingMod
     let string_value = get_option(
         vm,
         options,
-        &vm.names.roundingMode,
+        &NAMES.roundingMode,
         OptionType::String,
         &allowed_strings,
         OptionDefault::String(Utf16View::Ascii(string_fallback.as_bytes())),
@@ -2902,7 +3078,7 @@ pub fn get_rounding_mode_option(vm: &Vm, options: &Object, fallback: RoundingMod
 // 14.5.2.4 GetRoundingIncrementOption ( options ), https://tc39.es/proposal-temporal/#sec-temporal-getroundingincrementoption
 pub fn get_rounding_increment_option(vm: &Vm, options: &Object) -> ThrowCompletionOr<u64> {
     // 1. Let value be ? Get(options, "roundingIncrement").
-    let value = options.get(vm, &vm.names.roundingIncrement)?;
+    let value = options.get(vm, &NAMES.roundingIncrement)?;
 
     // 2. If value is undefined, return 1𝔽.
     if value.is_undefined() {

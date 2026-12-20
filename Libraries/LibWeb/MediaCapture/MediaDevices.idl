@@ -7,5 +7,5 @@ interface MediaDevices : EventTarget {
     // Returns a dictionary whose members are the constrainable properties known to the User Agent.
     MediaTrackSupportedConstraints getSupportedConstraints();
     [CreatesPromise] Promise<MediaStream> getDisplayMedia(optional DisplayMediaOptions options = {});
-    [CreatesPromise] Promise<MediaStream> getUserMedia(optional MediaStreamConstraints constraints = {});
+    [CreatesPromise, ImplementedIn=Rust] Promise<MediaStream> getUserMedia(optional MediaStreamConstraints constraints = {});
 };

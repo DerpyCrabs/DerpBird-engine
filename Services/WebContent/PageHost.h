@@ -62,7 +62,7 @@ public:
 
     ConnectionFromClient& client() const { return m_client; }
     void ensure_compositor_host();
-    void compositor_process_reconnected();
+    void compositor_process_reconnected(bool replaced_another_connection);
     void compositor_process_lost();
     void invalidate_user_style();
     ErrorOr<void> set_derpbird_user_scripts(JsonValue const& snapshot) { return m_script_registry.replace(snapshot); }

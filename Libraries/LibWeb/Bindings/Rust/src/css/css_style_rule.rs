@@ -15,15 +15,10 @@ use crate::bindings::WebIdlResult;
 use crate::bindings::interface::{Inherits, Ref, allocate};
 use crate::bindings::world::BrandedCallContext;
 use ak::Utf16String;
-use core::ffi::c_void;
 use libjs_rust::api::GcRefCell;
 use libjs_rust::api::{Trace, Vm};
 use libweb_rust::NativeRule;
 use std::rc::Rc;
-
-unsafe extern "C" {
-    fn web_css_style_rule_selector_changed(rule: *mut c_void);
-}
 
 #[derive(Trace)]
 pub(crate) struct CSSStyleRule {
@@ -85,9 +80,14 @@ impl CSSStyleRule {
         // 2. If the algorithm returns a non-null value replace the associated group of selectors with the returned
         //    value.
         let native_rule = self.rule().native_rule();
-        if native_rule.cssom_set_selector_text(value, sheet_rules.as_deref()) && sheet.is_some() {
-            // SAFETY: The cell is that of this object, which is live.
-            unsafe { web_css_style_rule_selector_changed(self.rule().object().cell()) };
+        if native_rule.cssom_set_selector_text(value, sheet_rules.as_deref())
+            && let Some(sheet) = &sheet
+        {
+            libweb_rust::sheet_input::style_rule_selector_changed(
+                super::css_rule::on_main_thread(),
+                super::css_rule::css_style_sheet(sheet).native(),
+                native_rule,
+            );
         }
 
         // 3. Otherwise, if the algorithm returns a null value, do nothing.
@@ -104,7 +104,7 @@ impl CSSStyleRule {
             return Ok(style_map);
         }
         let vm = cx.vm();
-        let style_map = StylePropertyMap::create(vm, self.rule().declarations(vm));
+        let style_map = StylePropertyMap::create(vm, self.rule().declarations_object(cx));
         *self.style_map.borrow_mut(vm) = Some(style_map);
         Ok(style_map)
     }
@@ -120,7 +120,7 @@ impl CSSStyleRule {
 
         // 2. Let decls be the result of performing serialize a CSS declaration block on the rule’s associated
         //    declarations, or null if there are no such declarations.
-        let decls = (!self.rule().native_rule().has_no_declarations()).then(|| self.rule().serialized_declarations(vm));
+        let decls = (!self.rule().native_rule().has_no_declarations()).then(|| self.rule().serialized_declarations());
 
         // 3. Let rules be the result of performing serialize a CSS rule on each rule in the rule’s cssRules list,
         //    or null if there are no such rules.

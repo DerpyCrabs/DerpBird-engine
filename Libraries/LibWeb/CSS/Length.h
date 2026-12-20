@@ -57,7 +57,6 @@ public:
 
     double raw_value() const { return m_value; }
     LengthUnit unit() const { return m_unit; }
-    Utf16FlyString unit_name() const { return CSS::to_string(m_unit); }
 
     struct ResolutionContext {
         [[nodiscard]] static ResolutionContext for_document(DOM::Document const&);
@@ -182,8 +181,5 @@ private:
     LengthUnit m_unit;
     double m_value { 0 };
 };
-
-double ratio_between_font_relative_unit_and_px(LengthUnit font_relative_unit, Length::FontMetrics const& font_metrics, Length::FontMetrics const& root_font_metrics);
-double ratio_between_viewport_relative_unit_and_px(LengthUnit viewport_relative_unit, CSSPixelRect const& viewport_rect, bool inline_axis_is_horizontal);
 
 }

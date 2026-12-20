@@ -276,7 +276,7 @@ ErrorOr<void> WebSocketConnection::connect(NonnullRefPtr<Fetch::Infrastructure::
 
     auto* window_or_worker = HTML::global_window_or_worker_global_scope_if_any(client);
     VERIFY(window_or_worker);
-    auto origin_string = window_or_worker->origin().to_byte_string();
+    auto origin_string = HTML::relevant_settings_object(*window_or_worker).origin().serialize().to_byte_string();
 
     Vector<ByteString> protocol_byte_strings;
     for (auto const& protocol : protocols)
@@ -300,6 +300,9 @@ ErrorOr<void> WebSocketConnection::connect(NonnullRefPtr<Fetch::Infrastructure::
     // NB: As for its requests, a worker's page has no top-level traversable or browser page ID.
     auto& page = client.page();
     auto originating_page_id = page.has_top_level_traversable() ? page.client().id().value() : 0;
+    // NB: The webRequest listeners of extensions see the connection as a request of the document that opens it.
+    auto client_context = Fetch::Fetching::snapshot_client_context(client);
+    auto document_id = client_context->document_id;
     auto source = request->client_snapshot()->content_blocker_source_url;
     auto top_level = request->client_snapshot()->environment.top_level_creation_url;
     bool blocking = page.content_blocking_enabled_for_url(top_level);
@@ -311,7 +314,7 @@ ErrorOr<void> WebSocketConnection::connect(NonnullRefPtr<Fetch::Infrastructure::
         }
     }
     u8 websocket_policy = blocking ? (2 | (ContentBlocker::the().may_match_ip_address_filter(connection_url, source, ContentBlocker::ResourceType::WebSocket, "GET"sv, top_level) ? 8 : 0)) : 0;
-    m_websocket = request_client->websocket_connect(connection_url, move(network_isolation_key), origin_string, protocol_byte_strings, {}, *request->header_list(), originating_page_id, { .status = request->same_site_status(), .is_safe_method = true }, HTTP::Cookie::IncludeCredentials::Yes, websocket_policy);
+    m_websocket = request_client->websocket_connect(connection_url, move(network_isolation_key), origin_string, protocol_byte_strings, {}, *request->header_list(), originating_page_id, { .status = request->same_site_status(), .is_safe_method = true }, HTTP::Cookie::IncludeCredentials::Yes, "websocket"sv, client_context->content_blocker_source_url, document_id.map([](auto id) { return id.namespace_id; }), document_id.map([](auto id) { return id.local_id; }), websocket_policy);
     m_websocket->canonical_url_policy = [page = GC::Weak<Page> { &page }, source, top_level, connection_url](Vector<URL::URL> const& aliases, Vector<String> const& addresses) {
         if (!page) return false;
         if (!page->content_blocking_enabled_for_url(top_level)) return true;

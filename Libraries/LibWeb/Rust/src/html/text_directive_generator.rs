@@ -14,9 +14,10 @@ use super::text_directive::{
     dom_range_of_match, find_a_range_from_a_text_directive, has_white_space_property, split_keeping_empty,
 };
 use crate::dom::editability;
-use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::range::{RelativeBoundaryPointPosition, boundary_points_intersect_node, position_of_boundary_point};
+use crate::html::focus::shadow_including_inclusive_descendants_until;
+use crate::html::text_control::is_text_control;
 use crate::render_state::{BegunRead, DocumentHost};
 use crate::stage::MainThread;
 
@@ -43,44 +44,8 @@ fn is_editable_or_editing_host(main_thread: &mut MainThread<'_>, node: NodeRef) 
     node.is_element() && editability::is_editable_or_editing_host(main_thread, node)
 }
 
-fn is_form_associated_text_control_element(node: NodeRef) -> bool {
-    matches!(
-        node.class_id(),
-        NodeClassId::HTMLInputElement | NodeClassId::HTMLTextAreaElement
-    )
-}
-
 fn is_editable_or_text_control(main_thread: &mut MainThread<'_>, node: NodeRef) -> bool {
-    is_editable_or_editing_host(main_thread, node) || is_form_associated_text_control_element(node)
-}
-
-/// The parent of `node`, or the host of `node` if it is a shadow root.
-fn parent_or_shadow_host_node(node: NodeRef) -> Option<NodeRef> {
-    match node.is_shadow_root() {
-        true => node.host(),
-        false => node.parent(),
-    }
-}
-
-/// Calls `callback` with each shadow-including inclusive descendant of `node`, in shadow-including tree order, until it
-/// answers true, and answers whether it did.
-fn shadow_including_inclusive_descendants_until(node: NodeRef, callback: &mut impl FnMut(NodeRef) -> bool) -> bool {
-    if callback(node) {
-        return true;
-    }
-    if let Some(shadow_root) = node.shadow_root()
-        && shadow_including_inclusive_descendants_until(shadow_root, callback)
-    {
-        return true;
-    }
-    let mut child = node.first_child();
-    while let Some(current) = child {
-        if shadow_including_inclusive_descendants_until(current, callback) {
-            return true;
-        }
-        child = current.next_sibling();
-    }
-    false
+    is_editable_or_editing_host(main_thread, node) || is_text_control(&node)
 }
 
 /// Whether a text fragment can be generated for the selection of `document` from `start` to `end`: the selection holds
@@ -107,7 +72,7 @@ pub(super) fn selection_is_eligible_for_text_fragment_generation(
             if is_editable_or_text_control(main_thread, current) {
                 return true;
             }
-            ancestor = parent_or_shadow_host_node(current);
+            ancestor = current.parent_or_shadow_host();
         }
         false
     };
@@ -609,7 +574,6 @@ fn fragment_with_text_directive(current_fragment: Option<&[u8]>, generated_direc
 /// The fragment of a URL whose fragment is `current_fragment` with a text directive for the selection of `document`
 /// from `selection_start` to `selection_end`, which is eligible for text fragment generation, or none where no text
 /// directive indicates the selection alone.
-#[allow(clippy::too_many_arguments, reason = "the steps take these inputs")]
 pub(super) fn generate_text_fragment(
     main_thread: &mut MainThread<'_>,
     document: NodeRef,

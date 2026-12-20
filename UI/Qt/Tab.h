@@ -10,6 +10,7 @@
 #include <AK/Function.h>
 #include <AK/HashMap.h>
 #include <AK/Optional.h>
+#include <AK/OwnPtr.h>
 #include <AK/String.h>
 #include <AK/Variant.h>
 #include <AK/Vector.h>
@@ -20,10 +21,10 @@
 #include <LibWebCommon/Page/ScreenWakeLockState.h>
 #include <LibWebView/FileDownloader.h>
 #include <LibWebView/Settings.h>
+#include <LibWebView/SingleWordHostLookup.h>
 #include <LibWebView/TabPerformanceStats.h>
 #include <UI/Qt/FindInPageWidget.h>
 #include <UI/Qt/LocationEdit.h>
-#include <UI/Qt/PasskeyPopover.h>
 #include <UI/Qt/PermissionPromptPopover.h>
 #include <UI/Qt/SessionStore.h>
 #include <UI/Qt/WebContentView.h>
@@ -38,10 +39,7 @@
 #include <QWidget>
 
 class QAction;
-class QColorDialog;
-class QDialog;
 class QFileDialog;
-class QMessageBox;
 class QTimer;
 class QVariantAnimation;
 
@@ -52,7 +50,9 @@ class BrowserWindow;
 enum class ChromeIcon;
 class DerpBirdDialog;
 class MessagePopover;
-class PastePopover;
+class NotificationBar;
+class PageDialogs;
+class PagePrompts;
 
 class HyperlinkLabel final : public QLabel {
 public:
@@ -113,6 +113,7 @@ public:
     void set_derpbird_script_parent(Tab* tab) { m_derpbird_script_parent = tab; }
     Tab* derpbird_script_parent() const { return m_derpbird_script_parent; }
     bool is_loaded() const { return m_view != nullptr; }
+    bool is_pointer_over_link() const { return !m_hover_text.isEmpty(); }
     // Builds the tab's view and toolbar, and restores its history, if it hasn't loaded yet.
     void ensure_loaded();
 
@@ -142,7 +143,8 @@ public:
     void cancel_window_close_preflight();
     Function<void()> prepare_for_window_close();
 
-    QIcon const& favicon() const { return m_favicon; }
+    QIcon favicon() const;
+    QIcon favicon_on_panel() const;
     QIcon tab_icon() const;
     bool is_loading() const { return m_is_loading; }
     // Whether the page being loaded has yet to respond.
@@ -215,6 +217,8 @@ private:
     void initialize(Optional<u64> hub_view_id);
     FindInPageWidget& ensure_find_in_page();
 
+    void dismiss_host_suggestion();
+    void show_host_suggestion(URL::URL const&);
     void location_edit_return_pressed(String, Optional<URL::URL>, WebView::OmniboxDestinationKind);
     virtual void resizeEvent(QResizeEvent*) override;
     virtual void hideEvent(QHideEvent*) override;
@@ -234,18 +238,16 @@ private:
     void leave_report_review();
     void position_private_session_popover();
     QWidget& site_settings_anchor() const;
-    void update_permission_prompts();
-    PasskeyPopover& passkey_popover();
     void hide_hover_label();
     bool hover_text_belongs_on_right(QPoint pointer) const;
     QImage render_hover_text(QString const&) const;
     void set_loading(bool);
     void update_tab_icon();
+    void update_permission_prompts();
     int tab_index();
     void set_screen_wake_lock_state(Web::ScreenWakeLockState);
 
     QPointer<MessagePopover> m_private_session_popover;
-    QPointer<PastePopover> m_paste_popover;
     QPointer<SiteSettingsPopover> m_site_settings_popover;
     // The site the open popover shows, which its changes apply to whatever the tab shows by then.
     Optional<URL::Origin> m_site_settings_popover_origin;
@@ -257,6 +259,13 @@ private:
     QPointer<Tab> m_derpbird_script_parent;
     QPointer<LocationEdit> m_location_edit;
     WebContentView* m_view { nullptr };
+    struct SingleWordSearch {
+        URL::URL search_url;
+        String input;
+    };
+    Optional<SingleWordSearch> m_single_word_search;
+    WebView::SingleWordHostLookup m_host_lookup;
+    NotificationBar* m_host_suggestion { nullptr };
     FindInPageWidget* m_find_in_page { nullptr };
     Optional<WakeLock::DisplaySleepInhibitor> m_screen_display_sleep_inhibitor;
     BrowserWindow* m_window { nullptr };
@@ -289,22 +298,19 @@ private:
     WebView::TabPerformanceStats m_performance_stats;
     Optional<Compositing::CompositorLayersDescription> m_compositor_layers;
 
+    PageDialogs* m_page_dialogs { nullptr };
+    OwnPtr<PagePrompts> m_page_prompts;
     OwnPtr<DerpBirdDialog> m_javascript_dialog;
     OwnPtr<DerpBirdDialog> m_permission_dialog;
     Function<void(bool)> m_before_unload_completion;
-    QPointer<QColorDialog> m_color_picker_dialog;
-    QPointer<QDialog> m_date_picker_dialog;
     QPointer<QFileDialog> m_file_picker_dialog;
-    QPointer<QMessageBox> m_external_url_confirmation_dialog;
     PermissionPromptQueue m_permission_prompts;
-    QPointer<PasskeyPopover> m_passkey_popover;
-
     bool m_suppress_javascript_dialogs_until_navigation { false };
-    // The dialogs the current document has shown, and whether the user stopped it from showing more.
     u64 m_javascript_dialogs_shown_by_document { 0 };
     bool m_javascript_dialogs_blocked_for_document { false };
     bool m_already_requested_close { false };
     bool m_preserve_close_retry_state_on_dialog_dismissal { false };
+
     bool m_window_is_closing { false };
     bool m_is_pinned { false };
 

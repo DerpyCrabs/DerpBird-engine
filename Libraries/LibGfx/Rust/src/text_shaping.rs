@@ -374,6 +374,9 @@ fn is_word_separator(code_point: u32) -> bool {
 
 // https://drafts.csswg.org/css-text-3/#cursive-script
 fn is_cursive_script(code_point: u32) -> bool {
+    if code_point <= 0x7f {
+        return false;
+    }
     // SAFETY: The default Unicode functions are HarfBuzz's immutable built-in ones, which any thread may use.
     let script = unsafe { harfbuzz::hb_unicode_script(harfbuzz::hb_unicode_funcs_get_default(), code_point) };
     match script {
@@ -520,21 +523,15 @@ pub(crate) fn shape_text(
         }
     };
 
-    let glyph_length_in_code_units = |index: usize| -> usize {
-        if index > 0 && glyph_info[index - 1].cluster == glyph_info[index].cluster {
-            return 0;
-        }
-        cluster_length_in_code_units(index)
-    };
-
     // A glyph is left unpainted only when everything in its cluster is default-ignorable. A cluster that merely starts
     // with one, such as a Hangul syllable whose initial is the choseong filler, still shows its other characters.
-    let should_paint_glyph = |index: usize| -> bool {
+    let should_paint_glyph = |index: usize, cluster_length: usize| -> bool {
         let starting_offset = glyph_info[index].cluster as usize;
-        if starting_offset >= text_length {
+        // No ASCII character is default-ignorable. One such character makes the whole cluster visible.
+        if starting_offset >= text_length || text[starting_offset] <= 0x7f {
             return true;
         }
-        let cluster = &text[starting_offset..starting_offset + cluster_length_in_code_units(index)];
+        let cluster = &text[starting_offset..starting_offset + cluster_length];
         let mut has_hangul_filler = false;
         for code_point in code_points(cluster) {
             if is_hangul_filler(code_point) {
@@ -555,15 +552,20 @@ pub(crate) fn shape_text(
     // NB: HarfBuzz positions glyphs in font space, where y grows upward, so its y offsets and advances are negated
     //     for our coordinates, where y grows downward.
     // NB: The arithmetic is that of Gfx::FloatPoint, operation by operation, so that every position has the same bits.
+    let has_spacing = letter_spacing != 0.0 || word_spacing != 0.0;
     let mut should_paint = true;
     for i in 0..glyph_count {
         let info = &glyph_info[i];
         let position = &positions[i];
-        // Every glyph of a cluster gets the same answer, so it's worked out once, at the cluster's first glyph.
-        if i == 0 || glyph_info[i - 1].cluster != info.cluster {
-            should_paint = should_paint_glyph(i);
-        }
-        let glyph_length = glyph_length_in_code_units(i);
+        // A cluster's first glyph accounts for all its code units. Use that same range to
+        // decide whether to paint the cluster, including the glyphs with zero length.
+        let glyph_length = if i == 0 || glyph_info[i - 1].cluster != info.cluster {
+            let length = cluster_length_in_code_units(i);
+            should_paint = should_paint_glyph(i, length);
+            length
+        } else {
+            0
+        };
         requires_context_for_breaks |=
             glyph_length > 1 || (harfbuzz::glyph_info_glyph_flags(info) & harfbuzz::GLYPH_FLAG_UNSAFE_TO_BREAK) != 0;
         let x = (point_x - 0.0) + position.x_offset as f32 / TEXT_SHAPING_RESOLUTION;
@@ -578,15 +580,16 @@ pub(crate) fn shape_text(
         // NB: The clusters are those HarfBuzz shaped, so the letters that a small caps variant shapes for one letter in
         //     another case, such as the "SS" of U+00DF LATIN SMALL LETTER SHARP S, are each a typographic character
         //     unit, with the marks among them in the unit of their base.
-        let is_last_glyph_of_cluster =
-            i + 1 == glyph_count || shaped_clusters[i + 1].cluster != shaped_clusters[i].cluster;
         let mut extra_advance = 0.0f32;
-        if is_last_glyph_of_cluster {
+        if has_spacing && (i + 1 == glyph_count || shaped_clusters[i + 1].cluster != shaped_clusters[i].cluster) {
             if letter_spacing != 0.0 && cluster_takes_letter_spacing(text, info.cluster) {
                 extra_advance = letter_spacing;
             }
             let starting_offset = info.cluster as usize;
-            if starting_offset < text_length && is_word_separator(code_point_at(text, starting_offset)) {
+            if word_spacing != 0.0
+                && starting_offset < text_length
+                && is_word_separator(code_point_at(text, starting_offset))
+            {
                 extra_advance += word_spacing;
             }
         }

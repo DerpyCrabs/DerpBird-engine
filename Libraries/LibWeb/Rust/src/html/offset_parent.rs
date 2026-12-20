@@ -12,6 +12,7 @@
 
 use core::ffi::c_void;
 
+use crate::dom::element::as_element;
 use crate::dom::hooks;
 use crate::dom::hooks::OffsetParentStep;
 use crate::dom::node_class::NodeClassId;
@@ -23,7 +24,7 @@ use crate::dom::strings::units_equal_ascii;
 use crate::stage::MainThread;
 
 /// The nearest ancestor of `node` in the flat tree that is an element, if any.
-fn flat_tree_parent_element(node: NodeRef) -> Option<NodeRef> {
+pub(crate) fn flat_tree_parent_element(node: NodeRef) -> Option<NodeRef> {
     core::iter::successors(flat_tree_parent(node), |&ancestor| flat_tree_parent(ancestor))
         .find(|ancestor| ancestor.is_element())
 }
@@ -123,10 +124,7 @@ pub(crate) fn offset_parent(
                 // - The computed value of the position property of the element is static and the ancestor is one of
                 //   the following HTML elements: td, th, or table.
                 if step(main_thread, element, OffsetParentStep::StylePositionIsStatic) {
-                    let ancestor_element = ancestor
-                        .read(main_thread)
-                        .as_element()
-                        .expect("the ancestor is an element");
+                    let ancestor_element = as_element(main_thread, ancestor);
                     let local_name = ancestor_element.local_name().units();
                     if ["td", "th", "table"]
                         .iter()

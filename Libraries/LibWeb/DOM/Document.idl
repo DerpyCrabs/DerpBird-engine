@@ -13,7 +13,7 @@ interface Document : Node {
     [ImplementedIn=Rust] readonly attribute DOMString contentType;
 
     [ImplementedIn=Rust] readonly attribute DocumentType? doctype;
-    [ImplementedIn=Rust] readonly attribute Element? documentElement;
+    [ImplementedIn=Rust, DirectGetter=first_element_child] readonly attribute Element? documentElement;
     [ImplementedIn=Rust] HTMLCollection getElementsByTagName(DOMString tagName);
     [ImplementedIn=Rust] HTMLCollection getElementsByTagNameNS(DOMString? namespace, DOMString localName);
     [ImplementedIn=Rust] HTMLCollection getElementsByClassName(DOMString classNames);
@@ -59,11 +59,11 @@ dictionary ImportNodeOptions {
 // https://html.spec.whatwg.org/multipage/dom.html#document
 [LegacyOverrideBuiltIns]
 partial interface Document {
-    [NeedsCallerRealm, ImplementedInBindings, NeedsSettingsObject] static Document parseHTMLUnsafe((TrustedHTML or DOMString) html, optional (ParseHTMLUnsafeOptions or TrustedHTMLParserOptions) options = {});
-    [NeedsCallerRealm, ImplementedInBindings, NeedsSettingsObject] static Document parseHTML(DOMString html, optional SetHTMLOptions options = {});
+    [ImplementedIn=Rust] static Document parseHTMLUnsafe((TrustedHTML or DOMString) html, optional (ParseHTMLUnsafeOptions or TrustedHTMLParserOptions) options = {});
+    [ImplementedIn=Rust] static Document parseHTML(DOMString html, optional SetHTMLOptions options = {});
 
     // resource metadata management
-    [PutForwards=href, LegacyUnforgeable] readonly attribute Location? location;
+    [PutForwards=href, LegacyUnforgeable, ImplementedIn=Rust] readonly attribute Location? location;
     [ImplementedIn=Rust] attribute USVString domain;
     [ImplementedIn=Rust] readonly attribute USVString referrer;
     [ImplementedIn=Rust] attribute USVString cookie;

@@ -168,10 +168,9 @@ fn find_split(graph: &Graph, block: BlockId, moved: &mut ZoneVec<NodeId>) -> Opt
     })
 }
 
-/// The side of each frame state that a node or block of one side uses and
-/// that holds one of the phis, or `None` if one of them cannot be renamed: a
-/// node or block of another place uses it, or the phi is in a frame of its
-/// chain other than its own, or in a virtual object. The sides go in `sides`.
+/// Record the side that uses each frame state holding one of the phis.
+/// A state shared by both sides, or a phi in a virtual object, prevents
+/// the split.
 fn frame_state_sides(
     graph: &Graph,
     dominators: &Dominators,
@@ -184,59 +183,50 @@ fn frame_state_sides(
     let mut clean_frame_states = ZoneBitSet::new_in(graph.frame_states.len(), work);
     for (index, block) in graph.blocks.iter().enumerate() {
         let block_id = BlockId::from_index(index);
-        if block_id == split.block || block_id == split.branch_block || !dominators.dominates(split.block, block_id) {
+        if !dominators.dominates(split.block, block_id) {
             continue;
         }
+        // The split removes these blocks. Each copy of a moved node gets
+        // its own renamed frame, but both copies still share its callers.
+        let copied = block_id == split.block || block_id == split.branch_block;
         // NB: Start frame states are renamed too: passes after this one still exit with them (see
         //     `edit::frame_state_entering()`).
         let frame_states = block
             .nodes()
             .filter_map(|node| graph.node(node).frame_state)
-            .chain(block.start_frame_state);
+            .chain(block.start_frame_state.filter(|_| !copied));
         for frame_state in frame_states {
-            if clean_frame_states.contains(frame_state.index()) {
-                continue;
-            }
-            let holds_phi = |id| {
+            if graph.virtual_objects(frame_state, work).iter().any(|object| {
                 graph
-                    .frame_state_values(id, work)
-                    .any(|(_, value)| phis.contains(value.index()))
-            };
-            if !holds_phi(frame_state) {
-                clean_frame_states.insert(frame_state.index());
-                continue;
+                    .node(*object)
+                    .inputs
+                    .iter()
+                    .any(|value| phis.contains(value.index()))
+            }) {
+                return None;
             }
-            let own_holds = graph
-                .frame_state(frame_state)
-                .values
-                .iter()
-                .any(|(_, value)| phis.contains(value.index()));
-            let chain_holds = graph.frame_state_chain(frame_state).skip(1).any(|id| {
-                graph
-                    .frame_state(id)
+            // NB: An exit in an inlined callee can still need the caller's
+            //     key and cursor. Rename them in the frame that owns them,
+            //     checking every use of that frame agrees on its side.
+            for frame in graph.frame_state_chain(frame_state).skip(usize::from(copied)) {
+                if clean_frame_states.contains(frame.index()) {
+                    continue;
+                }
+                if !graph
+                    .frame_state(frame)
                     .values
                     .iter()
                     .any(|(_, value)| phis.contains(value.index()))
-            });
-            let all_count = graph.frame_state_values(frame_state, work).count();
-            let chain_count: usize = graph
-                .frame_state_chain(frame_state)
-                .map(|id| graph.frame_state(id).values.len())
-                .sum();
-            // NB: Virtual objects add values past those of the chain's frames.
-            let virtual_holds = all_count != chain_count
-                && graph
-                    .frame_state_values(frame_state, work)
-                    .skip(chain_count)
-                    .any(|(_, value)| phis.contains(value.index()));
-            if !own_holds || chain_holds || virtual_holds {
-                return None;
-            }
-            let side = side_of(dominators, split, block_id)?;
-            match sides.iter().find(|(id, _)| *id == frame_state) {
-                Some((_, existing)) if *existing != side => return None,
-                Some(_) => {}
-                None => sides.push((frame_state, side)),
+                {
+                    clean_frame_states.insert(frame.index());
+                    continue;
+                }
+                let side = side_of(dominators, split, block_id)?;
+                match sides.iter().find(|(id, _)| *id == frame) {
+                    Some((_, existing)) if *existing != side => return None,
+                    Some(_) => {}
+                    None => sides.push((frame, side)),
+                }
             }
         }
     }

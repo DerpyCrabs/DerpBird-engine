@@ -96,6 +96,13 @@ enum Web::UIEvents::KeyCode : u8 {
     Key_F10 = 0x79,
     Key_F11 = 0x7A,
     Key_F12 = 0x7B,
+    Key_F13 = 0xB6,
+    Key_F14 = 0xB7,
+    Key_F15 = 0xB8,
+    Key_F16 = 0xB9,
+    Key_F17 = 0xBA,
+    Key_F18 = 0xBB,
+    Key_F19 = 0xBC,
     Key_DoubleQuote = 0x7C,
     Key_Apostrophe = 0x7D,
     Key_Insert = 0x7E,
@@ -142,6 +149,9 @@ enum Web::UIEvents::KeyCode : u8 {
     Key_Apps = 0xA9,
     Key_PlayPause = 0xAA,
     Key_Menu = 0xAB,
+    Key_Copy = 0xB3,
+    Key_Cut = 0xB4,
+    Key_Paste = 0xB5,
 }
 
 // NB: Mod_PlatformCtrl and Mod_PlatformWordJump each name one of these, which one depends on the platform.

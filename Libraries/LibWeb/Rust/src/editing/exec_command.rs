@@ -7,7 +7,7 @@
 //! execCommand() and the queryCommand*() methods of a document, and the commands that the user's edits run.
 //! https://w3c.github.io/editing/docs/execCommand/#methods-to-query-and-execute-commands
 
-use core::ptr::NonNull;
+use crate::stage::OnMainThread;
 
 use ak::{Utf16FlyString, Utf16String, Utf16StringUnits};
 
@@ -25,19 +25,18 @@ use crate::dom::node_core::{
 };
 use crate::dom::node_ref::NodeRef;
 use crate::dom::prefix::CONTENT_EDITABLE_STATE_PLAINTEXT_ONLY;
-use crate::dom::range::{RangeCell, range_boundary_points};
-use crate::dom::rooted_nodes::with_rooted_nodes;
+use crate::dom::rooted_nodes::{RootedNodes, with_rooted_nodes};
 use crate::dom::strings::{equals_ignoring_ascii_case, units_equal_ascii};
 use crate::dom::tree_version::{character_data_version, dom_tree_version};
 use crate::editing::algorithms::{
-    BoundaryPoint, block_node_of_node, is_invisible_node, is_non_list_single_line_container, is_whitespace_node,
-    next_in_pre_order, remove_extraneous_line_breaks_at_the_end_of_node,
+    BoundaryPoint, ascii, block_node_of_node, is_invisible_node, is_non_list_single_line_container, is_text,
+    is_whitespace_node, remove_extraneous_line_breaks_at_the_end_of_node,
 };
 use crate::editing::command_table::{
     EditingCommand, is_indeterminate, state as command_state, take_the_action, value as command_value,
 };
 use crate::editing::commands::{
-    RecordedOverride, RestoreOverrides, canonicalize_collapsed_selection_for_editing, record_current_overrides,
+    RestoreOverrides, canonicalize_collapsed_selection_for_editing, record_current_overrides,
     restore_recorded_overrides,
 };
 use crate::editing::deletion::active_range_points;
@@ -61,16 +60,6 @@ pub enum ExecCommandError<E> {
     NotAnHtmlDocument,
     /// What getting the Trusted Types compliant value threw.
     Value(E),
-}
-
-/// What the commands that the user's edits run answer.
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EditingCommandResult {
-    False,
-    True,
-    /// The document is not an HTML document, where execCommand() would throw.
-    NotAnHtmlDocument,
 }
 
 /// Sets a DOCUMENT_EDITING_* flag of a document for as long as it lives, and then restores what the flag was, so that
@@ -110,10 +99,6 @@ fn is_html_document(document: NodeRef) -> bool {
     document.document_core().flags() & DOCUMENT_IS_HTML_DOCUMENT != 0
 }
 
-fn ascii(string: &str) -> Utf16StringUnits<'_> {
-    Utf16StringUnits::Ascii(string.as_bytes())
-}
-
 fn is_clipboard_command(command: Utf16StringUnits<'_>) -> bool {
     equals_ignoring_ascii_case(command, ascii("copy")) || equals_ignoring_ascii_case(command, ascii("cut"))
 }
@@ -123,9 +108,6 @@ fn is_cut_command(command: Utf16StringUnits<'_>) -> bool {
 }
 
 // https://w3c.github.io/editing/docs/execCommand/#properties-of-commands
-fn find_command(command: Utf16StringUnits<'_>) -> Option<EditingCommand> {
-    EditingCommand::named(command)
-}
 
 // https://w3c.github.io/editing/docs/execCommand/#dfn-map-an-edit-command-to-input-type-value
 fn mapped_value(command: EditingCommand) -> &'static str {
@@ -159,8 +141,8 @@ fn mapped_value(command: EditingCommand) -> &'static str {
 
 // INTEROP: The editing commands act on the selection, but when a text control has focus, browsers apply the commands
 //          that make sense for plain text to that text control instead, and disable the other commands.
-fn focused_text_control(main_thread: &mut MainThread<'_>, document: NodeRef) -> Option<NodeRef> {
-    let focused_area = focused_area(main_thread, document)?;
+fn focused_text_control(document: NodeRef) -> Option<NodeRef> {
+    let focused_area = focused_area(document)?;
     match focused_area.class_id() {
         NodeClassId::HTMLInputElement
             if input_state::facts(input_state::type_state(focused_area)) & INPUT_FACT_HAS_SELECTABLE_TEXT != 0 =>
@@ -212,7 +194,7 @@ fn query_command_enabled_in_text_control(
     document: NodeRef,
     command: EditingCommand,
 ) -> Option<bool> {
-    let control = focused_text_control(main_thread, document)?;
+    let control = focused_text_control(document)?;
 
     // NB: These commands only change editing state, which only makes sense if the text control is in editable
     //     content.
@@ -240,7 +222,7 @@ fn query_command_enabled_in_text_control(
 
 // Whether the copy or cut command has selected content to act on.
 fn clipboard_command_is_enabled(main_thread: &mut MainThread<'_>, document: NodeRef, is_cut: bool) -> bool {
-    if let Some(control) = focused_text_control(main_thread, document) {
+    if let Some(control) = focused_text_control(document) {
         if control.class_id() == NodeClassId::HTMLInputElement
             && input_state::type_state(control) == INPUT_TYPE_STATE_PASSWORD
         {
@@ -265,19 +247,13 @@ fn clipboard_command_is_enabled(main_thread: &mut MainThread<'_>, document: Node
 ///
 /// `compliant_value` answers the value of the call: the Trusted Types compliant string of the value where its argument
 /// says the command is insertHTML, and the stringified value otherwise. It can run script.
-///
-/// # Safety
-///
-/// The document must be live, and the call must be made on the main thread.
-pub unsafe fn exec_command<E>(
+pub fn exec_command<E>(
+    cx: impl OnMainThread,
     document: &NodeCell,
     command: &Utf16String,
     compliant_value: impl FnOnce(bool) -> Result<Utf16String, E>,
 ) -> Result<bool, ExecCommandError<E>> {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The document is live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    let (mut main_thread, document) = crate::dom::bindings::main_thread_and_node(cx, document);
     let main_thread = &mut main_thread;
     let command = command.as_units();
 
@@ -336,14 +312,14 @@ pub unsafe fn exec_command<E>(
 
     // NB: See the INTEROP note at focused_text_control(). exec_command_internal() checks whether the command is
     //     enabled for the active range only, so check whether it is enabled for the text control here.
-    if let Some(control) = focused_text_control(main_thread, document)
+    if let Some(control) = focused_text_control(document)
         && is_html_document(document)
         && !has_editing_flag(document, DOCUMENT_EDITING_INSIDE_EXEC_COMMAND)
     {
         if !query_command_enabled_steps(main_thread, document, command) {
             return Ok(false);
         }
-        if let Some(found) = find_command(command)
+        if let Some(found) = EditingCommand::named(command)
             && !matches!(found, EditingCommand::Undo | EditingCommand::Redo)
             && command_applies_to_text_control(found, control)
         {
@@ -354,11 +330,7 @@ pub unsafe fn exec_command<E>(
     }
 
     let content_versions_before = content_versions(document);
-    let found = if is_clipboard_command(command) {
-        None
-    } else {
-        find_command(command)
-    };
+    let found = EditingCommand::named(command).filter(|_| !is_clipboard_command(command));
     let result = exec_command_internal(main_thread, document, found, &value, None, 0, None, None);
     // NB: A page that edits for the user in an editing host, such as from a keydown or paste handler or a toolbar
     //     button's click handler, makes the user's edit.
@@ -375,8 +347,7 @@ fn content_versions(document: NodeRef) -> [u64; 2] {
 }
 
 /// Inserts `value` as the user does where they type in an editing host of `document`, with the input type
-/// `input_type` and the editing services `services`, as C++'s EditingHostManager::handle_insert() does.
-/// https://w3c.github.io/editing/docs/execCommand/#additional-requirements
+/// `input_type` and the editing services `services`.
 pub(crate) fn insert_text_for_the_user(
     main_thread: &mut MainThread<'_>,
     document: NodeRef,
@@ -384,19 +355,52 @@ pub(crate) fn insert_text_for_the_user(
     input_type: &Utf16FlyString,
     services: u8,
 ) {
+    // https://w3c.github.io/editing/docs/execCommand/#additional-requirements
     // When the user instructs the user agent to insert text inside an editing host, such as by typing on the keyboard
     // while the cursor is in an editable node, the user agent must call execCommand("inserttext", false, value) on the
-    // relevant document, with value equal to the text the user provided.
-    let content_versions_before = content_versions(document);
-    let result = exec_command_internal(
+    // relevant document, with value equal to the text the user provided. If the user inserts multiple characters at
+    // once or in quick succession, this specification does not define whether it is treated as one insertion or several
+    // consecutive insertions.
+    //
+    // NB: The user's input type is passed along so pastes fire an input event with inputType "insertFromPaste" and
+    //     form their own undo unit, even though they run the insertText command.
+    let _ = run_user_edit(
         main_thread,
         document,
-        Some(EditingCommand::InsertText),
+        EditingCommand::InsertText,
         value,
         Some(input_type),
         services,
         None,
         None,
+    );
+}
+
+/// Runs `command` with `value` as the user's edit of `user_input_type`, if any, deleting `deletion_range` or inserting
+/// `pasted_fragment`, if given, as execCommand() does from the check whether the document is an HTML document on.
+/// `services` says what C++ knows of the services that the spellchecker and the writing suggestions use, see
+/// EDITING_SERVICE_*.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_user_edit(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    command: EditingCommand,
+    value: &Utf16String,
+    user_input_type: Option<&Utf16FlyString>,
+    services: u8,
+    deletion_range: Option<(BoundaryPoint, BoundaryPoint)>,
+    pasted_fragment: Option<NodeRef>,
+) -> Result<bool, NotAnHtmlDocument> {
+    let content_versions_before = content_versions(document);
+    let result = exec_command_internal(
+        main_thread,
+        document,
+        Some(command),
+        value,
+        user_input_type,
+        services,
+        deletion_range,
+        pasted_fragment,
     );
     match result {
         Err(NotAnHtmlDocument) => {
@@ -413,37 +417,28 @@ pub(crate) fn insert_text_for_the_user(
         }
         Ok(_) => {}
     }
+    result
 }
 
 /// An "InvalidStateError" DOMException: the document is not an HTML document.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NotAnHtmlDocument;
 
-/// Whether `node` is a Text node.
-fn is_text(node: NodeRef) -> bool {
-    node.class_id().is_a(NodeClassId::Text)
-}
-
 /// Whether an element that is a descendant of `fragment` has the class `class_name`, as getElementsByClassName() on
 /// `fragment` would find it.
 fn has_descendant_with_class(fragment: NodeRef, class_name: &str) -> bool {
     let ignoring_ascii_case = fragment.document().document_core().in_quirks_mode();
-    let mut node = next_in_pre_order(fragment, Some(fragment));
-    while let Some(current) = node {
-        if let Some(element) = current.element_core()
-            && element.classes().iter().any(|class| {
+    fragment.descendants().any(|node| {
+        node.element_core().is_some_and(|element| {
+            element.classes().iter().any(|class| {
                 if ignoring_ascii_case {
                     equals_ignoring_ascii_case(class.units(), ascii(class_name))
                 } else {
                     units_equal_ascii(class.units(), class_name)
                 }
             })
-        {
-            return true;
-        }
-        node = next_in_pre_order(current, Some(fragment));
-    }
-    false
+        })
+    })
 }
 
 /// Whether the string `value` contains `needle`.
@@ -451,11 +446,6 @@ fn contains_ascii(value: &Utf16String, needle: &str) -> bool {
     let value = value.to_utf16();
     let needle: Vec<u16> = needle.bytes().map(u16::from).collect();
     value.windows(needle.len()).any(|window| window == needle.as_slice())
-}
-
-/// Whether `ancestor` is an ancestor of `node`.
-fn is_ancestor_of(ancestor: NodeRef, node: NodeRef) -> bool {
-    core::iter::successors(node.parent(), |current| current.parent()).any(|current| current == ancestor)
 }
 
 /// The steps of execCommand() from the check whether the document is an HTML document on, for `command`, or none where
@@ -470,7 +460,7 @@ fn exec_command_internal(
     value: &Utf16String,
     user_input_type: Option<&Utf16FlyString>,
     services: u8,
-    deletion_range: Option<NonNull<RangeCell>>,
+    deletion_range: Option<(BoundaryPoint, BoundaryPoint)>,
     pasted_fragment: Option<NodeRef>,
 ) -> Result<bool, NotAnHtmlDocument> {
     // AD-HOC: This is not directly mentioned in the spec, but all major browsers limit editing API calls to HTML documents
@@ -532,7 +522,7 @@ fn exec_command_internal(
             editing_host(main_thread, start.0).expect("the start node of the active range has an editing host");
         let end_node_editing_host =
             editing_host(main_thread, end.0).expect("the end node of the active range has an editing host");
-        affected_editing_host = Some(if is_ancestor_of(start_node_editing_host, end_node_editing_host) {
+        affected_editing_host = Some(if start_node_editing_host.is_ancestor_of(end_node_editing_host) {
             end_node_editing_host
         } else {
             start_node_editing_host
@@ -561,41 +551,7 @@ fn exec_command_internal(
     }
     // NB: The affected editing host stays on the stack, where the conservative scan finds it, for as long as the
     //     command runs.
-
-    // https://w3c.github.io/editing/docs/execCommand/#preserves-overrides
-    // If a command preserves overrides, then before taking its action, the user agent must record current overrides.
-    let overrides = if editing_command.preserves_overrides()
-        && has_editing_flag(document, DOCUMENT_EDITING_HAS_COMMAND_OVERRIDES)
-    {
-        record_current_overrides(document)
-    } else {
-        Vec::new()
-    };
-
-    let is_user_input_type =
-        |name: &str| user_input_type.is_some_and(|input_type| units_equal_ascii(input_type.as_units(), name));
-
-    // INTEROP: Chromium distinguishes pastes that begin inside text from pastes at an element boundary when deciding
-    //          whether a trailing line break is merely a placeholder. Record this before caret canonicalization can
-    //          turn an element-level boundary into an equivalent text position.
-    let range_before_command = active_range_points(main_thread, document);
-    let paste_started_in_text_node = is_user_input_type("insertFromPaste")
-        && range_before_command.is_some_and(|(start, _)| is_text(start.0))
-        // INTEROP: An Apple-interchange-newline represents an intentional paragraph boundary, not a fragment-ending
-        //          placeholder. Blink and WebKit preserve the destination paragraph's trailing break in this case.
-        && !match pasted_fragment {
-            Some(fragment) => has_descendant_with_class(fragment, "Apple-interchange-newline"),
-            None => contains_ascii(value, "Apple-interchange-newline"),
-        };
-
     with_rooted_nodes(main_thread, |main_thread, roots| {
-        if paste_started_in_text_node {
-            let (start, _) = range_before_command.expect("a paste that started in a text node has an active range");
-            if let Some(block) = block_node_of_node(main_thread, start.0) {
-                roots.push(block);
-            }
-        }
-        let paste_start_block = if roots.is_empty() { None } else { Some(roots.get(0)) };
         Ok(run_command(
             main_thread,
             document,
@@ -606,16 +562,13 @@ fn exec_command_internal(
             deletion_range,
             pasted_fragment,
             affected_editing_host,
-            overrides,
-            range_before_command,
-            paste_started_in_text_node,
-            paste_start_block,
+            roots,
         ))
     })
 }
 
-/// The steps of execCommand() from the deletion at the edge of the editing host on, which
-/// [`exec_command_internal`] runs.
+/// The steps of execCommand() from the recording of current overrides on, which [`exec_command_internal`] runs,
+/// keeping the nodes it holds on to in `roots`.
 #[allow(clippy::too_many_arguments)]
 fn run_command(
     main_thread: &mut MainThread<'_>,
@@ -624,16 +577,41 @@ fn run_command(
     value: &Utf16String,
     user_input_type: Option<&Utf16FlyString>,
     services: u8,
-    deletion_range: Option<NonNull<RangeCell>>,
+    deletion_range: Option<(BoundaryPoint, BoundaryPoint)>,
     pasted_fragment: Option<NodeRef>,
     affected_editing_host: Option<NodeRef>,
-    overrides: Vec<RecordedOverride>,
-    range_before_command: Option<(BoundaryPoint, BoundaryPoint)>,
-    paste_started_in_text_node: bool,
-    paste_start_block: Option<NodeRef>,
+    roots: &mut RootedNodes<'_>,
 ) -> bool {
-    let is_user_input_type =
-        |name: &str| user_input_type.is_some_and(|input_type| units_equal_ascii(input_type.as_units(), name));
+    // https://w3c.github.io/editing/docs/execCommand/#preserves-overrides
+    // If a command preserves overrides, then before taking its action, the user agent must record current overrides.
+    let overrides = if editing_command.preserves_overrides()
+        && has_editing_flag(document, DOCUMENT_EDITING_HAS_COMMAND_OVERRIDES)
+    {
+        record_current_overrides(document)
+    } else {
+        Vec::new()
+    };
+
+    let is_user_input_type = |name: usize| user_input_type.is_some_and(|input_type| input_type.raw_identity() == name);
+
+    // INTEROP: Chromium distinguishes pastes that begin inside text from pastes at an element boundary when deciding
+    //          whether a trailing line break is merely a placeholder. Record this before caret canonicalization can
+    //          turn an element-level boundary into an equivalent text position.
+    let range_before_command = active_range_points(main_thread, document);
+    let paste_started_in_text_node = is_user_input_type(ak::fly_string_raw!("insertFromPaste"))
+        && range_before_command.is_some_and(|(start, _)| is_text(start.0))
+        // INTEROP: An Apple-interchange-newline represents an intentional paragraph boundary, not a fragment-ending
+        //          placeholder. Blink and WebKit preserve the destination paragraph's trailing break in this case.
+        && !match pasted_fragment {
+            Some(fragment) => has_descendant_with_class(fragment, "Apple-interchange-newline"),
+            None => contains_ascii(value, "Apple-interchange-newline"),
+        };
+    let paste_start_block = range_before_command
+        .filter(|_| paste_started_in_text_node)
+        .and_then(|(start, _)| block_node_of_node(main_thread, start.0));
+    if let Some(block) = paste_start_block {
+        roots.push(block);
+    }
 
     // INTEROP: Deleting out of the first or last ordinary paragraph is a no-op, including when the DOM caret
     //          lies in collapsed whitespace. Do this before canonicalization so neither the DOM nor the selection
@@ -647,28 +625,15 @@ fn run_command(
             && block.parent() == Some(affected_editing_host)
             && is_non_list_single_line_container(block)
         {
-            let mut previous = block.previous_sibling();
-            while let Some(sibling) = previous
-                && (is_invisible_node(main_thread, sibling) || is_whitespace_node(main_thread, sibling))
-            {
-                previous = sibling.previous_sibling();
-            }
-            let mut next = block.next_sibling();
-            while let Some(sibling) = next
-                && (is_invisible_node(main_thread, sibling) || is_whitespace_node(main_thread, sibling))
-            {
-                next = sibling.next_sibling();
-            }
-            if editing_command == EditingCommand::Delete
-                && previous.is_none()
-                && adjacent_content_for_editing(main_thread, document, position, false)
-                    == Some(AdjacentContent::BlockBoundary)
-            {
-                return true;
-            }
-            if editing_command == EditingCommand::ForwardDelete
-                && next.is_none()
-                && adjacent_content_for_editing(main_thread, document, position, true)
+            let mut is_skippable =
+                |sibling: NodeRef| is_invisible_node(main_thread, sibling) || is_whitespace_node(main_thread, sibling);
+            let previous = core::iter::successors(block.previous_sibling(), |node| node.previous_sibling())
+                .find(|&sibling| !is_skippable(sibling));
+            let next = core::iter::successors(block.next_sibling(), |node| node.next_sibling())
+                .find(|&sibling| !is_skippable(sibling));
+            let forward = editing_command == EditingCommand::ForwardDelete;
+            if (if forward { next } else { previous }).is_none()
+                && adjacent_content_for_editing(main_thread, document, position, forward)
                     == Some(AdjacentContent::BlockBoundary)
             {
                 return true;
@@ -677,8 +642,7 @@ fn run_command(
     }
 
     // NOTE: Step 7 below asks us whether the DOM tree was modified, so keep track of the document versions.
-    let old_dom_tree_version = dom_tree_version(document);
-    let old_character_data_version = character_data_version(document);
+    let old_content_versions = content_versions(document);
 
     // NB: Canonicalize the caret before the command acts and records its starting selection, so that e.g. typing at an
     //     element-level caret inserts into the adjacent content like Chromium does. Inline formatting commands with a
@@ -710,36 +674,29 @@ fn run_command(
 
     // AD-HOC: Record the mutations performed by the command action on the editing history, so the user can undo them.
     // NB: The early return below ends the recording itself, before the recording is ended explicitly.
-    let is_cut_or_paste = is_user_input_type("deleteByCut") || is_user_input_type("insertFromPaste");
+    let is_cut_or_paste = is_user_input_type(ak::fly_string_raw!("deleteByCut"))
+        || is_user_input_type(ak::fly_string_raw!("insertFromPaste"));
     if let Some(affected_editing_host) = affected_editing_host {
-        let mut category = UndoStepCategory::Other;
         // INTEROP: Cut and paste are standalone undo units in Chromium: they never coalesce with typing or deletion
         //          runs, so they categorize as Other even though they run the delete and insertText commands.
-        if !is_cut_or_paste && deletion_range.is_none() {
-            if matches!(
-                editing_command,
-                EditingCommand::InsertText | EditingCommand::InsertLineBreak | EditingCommand::InsertParagraph
-            ) {
-                category = UndoStepCategory::Insertion;
-            } else if editing_command == EditingCommand::Delete {
-                category = UndoStepCategory::BackwardDeletion;
-            } else if editing_command == EditingCommand::ForwardDelete {
-                category = UndoStepCategory::ForwardDeletion;
+        let category = match editing_command {
+            _ if is_cut_or_paste || deletion_range.is_some() => UndoStepCategory::Other,
+            EditingCommand::InsertText | EditingCommand::InsertLineBreak | EditingCommand::InsertParagraph => {
+                UndoStepCategory::Insertion
             }
-        }
+            EditingCommand::Delete => UndoStepCategory::BackwardDeletion,
+            EditingCommand::ForwardDelete => UndoStepCategory::ForwardDeletion,
+            _ => UndoStepCategory::Other,
+        };
         history::begin_recording(main_thread, document, affected_editing_host, category);
     }
 
-    if let Some(deletion_range) = deletion_range {
-        // SAFETY: The caller keeps the deletion range alive for the call.
-        let ((start_node, start_offset), (end_node, end_offset)) =
-            range_boundary_points(main_thread, unsafe { deletion_range.as_ref() });
-        let (start_node, end_node) = (NodeRef::from(start_node), NodeRef::from(end_node));
-        if let Some(selection) = selection_core::selection_object_of(document) {
-            // NB: A listener of the focus events that moving the caret above fires can change the tree so that the
-            //     deletion range no longer fits it, where setBaseAndExtent() throws. Leave the selection as it is then.
-            let _ = selection.set_base_and_extent(main_thread, (start_node, start_offset), (end_node, end_offset));
-        }
+    if let Some((start, end)) = deletion_range
+        && let Some(selection) = selection_core::selection_object_of(document)
+    {
+        // NB: A listener of the focus events that moving the caret above fires can change the tree so that the
+        //     deletion range no longer fits it, where setBaseAndExtent() throws. Leave the selection as it is then.
+        let _ = selection.set_base_and_extent(main_thread, start, end);
     }
 
     // NB: Moving the caret above focuses its editing host, and focusing an editing host such as a contenteditable
@@ -780,9 +737,7 @@ fn run_command(
     //     command actually performed an edit; Chromium leaves the caret alone otherwise.
     // INTEROP: A user cut or paste counts as an edit whenever its command ran: Chromium fires the input event and
     //          settles the caret even when the pasted fragment reduces to nothing but transport markers.
-    let tree_was_modified = dom_tree_version(document) != old_dom_tree_version
-        || character_data_version(document) != old_character_data_version
-        || (is_cut_or_paste && command_result);
+    let tree_was_modified = content_versions(document) != old_content_versions || (is_cut_or_paste && command_result);
     if affected_editing_host.is_some() && has_selection_object() && tree_was_modified {
         canonicalize_collapsed_selection_for_editing(main_thread, document);
     }
@@ -847,8 +802,8 @@ fn run_command(
 
         // AD-HOC: For insertText, we do what other browsers do and set data to value. A paste carries null data even
         //         though it runs the insertText command.
-        let data = (units_equal_ascii(input_type.as_units(), "insertText")
-            || units_equal_ascii(input_type.as_units(), "insertCompositionText"))
+        let data = (input_type.raw_identity() == ak::fly_string_raw!("insertText")
+            || input_type.raw_identity() == ak::fly_string_raw!("insertCompositionText"))
         .then_some(value);
         input_event = Some((input_type, data));
     }
@@ -874,9 +829,7 @@ fn run_command(
         _ => hooks::finish_editing_command(main_thread, document, tasks),
     }
     if preserves_selection_offsets {
-        document
-            .document_core()
-            .remove_flags(DOCUMENT_PRESERVES_SELECTION_OFFSETS_DURING_IDENTICAL_REPLACEMENT);
+        core.remove_flags(DOCUMENT_PRESERVES_SELECTION_OFFSETS_DURING_IDENTICAL_REPLACEMENT);
     }
 
     // 8. Return true.
@@ -893,7 +846,7 @@ fn query_command_enabled_steps(
     if is_clipboard_command(command) {
         return clipboard_command_is_enabled(main_thread, document, is_cut_command(command));
     }
-    let Some(command) = find_command(command) else {
+    let Some(command) = EditingCommand::named(command) else {
         return false;
     };
 
@@ -957,11 +910,9 @@ fn command_is_enabled(main_thread: &mut MainThread<'_>, document: NodeRef, comma
     // FIXME: the editing host of its end node is not an EditContext editing host,
 
     // and there is some editing host that is an inclusive ancestor of both its start node and its end node.
-    let Some(inclusive_ancestor_editing_host) =
-        core::iter::successors(Some(start_node), |node| node.parent()).find(|&ancestor| {
-            is_editing_host(main_thread, ancestor) && (ancestor == end_node || is_ancestor_of(ancestor, end_node))
-        })
-    else {
+    let Some(inclusive_ancestor_editing_host) = start_node.inclusive_ancestors().find(|&ancestor| {
+        is_editing_host(main_thread, ancestor) && (ancestor == end_node || ancestor.is_ancestor_of(end_node))
+    }) else {
         return false;
     };
 
@@ -1019,19 +970,13 @@ pub enum QueryCommand {
 }
 
 /// The answer of the query method `which` for `command`.
-///
-/// # Safety
-///
-/// The document must be live, and the call must be made on the main thread.
-pub unsafe fn query_command(
+pub fn query_command(
+    cx: impl OnMainThread,
     document: &NodeCell,
     which: QueryCommand,
     command: &Utf16String,
 ) -> Result<bool, NotAnHtmlDocument> {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The document is live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    let (mut main_thread, document) = crate::dom::bindings::main_thread_and_node(cx, document);
     let main_thread = &mut main_thread;
     let command = command.as_units();
 
@@ -1045,38 +990,32 @@ pub unsafe fn query_command(
         QueryCommand::Indeterm => {
             // 1. If command is not supported or has no indeterminacy, return false.
             // 2. Return true if command is indeterminate, otherwise false.
-            find_command(command).is_some_and(|command| is_indeterminate(main_thread, document, command))
+            EditingCommand::named(command).is_some_and(|command| is_indeterminate(main_thread, document, command))
         }
         QueryCommand::State => {
             // 1. If command is not supported or has no state, return false.
             // 2. If the state override for command is set, return it.
             // 3. Return true if command's state is true, otherwise false.
             // NB: Only the inline formatting commands have state overrides, which their state takes into account.
-            find_command(command).is_some_and(|command| command_state(main_thread, document, command))
+            EditingCommand::named(command).is_some_and(|command| command_state(main_thread, document, command))
         }
         QueryCommand::Supported => {
             // When the queryCommandSupported(command) method on the Document interface is invoked, the user agent must
             // return true if command is supported and available within the current script on the current site, and
             // false otherwise.
             // NB: The copy and cut commands are defined by the clipboard API, and execCommand() triggers their actions.
-            find_command(command).is_some() || is_clipboard_command(command)
+            EditingCommand::named(command).is_some() || is_clipboard_command(command)
         }
     })
 }
 
 /// https://w3c.github.io/editing/docs/execCommand/#querycommandvalue()
-///
-/// # Safety
-///
-/// The document must be live, and the call must be made on the main thread.
-pub unsafe fn query_command_value(
+pub fn query_command_value(
+    cx: impl OnMainThread,
     document: &NodeCell,
     command: &Utf16String,
 ) -> Result<Utf16String, NotAnHtmlDocument> {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The document is live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    let (mut main_thread, document) = crate::dom::bindings::main_thread_and_node(cx, document);
 
     // AD-HOC: This is not directly mentioned in the spec, but all major browsers limit editing API calls to HTML documents
     if !is_html_document(document) {
@@ -1085,7 +1024,7 @@ pub unsafe fn query_command_value(
 
     // 1. If command is not supported or has no value, return the empty string.
     // NB: A command without a value has the empty string as its value.
-    let Some(command) = find_command(command.as_units()) else {
+    let Some(command) = EditingCommand::named(command.as_units()) else {
         return Ok(Utf16String::default());
     };
 
@@ -1096,53 +1035,4 @@ pub unsafe fn query_command_value(
 
     // 4. Return command's value.
     Ok(command_value(&mut main_thread, document, command))
-}
-
-/// Runs `command` with the value whose raw word is `raw_value`, as the user's edit whose input type is the fly string
-/// whose raw word is `raw_user_input_type`, if not zero, deleting `deletion_range` or inserting `pasted_fragment`, if
-/// given, as execCommand() does from the check whether the document is an HTML document on. `services` says what C++
-/// knows of the services that the spellchecker and the writing suggestions use, see EDITING_SERVICE_*.
-///
-/// # Safety
-///
-/// The document, the range and the fragment must be live, the raw words must be those of live strings, and the call
-/// must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_editing_run_user_edit_command(
-    document: &NodeCell,
-    command: EditingCommand,
-    raw_value: usize,
-    raw_user_input_type: usize,
-    services: u8,
-    deletion_range: Option<NonNull<RangeCell>>,
-    pasted_fragment: Option<&NodeCell>,
-) -> EditingCommandResult {
-    // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The document and the fragment are live.
-    let (document, pasted_fragment) = unsafe {
-        (
-            NodeRef::from_cell(document, &main_thread),
-            pasted_fragment.map(|fragment| NodeRef::from_cell(fragment, &main_thread)),
-        )
-    };
-    // SAFETY: The caller keeps the strings alive for the call.
-    let value = unsafe { Utf16String::from_raw_borrowed(raw_value) };
-    // SAFETY: As above.
-    let user_input_type =
-        (raw_user_input_type != 0).then(|| unsafe { Utf16FlyString::from_raw_borrowed(raw_user_input_type) });
-    match exec_command_internal(
-        &mut main_thread,
-        document,
-        Some(command),
-        &value,
-        user_input_type.as_ref(),
-        services,
-        deletion_range,
-        pasted_fragment,
-    ) {
-        Ok(false) => EditingCommandResult::False,
-        Ok(true) => EditingCommandResult::True,
-        Err(NotAnHtmlDocument) => EditingCommandResult::NotAnHtmlDocument,
-    }
 }

@@ -106,6 +106,9 @@ include_directories(${CMAKE_BINARY_DIR}/Services)
 include(lagom_install)
 
 include(rust_crate)
+if (LINUX AND HAS_FONTCONFIG AND ENABLE_GUI_TARGETS)
+    include(noto_emoji)
+endif()
 include(licenses)
 include(targets)
 
@@ -123,6 +126,9 @@ endif()
 # No utilities or tests in these configs
 if (NOT (ENABLE_FUZZERS OR ENABLE_COMPILER_EXPLORER_BUILD OR ANDROID OR IOS))
     add_subdirectory(Utilities)
+    if (UNIX)
+        add_subdirectory(Meta/AllocationReplay EXCLUDE_FROM_ALL)
+    endif()
 
     include(CTest)
     if (BUILD_TESTING)

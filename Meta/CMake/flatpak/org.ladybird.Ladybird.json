@@ -1,11 +1,10 @@
 {
   "app-id": "org.ladybird.Ladybird",
-  "runtime": "org.kde.Platform",
-  "runtime-version": "6.10",
-  "sdk": "org.kde.Sdk",
+  "runtime": "org.freedesktop.Platform",
+  "runtime-version": "26.08",
+  "sdk": "org.freedesktop.Sdk",
   "sdk-extensions": [
-    "org.freedesktop.Sdk.Extension.llvm20",
-    "org.freedesktop.Sdk.Extension.rust-stable"
+    "org.freedesktop.Sdk.Extension.llvm22"
   ],
   "command": "ladybird",
   "finish-args": [
@@ -26,6 +25,7 @@
     "*.a",
     "/lib/cmake",
     "/lib/pkgconfig",
+    "/lib/debug/rust",
     "/include",
     "/share/aclocal",
     "/share/cmake",
@@ -494,10 +494,193 @@
       ]
     },
     {
+      "name": "qtbase",
+      "buildsystem": "cmake-ninja",
+      "sources": [
+        {
+          "type": "archive",
+          "url": "https://download.qt.io/official_releases/qt/6.11/6.11.3/submodules/qtbase-everywhere-src-6.11.3.tar.xz",
+          "sha256": "46de0710b594945a5d446ae44354daa386141c6903c53781b2ca547bc62f8f8f"
+        }
+      ],
+      "license-files": [
+        "LICENSES/AFL-2.1.txt",
+        "LICENSES/Apache-2.0.txt",
+        "LICENSES/BSD-2-Clause.txt",
+        "LICENSES/BSD-3-Clause.txt",
+        "LICENSES/BSD-4-Clause.txt",
+        "LICENSES/BSL-1.0.txt",
+        "LICENSES/Bitstream-Vera.txt",
+        "LICENSES/CC0-1.0.txt",
+        "LICENSES/FTL.txt",
+        "LICENSES/GFDL-1.3-no-invariants-only.txt",
+        "LICENSES/GPL-2.0-only.txt",
+        "LICENSES/GPL-2.0-or-later.txt",
+        "LICENSES/GPL-3.0-only.txt",
+        "LICENSES/HPND.txt",
+        "LICENSES/IJG.txt",
+        "LICENSES/IPL-1.0.txt",
+        "LICENSES/Imlib2.txt",
+        "LICENSES/LGPL-2.1-or-later.txt",
+        "LICENSES/LGPL-3.0-only.txt",
+        "LICENSES/Libpng.txt",
+        "LICENSES/LicenseRef-BSD-3-Clause-with-PCRE2-Binary-Like-Packages-Exception.txt",
+        "LICENSES/LicenseRef-ICC-License.txt",
+        "LICENSES/LicenseRef-Lcs-Telegraphics.txt",
+        "LICENSES/LicenseRef-Qt-Commercial.txt",
+        "LICENSES/LicenseRef-SHA1-Public-Domain.txt",
+        "LICENSES/Linux-syscall-note.txt",
+        "LICENSES/MIT-Khronos-old.txt",
+        "LICENSES/MIT-open-group.txt",
+        "LICENSES/MIT.txt",
+        "LICENSES/MPL-2.0.txt",
+        "LICENSES/Qt-GPL-exception-1.0.txt",
+        "LICENSES/SPL-1.0.txt",
+        "LICENSES/Unicode-3.0.txt",
+        "LICENSES/X11.txt",
+        "LICENSES/Xerox.txt",
+        "LICENSES/Zlib.txt",
+        "LICENSES/blessing.txt",
+        "LICENSES/libpng-2.0.txt"
+      ],
+      "config-opts": [
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DCMAKE_PREFIX_PATH=/app",
+        "-DBUILD_SHARED_LIBS=ON",
+        "-DQT_BUILD_EXAMPLES=OFF",
+        "-DQT_BUILD_TESTS=OFF",
+        "-DFEATURE_accessibility_atspi_bridge=ON",
+        "-DFEATURE_concurrent=OFF",
+        "-DFEATURE_cups=OFF",
+        "-DFEATURE_dbus=ON",
+        "-DINPUT_dbus=linked",
+        "-DFEATURE_dnslookup=OFF",
+        "-DFEATURE_egl=ON",
+        "-DFEATURE_eglfs=OFF",
+        "-DFEATURE_evdev=OFF",
+        "-DFEATURE_fontconfig=ON",
+        "-DFEATURE_glib=OFF",
+        "-DFEATURE_gtk3=OFF",
+        "-DFEATURE_icu=ON",
+        "-DFEATURE_linuxfb=OFF",
+        "-DFEATURE_opengl=ON",
+        "-DFEATURE_openssl=ON",
+        "-DINPUT_openssl=linked",
+        "-DFEATURE_sessionmanager=OFF",
+        "-DFEATURE_sql=OFF",
+        "-DFEATURE_system_freetype=ON",
+        "-DFEATURE_system_harfbuzz=ON",
+        "-DFEATURE_system_jpeg=ON",
+        "-DFEATURE_system_pcre2=ON",
+        "-DFEATURE_system_png=ON",
+        "-DFEATURE_testlib=OFF",
+        "-DFEATURE_tuiotouch=OFF",
+        "-DFEATURE_vkkhrdisplay=OFF",
+        "-DFEATURE_vnc=OFF",
+        "-DFEATURE_vulkan=ON",
+        "-DFEATURE_wayland=ON",
+        "-DFEATURE_xcb=ON",
+        "-DFEATURE_xcb_xlib=ON",
+        "-DFEATURE_xkbcommon_x11=ON",
+        "-DFEATURE_xlib=ON",
+        "-DFEATURE_zstd=ON",
+        "-DCMAKE_DISABLE_FIND_PACKAGE_WrapBrotli=ON",
+        "-DCMAKE_DISABLE_FIND_PACKAGE_GSSAPI=ON",
+        "-DCMAKE_DISABLE_FIND_PACKAGE_Libinput=ON",
+        "-DCMAKE_DISABLE_FIND_PACKAGE_Libproxy=ON",
+        "-DCMAKE_DISABLE_FIND_PACKAGE_Libsystemd=ON",
+        "-DCMAKE_DISABLE_FIND_PACKAGE_Libudev=ON",
+        "-DCMAKE_DISABLE_FIND_PACKAGE_Mtdev=ON",
+        "-DCMAKE_DISABLE_FIND_PACKAGE_Tslib=ON",
+        "-DCMAKE_DISABLE_FIND_PACKAGE_gbm=ON"
+      ],
+      "cleanup": [
+        "/bin",
+        "/doc",
+        "/libexec",
+        "/metatypes",
+        "/mkspecs",
+        "/modules",
+        "/share/qt6"
+      ]
+    },
+    {
+      "name": "qtsvg",
+      "buildsystem": "cmake-ninja",
+      "sources": [
+        {
+          "type": "archive",
+          "url": "https://download.qt.io/official_releases/qt/6.11/6.11.3/submodules/qtsvg-everywhere-src-6.11.3.tar.xz",
+          "sha256": "9bdf6fa4b5a2d91c3eaa2edd12263fdff0ae19d0ac25d3c99946cd4189a07123"
+        }
+      ],
+      "license-files": [
+        "LICENSES/BSD-3-Clause.txt",
+        "LICENSES/GFDL-1.3-no-invariants-only.txt",
+        "LICENSES/GPL-2.0-only.txt",
+        "LICENSES/GPL-3.0-only.txt",
+        "LICENSES/HPND-sell-variant.txt",
+        "LICENSES/LGPL-3.0-only.txt",
+        "LICENSES/LicenseRef-Qt-Commercial.txt"
+      ],
+      "config-opts": [
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DCMAKE_PREFIX_PATH=/app",
+        "-DBUILD_SHARED_LIBS=ON",
+        "-DQT_BUILD_EXAMPLES=OFF",
+        "-DQT_BUILD_TESTS=OFF"
+      ],
+      "cleanup": [
+        "/metatypes",
+        "/mkspecs",
+        "/modules"
+      ]
+    },
+    {
+      "name": "qtpositioning",
+      "buildsystem": "cmake-ninja",
+      "sources": [
+        {
+          "type": "archive",
+          "url": "https://download.qt.io/official_releases/qt/6.11/6.11.3/submodules/qtpositioning-everywhere-src-6.11.3.tar.xz",
+          "sha256": "a38695bc412b7261476e8e96178460ec9319e61c34ecc6a14eb2e76e5c73eca1"
+        }
+      ],
+      "license-files": [
+        "LICENSES/Apache-2.0.txt",
+        "LICENSES/BSD-3-Clause.txt",
+        "LICENSES/BSL-1.0.txt",
+        "LICENSES/CC0-1.0.txt",
+        "LICENSES/GFDL-1.3-no-invariants-only.txt",
+        "LICENSES/GPL-2.0-only.txt",
+        "LICENSES/GPL-3.0-only.txt",
+        "LICENSES/LGPL-3.0-only.txt",
+        "LICENSES/LicenseRef-Qt-Commercial.txt",
+        "LICENSES/MIT.txt",
+        "LICENSES/OFL-1.1.txt"
+      ],
+      "config-opts": [
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DCMAKE_PREFIX_PATH=/app",
+        "-DBUILD_SHARED_LIBS=ON",
+        "-DQT_BUILD_EXAMPLES=OFF",
+        "-DQT_BUILD_TESTS=OFF",
+        "-DCMAKE_DISABLE_FIND_PACKAGE_Gconf=ON",
+        "-DCMAKE_DISABLE_FIND_PACKAGE_Gypsy=ON",
+        "-DCMAKE_DISABLE_FIND_PACKAGE_Qt6Quick=ON",
+        "-DCMAKE_DISABLE_FIND_PACKAGE_Qt6SerialPort=ON"
+      ],
+      "cleanup": [
+        "/metatypes",
+        "/mkspecs",
+        "/modules"
+      ]
+    },
+    {
       "name": "ffmpeg",
       "buildsystem": "simple",
       "build-commands": [
-        "./configure --prefix=/app --libdir=/app/lib --enable-shared --disable-static --enable-pic --disable-doc --enable-debug --enable-runtime-cpudetect --disable-autodetect --build-suffix=-ladybird --disable-everything --disable-network --disable-ffmpeg --disable-ffplay --disable-ffprobe --enable-avcodec --disable-avdevice --disable-avformat --disable-avfilter --enable-swresample --disable-swscale --enable-libdav1d --enable-libopus --enable-zlib --enable-vulkan --enable-vaapi --enable-libdrm --enable-decoder=vp8,vp9,av1,libdav1d,theora,vorbis,opus,flac,mp3float,pcm_u8,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_alaw,pcm_mulaw --enable-encoder=libopus --enable-hwaccel=vp9_vulkan,av1_vulkan,vp9_vaapi,av1_vaapi --enable-parser=vp8,vp9,av1,mpegaudio --disable-optimizations",
+        "./configure --prefix=/app --libdir=/app/lib --enable-shared --disable-static --enable-pic --disable-doc --enable-debug --disable-stripping --enable-runtime-cpudetect --disable-autodetect --build-suffix=-ladybird --disable-everything --disable-network --disable-ffmpeg --disable-ffplay --disable-ffprobe --enable-avcodec --disable-avdevice --disable-avformat --disable-avfilter --enable-swresample --disable-swscale --enable-libdav1d --enable-libopus --enable-zlib --enable-vulkan --enable-vaapi --enable-libdrm --enable-decoder=vp8,vp9,av1,libdav1d,theora,vorbis,opus,flac,mp3float,pcm_u8,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_alaw,pcm_mulaw --enable-encoder=libopus --enable-hwaccel=vp9_vulkan,av1_vulkan,vp9_vaapi,av1_vaapi --enable-parser=vp8,vp9,av1,mpegaudio --disable-optimizations",
         "make -j$(nproc) V=1",
         "make install"
       ],
@@ -526,6 +709,10 @@
           "type": "git",
           "url": "https://github.com/microsoft/mimalloc.git",
           "tag": "v2.2.7"
+        },
+        {
+          "type": "patch",
+          "path": "../vcpkg/overlay-ports/mimalloc/reseed-heaps.diff"
         }
       ],
       "config-opts": [
@@ -536,6 +723,7 @@
         "-DMI_BUILD_STATIC=OFF",
         "-DMI_BUILD_SHARED=ON",
         "-DMI_INSTALL_TOPLEVEL=ON",
+        "-DMI_NO_OPT_ARCH=ON",
         "-DMI_OVERRIDE=OFF",
         "-DMI_SECURE=ON",
         "-DMI_USE_CXX=ON"
@@ -679,6 +867,10 @@
         {
           "type": "patch",
           "path": "../vcpkg/overlay-ports/curl/wait-for-http2-stream-limit.patch"
+        },
+        {
+          "type": "patch",
+          "path": "../vcpkg/overlay-ports/curl/pass-through-unknown-content-codings.patch"
         }
       ],
       "config-opts": [
@@ -707,6 +899,22 @@
       ]
     },
     {
+      "name": "rust",
+      "buildsystem": "simple",
+      "build-options": {
+        "no-debuginfo": true
+      },
+      "build-commands": [
+        "./rustc/install.sh --prefix=$FLATPAK_DEST/rust --disable-ldconfig",
+        "./cargo/install.sh --prefix=$FLATPAK_DEST/rust --disable-ldconfig",
+        "./rust-std/install.sh --prefix=$FLATPAK_DEST/rust --disable-ldconfig"
+      ],
+      "cleanup": [ "*" ],
+      "sources": [
+        "rust-toolchain-sources.json"
+      ]
+    },
+    {
       "name": "Ladybird",
       "buildsystem": "cmake-ninja",
       "sources": [
@@ -715,6 +923,18 @@
           "url": "https://raw.githubusercontent.com/chromium/chromium/aa04f175415addb04bb78936b0d8b973fbd8ea61/net/http/transport_security_state_static.json",
           "dest": "Caches/HSTSPreload/",
           "sha256": "4ca70f051571a198246bc337bd357f759fb8f9fdeddbe66b65960997540ee163"
+        },
+        {
+          "type": "file",
+          "url": "https://raw.githubusercontent.com/googlefonts/noto-emoji/8998f5dd683424a73e2314a8c1f1e359c19e8742/fonts/Noto-COLRv1.ttf",
+          "dest": "Caches/NotoEmoji/8998f5dd683424a73e2314a8c1f1e359c19e8742/",
+          "sha256": "0ae57fe58645638523ba35f388d93739d292539a9acb84df5700c81b1e1a28d2"
+        },
+        {
+          "type": "file",
+          "url": "https://raw.githubusercontent.com/googlefonts/noto-emoji/8998f5dd683424a73e2314a8c1f1e359c19e8742/fonts/LICENSE",
+          "dest": "Caches/NotoEmoji/8998f5dd683424a73e2314a8c1f1e359c19e8742/",
+          "sha256": "6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2"
         },
         {
           "type": "file",
@@ -754,8 +974,9 @@
       ],
       "build-options": {
         "ldflags": "-Wl,-rpath-link,/app/lib",
-        "append-path": "/usr/lib/sdk/llvm20/bin:/usr/lib/sdk/rust-stable/bin",
-        "prepend-ld-library-path": "/usr/lib/sdk/llvm20/lib"
+        "append-path": "/usr/lib/sdk/llvm22/bin",
+        "prepend-path": "/app/rust/bin",
+        "prepend-ld-library-path": "/usr/lib/sdk/llvm22/lib"
       },
       "config-opts": [
         "-CCache.cmake",

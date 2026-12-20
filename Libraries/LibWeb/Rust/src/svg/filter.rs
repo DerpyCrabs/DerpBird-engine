@@ -9,9 +9,12 @@
 //! https://drafts.fxtf.org/filter-effects-1/#FilterElement
 
 use core::ffi::c_void;
+use core::ptr::NonNull;
 
 use libgfx_rust::image_frame::ImageFrameHandle;
-use libgfx_rust::{Color, CompositingAndBlendingOperator, IntRect, InterpolationColorSpace};
+use libgfx_rust::{
+    Color, CompositingAndBlendingOperator, FloatRect, IntRect, InterpolationColorSpace, enclosing_int_rect,
+};
 
 use crate::css::css_enums::color_interpolation;
 use crate::css::parser::value_parser::parse_attribute_as_css_type;
@@ -19,48 +22,49 @@ use crate::css::style_compute::{absolute_length_to_px, length_unit_is_absolute};
 use crate::css::style_value::StyleValueData;
 use crate::css::value_codes::{VALUE_TYPE_LENGTH_PERCENTAGE, VALUE_TYPE_NUMBER};
 use crate::dom::element::Element;
+use crate::dom::id_map::get_an_element_by_id;
 use crate::dom::node::{Node, NodeCell};
 use crate::dom::node_class::NodeClassId;
+use crate::dom::node_ref::NodeRef;
 use crate::dom::strings::units_equal_ascii;
+use crate::html::image_provider::natural_size_of_image_data;
 use crate::html::microsyntaxes::code_units;
-use crate::html::presentational_hints::{attribute_in_no_namespace, equals_ignoring_case};
+use crate::html::presentational_hints::attribute_in_no_namespace;
+use crate::layout::node_data::NodeSlotId;
 use crate::layout::svg_formatting_context::FfiSvgNumberPercentage;
 use crate::painting::host::visual_context::{
     FfiSvgFilterPrimitiveKind, FfiSvgFilterRegion, SUBREGION_SPECIFIES_HEIGHT, SUBREGION_SPECIFIES_WIDTH,
     SUBREGION_SPECIFIES_X, SUBREGION_SPECIFIES_Y, SvgFilterPrimitiveValues,
 };
+use crate::painting::paint_read::GeometryRead;
+use crate::painting::paintable_geometry::absolute_rect_or_default;
 use crate::painting::svg_filter::SvgFilterPrimitive;
 use crate::painting::svg_paint_resources::PublishedSvgFilter;
+use crate::painting::svg_paint_resources::SvgPaintResourceResolution;
+use crate::stage::MainThread;
 use crate::svg::attribute_parser::{
     parse_svg_integer, parse_svg_number, parse_svg_number_optional_number, parse_svg_preserve_aspect_ratio,
     parse_svg_table_values,
 };
+use crate::svg::svg_fe_image_element;
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
 unsafe extern "C" {
-    /// The natural size of the image of the feImage `element`, zero along an axis where it has none, and its natural
-    /// aspect ratio, zero where it has none, or false if it has no image.
-    fn web_svg_fe_image_natural_size(
-        element: &NodeCell,
-        width: &mut f32,
-        height: &mut f32,
-        aspect_ratio: &mut f32,
-    ) -> bool;
-    /// A frame of the image of the feImage `element` of `width` by `height` pixels, allocated with `new` for the caller
-    /// to adopt, or null if it has none.
-    fn web_svg_fe_image_frame(element: &NodeCell, width: i32, height: i32) -> *mut c_void;
+    /// A frame of the C++ HTML::DecodedImageData `image_data` of `width` by `height` pixels, allocated with `new` for
+    /// the caller to adopt, or null if it has none.
+    fn web_html_decoded_image_data_frame(image_data: NonNull<c_void>, width: i32, height: i32) -> *mut c_void;
 }
 
 /// The value of the attribute of `element` in no namespace whose local name is `name`, as the code units of a filter
 /// result name.
-fn name_attribute(element: Element<'_>, name: &str) -> Vec<u16> {
+fn name_attribute(element: Element<'_>, name: usize) -> Vec<u16> {
     attribute_in_no_namespace(element, name).map_or_else(Vec::new, |value| code_units(value.units()).to_vec())
 }
 
 /// The value of a number attribute, or `initial` where it is not present or invalid.
 // https://svgwg.org/svg2-draft/types.html#__svg__SVGAnimatedNumber__baseVal
-fn number_attribute(element: Element<'_>, name: &str, initial: f32) -> f32 {
+fn number_attribute(element: Element<'_>, name: usize, initial: f32) -> f32 {
     attribute_in_no_namespace(element, name)
         .and_then(|value| parse_svg_number(value.units()))
         .unwrap_or(initial)
@@ -69,7 +73,7 @@ fn number_attribute(element: Element<'_>, name: &str, initial: f32) -> f32 {
 /// The two numbers of a <number-optional-number> attribute, where a missing second number is the first, or `initial`
 /// for both where the attribute is not present or invalid.
 // https://svgwg.org/svg2-draft/types.html#__svg__SVGAnimatedNumber__baseVal
-fn number_optional_number_attribute(element: Element<'_>, name: &str, initial: f32) -> (f32, f32) {
+fn number_optional_number_attribute(element: Element<'_>, name: usize, initial: f32) -> (f32, f32) {
     attribute_in_no_namespace(element, name)
         .and_then(|value| parse_svg_number_optional_number(value.units()))
         .map_or((initial, initial), |(first, second)| (first, second.unwrap_or(first)))
@@ -78,7 +82,7 @@ fn number_optional_number_attribute(element: Element<'_>, name: &str, initial: f
 /// The numeric type value of the keyword an enumerated attribute is, matched case-sensitively, or `initial` where the
 /// attribute is not present or invalid.
 // https://svgwg.org/svg2-draft/types.html#__svg__SVGAnimatedEnumeration__baseVal
-fn enumeration_attribute(element: Element<'_>, name: &str, keywords: &[(&str, u16)], initial: u16) -> u16 {
+fn enumeration_attribute(element: Element<'_>, name: usize, keywords: &[(&str, u16)], initial: u16) -> u16 {
     let Some(value) = attribute_in_no_namespace(element, name) else {
         return initial;
     };
@@ -91,7 +95,7 @@ fn enumeration_attribute(element: Element<'_>, name: &str, keywords: &[(&str, u1
 /// A coordinate or length attribute, as a number of user units or a percentage.
 // https://drafts.csswg.org/filter-effects-1/#FilterEffectsRegion
 // FIXME: Resolve font-relative lengths and math functions too.
-fn number_percentage_attribute(element: Element<'_>, name: &str) -> Option<FfiSvgNumberPercentage> {
+fn number_percentage_attribute(element: Element<'_>, name: usize) -> Option<FfiSvgNumberPercentage> {
     let value = code_units(attribute_in_no_namespace(element, name)?.units());
     // NB: An SVG length is parsed using the CSS syntax [ <number> | <length> | <percentage> ].
     let style_value = parse_attribute_as_css_type(false, VALUE_TYPE_NUMBER, &value)
@@ -181,7 +185,7 @@ fn blend_mode(element: Element<'_>) -> CompositingAndBlendingOperator {
         ("plus-darker", Operator::PlusDarker),
         ("plus-lighter", Operator::PlusLighter),
     ];
-    let Some(value) = attribute_in_no_namespace(element, "mode") else {
+    let Some(value) = attribute_in_no_namespace(element, ak::fly_string_raw!("mode")) else {
         return Operator::Normal;
     };
     MODES
@@ -191,7 +195,7 @@ fn blend_mode(element: Element<'_>) -> CompositingAndBlendingOperator {
 }
 
 /// The numbers of the list of numbers attribute of `element` whose local name is `name`.
-fn number_list_attribute(element: Element<'_>, name: &str) -> Vec<f32> {
+fn number_list_attribute(element: Element<'_>, name: usize) -> Vec<f32> {
     attribute_in_no_namespace(element, name).map_or_else(Vec::new, |value| parse_svg_table_values(value.units()))
 }
 
@@ -209,7 +213,7 @@ fn color_table(element: Element<'_>) -> Box<[u8; 256]> {
 
     let function_type = enumeration_attribute(
         element,
-        "type",
+        ak::fly_string_raw!("type"),
         &[
             ("identity", 1),
             ("table", 2),
@@ -222,7 +226,7 @@ fn color_table(element: Element<'_>) -> Box<[u8; 256]> {
     match function_type {
         // https://drafts.fxtf.org/filter-effects/#attr-valuedef-type-table
         2 => {
-            let table_values = number_list_attribute(element, "tableValues");
+            let table_values = number_list_attribute(element, ak::fly_string_raw!("tableValues"));
 
             // An empty list results in an identity transfer function.
             let Some(&last) = table_values.last() else {
@@ -254,7 +258,7 @@ fn color_table(element: Element<'_>) -> Box<[u8; 256]> {
         }
         // https://drafts.fxtf.org/filter-effects/#attr-valuedef-type-discrete
         3 => {
-            let table_values = number_list_attribute(element, "tableValues");
+            let table_values = number_list_attribute(element, ak::fly_string_raw!("tableValues"));
 
             // An empty list results in an identity transfer function.
             let Some(&last) = table_values.last() else {
@@ -274,17 +278,17 @@ fn color_table(element: Element<'_>) -> Box<[u8; 256]> {
         }
         // https://drafts.fxtf.org/filter-effects/#attr-valuedef-type-linear
         4 => {
-            let slope = number_attribute(element, "slope", 1.0);
-            let intercept = number_attribute(element, "intercept", 0.0);
+            let slope = number_attribute(element, ak::fly_string_raw!("slope"), 1.0);
+            let intercept = number_attribute(element, ak::fly_string_raw!("intercept"), 0.0);
             for (index, entry) in result.iter_mut().enumerate() {
                 *entry = to_u8(slope * index as f32 / 255.0 + intercept);
             }
         }
         // https://drafts.fxtf.org/filter-effects/#attr-valuedef-type-gamma
         5 => {
-            let amplitude = number_attribute(element, "amplitude", 1.0);
-            let exponent = number_attribute(element, "exponent", 1.0);
-            let offset = number_attribute(element, "offset", 0.0);
+            let amplitude = number_attribute(element, ak::fly_string_raw!("amplitude"), 1.0);
+            let exponent = number_attribute(element, ak::fly_string_raw!("exponent"), 1.0);
+            let offset = number_attribute(element, ak::fly_string_raw!("offset"), 0.0);
             for (index, entry) in result.iter_mut().enumerate() {
                 *entry = to_u8(amplitude * ak::math::pow(index as f32 / 255.0, exponent) + offset);
             }
@@ -298,21 +302,18 @@ fn color_table(element: Element<'_>) -> Box<[u8; 256]> {
 /// The image an feImage draws, and what the builder needs to know of it, or none where it has no frame to draw.
 fn set_image(primitive: &mut SvgFilterPrimitive, element: Element<'_>, dest_width: i32, dest_height: i32) {
     let values = &mut primitive.values;
-    let mut natural_width = 0.0;
-    let mut natural_height = 0.0;
-    let mut aspect_ratio = 0.0;
-    // SAFETY: The element is a live feImage element.
-    let has_image = unsafe {
-        web_svg_fe_image_natural_size(
-            element.node().cell(),
-            &mut natural_width,
-            &mut natural_height,
-            &mut aspect_ratio,
-        )
-    };
-    if !has_image {
+    let Some(image_data) = svg_fe_image_element::image_data(NodeRef::from(element.node())) else {
         return;
-    }
+    };
+    // SAFETY: The element keeps its image data alive, and the filter graph is built on the main thread.
+    let natural_size = unsafe { natural_size_of_image_data(image_data) };
+    let mut natural_width = natural_size.width.value.to_float();
+    let mut natural_height = natural_size.height.value.to_float();
+    let aspect_ratio = if natural_size.has_aspect_ratio {
+        natural_size.aspect_ratio_numerator.to_float() / natural_size.aspect_ratio_denominator.to_float()
+    } else {
+        0.0
+    };
     // A vector image draws at whatever size it's asked for, letterboxing itself into a size of another aspect
     // ratio. So ask for a frame of the image's own aspect ratio, large enough to cover the filtered element,
     // but no larger along either axis than the largest frame that size would ask for anyway.
@@ -336,8 +337,8 @@ fn set_image(primitive: &mut SvgFilterPrimitive, element: Element<'_>, dest_widt
         frame_width = ((natural_width * scale).ceil() as i32).max(1);
         frame_height = ((natural_height * scale).ceil() as i32).max(1);
     }
-    // SAFETY: The element is a live feImage element.
-    let frame = unsafe { web_svg_fe_image_frame(element.node().cell(), frame_width, frame_height) };
+    // SAFETY: The element keeps its image data alive.
+    let frame = unsafe { web_html_decoded_image_data_frame(image_data, frame_width, frame_height) };
     if frame.is_null() {
         return;
     }
@@ -351,7 +352,7 @@ fn set_image(primitive: &mut SvgFilterPrimitive, element: Element<'_>, dest_widt
     };
     values.image_natural_width = natural_width;
     values.image_natural_height = natural_height;
-    let (align, meet_or_slice) = attribute_in_no_namespace(element, "preserveAspectRatio")
+    let (align, meet_or_slice) = attribute_in_no_namespace(element, ak::fly_string_raw!("preserveAspectRatio"))
         .and_then(|value| parse_svg_preserve_aspect_ratio(value.units()))
         .unwrap_or((5, 0));
     values.image_preserve_aspect_ratio_align = align;
@@ -383,10 +384,18 @@ fn filter_primitive(element: Element<'_>, dest_width: i32, dest_height: i32) -> 
     // An attribute the primitive doesn't specify takes its value from the default subregion, which depends on the
     // primitive's inputs, so the builder resolves that.
     for (name, field, specified_bit) in [
-        ("x", &mut values.subregion_x, SUBREGION_SPECIFIES_X),
-        ("y", &mut values.subregion_y, SUBREGION_SPECIFIES_Y),
-        ("width", &mut values.subregion_width, SUBREGION_SPECIFIES_WIDTH),
-        ("height", &mut values.subregion_height, SUBREGION_SPECIFIES_HEIGHT),
+        (ak::fly_string_raw!("x"), &mut values.subregion_x, SUBREGION_SPECIFIES_X),
+        (ak::fly_string_raw!("y"), &mut values.subregion_y, SUBREGION_SPECIFIES_Y),
+        (
+            ak::fly_string_raw!("width"),
+            &mut values.subregion_width,
+            SUBREGION_SPECIFIES_WIDTH,
+        ),
+        (
+            ak::fly_string_raw!("height"),
+            &mut values.subregion_height,
+            SUBREGION_SPECIFIES_HEIGHT,
+        ),
     ] {
         if let Some(value) = number_percentage_attribute(element, name) {
             *field = value;
@@ -428,10 +437,10 @@ fn filter_primitive(element: Element<'_>, dest_width: i32, dest_height: i32) -> 
         // https://drafts.fxtf.org/filter-effects/#element-attrdef-fecomposite-operator
         // NB: The operator is over where the attribute is not present, and unknown where it names no operator the
         //     builder knows.
-        values.composite_operator = match attribute_in_no_namespace(element, "operator") {
+        values.composite_operator = match attribute_in_no_namespace(element, ak::fly_string_raw!("operator")) {
             Some(_) => enumeration_attribute(
                 element,
-                "operator",
+                ak::fly_string_raw!("operator"),
                 &[
                     ("over", 1),
                     ("in", 2),
@@ -444,22 +453,22 @@ fn filter_primitive(element: Element<'_>, dest_width: i32, dest_height: i32) -> 
             ) as u8,
             None => 1,
         };
-        values.k1 = number_attribute(element, "k1", 0.0);
-        values.k2 = number_attribute(element, "k2", 0.0);
-        values.k3 = number_attribute(element, "k3", 0.0);
-        values.k4 = number_attribute(element, "k4", 0.0);
+        values.k1 = number_attribute(element, ak::fly_string_raw!("k1"), 0.0);
+        values.k2 = number_attribute(element, ak::fly_string_raw!("k2"), 0.0);
+        values.k3 = number_attribute(element, ak::fly_string_raw!("k3"), 0.0);
+        values.k4 = number_attribute(element, ak::fly_string_raw!("k4"), 0.0);
         has_in2 = true;
     } else if class_id == NodeClassId::SVGFEGaussianBlurElement {
         values.kind = Kind::GaussianBlur;
         // https://drafts.fxtf.org/filter-effects/#element-attrdef-fegaussianblur-stddeviation
         (values.std_deviation_x, values.std_deviation_y) =
-            number_optional_number_attribute(element, "stdDeviation", 0.0);
+            number_optional_number_attribute(element, ak::fly_string_raw!("stdDeviation"), 0.0);
     } else if class_id == NodeClassId::SVGFEColorMatrixElement {
         values.kind = Kind::ColorMatrix;
         // https://drafts.fxtf.org/filter-effects/#dom-svgfecolormatrixelement-type
         values.color_matrix_type = enumeration_attribute(
             element,
-            "type",
+            ak::fly_string_raw!("type"),
             &[
                 ("matrix", 1),
                 ("saturate", 2),
@@ -468,7 +477,7 @@ fn filter_primitive(element: Element<'_>, dest_width: i32, dest_height: i32) -> 
             ],
             1,
         );
-        primitive.color_matrix_values = number_list_attribute(element, "values");
+        primitive.color_matrix_values = number_list_attribute(element, ak::fly_string_raw!("values"));
     } else if class_id == NodeClassId::SVGFEImageElement {
         // https://drafts.csswg.org/filter-effects-1/#feImageElement
         // An feImage whose image can't be rendered produces transparent black, which the builder makes of an Image
@@ -483,46 +492,55 @@ fn filter_primitive(element: Element<'_>, dest_width: i32, dest_height: i32) -> 
             .children()
             .filter(|child| child.class_id() == NodeClassId::SVGFEMergeNodeElement)
             .filter_map(Node::as_element)
-            .map(|merge_node| name_attribute(merge_node, "in"))
+            .map(|merge_node| name_attribute(merge_node, ak::fly_string_raw!("in")))
             .collect();
         has_in1 = false;
     } else if class_id == NodeClassId::SVGFEMorphologyElement {
         values.kind = Kind::Morphology;
         // https://drafts.fxtf.org/filter-effects/#element-attrdef-femorphology-operator
-        // NB: The operator is the Gfx::MorphologyOperator: Erode is 1 and Dilate is 2. A value other than erode, which
-        //     matches without its case, dilates.
-        values.morphology_operator = match attribute_in_no_namespace(element, "operator") {
-            Some(value) if !equals_ignoring_case(value.units(), "erode") => 2,
+        // NB: Erode is 1 and dilate is 2. A value other than erode, which matches without its case, dilates.
+        values.morphology_operator = match attribute_in_no_namespace(element, ak::fly_string_raw!("operator")) {
+            Some(value) if !value.units().eq_ignore_ascii_case("erode") => 2,
             _ => 1,
         };
-        (values.radius_x, values.radius_y) = number_optional_number_attribute(element, "radius", 0.0);
+        (values.radius_x, values.radius_y) =
+            number_optional_number_attribute(element, ak::fly_string_raw!("radius"), 0.0);
     } else if class_id == NodeClassId::SVGFEOffsetElement {
         values.kind = Kind::Offset;
         // NB: Each of dx and dy is read as a number followed by an optional second number, of which dx is the first
         //     number of its attribute and dy the second of its own.
-        values.dx = number_optional_number_attribute(element, "dx", 0.0).0;
-        values.dy = number_optional_number_attribute(element, "dy", 0.0).1;
+        values.dx = number_optional_number_attribute(element, ak::fly_string_raw!("dx"), 0.0).0;
+        values.dy = number_optional_number_attribute(element, ak::fly_string_raw!("dy"), 0.0).1;
     } else if class_id == NodeClassId::SVGFEDropShadowElement {
         values.kind = Kind::DropShadow;
         // The initial value for stdDeviation is 2.
         (values.std_deviation_x, values.std_deviation_y) =
-            number_optional_number_attribute(element, "stdDeviation", 2.0);
-        values.dx = number_attribute(element, "dx", 2.0);
-        values.dy = number_attribute(element, "dy", 2.0);
+            number_optional_number_attribute(element, ak::fly_string_raw!("stdDeviation"), 2.0);
+        values.dx = number_attribute(element, ak::fly_string_raw!("dx"), 2.0);
+        values.dy = number_attribute(element, ak::fly_string_raw!("dy"), 2.0);
         set_flood(values, element);
     } else if class_id == NodeClassId::SVGFETurbulenceElement {
         values.kind = Kind::Turbulence;
         // https://drafts.csswg.org/filter-effects/#dom-svgfeturbulenceelement-type
-        values.turbulence_type = enumeration_attribute(element, "type", &[("fractalNoise", 1), ("turbulence", 2)], 2);
+        values.turbulence_type = enumeration_attribute(
+            element,
+            ak::fly_string_raw!("type"),
+            &[("fractalNoise", 1), ("turbulence", 2)],
+            2,
+        );
         (values.base_frequency_x, values.base_frequency_y) =
-            number_optional_number_attribute(element, "baseFrequency", 0.0);
-        values.num_octaves = attribute_in_no_namespace(element, "numOctaves")
+            number_optional_number_attribute(element, ak::fly_string_raw!("baseFrequency"), 0.0);
+        values.num_octaves = attribute_in_no_namespace(element, ak::fly_string_raw!("numOctaves"))
             .and_then(|value| parse_svg_integer(&code_units(value.units())))
             .unwrap_or(1);
-        values.seed = number_attribute(element, "seed", 0.0);
+        values.seed = number_attribute(element, ak::fly_string_raw!("seed"), 0.0);
         // https://drafts.csswg.org/filter-effects/#element-attrdef-feturbulence-stitchtiles
-        values.turbulence_stitches_tiles =
-            enumeration_attribute(element, "stitchTiles", &[("stitch", 1), ("noStitch", 2)], 2) == 1;
+        values.turbulence_stitches_tiles = enumeration_attribute(
+            element,
+            ak::fly_string_raw!("stitchTiles"),
+            &[("stitch", 1), ("noStitch", 2)],
+            2,
+        ) == 1;
         if values.turbulence_stitches_tiles {
             // FIXME: Use the correct width and height
             let user_units = |value: Option<FfiSvgNumberPercentage>| {
@@ -530,29 +548,112 @@ fn filter_primitive(element: Element<'_>, dest_width: i32, dest_height: i32) -> 
                     .filter(|value| !value.is_percentage)
                     .map_or(0.0, |value| value.value)
             };
-            values.stitch_tile_width = user_units(number_percentage_attribute(element, "width"));
-            values.stitch_tile_height = user_units(number_percentage_attribute(element, "height"));
+            values.stitch_tile_width = user_units(number_percentage_attribute(element, ak::fly_string_raw!("width")));
+            values.stitch_tile_height = user_units(number_percentage_attribute(element, ak::fly_string_raw!("height")));
         }
         has_in1 = false;
     } else if class_id == NodeClassId::SVGFEDisplacementMapElement {
         values.kind = Kind::DisplacementMap;
         const CHANNEL_SELECTORS: [(&str, u16); 4] = [("R", 1), ("G", 2), ("B", 3), ("A", 4)];
-        values.scale = number_attribute(element, "scale", 0.0);
-        values.x_channel_selector = enumeration_attribute(element, "xChannelSelector", &CHANNEL_SELECTORS, 4);
-        values.y_channel_selector = enumeration_attribute(element, "yChannelSelector", &CHANNEL_SELECTORS, 4);
+        values.scale = number_attribute(element, ak::fly_string_raw!("scale"), 0.0);
+        values.x_channel_selector =
+            enumeration_attribute(element, ak::fly_string_raw!("xChannelSelector"), &CHANNEL_SELECTORS, 4);
+        values.y_channel_selector =
+            enumeration_attribute(element, ak::fly_string_raw!("yChannelSelector"), &CHANNEL_SELECTORS, 4);
         has_in2 = true;
     } else {
         return None;
     }
 
     if has_in1 {
-        primitive.in1 = name_attribute(element, "in");
+        primitive.in1 = name_attribute(element, ak::fly_string_raw!("in"));
     }
     if has_in2 {
-        primitive.in2 = name_attribute(element, "in2");
+        primitive.in2 = name_attribute(element, ak::fly_string_raw!("in2"));
     }
-    primitive.result = name_attribute(element, "result");
+    primitive.result = name_attribute(element, ak::fly_string_raw!("result"));
     Some(primitive)
+}
+
+/// Adds the primitives of the `<filter>` `filter` to `primitives_used`, those used so far by the filters applied
+/// together, and answers whether that leaves them within what they may have between them. A filter list that does not
+/// fails to apply.
+pub(crate) fn filter_fits_primitive_budget(filter: Node<'_>, primitives_used: &mut usize) -> bool {
+    // INTEROP: Other engines treat a filter with more than a few hundred primitives as an error, which also keeps a
+    //          chain of thousands of primitives from overflowing the stack of the painter that applies them one by one,
+    //          and from taking seconds to apply.
+    const MAX_PRIMITIVES: usize = 256;
+    for child in filter.children() {
+        if child.as_element().is_some() {
+            *primitives_used += 1;
+            if *primitives_used > MAX_PRIMITIVES {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Adds the primitives of the `<filter>` `filter` to `primitives_used`, and answers whether they fit, as
+/// filter_fits_primitive_budget() does.
+///
+/// # Safety
+///
+/// `filter` must be a live SVGFilterElement, and the call must be made on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_svg_filter_fits_primitive_budget(filter: &NodeCell, primitives_used: &mut usize) -> bool {
+    // SAFETY: Guaranteed by the caller.
+    let main_thread = unsafe { main_thread() };
+    // SAFETY: The filter is live.
+    filter_fits_primitive_budget(unsafe { Node::from_cell(filter, &main_thread) }, primitives_used)
+}
+
+/// Resolves the SVG filter that the `url()` value `url` of the filter list of the row in `slot` names, of the layout of
+/// `document`, into `published`.
+pub(crate) fn resolve_filter_reference(
+    main_thread: &MainThread<'_>,
+    document: NodeRef,
+    rows: &impl GeometryRead,
+    slot: NodeSlotId,
+    url: &StyleValueData,
+    published: &mut PublishedSvgFilter,
+) -> SvgPaintResourceResolution {
+    let StyleValueData::Url(url) = url else {
+        panic!("a filter reference is a url");
+    };
+    let mut units = Vec::new();
+    url.url.units().append_to(&mut units);
+    let filter = (units.len() > 1 && units[0] == u16::from(b'#'))
+        .then(|| get_an_element_by_id(document, ak::Utf16StringUnits::Utf16(&units[1..])))
+        .flatten()
+        .filter(|element| element.class_id() == NodeClassId::SVGFilterElement);
+    let Some(filter) = filter else {
+        return SvgPaintResourceResolution::NotFound;
+    };
+    let filter = filter.read(main_thread);
+    if !filter_fits_primitive_budget(filter, &mut 0) {
+        return SvgPaintResourceResolution::NotFound;
+    }
+    // FIXME: A style update that stops at MAX_STYLE_UPDATE_PASSES can leave a resource in a hidden subtree without the
+    //        style it restores to it, so such a resource waits for a later frame.
+    let primitive_has_no_style = filter.children().any(|child| {
+        child.class_id().is_a(NodeClassId::SVGElement)
+            && child
+                .as_element()
+                .is_some_and(|element| element.installed_style().is_none())
+    });
+    if primitive_has_no_style {
+        return SvgPaintResourceResolution::NotYet;
+    }
+    let rect = absolute_rect_or_default(rows, slot);
+    let dest_size = enclosing_int_rect(FloatRect {
+        x: rect.x.to_float(),
+        y: rect.y.to_float(),
+        width: rect.width.to_float(),
+        height: rect.height.to_float(),
+    });
+    push_filter_primitives(filter, published, dest_size.width, dest_size.height);
+    SvgPaintResourceResolution::Resolved
 }
 
 /// Builds the filter graph of the `<filter>` `filter` into `sink`, for an element whose painted size is `dest_width` by
@@ -575,9 +676,15 @@ pub unsafe extern "C" fn rust_svg_filter_push_primitives(
     let published = unsafe { &mut *sink.cast::<PublishedSvgFilter>() };
     // SAFETY: The filter is live.
     let filter = unsafe { Node::from_cell(filter, &main_thread) };
+    push_filter_primitives(filter, published, dest_width, dest_height);
+}
+
+/// Builds the filter graph of the `<filter>` `filter` into `published`, for an element whose painted size is
+/// `dest_width` by `dest_height` device pixels: its filter region and each of its primitives, in order.
+fn push_filter_primitives(filter: Node<'_>, published: &mut PublishedSvgFilter, dest_width: i32, dest_height: i32) {
     let filter_element = filter.as_element().expect("a filter is an element");
 
-    let units_are_object_bounding_box = |name: &str, initial: u16| {
+    let units_are_object_bounding_box = |name: usize, initial: u16| {
         enumeration_attribute(
             filter_element,
             name,
@@ -588,14 +695,17 @@ pub unsafe extern "C" fn rust_svg_filter_push_primitives(
     // https://drafts.fxtf.org/filter-effects/#element-attrdef-filter-filterunits
     // https://drafts.fxtf.org/filter-effects/#element-attrdef-filter-primitiveunits
     published.region = FfiSvgFilterRegion {
-        filter_units_are_object_bounding_box: units_are_object_bounding_box("filterUnits", 2),
-        primitive_units_are_object_bounding_box: units_are_object_bounding_box("primitiveUnits", 1),
+        filter_units_are_object_bounding_box: units_are_object_bounding_box(ak::fly_string_raw!("filterUnits"), 2),
+        primitive_units_are_object_bounding_box: units_are_object_bounding_box(
+            ak::fly_string_raw!("primitiveUnits"),
+            1,
+        ),
         // If the attribute is not specified, the effect is as if a value of -10% (x, y) or 120% (width, height) were
         // specified.
-        x: number_percentage_attribute(filter_element, "x").unwrap_or(percentage(-10.0)),
-        y: number_percentage_attribute(filter_element, "y").unwrap_or(percentage(-10.0)),
-        width: number_percentage_attribute(filter_element, "width").unwrap_or(percentage(120.0)),
-        height: number_percentage_attribute(filter_element, "height").unwrap_or(percentage(120.0)),
+        x: number_percentage_attribute(filter_element, ak::fly_string_raw!("x")).unwrap_or(percentage(-10.0)),
+        y: number_percentage_attribute(filter_element, ak::fly_string_raw!("y")).unwrap_or(percentage(-10.0)),
+        width: number_percentage_attribute(filter_element, ak::fly_string_raw!("width")).unwrap_or(percentage(120.0)),
+        height: number_percentage_attribute(filter_element, ak::fly_string_raw!("height")).unwrap_or(percentage(120.0)),
     };
 
     for child in filter.children() {

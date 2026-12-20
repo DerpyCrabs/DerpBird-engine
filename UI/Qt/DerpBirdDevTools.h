@@ -38,6 +38,7 @@ public:
         connect(&m_save_preferences, &QTimer::timeout, this, [this] { m_settings.sync(); });
         WebContentViewInitialState initial; initial.is_private = target.is_private();
         m_ui = new WebContentView(this, {}, initial);
+        m_ui->show_in_page_host_of_its_own();
         auto* layout = new QVBoxLayout(this); layout->setContentsMargins(0, 0, 0, 0); layout->addWidget(m_ui);
         connect(&target, &QObject::destroyed, this, [this] { m_target = nullptr; close(); });
         target.on_derpbird_devtools = [self = QPointer(this)](JsonValue const& packet) {
@@ -112,6 +113,9 @@ public:
         JsonObject payload; payload.set("type"sv, "devtools.close"sv);
         m_target->derpbird_command("devtools"_string, AK::move(payload), [](auto) {});
     }
+    WebContentView* ui_view() const { return m_ui; }
+    bool is_docked() const { return m_dock != "window"; }
+    Function<void()> on_dock_changed;
     void inspect(Optional<Web::UniqueNodeID> node = {})
     {
         show(); window()->raise(); window()->activateWindow(); m_ui->setFocus();
@@ -148,6 +152,7 @@ private:
     void set_dock(QString const& position)
     {
         if (!m_target || !m_tab || !m_tab_layout || position == m_dock) return;
+        bool switching_window = !m_dock.isEmpty() && ((m_dock == "window") != (position == "window"));
         save_geometry();
         m_dock = position;
         if (!m_splitter) {
@@ -165,10 +170,13 @@ private:
             delete m_tab_layout->replaceWidget(m_target, m_splitter);
             m_splitter->addWidget(m_target);
         }
+        if (switching_window && m_ui)
+            m_ui->prepare_for_window_move();
         if (position == "window") {
             setParent(m_window, Qt::Window); resize(1100, 720);
             restoreGeometry(m_settings.value("devtools/windowGeometry").toByteArray());
             m_target->setMinimumSize(m_page_minimum);
+            if (m_ui) m_ui->set_compositing_above(nullptr);
         } else {
             setParent(m_splitter, Qt::Widget);
             m_splitter->setOrientation(position == "bottom" ? Qt::Vertical : Qt::Horizontal);
@@ -180,6 +188,10 @@ private:
             m_splitter->apply_fraction();
         }
         m_splitter->show(); m_target->show(); show();
+        if (switching_window && m_ui)
+            m_ui->finish_window_move();
+        if (on_dock_changed)
+            on_dock_changed();
         m_settings.setValue("devtools/dock", position); m_settings.sync();
         publish_controls();
     }

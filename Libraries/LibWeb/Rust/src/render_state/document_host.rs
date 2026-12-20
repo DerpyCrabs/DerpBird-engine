@@ -18,7 +18,6 @@ use crate::css::style::rule_writes::{PublishedRules, RuleWrite};
 use crate::css::style::style_job::{SealedStyleInputs, StyleJobAnswer};
 use crate::css::style::tree::StyleNodeID;
 use crate::css::transition::HoverTransitions;
-use crate::layout::node_data::NodeSlotId;
 use crate::layout::row_reads::{MeasuredOverflow, RowIdentities, RowSnapshot, RowStyles};
 use crate::layout::tree_update_marks::{LayoutTreeUpdateMarkWrite, LayoutTreeUpdateMarks};
 use crate::layout::{FlownRound, HostTables, RowsVersion};
@@ -83,6 +82,9 @@ pub struct DocumentHost {
     compositor_animations: RefCell<Vec<VisualAnimation>>,
     /// Whether the visual context tree currently holds any published compositor animations.
     has_published_compositor_animations: Cell<bool>,
+    /// Whether the host scrolled a box since the last layout update, in a document that may have boxes laid out with
+    /// position options.
+    scrolled_since_layout_update: Cell<bool>,
     /// Where the document's boxes are scrolled to, as the host refreshed it last: what its queries map through, and its
     /// frames take to the compositor. It is handed out by reference count, as the rows are.
     scroll_state: RefCell<Rc<ScrollStateSnapshot>>,
@@ -117,6 +119,10 @@ pub struct DocumentHost {
     marks: RefCell<HostMarks>,
     /// The rules the host published to each of its document's style sheets.
     published_rules: PublishedRules,
+    /// The compiled programs the document's sheets share.
+    shared_compiled_sheets: crate::css::style::shared_sheets::SharedCompiledSheets,
+    non_author_sheets: crate::css::style::non_author_sheets::NonAuthorSheets,
+    sheet_inputs: crate::css::style::sheet_input::SheetInputs,
     /// What the host learned of its document's style engine.
     engine_memo: crate::css::style::engine_calls::EngineMemo,
     /// The facts of the render state as the host's last job or frame left it, which a frame in flight forgets.
@@ -127,8 +133,6 @@ pub struct DocumentHost {
     selector_tested_attribute_names: RefCell<crate::css::style::SelectorAttributeNames>,
     /// What an arrival has to carry to reach a `:has()` anchor, as its last job left it.
     relational_arrival_keys: RefCell<std::sync::Arc<crate::css::style::RelationalArrivalKeys>>,
-    /// The keys the host was last told of, kept alive for as long as it reads them.
-    lent_relational_arrival_keys: RefCell<std::sync::Arc<crate::css::style::RelationalArrivalKeys>>,
     /// The ticks the render clock hands the lanes of the document's presented frames.
     ticks: Arc<ClockTicks>,
     /// The steps the hover of the lanes decided that the last rendering update took in, which the host runs as the lanes
@@ -217,6 +221,7 @@ impl DocumentHost {
             absolute_rects: RefCell::default(),
             compositor_animations: RefCell::default(),
             has_published_compositor_animations: Cell::new(false),
+            scrolled_since_layout_update: Cell::new(false),
             scroll_state: RefCell::default(),
             viewport_mapping_trees: RefCell::default(),
             vector_images: RefCell::default(),
@@ -235,12 +240,14 @@ impl DocumentHost {
                 written_beside_flight: Vec::new(),
             }),
             published_rules: PublishedRules::default(),
+            shared_compiled_sheets: Default::default(),
+            non_author_sheets: Default::default(),
+            sheet_inputs: Default::default(),
             engine_memo: Default::default(),
             facts: Cell::new(None),
             selector_value_text_names: RefCell::default(),
             selector_tested_attribute_names: RefCell::default(),
             relational_arrival_keys: RefCell::default(),
-            lent_relational_arrival_keys: RefCell::default(),
             ticks: ClockTicks::new(document),
             lane_transitions: RefCell::default(),
             adopts_lane_transitions: Cell::default(),
@@ -299,6 +306,18 @@ impl DocumentHost {
     /// The rules the host published to each of its document's style sheets, which it reads in place of the engine's.
     pub(crate) fn published_rules(&self) -> &PublishedRules {
         &self.published_rules
+    }
+
+    pub(crate) fn shared_compiled_sheets(&self) -> &crate::css::style::shared_sheets::SharedCompiledSheets {
+        &self.shared_compiled_sheets
+    }
+
+    pub(crate) fn non_author_sheets(&self) -> &crate::css::style::non_author_sheets::NonAuthorSheets {
+        &self.non_author_sheets
+    }
+
+    pub(crate) fn sheet_inputs(&self) -> &crate::css::style::sheet_input::SheetInputs {
+        &self.sheet_inputs
     }
 
     /// The style atoms of the process, which the host interns names in.
@@ -528,7 +547,6 @@ impl DocumentHost {
         Owed {
             work,
             deferred_inputs,
-            released_animation_overlay_records,
             released_style_nodes,
             facts,
             selector_value_text_names,
@@ -536,8 +554,6 @@ impl DocumentHost {
             relational_arrival_keys,
         }: Owed,
     ) {
-        self.engine_memo
-            .forget_released_animation_overlay_records(&released_animation_overlay_records);
         self.engine_memo.take_back_released_style_nodes(&released_style_nodes);
         self.facts.set(Some(facts));
         *self.selector_value_text_names.borrow_mut() = selector_value_text_names;
@@ -644,6 +660,25 @@ impl DocumentHost {
             .get()
             .filter(|hover_move| input_event_id != 0 && hover_move.input_event_id == input_event_id)
             .and_then(|hover_move| hover_move.target)
+    }
+
+    /// Lets go of what the document keeps to present and read its frames: the lanes of its last frame, with the fork of
+    /// the render state they tick on, the rows the host read, and the changes to its visual contexts that its next
+    /// frame would have shown. For a destroyed document, which presents no frame again: until its document is
+    /// collected, they would keep the whole layout and paint state its last frame had, and a note for every box its
+    /// tear-down removed.
+    pub(crate) fn release_frames_of_destroyed_document(&self) {
+        super::clock::retire_lanes(self.document);
+        self.let_go_of_rows();
+        self.ask(ForcedRead::of_teardown(), |state| {
+            let dirty_boxes = &mut state
+                .arena_handle_mut()
+                .arena_mut()
+                .paint_state_mut()
+                .visual_context
+                .dirty_boxes;
+            *dirty_boxes = Default::default();
+        });
     }
 
     /// Whether the lanes may hover or run transitions beside the tasks: the last plan the host sealed was one.
@@ -841,24 +876,38 @@ impl DocumentHost {
     /// queued since may have moved what `holds` says they read.
     fn facts_where(&self, holds: impl FnOnce(Moves) -> bool) -> Option<StateFacts> {
         let facts = self.facts.get()?;
-        let mut moves = self.changes.moves();
-        // NB: What the host wrote of its elements and has yet to publish moves the engine's facts as a queued write does.
-        moves.engine_facts |= self.engine_memo.has_unpublished_writes();
-        (!self.in_job.get() && holds(moves)).then_some(facts)
+        (!self.in_job.get() && holds(self.changes.moves())).then_some(facts)
     }
 
     /// The facts of the style engine, where the host knows them: it wrote nothing that may move them since its last job
     /// or frame left them, and none runs. A write to the layout boxes alone leaves them known.
     pub(crate) fn known_engine_facts(&self) -> Option<EngineFacts> {
-        self.facts_where(|moves| !moves.engine_facts).map(|facts| facts.engine)
+        // Unpublished element writes can change the engine's facts, but not the selectors, layout or row identities.
+        self.known_engine_facts_ignoring_unpublished_writes()
+            .filter(|_| !self.engine_memo.has_unpublished_writes())
     }
 
     /// The facts of the style engine as the host's last job or frame left it, ignoring unpublished writes in
     /// `engine_memo` (which the caller inspects separately).
     pub(crate) fn known_engine_facts_ignoring_unpublished_writes(&self) -> Option<EngineFacts> {
-        let facts = self.facts.get()?;
-        let moves = self.changes.moves();
-        (!self.in_job.get() && !moves.engine_facts).then_some(facts.engine)
+        self.facts_where(|moves| !moves.engine_facts).map(|facts| facts.engine)
+    }
+
+    /// Consumes any style input still deferred for an element whose identity is retiring.
+    pub(crate) fn consume_element_style_input(&self, node: StyleNodeID) {
+        use crate::css::style::boundary::StyleChange;
+
+        // Unpublished element writes cannot defer an input ahead of this write. A held write,
+        // however, may join the queue after one the host has not seen applied yet.
+        if !self.changes.holds_style.get()
+            && !self.changes.sets_writes_aside()
+            && self
+                .known_engine_facts_ignoring_unpublished_writes()
+                .is_some_and(|facts| !facts.has_deferred_element_style_inputs)
+        {
+            return;
+        }
+        self.queue_change(ArenaChange::Style(StyleChange::ConsumeElementStyleInput { node }));
     }
 
     /// The facts of the arena, where the host knows them: it wrote nothing that may move them since its last job or
@@ -895,15 +944,6 @@ impl DocumentHost {
             .facts_where(|moves| !moves.selectors)?
             .relational_arrival_keys_version;
         Some((version, std::sync::Arc::clone(&self.relational_arrival_keys.borrow())))
-    }
-
-    /// Keeps `keys` alive until the host next asks, and answers them.
-    pub(crate) fn lend_relational_arrival_keys(
-        &self,
-        keys: std::sync::Arc<crate::css::style::RelationalArrivalKeys>,
-    ) -> std::cell::Ref<'_, crate::css::style::RelationalArrivalKeys> {
-        *self.lent_relational_arrival_keys.borrow_mut() = keys;
-        std::cell::Ref::map(self.lent_relational_arrival_keys.borrow(), |keys| &**keys)
     }
 
     /// Whether the engine's selectors read the value text of an attribute that answers to any of `keys`, where the host
@@ -1030,18 +1070,19 @@ impl DocumentHost {
         // hover of this document stays where it is.
         let lane_move = self.lane_move.get();
         let handled = self.newest_pointer_input_event.get();
-        let (newest, waits) = self.ticks.newest_pointer_and_waits();
+        let (newest, took_pending_move) = self.ticks.take_pointer_for_host();
         if let Some(newest) = newest
             && (newest.input_event_id == 0 || newest.input_event_id >= handled)
-            && (newest.input_event_id > handled || waits || lane_move.is_some())
-            && !lane_move.is_some_and(|last| last.handed && last.input_event_id == newest.input_event_id && !waits)
+            && (newest.input_event_id > handled || took_pending_move || lane_move.is_some())
         {
             self.newest_pointer_input_event.set(handled.max(newest.input_event_id));
+            let lane_move = lane_move.filter(|last| last.input_event_id == newest.input_event_id && !took_pending_move);
+            if lane_move.is_some_and(|last| last.handed) {
+                return presented;
+            }
             self.hover_events_owed.set(Some(HoverOwed {
                 pointer: newest.position,
-                target: lane_move
-                    .filter(|last| last.input_event_id == newest.input_event_id && !waits)
-                    .and_then(|last| last.target),
+                target: lane_move.and_then(|last| last.target),
             }));
         }
         presented
@@ -1058,14 +1099,20 @@ impl DocumentHost {
     /// Whether the mouse event with the input event id `input_event_id` is older than the newest pointer move the host
     /// knows of, and notes the id of one that is not, which the host handles: the hover and the pointer never move back
     /// to where an older event says the pointer was. An event with id 0 matches no UI event, and is never outdated.
-    pub(super) fn mouse_event_is_outdated(&self, input_event_id: u64) -> bool {
+    pub(super) fn mouse_event_is_outdated(&self, input_event_id: u64, is_wheel_event: bool) -> bool {
         if input_event_id == 0 {
             return false;
         }
         if input_event_id < self.newest_pointer_input_event.get() {
             return true;
         }
-        self.newest_pointer_input_event.set(input_event_id);
+        if input_event_id > self.newest_pointer_input_event.get() {
+            // A wheel event doesn't dispatch the boundary events of the move, and a canceled wheel may never scroll.
+            if !is_wheel_event {
+                self.hover_events_owed.set(None);
+            }
+            self.newest_pointer_input_event.set(input_event_id);
+        }
         // NB: Lanes may tick beside a task that handles a press, and no tick hovers a move older than this event.
         self.ticks.note_input_handled(input_event_id);
         false
@@ -1457,18 +1504,14 @@ impl DocumentHost {
         ))
     }
 
-    /// Answers `read` from the rows as of every write the host made, as [`Self::read_rows`] does, handing it the text
-    /// rows that do not carry the text they render as well, by slot index.
-    pub(crate) fn read_rows_with_rendered_text<R>(
+    /// Reads the snapshot and its paint data as of every write the host made, without measuring overflow.
+    pub(crate) fn read_rows_with_snapshot<R>(
         &self,
         wait: impl RenderWait,
-        read: impl FnOnce(&PaintSource<'_>, &[NodeSlotId]) -> R,
+        read: impl FnOnce(&RowSnapshot, &PaintSource<'_>) -> R,
     ) -> R {
         let rows = self.rows_as_of_writes(wait, MeasuredOverflow::None);
-        read(
-            &PaintSource::over_rows(&rows.paintable, &self.absolute_rects),
-            rows.text_awaiting_render(),
-        )
+        read(&rows, &PaintSource::over_rows(&rows.paintable, &self.absolute_rects))
     }
 
     /// The rows as of every write the host made: the ones the host has where it knows they still read as the arena,
@@ -1553,12 +1596,6 @@ impl DocumentHost {
             .unwrap_or_default()
     }
 
-    /// The style of `record`, one the rows of the style update the host took last name, and the custom-property
-    /// environment it was computed in.
-    pub(crate) fn transaction_record(&self, record: u64) -> Option<*const crate::css::style::pipeline::Record> {
-        self.style_update.borrow().as_ref()?.record(record)
-    }
-
     /// Takes what the main thread does to take the style installation of the style update the host took last.
     pub(crate) fn take_transaction_installation(
         &self,
@@ -1640,6 +1677,20 @@ impl DocumentHost {
     /// Ends the current update pass of the document's compositor animations, answering what its effects published.
     pub(crate) fn take_compositor_animations(&self) -> Vec<VisualAnimation> {
         self.compositor_animations.take()
+    }
+
+    pub(crate) fn note_scrolled_since_layout_update(&self) {
+        if self
+            .known_arena_facts()
+            .is_some_and(|facts| !facts.may_have_position_options)
+        {
+            return;
+        }
+        self.scrolled_since_layout_update.set(true);
+    }
+
+    pub(crate) fn take_scrolled_since_layout_update(&self) -> bool {
+        self.scrolled_since_layout_update.take()
     }
 
     pub(crate) fn has_published_compositor_animations(&self) -> bool {
@@ -1774,6 +1825,12 @@ pub extern "C" fn document_host_read_scope_view(host: &DocumentHost) -> FfiReadS
     }
 }
 
+/// The last pointer input the host took in, excluding moves only the render clock has heard of.
+#[unsafe(no_mangle)]
+pub extern "C" fn document_host_last_handled_pointer_input_event(host: &DocumentHost) -> u64 {
+    host.newest_pointer_input_event.get()
+}
+
 /// Whether the frame of `host`'s document flies, where the host has not taken it in yet, whether or not it landed.
 #[unsafe(no_mangle)]
 pub extern "C" fn document_host_frame_flies(host: &DocumentHost) -> bool {
@@ -1865,6 +1922,24 @@ mod tests {
     fn begin_drain(host: &DocumentHost) {
         *host.flown_style.borrow_mut() = Some(FlownStyle::Draining);
         host.changes.stop_holding_style();
+    }
+
+    #[test]
+    fn a_click_supersedes_a_lane_hover_before_boundary_dispatch() {
+        let host = TestHost::new();
+        let host = host.host();
+        let _ = host.ticks.pointer_moved(super::super::clock::PendingPointer {
+            position: Some(FloatPoint { x: 20.0, y: 20.0 }),
+            buttons: 0,
+            scrolled_since_frame: false,
+            input_event_id: 1,
+        });
+        host.take_clock_lanes_in(1, 1);
+        assert!(host.hover_events_owed.get().is_some());
+
+        assert!(!host.mouse_event_is_outdated(2, false));
+        assert!(!host.mouse_event_is_outdated(3, false));
+        assert!(host.take_hover_events_owed().is_none());
     }
 
     #[test]
@@ -1965,6 +2040,19 @@ mod tests {
     }
 
     #[test]
+    fn assigning_a_first_identity_clears_old_marks_without_rebinding_rows() {
+        let (host, _) = host_with_fresh_layout();
+        let id = StyleNodeID::element(5);
+        host.write_marks(LayoutTreeUpdateMarkWrite::Merge(id, true, 0));
+        assert!(host.read_marks(|marks| marks.needs(id)));
+
+        crate::layout::layout_changes::style_node_changed(&host, None, Some(id), &[]);
+        assert!(!host.read_marks(|marks| marks.needs(id)));
+        assert!(host.changes.is_empty());
+        assert_eq!(host.known_layout_up_to_date_unless_built(), Some(true));
+    }
+
+    #[test]
     fn writes_of_the_paint_state_alone_leave_fresh_layout_known() {
         use crate::layout::layout_changes::LayoutChange;
         use crate::painting::paint_changes::PaintChange;
@@ -1986,18 +2074,52 @@ mod tests {
     #[test]
     fn clearing_paint_facts_the_rows_never_held_queues_nothing() {
         let (host, viewport) = host_with_fresh_layout();
-        // SAFETY: The host is live, on its document's thread.
-        unsafe {
-            crate::painting::paint_changes::render_state_set_layer_image_paint_facts(
-                &host,
-                viewport,
-                std::ptr::null(),
-                0,
-            );
-            crate::painting::paint_changes::render_state_clear_search_text(&host);
-        }
+        crate::painting::paint_changes::set_layer_image_paint_facts(&host, viewport, Vec::new());
+        crate::painting::paint_changes::render_state_clear_search_text(&host);
         assert!(host.changes.is_empty());
         assert_eq!(host.known_layout_up_to_date_unless_built(), Some(true));
+    }
+
+    #[test]
+    fn only_consume_an_input_that_may_have_been_deferred() {
+        let host = DocumentHost::for_test();
+        let [node] = style_nodes(&host);
+        host.queue_change(ArenaChange::Style(StyleChange::UnlinkStyleNodeFromDomOrder {
+            node,
+            parent: None,
+        }));
+        let queued = host.changes.len();
+        host.consume_element_style_input(node);
+        assert_eq!(host.changes.len(), queued);
+
+        record_input(&host, node);
+        host.consume_element_style_input(node);
+        host.ask(ScriptForcedRead::for_test(), |state| {
+            assert!(!state.engine_mut().has_deferred_element_style_input(node));
+        });
+
+        record_input(&host, node);
+        host.ask(ScriptForcedRead::for_test(), |state| {
+            assert!(state.engine_mut().has_deferred_element_style_input(node));
+        });
+        host.consume_element_style_input(node);
+        host.ask(ScriptForcedRead::for_test(), |state| {
+            assert!(!state.engine_mut().has_deferred_element_style_input(node));
+        });
+    }
+
+    #[test]
+    fn a_held_style_write_can_defer_an_input_before_it_is_consumed() {
+        let host = DocumentHost::for_test();
+        let [node] = style_nodes(&host);
+        assert!(host.take_queued_changes_for_flight(true).is_empty());
+        record_input(&host, node);
+        host.consume_element_style_input(node);
+        begin_drain(&host);
+        host.end_style_drain();
+        host.ask(ScriptForcedRead::for_test(), |state| {
+            assert!(!state.engine_mut().has_deferred_element_style_input(node));
+        });
     }
 
     #[test]

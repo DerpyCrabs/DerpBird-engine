@@ -50,8 +50,10 @@ pub const EXPOSED_GLOBAL_FUNCTIONS: &[(&str, RawNativeFunctionPointer)] = &[
         "getStringExternalMemorySize",
         raw_native!(get_string_external_memory_size),
     ),
+    ("getExternalMemorySize", raw_native!(get_external_memory_size)),
     ("setDictionaryGeneration", raw_native!(set_dictionary_generation)),
     ("gc", raw_native!(collect_garbage)),
+    ("gcYoung", raw_native!(collect_young_garbage)),
     ("flushCode", raw_native!(flush_code)),
     ("isCodeFlushed", raw_native!(is_code_flushed)),
     ("parkSourceTexts", raw_native!(park_source_texts)),
@@ -139,6 +141,19 @@ fn get_string_external_memory_size(vm: &Vm) -> ThrowCompletionOr<Value> {
     Ok(Value::from_f64(string.external_memory_size() as f64))
 }
 
+fn get_external_memory_size(vm: &Vm) -> ThrowCompletionOr<Value> {
+    let object = vm.argument(0).to_object(vm)?;
+    let size = object
+        .class()
+        .type_info
+        .external_memory_size
+        // SAFETY: The entry of the object's class takes cells of that class.
+        .map_or(0, |external_memory_size| unsafe {
+            external_memory_size(object.as_ptr().cast())
+        });
+    Ok(Value::from_f64(size as f64))
+}
+
 fn set_dictionary_generation(vm: &Vm) -> ThrowCompletionOr<Value> {
     let shape = vm.argument(0).to_object(vm)?.shape();
     if !shape.is_dictionary() {
@@ -153,6 +168,12 @@ fn can_parse_source(vm: &Vm) -> ThrowCompletionOr<Value> {
     let source = vm.argument(0).to_utf16_string(vm)?;
     let script = Script::parse(vm, &source, realm);
     Ok(Value::from_bool(script.is_ok()))
+}
+
+#[allow(clippy::unnecessary_wraps, reason = "native functions return a completion")]
+fn collect_young_garbage(vm: &Vm) -> ThrowCompletionOr<Value> {
+    vm.heap().collect_young_garbage();
+    Ok(Value::UNDEFINED)
 }
 
 #[allow(clippy::unnecessary_wraps, reason = "native functions return a completion")]

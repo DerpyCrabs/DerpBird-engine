@@ -102,6 +102,24 @@ macro_rules! tag_set {
 }
 pub(crate) use tag_set;
 
+/// Whether an `HtmlName` is one of the known tag names it is given, as in `tag_name_is_one_of!(name, "td", "th")`.
+/// NB: Every known tag name is a constant fly string, so this is a `match` on the raw word of the name.
+#[cfg(not(test))]
+macro_rules! tag_name_is_one_of {
+    ($name:expr, $($tag:tt),+ $(,)?) => {
+        matches!($name.raw_identity(), $($crate::known_names::tag_name_raw!($tag))|+)
+    };
+}
+
+// NB: Standalone Rust test binaries hold names as strings, which are compared by content.
+#[cfg(test)]
+macro_rules! tag_name_is_one_of {
+    ($name:expr, $($tag:tt),+ $(,)?) => {
+        $name.is_one_of(&[$($crate::known_names::tag_name!($tag)),+])
+    };
+}
+pub(crate) use tag_name_is_one_of;
+
 /// A single attribute on a start or end tag token.
 ///
 #[derive(Clone, Debug, Default)]
@@ -643,7 +661,7 @@ mod spare_buffer_tests {
 
     fn attribute_with_value_capacity(capacity: usize) -> Attribute {
         Attribute {
-            value: CodeUnits::Latin1(Vec::with_capacity(capacity)),
+            value: CodeUnits::Latin1(liballocator::Vector::with_capacity(capacity)),
             ..Default::default()
         }
     }

@@ -20,7 +20,6 @@
 #include <LibWeb/Fetch/Infrastructure/FetchRecord.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
-#include <LibWeb/HTML/Scripting/ModuleMap.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWebCommon/HTML/Scripting/EnvironmentId.h>
 #include <LibWebCommon/HTML/Scripting/SerializedEnvironment.h>
@@ -43,9 +42,6 @@ struct WEB_API Environment : public GC::Cell {
     GC_DECLARE_ALLOCATOR(Environment);
 
 public:
-    static GC::Ref<Environment> create(EnvironmentId id, URL::URL creation_url, Optional<URL::URL> top_level_creation_url,
-        Optional<URL::Origin> top_level_origin, GC::Ptr<BrowsingContext> target_browsing_context);
-
     virtual ~Environment() override;
 
     // An id https://html.spec.whatwg.org/multipage/webappapis.html#concept-environment-id
@@ -97,9 +93,6 @@ public:
 
     EnvironmentSettingsObjectAddress address() const { return m_address; }
 
-    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-settings-object-module-map
-    ModuleMap& module_map();
-
     // https://html.spec.whatwg.org/multipage/webappapis.html#responsible-document
     virtual GC::Ptr<DOM::Document> responsible_document() = 0;
 
@@ -149,9 +142,6 @@ public:
 
     SerializedEnvironmentSettingsObject serialize();
 
-    GC::Ref<StorageAPI::StorageManager> storage_manager();
-    GC::Ref<WebLocks::LockManager> lock_manager();
-
     [[nodiscard]] bool discarded() const { return m_discarded; }
     void set_discarded(bool b) { m_discarded = b; }
 
@@ -192,7 +182,6 @@ private:
     // NB: A cell from Bindings::create_a_new_javascript_realm(), which only the Rust bindings read.
     GC::Ref<GC::Cell> m_realm_execution_context;
     EnvironmentSettingsObjectAddress m_address;
-    GC::Ptr<ModuleMap> m_module_map;
 
     GC::Ptr<EventLoop> m_responsible_event_loop;
 
@@ -200,14 +189,6 @@ private:
     // A fetch group holds an ordered list of fetch records
     Fetch::Infrastructure::FetchRecord::List m_fetch_group;
     NonnullRefPtr<Fetch::Infrastructure::KeepaliveQuotaAccountant> m_keepalive_quota_accountant;
-
-    // https://storage.spec.whatwg.org/#api
-    // Each environment settings object has an associated StorageManager object.
-    GC::Ptr<StorageAPI::StorageManager> m_storage_manager;
-
-    // https://w3c.github.io/web-locks/#navigator-mixins
-    // Each environment settings object has a LockManager object.
-    GC::Ptr<WebLocks::LockManager> m_lock_manager;
 
     // https://w3c.github.io/ServiceWorker/#service-worker-client-discarded-flag
     // A service worker client has an associated discarded flag. It is initially unset.
@@ -228,9 +209,6 @@ void prepare_to_run_script(EnvironmentSettingsObject&);
 void clean_up_after_running_script(EnvironmentSettingsObject const&);
 WEB_API void prepare_to_run_callback(EnvironmentSettingsObject&);
 WEB_API void clean_up_after_running_callback(EnvironmentSettingsObject const&);
-WEB_API bool module_type_allowed(EnvironmentSettingsObject&, Utf16View module_type);
-
-WEB_API void add_module_to_resolved_module_set(EnvironmentSettingsObject&, Utf16View serialized_base_url, Utf16View normalized_specifier, Optional<URL::URL> const& as_url);
 
 WEB_API GC::Ptr<EnvironmentSettingsObject> environment_settings_object_at(EnvironmentSettingsObjectAddress);
 WEB_API GC::Ptr<EnvironmentSettingsObject> environment_settings_object_with_id(EnvironmentId const&);
@@ -239,8 +217,6 @@ WEB_API EnvironmentSettingsObject& incumbent_settings_object();
 WEB_API Window& incumbent_window();
 
 EnvironmentSettingsObject& current_settings_object();
-
-WEB_API Window& current_window();
 
 WEB_API EnvironmentSettingsObject& relevant_settings_object(DOM::Node const&);
 WEB_API EnvironmentSettingsObject& relevant_settings_object(Window const&);

@@ -15,8 +15,10 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use crate::bytecode::instruction::instruction_length_from_bytes;
 use crate::parser::FunctionRow;
 
-/// How many exit sites a hint keeps, the ones last added.
-const MAX_EXIT_SITES: usize = 2;
+/// Each function keeps its latest exits. One function per set can keep a longer history.
+const INLINE_EXIT_SITES: usize = 2;
+const EXTRA_EXIT_SITES: usize = 12;
+const MAX_EXIT_SITES: usize = INLINE_EXIT_SITES + EXTRA_EXIT_SITES;
 
 /// An exit site is one word of a hint: the bytecode offset in the low 19 bits, then the exit kind plus one in 5 bits,
 /// so that a word of 0 is no site, then 8 bits of what the failed speculation there met.
@@ -41,49 +43,43 @@ const COMPILE_FLOOR_UNIT: u32 = 4;
 const NEVER_EARLY_UNITS: u32 = u32::MAX >> TAG_BITS;
 const MAX_COMPILE_FLOOR: u32 = (NEVER_EARLY_UNITS - 1) * COMPILE_FLOOR_UNIT;
 
-/// The state of a hint is the stable count (see `JitHint::stable_count()`) in the low 10 bits, two flags, a bit that is
-/// not used, and the age of the hint in its set of the table in the high 3 bits (see `JitHintTable::touch()`).
-const STABLE_COUNT_BITS: u32 = 10;
-const MAX_STABLE_COUNT: u16 = (1 << STABLE_COUNT_BITS) - 1;
-const COMPILED_FLAG: u16 = 1 << STABLE_COUNT_BITS;
-const REFUSED_FLAG: u16 = 1 << (STABLE_COUNT_BITS + 1);
-const AGE_SHIFT: u32 = STABLE_COUNT_BITS + 3;
+/// The low 11 bits describe the feedback of the last successful compile. The next two are flags and the
+/// high three hold the age of the hint in its set (see `JitHintTable::touch()`).
+pub const FEEDBACK_BITS: u32 = 11;
+const FEEDBACK_MASK: u16 = (1 << FEEDBACK_BITS) - 1;
+const COMPILED_FLAG: u16 = 1 << FEEDBACK_BITS;
+const REFUSED_FLAG: u16 = COMPILED_FLAG << 1;
+const AGE_SHIFT: u32 = FEEDBACK_BITS + 2;
 const MAX_AGE: u16 = u16::MAX >> AGE_SHIFT;
-
-/// How many invocations after its feedback last changed in the last run a function with a hint gets compiled at.
-const STABLE_COUNT_MARGIN: u16 = 10;
 
 /// How many invocations after code compiled early from its hint was compiled, if that code was discarded for a
 /// speculation that failed, the next run compiles the function at the earliest.
 const DISCARD_STEP: u16 = 100;
 
-const _: () = assert!(
-    MAX_STABLE_COUNT + STABLE_COUNT_MARGIN > 400 && MAX_COMPILE_FLOOR >= 400,
-    "the default threshold fits"
-);
+const _: () = assert!(MAX_COMPILE_FLOOR >= 400, "the default threshold fits");
 
-/// What the JIT learned about one function, in 16 bytes:
-///
-/// | Bytes | Field                                                                                                  |
-/// |-------|--------------------------------------------------------------------------------------------------------|
-/// | 0-3   | `tag_and_floor`: 24 high bits of the key of the hint (see `tag_of()`), 0 in an empty entry, and the    |
-/// |       | compile floor (see `TAG_BITS`)                                                                         |
-/// | 4-5   | `state`: the stable count, whether the function got code or was refused, and the age of the entry      |
-/// |       | (see `STABLE_COUNT_BITS`)                                                                              |
-/// | 6-7   | `megamorphic_caches`: one bit for each of the first 16 property lookup caches that went megamorphic    |
-/// | 8-15  | `exit_sites`: two exit sites (see `EXIT_SITE_PC_BITS`)                                                 |
-///
-/// An exit kind is the discriminant of `libjs_jit::code::ExitKind`.
+/// The table keeps two exit sites inline for every function. Readers and writers see the full history,
+/// including any older sites the set still has room for.
+pub type JitHint = Hint<MAX_EXIT_SITES>;
+type StoredHint = Hint<INLINE_EXIT_SITES>;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct JitHint {
+pub struct Hint<const N: usize>
+where
+    [u32; N]: Default,
+{
+    /// The tag in the low 24 bits (zero for an empty entry) and the compile floor above it.
     tag_and_floor: u32,
+    /// The feedback fingerprint, compiled and refused flags, and age within the set.
     state: u16,
+    /// One bit for each of the first 16 property lookup caches that went megamorphic.
     megamorphic_caches: u16,
-    exit_sites: [u32; MAX_EXIT_SITES],
+    /// Newest first, so that a shorter prefix keeps the most recent exits.
+    exit_sites: [u32; N],
 }
 
-const _: () = assert!(size_of::<JitHint>() == 16);
+const _: () = assert!(size_of::<StoredHint>() == 16);
 
 /// The tag of the entry of the hint found by `key`: its high bits, as the low bits pick the set. Never 0.
 fn tag_of(key: u64) -> u32 {
@@ -105,7 +101,25 @@ fn unpack_exit_site(word: u32) -> Option<(u32, u8)> {
     Some((word & MAX_EXIT_SITE_PC, kind))
 }
 
-impl JitHint {
+impl<const N: usize> Hint<N>
+where
+    [u32; N]: Default,
+{
+    fn with_site_capacity<const M: usize>(&self) -> Hint<M>
+    where
+        [u32; M]: Default,
+    {
+        let mut sites = [0; M];
+        let count = N.min(M);
+        sites[..count].copy_from_slice(&self.exit_sites[..count]);
+        Hint {
+            tag_and_floor: self.tag_and_floor,
+            state: self.state,
+            megamorphic_caches: self.megamorphic_caches,
+            exit_sites: sites,
+        }
+    }
+
     fn new(key: u64) -> Self {
         Self {
             tag_and_floor: tag_of(key),
@@ -113,15 +127,10 @@ impl JitHint {
         }
     }
 
-    /// How many invocations, counted like the tier-up budget from when the interpreter started collecting feedback for
-    /// the function, it took until its feedback last changed in a way the JIT reads before its first compile.
-    /// `MAX_STABLE_COUNT` stands for that many or more.
-    pub fn stable_count(&self) -> u16 {
-        self.state & MAX_STABLE_COUNT
-    }
-
-    fn set_stable_count(&mut self, count: u16) {
-        self.state = (self.state & !MAX_STABLE_COUNT) | count.min(MAX_STABLE_COUNT);
+    /// A fingerprint of the feedback the last installed code compiled from. A match only advances the
+    /// next tier-up check. The compiler always uses the new executable's own feedback.
+    pub fn feedback_fingerprint(&self) -> u16 {
+        self.state & FEEDBACK_MASK
     }
 
     /// Whether the function got code.
@@ -145,7 +154,7 @@ impl JitHint {
     /// After how many invocations the function is compiled at the earliest, as code compiled earlier from this hint
     /// was discarded (see `note_discard_of_early_code()`), or `u32::MAX` if that floor would be more than
     /// `MAX_COMPILE_FLOOR`: then the hint never has the function compiled earlier than without it. It is kept apart
-    /// from the stable count, which the first code of every executable of the function replaces.
+    /// from the fingerprint, which every successful compile replaces.
     pub fn compile_floor(&self) -> u32 {
         match self.tag_and_floor >> TAG_BITS {
             NEVER_EARLY_UNITS => u32::MAX,
@@ -171,8 +180,8 @@ impl JitHint {
     }
 
     /// The sites where the code of the function exited, as bytecode offsets and exit kinds, the oldest first.
-    pub fn exit_sites(&self) -> impl Iterator<Item = (u32, u8)> + use<> {
-        self.exit_sites.into_iter().filter_map(unpack_exit_site)
+    pub fn exit_sites(&self) -> impl Iterator<Item = (u32, u8)> + use<N> {
+        self.exit_sites.into_iter().rev().filter_map(unpack_exit_site)
     }
 
     /// Adds a site where the code of the function exited, unless the hint has it or cannot keep it. A hint with
@@ -184,12 +193,8 @@ impl JitHint {
         if self.exit_sites().any(|site| site == (pc, kind)) {
             return;
         }
-        if let Some(free) = self.exit_sites.iter_mut().find(|site| **site == 0) {
-            *free = word;
-            return;
-        }
-        self.exit_sites.rotate_left(1);
-        self.exit_sites[MAX_EXIT_SITES - 1] = word;
+        self.exit_sites.rotate_right(1);
+        self.exit_sites[0] = word;
     }
 
     /// The 8 bits of feedback seen at the exit site `(pc, kind)`, or 0 if the hint does not have the site.
@@ -210,7 +215,7 @@ impl JitHint {
     }
 
     /// The indices of the property lookup caches that went megamorphic.
-    pub fn megamorphic_caches(&self) -> impl Iterator<Item = usize> + use<> {
+    pub fn megamorphic_caches(&self) -> impl Iterator<Item = usize> + use<N> {
         let bits = self.megamorphic_caches;
         (0..MAX_MEGAMORPHIC_CACHES).filter(move |&index| bits & (1 << index) != 0)
     }
@@ -222,11 +227,9 @@ impl JitHint {
         }
     }
 
-    /// Notes that the function got code, after its feedback last changed `stable_count` invocations into collecting
-    /// it.
-    pub fn note_compiled(&mut self, stable_count: u16) {
-        self.set_stable_count(stable_count);
-        self.state |= COMPILED_FLAG;
+    /// Records the feedback the installed code compiled from, preserving any floor and the age of the hint.
+    pub fn note_compiled(&mut self, fingerprint: u16) {
+        self.state = (self.state & !FEEDBACK_MASK) | (fingerprint & FEEDBACK_MASK) | COMPILED_FLAG;
     }
 
     /// Notes that code of the function that was compiled early from this hint, after `early_compile_point` invocations
@@ -241,29 +244,12 @@ impl JitHint {
         self.set_compile_floor(floor.max(self.compile_floor()));
     }
 
-    /// After how many invocations the hint has the function compiled, before the warm-up and the threshold bound it: a
-    /// few after its feedback last changed in the last run, but not before the compile floor, or never if its feedback
-    /// took `MAX_STABLE_COUNT` invocations or more to settle.
-    fn compile_after(&self) -> u32 {
-        let stable_count = self.stable_count();
-        if stable_count >= MAX_STABLE_COUNT {
-            return u32::MAX;
-        }
-        (u32::from(stable_count) + u32::from(STABLE_COUNT_MARGIN)).max(self.compile_floor())
-    }
-
-    /// After how many invocations, counted from when the interpreter starts collecting feedback for it, a function with
-    /// this hint gets compiled: as `compile_after()` says, but after no fewer than the `warmup` invocations of a
-    /// warm-up, and never later than after `threshold` invocations, as without the hint. At least one.
-    pub fn first_compile_after(&self, warmup: u32, threshold: u32) -> u32 {
-        self.compile_after().max(warmup).min(threshold).max(1)
-    }
-
-    /// The tier-up budget that a function with this hint collects feedback with, where `regular_budget` is the one it
-    /// has without the hint and an invocation costs `invocation_cost`. The hint never makes it larger, also when the
-    /// "random-thresholds" option of LIBJS_JIT made it a part of the threshold.
-    pub fn profiling_budget(&self, warmup: u32, threshold: u32, regular_budget: i32, invocation_cost: i32) -> i32 {
-        i32::try_from(self.first_compile_after(warmup, threshold))
+    /// Check the feedback on the next entry after warm-up. The invocation that finished warming up
+    /// collects feedback already. Without warm-up, entry charges the budget before running the first
+    /// body, so leave more than a boosted call's worth of budget. Discards can raise either minimum.
+    pub fn profiling_budget(&self, warmup: u32, callee_boost: u32, regular_budget: i32, invocation_cost: i32) -> i32 {
+        let minimum = if warmup == 0 { callee_boost.saturating_add(1) } else { 1 };
+        i32::try_from(self.compile_floor().max(minimum))
             .unwrap_or(i32::MAX)
             .saturating_mul(invocation_cost)
             .min(regular_budget)
@@ -280,24 +266,54 @@ impl JitHint {
 
     /// Whether the next run of the function does anything else with this hint than without it, with a tier-up
     /// threshold of `threshold`: it stays refused, leaves out speculations at exit sites, compiles earlier than the
-    /// threshold, maybe with caches that start megamorphic, or has a compile floor, which keeps a later stable count
-    /// from compiling the function as early again as the code that was discarded. The table keeps only such hints.
+    /// threshold, maybe with caches that start megamorphic, or has a compile floor, which keeps a later match
+    /// from compiling the function as early as the discarded code. The table keeps only such hints.
     fn changes_something(&self, threshold: u32) -> bool {
         self.refused()
             || self.exit_sites().next().is_some()
             || self.compile_floor() != 0
-            || (self.compiled() && (self.compile_after() < threshold || self.megamorphic_caches != 0))
+            || (self.compiled() && (threshold > 1 || self.megamorphic_caches != 0))
     }
 
-    /// Whether the hint can be the one of a function where `is_site(pc, kind)` tells whether its code can exit at
-    /// `(pc, kind)`, and which has `property_lookup_cache_count` property lookup caches. A key finds the hint of
-    /// another function that has the same tag in the same set, about once in 2^24 lookups per hint of the set.
-    pub fn fits(&self, is_site: impl Fn(u32, u8) -> bool, property_lookup_cache_count: usize) -> bool {
-        self.exit_sites().all(|(pc, kind)| is_site(pc, kind))
-            && self
-                .megamorphic_caches()
-                .all(|index| index < property_lookup_cache_count)
+    /// Whether this hint fits the function's bytecode and property lookup caches. A key can find the
+    /// hint of another function with the same tag in the same set, about once in 2^24 lookups per hint.
+    pub fn fits(&self, bytecode: &[u8], is_exit_kind: impl Fn(u8) -> bool, property_lookup_cache_count: usize) -> bool {
+        if self
+            .megamorphic_caches()
+            .any(|index| index >= property_lookup_cache_count)
+        {
+            return false;
+        }
+        // Keep the hint itself in recency order. Sorting just its offsets lets us check all the
+        // instruction boundaries in one forward walk, including when several exits share a PC.
+        let mut offsets = [0; N];
+        let mut count = 0;
+        for (pc, kind) in self.exit_sites() {
+            if !is_exit_kind(kind) {
+                return false;
+            }
+            offsets[count] = pc;
+            count += 1;
+        }
+        are_instruction_starts(bytecode, &mut offsets[..count])
     }
+}
+
+/// How much more feedback to collect before checking again, or None to compile now. Space the checks
+/// farther apart each time the feedback differs. A back edge can check after a fraction of a call, and a
+/// boosted call can spend more than the whole budget. Always count what was actually spent.
+pub fn next_profiling_budget(
+    expected: u16,
+    current: u16,
+    spent: i32,
+    regular_budget: i32,
+    invocation_cost: i32,
+) -> Option<i32> {
+    if expected == current || spent >= regular_budget {
+        return None;
+    }
+    let next = spent.saturating_mul(3).max(invocation_cost.saturating_mul(4));
+    Some(next.min(regular_budget.saturating_sub(spent)))
 }
 
 /// After how many invocations of `invocation_cost` code was compiled whose compile started once its function spent
@@ -331,8 +347,9 @@ pub fn discarded_early_compile_point(
 /// `cache_size` entries now (see `jit::code::speculated_cache_size()`): while it has no more than `failed_size`, the
 /// size it had when the code that exited there was compiled. A site from a hint has no such size until the first code
 /// of its executable is installed, so that first code leaves the speculation out whatever the cache learned before.
-pub fn keeps_shape_exit(failed_size: Option<u8>, cache_size: u8) -> bool {
-    failed_size.is_none_or(|failed_size| cache_size <= failed_size)
+/// Later checks need more shapes than both that first compile and the largest failed check in the hint.
+pub fn keeps_shape_exit(failed_size: Option<u8>, hinted_size: u8, cache_size: u8) -> bool {
+    failed_size.is_none_or(|failed_size| cache_size <= failed_size.max(hinted_size))
 }
 
 /// How much of its tier-up budgets an executable spent while it collected feedback: `spent_before` of earlier budgets,
@@ -381,37 +398,54 @@ impl RefusalReason {
     }
 }
 
-/// Whether an instruction of `bytecode` starts at `pc`.
-pub fn is_instruction_start(bytecode: &[u8], pc: u32) -> bool {
-    let Ok(pc) = usize::try_from(pc) else {
-        return false;
-    };
+/// Whether instructions of `bytecode` start at all the given offsets. Sorts the offsets in place.
+pub(crate) fn are_instruction_starts(bytecode: &[u8], offsets: &mut [u32]) -> bool {
+    offsets.sort_unstable();
     let mut at = 0;
-    while at < pc && at < bytecode.len() {
-        match instruction_length_from_bytes(bytecode[at], bytecode, at) {
-            Ok(length) if length > 0 => at += length,
-            _ => return false,
+    for &pc in offsets.iter() {
+        let pc = pc as usize;
+        if pc >= bytecode.len() {
+            return false;
+        }
+        while at < pc {
+            match instruction_length_from_bytes(bytecode[at], bytecode, at) {
+                Ok(length) if length > 0 => at += length,
+                _ => return false,
+            }
+        }
+        if at != pc {
+            return false;
         }
     }
-    at == pc && pc < bytecode.len()
+    true
 }
 
-/// The bytes of the table of hints, once it has any.
-const JIT_HINT_TABLE_BYTES: usize = 128 * 1024;
-
-/// How many hints the table has room for.
-pub const JIT_HINT_TABLE_ENTRIES: usize = JIT_HINT_TABLE_BYTES / size_of::<JitHint>();
-
-/// How many hints one set of the table holds: 128 bytes, two cache lines.
+pub const JIT_HINT_TABLE_ENTRIES: usize = 8192;
 const WAYS: usize = 8;
-
 const SET_COUNT: usize = JIT_HINT_TABLE_ENTRIES / WAYS;
 
-#[repr(C, align(128))]
+/// Many functions never exit, but one handler can exit at a different site for each kind of event.
+/// Share the space for older exits within a set. When a different way needs that space, the previous
+/// owner still has its two most recent sites. The table needs no per-function allocations.
+#[repr(C, align(64))]
 #[derive(Clone, Copy, Default)]
-struct HintSet([JitHint; WAYS]);
+struct HintSet {
+    ways: [StoredHint; WAYS],
+    owner: Option<usize>,
+    older: [u32; EXTRA_EXIT_SITES],
+}
 
-const _: () = assert!(size_of::<HintSet>() * SET_COUNT == JIT_HINT_TABLE_BYTES);
+impl HintSet {
+    fn read(&self, way: usize) -> JitHint {
+        let mut hint: JitHint = self.ways[way].with_site_capacity();
+        if self.owner == Some(way) {
+            hint.exit_sites[INLINE_EXIT_SITES..].copy_from_slice(&self.older);
+        }
+        hint
+    }
+}
+
+const _: () = assert!(size_of::<HintSet>() * SET_COUNT == 192 * 1024);
 const _: () = assert!(
     MAX_AGE as usize + 1 == WAYS,
     "the ages of a full set are the order of last use"
@@ -436,7 +470,7 @@ fn set_index(key: u64) -> usize {
 }
 
 /// The way of `set` that holds the hint found by `key`, if the set has it.
-fn way_of(set: &[JitHint], key: u64) -> Option<usize> {
+fn way_of(set: &[StoredHint], key: u64) -> Option<usize> {
     let tag = tag_of(key);
     set.iter().position(|entry| entry.tag() == tag)
 }
@@ -454,7 +488,7 @@ impl JitHintTable {
     /// one. touch(), place() and remove() keep the ages of the hints of a set their order of last use: the hint used
     /// last has `MAX_AGE`, and the others follow without gaps, so that the hint used the longest time ago has the
     /// lowest age, and an empty way, with age 0, has an age below all of them (see `ages_are_order_of_use()`).
-    fn touch(set: &mut [JitHint], way: usize) {
+    fn touch(set: &mut [StoredHint], way: usize) {
         let age = set[way].age();
         for (index, entry) in set.iter_mut().enumerate() {
             if index == way {
@@ -466,17 +500,28 @@ impl JitHintTable {
     }
 
     /// Puts `hint` at `way` of `set`, in place of the hint there or in an empty way, as the hint used last.
-    fn place(set: &mut [JitHint], way: usize, mut hint: JitHint) {
+    fn place(bucket: &mut HintSet, way: usize, mut hint: JitHint) {
+        if hint.exit_sites[INLINE_EXIT_SITES] != 0 {
+            bucket.older.copy_from_slice(&hint.exit_sites[INLINE_EXIT_SITES..]);
+            bucket.owner = Some(way);
+        } else if bucket.owner == Some(way) {
+            bucket.owner = None;
+        }
+        let set = &mut bucket.ways;
         // NB: The hint takes the age of the one it replaces, so that touch() keeps the order of the others.
         hint.set_age(set[way].age());
-        set[way] = hint;
+        set[way] = hint.with_site_capacity();
         Self::touch(set, way);
     }
 
     /// Empties `way` of `set`. The hints used before it age by one, so that the ages stay without gaps.
-    fn remove(set: &mut [JitHint], way: usize) {
+    fn remove(bucket: &mut HintSet, way: usize) {
+        if bucket.owner == Some(way) {
+            bucket.owner = None;
+        }
+        let set = &mut bucket.ways;
         let age = set[way].age();
-        set[way] = JitHint::default();
+        set[way] = StoredHint::default();
         for entry in set.iter_mut() {
             if entry.tag() != 0 && entry.age() < age {
                 entry.set_age(entry.age() + 1);
@@ -486,11 +531,11 @@ impl JitHintTable {
 
     /// Whether the ages of the hints of `set` are their order of last use (see `touch()`).
     #[cfg(test)]
-    fn ages_are_order_of_use(set: &[JitHint]) -> bool {
+    fn ages_are_order_of_use(set: &[StoredHint]) -> bool {
         let mut ages = set
             .iter()
             .filter(|entry| entry.tag() != 0)
-            .map(JitHint::age)
+            .map(StoredHint::age)
             .collect::<Vec<_>>();
         ages.sort_unstable();
         let lowest = (MAX_AGE + 1).checked_sub(u16::try_from(ages.len()).expect("a set has few ways"));
@@ -499,10 +544,10 @@ impl JitHintTable {
 
     /// The hint found by `key`, if the table has it.
     pub fn find(&mut self, key: u64) -> Option<JitHint> {
-        let set = &mut self.sets.as_deref_mut()?[set_index(key)].0;
-        let way = way_of(set, key)?;
-        Self::touch(set, way);
-        Some(set[way])
+        let set = &mut self.sets.as_deref_mut()?[set_index(key)];
+        let way = way_of(&set.ways, key)?;
+        Self::touch(&mut set.ways, way);
+        Some(set.read(way))
     }
 
     /// Updates the hint found by `key`, starting from an empty one if the table has none, and keeps it if it changes
@@ -512,28 +557,25 @@ impl JitHintTable {
     pub fn update(&mut self, key: u64, threshold: u32, update: impl FnOnce(&mut JitHint)) -> bool {
         let index = set_index(key);
         let existing = self.sets.as_deref().and_then(|sets| {
-            let set = &sets[index].0;
-            way_of(set, key).map(|way| (way, set[way]))
+            let set = &sets[index];
+            way_of(&set.ways, key).map(|way| (way, set.read(way)))
         });
         let mut hint = existing.map_or_else(|| JitHint::new(key), |(_, hint)| hint);
         update(&mut hint);
         if !hint.changes_something(threshold) {
             if let Some((way, _)) = existing {
-                Self::remove(
-                    &mut self.sets.as_deref_mut().expect("the table has memory")[index].0,
-                    way,
-                );
+                Self::remove(&mut self.sets.as_deref_mut().expect("the table has memory")[index], way);
                 self.in_use -= 1;
             }
             return false;
         }
         let set = &mut self
             .sets
-            .get_or_insert_with(|| vec![HintSet::default(); SET_COUNT].into_boxed_slice())[index]
-            .0;
+            .get_or_insert_with(|| vec![HintSet::default(); SET_COUNT].into_boxed_slice())[index];
         let way = match existing {
             Some((way, _)) => way,
             None => {
+                let set = &set.ways;
                 let way = (0..WAYS)
                     .min_by_key(|&way| (set[way].tag() != 0, set[way].compiled(), set[way].age()))
                     .expect("a set has ways");
@@ -568,7 +610,7 @@ impl JitHintTable {
 
 /// The table of hints of the process. Threads that run scripts each lock it briefly when they read or write a hint.
 ///
-/// NB: The table takes `JIT_HINT_TABLE_BYTES` once the first hint is written, and no memory before. Every key holds the
+/// NB: The table takes 192 KiB once the first hint is written, and no memory before. Every key holds the
 ///     partition of the HTTP cache that the script was fetched in, and keys are hashed with keys that are random in
 ///     each process, so a key of one site finds a hint written for another only as any key finds the hint of another
 ///     function: when the set and the tag match by chance (see `JitHint::fits()`), never in a way that a page can
@@ -628,8 +670,8 @@ mod tests {
         hint.note_compiled(1);
     }
 
-    fn set_of_keys_in_set(table: &JitHintTable) -> &[JitHint] {
-        &table.sets.as_ref().expect("the table has memory")[set_index(key_in_set(0))].0
+    fn set_of_keys_in_set(table: &JitHintTable) -> &[StoredHint] {
+        &table.sets.as_ref().expect("the table has memory")[set_index(key_in_set(0))].ways
     }
 
     #[test]
@@ -696,7 +738,7 @@ mod tests {
         let hint = table.find(5).expect("the hint is there");
         assert!(hint.compiled());
         assert!(!hint.refused());
-        assert_eq!(hint.stable_count(), 25);
+        assert_eq!(hint.feedback_fingerprint(), 25);
         assert_eq!(hint.exit_sites().collect::<Vec<_>>(), [(12, 7)]);
         assert_eq!(table.find(6), None);
         assert_eq!(table.in_use(), 1);
@@ -743,8 +785,8 @@ mod tests {
         assert!(table.find(key_in_set(3)).is_some());
         table.update(key_in_set(8), THRESHOLD, compiled);
         assert_eq!(table.find(key_in_set(3)), None, "the hint without code goes first");
-        let set = &table.sets.as_ref().expect("the table has memory")[set_index(key_in_set(0))].0;
-        let mut ages = set.iter().map(JitHint::age).collect::<Vec<_>>();
+        let set = &table.sets.as_ref().expect("the table has memory")[set_index(key_in_set(0))].ways;
+        let mut ages = set.iter().map(StoredHint::age).collect::<Vec<_>>();
         ages.sort_unstable();
         assert_eq!(
             ages,
@@ -754,18 +796,67 @@ mod tests {
     }
 
     #[test]
+    fn sharing_the_older_sites_keeps_the_latest_exits_of_each_function() {
+        let mut table = JitHintTable::new();
+        let a = key_in_set(0);
+        let b = key_in_set(1);
+        table.update(a, THRESHOLD, |hint| {
+            for pc in 1..=4 {
+                hint.add_exit_site(pc, 1);
+            }
+            hint.set_seen(1, 1, 42);
+            hint.set_seen(4, 1, 7);
+        });
+        table.update(b, THRESHOLD, |hint| hint.add_exit_site(5, 2));
+        assert_eq!(table.find(a).unwrap().seen(1, 1), 42);
+        table.update(b, THRESHOLD, |hint| {
+            hint.add_exit_site(6, 2);
+            hint.add_exit_site(7, 2);
+        });
+        let first = table.find(a).unwrap();
+        assert_eq!(first.exit_sites().collect::<Vec<_>>(), [(3, 1), (4, 1)]);
+        assert_eq!(first.seen(4, 1), 7);
+        assert_eq!(
+            table.find(b).unwrap().exit_sites().collect::<Vec<_>>(),
+            [(5, 2), (6, 2), (7, 2)]
+        );
+        table.update(b, THRESHOLD, JitHint::forget);
+        table.update(b, THRESHOLD, compiled);
+        assert_eq!(table.find(b).unwrap().exit_sites().count(), 0);
+    }
+
+    #[test]
+    fn replacing_a_way_drops_its_older_sites() {
+        let mut table = JitHintTable::new();
+        table.update(key_in_set(0), THRESHOLD, |hint| {
+            for pc in 1..=4 {
+                hint.add_exit_site(pc, 1);
+            }
+        });
+        for i in 1..=WAYS {
+            table.update(key_in_set(i as u64), THRESHOLD, compiled);
+        }
+        assert_eq!(table.evictions(), 1);
+        assert!(table.find(key_in_set(0)).is_none());
+        assert_eq!(table.find(key_in_set(WAYS as u64)).unwrap().exit_sites().count(), 0);
+    }
+
+    #[test]
     fn exit_sites_keep_the_ones_last_added() {
         let mut hint = JitHint::new(1);
+        let count = MAX_EXIT_SITES as u32;
+        for pc in 0..count {
+            hint.add_exit_site(pc, 1);
+        }
         hint.add_exit_site(0, 1);
-        hint.add_exit_site(1, 1);
-        hint.add_exit_site(0, 1);
-        hint.add_exit_site(99, 16);
-        assert_eq!(hint.exit_sites().collect::<Vec<_>>(), [(1, 1), (99, 16)]);
+        hint.add_exit_site(count, 1);
+        let expected = (1..=count).map(|pc| (pc, 1)).collect::<Vec<_>>();
+        assert_eq!(hint.exit_sites().collect::<Vec<_>>(), expected);
         hint.add_exit_site(MAX_EXIT_SITE_PC + 1, 1);
         hint.add_exit_site(1, 31);
         assert_eq!(
             hint.exit_sites().collect::<Vec<_>>(),
-            [(1, 1), (99, 16)],
+            expected,
             "a hint keeps no site past its offsets or kinds"
         );
     }
@@ -780,7 +871,9 @@ mod tests {
         assert_eq!(hint.seen(12, 7), 0xa5);
         assert_eq!(hint.seen(12, 3), 0, "a site is the offset and the kind");
         assert_eq!(hint.exit_sites().collect::<Vec<_>>(), [(12, 7), (MAX_EXIT_SITE_PC, 16)]);
-        hint.add_exit_site(0, 1);
+        for pc in 0..(MAX_EXIT_SITES as u32 - 1) {
+            hint.add_exit_site(pc, 1);
+        }
         assert_eq!(hint.seen(12, 7), 0, "the oldest site goes");
         assert_eq!(hint.seen(MAX_EXIT_SITE_PC, 16), 0xff);
     }
@@ -798,71 +891,66 @@ mod tests {
     }
 
     #[test]
-    fn a_hint_that_compiles_too_early_corrects_itself() {
+    fn a_match_compiles_immediately_and_mismatches_back_off_to_the_original_threshold() {
+        const COST: i32 = 16;
+        let regular = THRESHOLD as i32 * COST;
         let mut hint = JitHint::new(1);
-        hint.note_compiled(20);
-        assert_eq!(hint.first_compile_after(8, THRESHOLD), 30);
-        assert_eq!(hint.first_compile_after(50, THRESHOLD), 50, "not before the warm-up");
-
-        // NB: The floor is kept in steps of `COMPILE_FLOOR_UNIT` invocations, rounded up.
-        hint.note_discard_of_early_code(30, THRESHOLD);
-        assert_eq!(hint.first_compile_after(8, THRESHOLD), 132);
-        assert_eq!(hint.stable_count(), 20, "the floor is kept apart from the stable count");
-
-        for _ in 0..10 {
-            hint.note_discard_of_early_code(hint.first_compile_after(WARMUP, THRESHOLD), THRESHOLD);
+        hint.note_compiled(0);
+        let mut spent = hint.profiling_budget(WARMUP, 16, regular, COST);
+        let expected = hint.feedback_fingerprint();
+        for check in [1, 5, 20, 80, 320] {
+            assert_eq!(spent, check * COST);
+            assert_eq!(next_profiling_budget(expected, 0, spent, regular, COST), None);
+            spent += next_profiling_budget(expected, 1, spent, regular, COST).unwrap();
         }
+        assert_eq!(spent, regular);
+        assert_eq!(next_profiling_budget(expected, 1, spent, regular, COST), None);
+        assert_eq!(next_profiling_budget(expected, 1, spent + COST, regular, COST), None);
         assert_eq!(
-            hint.first_compile_after(8, THRESHOLD),
-            THRESHOLD,
-            "never later than the threshold"
+            next_profiling_budget(expected, 1, i32::MAX - 1, i32::MAX, COST),
+            Some(1)
         );
-
-        let mut hint = JitHint::new(1);
-        hint.note_compiled(5000);
-        assert_eq!(hint.stable_count(), MAX_STABLE_COUNT, "the count saturates");
-        assert_eq!(hint.first_compile_after(8, 4000), 4000);
-        assert!(!hint.changes_something(4000));
     }
 
     #[test]
     fn a_discard_moves_the_compile_point_the_code_used() {
+        const COST: i32 = 16;
+        let regular = THRESHOLD as i32 * COST;
         let mut hint = JitHint::new(1);
         hint.note_compiled(20);
-        assert_eq!(
-            hint.first_compile_after(250, THRESHOLD),
-            250,
-            "the warm-up holds the compile"
-        );
-        hint.note_discard_of_early_code(250, THRESHOLD);
-        assert_eq!(hint.first_compile_after(250, THRESHOLD), 352);
-
-        let mut hint = JitHint::new(1);
-        hint.note_compiled(20);
-        hint.note_discard_of_early_code(30, THRESHOLD);
-        hint.note_discard_of_early_code(30, THRESHOLD);
-        assert_eq!(
-            hint.first_compile_after(WARMUP, THRESHOLD),
-            132,
-            "two executables that compiled at the same point move the hint once"
-        );
+        for _ in 0..2 {
+            hint.note_discard_of_early_code(30, THRESHOLD);
+            assert_eq!(
+                hint.compile_floor(),
+                132,
+                "two executables that compiled at the same point move the hint once"
+            );
+        }
+        hint.note_compiled(200);
+        assert_eq!(hint.feedback_fingerprint(), 200);
+        assert_eq!(hint.profiling_budget(WARMUP, 16, regular, COST), 132 * COST);
         hint.note_discard_of_early_code(132, THRESHOLD);
-        assert_eq!(hint.first_compile_after(WARMUP, THRESHOLD), 232);
+        assert_eq!(hint.compile_floor(), 232);
+        for _ in 0..10 {
+            hint.note_discard_of_early_code(hint.compile_floor(), THRESHOLD);
+        }
+        assert_eq!(hint.profiling_budget(WARMUP, 16, regular, COST), regular);
     }
 
     #[test]
-    fn a_compile_that_started_without_the_hint_keeps_its_floor() {
+    fn replacing_feedback_preserves_the_flags_and_age() {
         let mut hint = JitHint::new(1);
-        hint.note_compiled(20);
-        hint.note_discard_of_early_code(30, THRESHOLD);
-        hint.note_compiled(20);
-        assert_eq!(hint.first_compile_after(WARMUP, THRESHOLD), 132);
-        hint.note_compiled(200);
-        assert_eq!(
-            hint.first_compile_after(WARMUP, THRESHOLD),
-            210,
-            "feedback that settled later moves the compile past the floor"
-        );
+        hint.note_compiled(u16::MAX);
+        assert!(hint.compiled());
+        assert_eq!(hint.feedback_fingerprint(), FEEDBACK_MASK);
+        assert!(!hint.refused());
+        assert_eq!(hint.age(), 0);
+        hint.set_refused();
+        hint.set_age(5);
+        hint.note_compiled(0);
+        assert_eq!(hint.feedback_fingerprint(), 0);
+        assert!(hint.refused());
+        assert_eq!(hint.age(), 5);
     }
 
     #[test]
@@ -876,10 +964,9 @@ mod tests {
         assert_eq!(hint.compile_floor(), MAX_COMPILE_FLOOR, "the largest floor that fits");
         hint.note_discard_of_early_code(MAX_COMPILE_FLOOR, LARGE_THRESHOLD);
         assert_eq!(hint.compile_floor(), u32::MAX, "a floor that does not fit saturates");
-        assert_eq!(hint.first_compile_after(WARMUP, LARGE_THRESHOLD), LARGE_THRESHOLD);
-        assert_eq!(hint.profiling_budget(WARMUP, LARGE_THRESHOLD, regular, COST), regular);
+        assert_eq!(hint.profiling_budget(WARMUP, 16, regular, COST), regular);
         assert_eq!(
-            hint.profiling_budget(WARMUP, LARGE_THRESHOLD, 25 * COST, COST),
+            hint.profiling_budget(WARMUP, 16, 25 * COST, COST),
             25 * COST,
             "also a random part of the threshold"
         );
@@ -887,7 +974,7 @@ mod tests {
         hint.note_compiled(20);
         hint.note_discard_of_early_code(30, LARGE_THRESHOLD);
         assert_eq!(hint.compile_floor(), u32::MAX, "and stays");
-        assert_eq!(hint.profiling_budget(WARMUP, LARGE_THRESHOLD, regular, COST), regular);
+        assert_eq!(hint.profiling_budget(WARMUP, 16, regular, COST), regular);
         let mut table = JitHintTable::new();
         assert!(table.update(5, LARGE_THRESHOLD, |stored| *stored = hint));
         assert_eq!(table.find(5).map(|stored| stored.compile_floor()), Some(u32::MAX));
@@ -902,29 +989,38 @@ mod tests {
         }));
         assert!(
             table.update(5, THRESHOLD, |hint| hint.note_compiled(20)),
-            "so that a later stable count does not compile early again"
+            "so that a later match does not compile early again"
         );
-        assert_eq!(
-            table.find(5).map(|hint| hint.first_compile_after(WARMUP, THRESHOLD)),
-            Some(THRESHOLD)
-        );
+        assert_eq!(table.find(5).map(|hint| hint.compile_floor()), Some(THRESHOLD));
     }
 
     #[test]
     fn the_first_code_keeps_a_bad_shape_site_from_a_hint() {
         for cache_size in [0, 1, 4, u8::MAX] {
             assert!(
-                keeps_shape_exit(None, cache_size),
+                keeps_shape_exit(None, 0, cache_size),
                 "whatever the cache learned before the first compile"
             );
         }
-        assert!(keeps_shape_exit(Some(1), 1), "later code, while the cache did not grow");
-        assert!(keeps_shape_exit(Some(1), 0));
-        assert!(!keeps_shape_exit(Some(1), 2), "nor once it grew");
         assert!(
-            keeps_shape_exit(Some(u8::MAX), u8::MAX),
+            keeps_shape_exit(Some(1), 0, 1),
+            "later code, while the cache did not grow"
+        );
+        assert!(keeps_shape_exit(Some(1), 0, 0));
+        assert!(!keeps_shape_exit(Some(1), 0, 2), "nor once it grew");
+        assert!(
+            keeps_shape_exit(Some(u8::MAX), 0, u8::MAX),
             "a megamorphic cache grows no more"
         );
+    }
+
+    #[test]
+    fn a_shape_check_waits_for_more_shapes_than_the_last_failed_check() {
+        assert!(keeps_shape_exit(None, 2, 3));
+        assert!(keeps_shape_exit(Some(1), 2, 2));
+        assert!(!keeps_shape_exit(Some(1), 2, 3));
+        assert!(keeps_shape_exit(Some(3), 2, 3));
+        assert!(!keeps_shape_exit(Some(3), 2, 4));
     }
 
     #[test]
@@ -969,16 +1065,20 @@ mod tests {
     }
 
     #[test]
-    fn a_hint_only_makes_the_profiling_budget_smaller() {
+    fn a_boosted_call_can_collect_feedback_before_the_hinted_compile() {
         const COST: i32 = 100;
         let regular = THRESHOLD as i32 * COST;
         let mut hint = JitHint::new(1);
-        hint.note_compiled(20);
-        assert_eq!(hint.profiling_budget(WARMUP, THRESHOLD, regular, COST), 30 * COST);
+        hint.note_compiled(0);
+        assert_eq!(hint.profiling_budget(0, 16, regular, COST), 17 * COST);
+        assert_eq!(hint.profiling_budget(0, 1, regular, COST), 2 * COST);
+        assert_eq!(hint.profiling_budget(0, u32::MAX, regular, COST), regular);
+        assert_eq!(hint.profiling_budget(WARMUP, 16, regular, COST), COST);
+        assert_eq!(hint.profiling_budget(WARMUP, 16, 0, COST), 0);
         assert_eq!(
-            hint.profiling_budget(WARMUP, THRESHOLD, 25 * COST, COST),
-            25 * COST,
-            "a random part of the threshold that is smaller stays"
+            hint.profiling_budget(WARMUP, 16, 4, COST),
+            4,
+            "a smaller randomized budget stays"
         );
     }
 
@@ -1045,14 +1145,14 @@ mod tests {
         let mut table = JitHintTable::new();
         assert!(!table.update(5, THRESHOLD, |_| {}), "an empty hint changes nothing");
         assert!(
-            !table.update(5, THRESHOLD, |hint| hint.note_compiled(390)),
+            !table.update(5, 1, |hint| hint.note_compiled(390)),
             "nor does one of a function that compiles at the threshold anyway"
         );
         assert!(table.sets.is_none(), "a hint that is not kept takes no memory");
 
         assert!(table.update(5, THRESHOLD, |hint| hint.note_compiled(389)));
         assert!(
-            !table.update(5, THRESHOLD, |hint| hint.note_compiled(390)),
+            !table.update(5, 1, |hint| hint.note_compiled(390)),
             "a hint that stops changing anything goes"
         );
         assert_eq!(table.find(5), None);
@@ -1078,13 +1178,14 @@ mod tests {
     #[test]
     fn a_hint_of_another_function_does_not_fit() {
         let mut hint = JitHint::new(1);
-        hint.add_exit_site(12, 7);
+        hint.add_exit_site(0, 7);
         hint.note_megamorphic_cache(3);
-        let sites_of_function = |pc: u32, kind: u8| (pc, kind) == (12, 7);
-        assert!(hint.fits(sites_of_function, 4));
-        assert!(!hint.fits(|pc, _| pc < 10, 4), "a function without the exit site");
+        let known_kind = |kind| kind == 7;
+        assert!(hint.fits(&[0], known_kind, 4));
+        assert!(!hint.fits(&[], known_kind, 4), "a function without the exit site");
+        assert!(!hint.fits(&[0], |_| false, 4), "an unknown exit kind");
         assert!(
-            !hint.fits(sites_of_function, 3),
+            !hint.fits(&[0], known_kind, 3),
             "a function without the megamorphic cache"
         );
     }

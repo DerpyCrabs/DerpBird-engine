@@ -61,7 +61,7 @@ public:
                 m_world = nullptr;
         };
         auto result = TRY(m_world->run(source));
-        return !result.is_abrupt();
+        return result.type() == JS::Completion::Type::Normal;
     }
 
     void close()

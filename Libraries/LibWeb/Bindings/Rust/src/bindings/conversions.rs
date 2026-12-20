@@ -1253,7 +1253,9 @@ pub(crate) fn dictionary_member(
     };
 
     // 3. Otherwise, let jsMemberValue be ? Get(V, key).
-    let value = object.get(vm, key)?;
+    // OPTIMIZATION: Dictionaries often arrive with the same shape and omit most optional
+    // members. The VM can cache missing properties as well as own and inherited lookups.
+    let value = object.get_with_keyed_cache(vm, key)?;
     Ok((!value.is_undefined()).then_some(value))
 }
 
@@ -1385,17 +1387,17 @@ impl ToJs for Gc<FunctionObject> {
 
 impl ToJs for Utf16String {
     fn to_js(self, cx: &BrandedCallContext<'_>) -> ThrowCompletionOr<Value> {
-        Ok(Value::from_string(PrimitiveString::create(cx.vm(), self)))
+        Ok(Value::from_string(PrimitiveString::try_create(cx.vm(), self)?))
     }
 }
 
 /// An interned string, converted through the VM's cache of JS strings for interned strings.
 impl ToJs for Utf16FlyString {
     fn to_js(self, cx: &BrandedCallContext<'_>) -> ThrowCompletionOr<Value> {
-        Ok(Value::from_string(PrimitiveString::create_from_fly_string(
+        Ok(Value::from_string(PrimitiveString::try_create_from_fly_string(
             cx.vm(),
             &self,
-        )))
+        )?))
     }
 }
 
@@ -1449,6 +1451,7 @@ impl<T: Interface> ToJs for Ref<T> {
 }
 
 /// (DOMString or sequence<DOMString>), which more than one interface's IDL names without a typedef.
+#[derive(Clone)]
 pub(crate) enum DOMStringOrDOMStringSequence {
     DOMString(Utf16String),
     Sequence(Vec<Utf16String>),

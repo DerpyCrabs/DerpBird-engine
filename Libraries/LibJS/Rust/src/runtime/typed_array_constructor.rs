@@ -11,8 +11,9 @@ use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
-use crate::runtime::abstract_operations::{call_function_object, length_of_array_like};
+use crate::runtime::abstract_operations::{SYMBOL_SPECIES_GETTER, call_function_object, length_of_array_like};
 use crate::runtime::canonical_index::{CanonicalIndex, CanonicalIndexType};
+use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
@@ -48,13 +49,13 @@ impl TypedArrayConstructor {
                 Self::CLASS,
                 realm,
                 realm.function_prototype(),
-                Some(vm.names.TypedArray.as_string().clone()),
+                Some(NAMES.TypedArray.as_string().clone()),
             ),
         })
     }
 
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let names = &vm.names;
+        let names = &NAMES;
 
         // 23.2.2.3 %TypedArray%.prototype, https://tc39.es/ecma262/#sec-%typedarray%.prototype
         object.define_direct_property(
@@ -88,7 +89,7 @@ impl TypedArrayConstructor {
             vm,
             realm,
             &PropertyKey::from(vm.well_known_symbols().species),
-            raw_native!(TypedArrayConstructor::symbol_species_getter),
+            SYMBOL_SPECIES_GETTER,
             None,
             PropertyAttributes::new(Attribute::CONFIGURABLE),
         );
@@ -272,12 +273,5 @@ impl TypedArrayConstructor {
 
         // 7. Return newObj.
         Ok(Value::from_object(new_object))
-    }
-
-    // 23.2.2.4 get %TypedArray% [ @@species ], https://tc39.es/ecma262/#sec-get-%typedarray%-@@species
-    #[allow(clippy::unnecessary_wraps, reason = "native functions return a completion")]
-    fn symbol_species_getter(vm: &Vm) -> ThrowCompletionOr<Value> {
-        // 1. Return the this value.
-        Ok(vm.this_value())
     }
 }

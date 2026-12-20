@@ -9,8 +9,8 @@
 //! https://html.spec.whatwg.org/multipage/images.html#img-req-data
 //!
 //! The cell is HTML::DecodedImageData, a GC::ForeignCell whose Rust side is the bindings crate's
-//! html::decoded_image_data. Its clients are C++ objects, HTML::DecodedImageData::Client, which register with the cell
-//! and unregister from it before they die.
+//! html::decoded_image_data. Its clients are the elements that show the image in their image boxes, which register
+//! with the cell and unregister from it before they die, and the CSS image resources of documents.
 
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
@@ -58,17 +58,14 @@ pub struct DecodedImageDataFacts {
     pub vector_content_identity: Cell<u64>,
 }
 
-/// The sizing of an SVG image, from the style of its root element and its viewBox, in raw CSS pixels.
+/// The sizing of an SVG image, from the style of its root element, in raw CSS pixels.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct VectorSizing {
     pub has_width: bool,
     pub has_height: bool,
-    pub has_view_box: bool,
     pub width: i32,
     pub height: i32,
-    pub view_box_width: f64,
-    pub view_box_height: f64,
 }
 
 /// The natural size of an SVG image, in raw CSS pixels.
@@ -130,6 +127,13 @@ pub const SHARED_RESOURCE_REQUEST_FACTS_OFFSET: usize = 16;
 /// The size of HTML::SharedResourceRequest::Facts, which both sides check their layout of the facts against.
 pub const SHARED_RESOURCE_REQUEST_FACTS_SIZE: usize = 40;
 
+/// The offset of the HTML::SharedResourceRequest::State in the facts of a shared resource request, which C++ asserts.
+pub const SHARED_RESOURCE_REQUEST_FACTS_STATE_OFFSET: usize = 32;
+/// HTML::SharedResourceRequest::State::New, which C++ asserts.
+pub const SHARED_RESOURCE_REQUEST_STATE_NEW: u8 = 0;
+/// HTML::SharedResourceRequest::State::Fetching, which C++ asserts.
+pub const SHARED_RESOURCE_REQUEST_STATE_FETCHING: u8 = 1;
+
 /// The facts of the cell of decoded image data at `cell`.
 ///
 /// # Safety
@@ -143,7 +147,7 @@ pub unsafe fn facts_of<'a>(cell: NonNull<c_void>) -> &'a DecodedImageDataFacts {
 /// The index that marks a client registered while the clients were being told of a change, which waits to join them.
 const WAITING_TO_JOIN: usize = usize::MAX;
 
-/// The clients of decoded image data, each an HTML::DecodedImageData::Client.
+/// The clients of decoded image data, each an element that shows the image in its image box or a CSS image resource.
 ///
 /// NB: A client may register or unregister while the clients are told of a change, e.g. when a collection finalizes it,
 ///     and C++ reads the slots as it tells them. So while it does, an unregistered client leaves a null slot behind, and

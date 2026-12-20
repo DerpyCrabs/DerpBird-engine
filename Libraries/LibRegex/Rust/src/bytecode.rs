@@ -18,10 +18,12 @@
 //! - A set of registers for capture group positions
 //! - A backtrack stack for saving/restoring state
 
+pub use crate::literal_alternatives::LiteralAlternatives;
 pub use libunicode_rust::character_types::PropertyKind;
 pub use libunicode_rust::character_types::ResolvedProperty;
 
 use ak::unicode_utils::code_point_to_utf16;
+use libunicode_rust::character_types;
 
 /// A named capture group mapping derived from the pattern's named captures.
 /// <https://tc39.es/ecma262/#sec-parsepattern>
@@ -64,6 +66,8 @@ pub struct Program {
     pub classes: Vec<CharRanges>,
     /// The properties of `UnicodeProperty` instructions.
     pub unicode_properties: Vec<UnicodePropertyData>,
+    /// The matchers of `SimpleMatch` instructions.
+    pub matchers: Vec<SimpleMatch>,
     /// The group names of `BackrefNamed` instructions.
     pub backref_names: Vec<String>,
     /// The data of `RepeatCheck` instructions.
@@ -74,6 +78,8 @@ pub struct Program {
     pub register_lists: Vec<u32>,
     /// The data of `GreedyLoop` and `LazyLoop` instructions.
     pub loops: Vec<SimpleLoop>,
+    /// The data of `LiteralAlternatives` instructions.
+    pub literal_alternatives: Vec<LiteralAlternatives>,
 }
 
 /// A single bytecode instruction in Ladybird's concrete implementation of the
@@ -109,12 +115,18 @@ pub enum Instruction {
     /// Match the Unicode property `Program::unicode_properties[index]`.
     UnicodeProperty(u32),
 
+    /// Match a character with `Program::matchers[index]`, for the classes that no other instruction matches.
+    SimpleMatch(u32),
+
     /// Unconditional jump to target instruction.
     Jump(u32),
 
     /// Split execution: try `prefer` first, backtrack to `other`.
     /// This is the fundamental backtracking primitive.
     Split { prefer: u32, other: u32 },
+
+    /// Try the alternatives of `Program::literal_alternatives[index]` that can start with the current character.
+    LiteralAlternatives(u32),
 
     /// Save current input position to register `reg`.
     Save(u32),
@@ -240,11 +252,76 @@ pub struct SimpleLoop {
 /// Data for a Unicode property match instruction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnicodePropertyData {
-    pub negated: bool,
-    pub name: String,
-    pub value: Option<String>,
-    /// Resolved property for fast O(1) ICU trie lookups at match time.
-    pub resolved: Option<ResolvedProperty>,
+    property: ResolvedProperty,
+    negated: bool,
+    unicode_sets: bool,
+    /// Bitmaps that spare the property lookups for most characters of most inputs.
+    ascii_matches: u128,
+    ascii_matches_ignoring_case: u128,
+}
+
+impl UnicodePropertyData {
+    pub fn new(property: ResolvedProperty, negated: bool, unicode_sets: bool) -> Self {
+        let mut data = Self {
+            property,
+            negated,
+            unicode_sets,
+            ascii_matches: 0,
+            ascii_matches_ignoring_case: 0,
+        };
+        for code_point in 0..0x80 {
+            data.ascii_matches |= u128::from(data.look_up(code_point)) << code_point;
+        }
+        for code_point in 0..0x80 {
+            data.ascii_matches_ignoring_case |= u128::from(data.matches_ignoring_case(code_point)) << code_point;
+        }
+        data
+    }
+
+    /// Whether `code_point` matches, where `ignore_case` is only for patterns in Unicode mode.
+    #[inline(always)]
+    pub fn matches(&self, code_point: u32, ignore_case: bool) -> bool {
+        if !ignore_case {
+            return self.matches_respecting_case(code_point);
+        }
+        if code_point < 0x80 {
+            return self.ascii_matches_ignoring_case & (1 << code_point) != 0;
+        }
+        self.matches_ignoring_case(code_point)
+    }
+
+    #[inline(always)]
+    fn matches_respecting_case(&self, code_point: u32) -> bool {
+        if code_point < 0x80 {
+            return self.ascii_matches & (1 << code_point) != 0;
+        }
+        self.look_up(code_point)
+    }
+
+    /// <https://tc39.es/ecma262/#sec-maybesimplecasefolding>
+    fn matches_ignoring_case(&self, code_point: u32) -> bool {
+        // With the v flag, a negated property is complemented after case folding, so no case-equivalent of a match has
+        // the property. Otherwise, one case-equivalent in the set of the escape is enough.
+        let all_case_equivalents_must_match = self.negated && self.unicode_sets;
+        let matches = self.matches_respecting_case(code_point);
+        if matches != all_case_equivalents_must_match {
+            return matches;
+        }
+
+        let mut closure = [0; 16];
+        let count = character_types::get_case_closure(code_point, &mut closure);
+        let mut case_equivalents = closure[..count].iter();
+        if all_case_equivalents_must_match {
+            case_equivalents.all(|&equivalent| self.matches_respecting_case(equivalent))
+        } else {
+            case_equivalents.any(|&equivalent| self.matches_respecting_case(equivalent))
+        }
+    }
+
+    #[inline(always)]
+    fn look_up(&self, code_point: u32) -> bool {
+        character_types::resolved_property_matches(code_point, self.property) != self.negated
+    }
 }
 
 /// A simple character matcher for optimized greedy/lazy loops.
@@ -264,6 +341,8 @@ pub enum SimpleMatch {
     UnicodeProperty(Box<UnicodePropertyData>),
     /// Union of two matchers: matches if either alternative matches.
     Union(Box<SimpleMatch>, Box<SimpleMatch>),
+    /// Matches any character that the matcher does not.
+    Not(Box<SimpleMatch>),
 }
 
 /// The ranges of a character class, sorted, with its ASCII members in a bitmap that spares the search through the
@@ -271,15 +350,17 @@ pub enum SimpleMatch {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CharRanges {
     ranges: Vec<CharRange>,
-    ascii: [u64; 2],
+    // The low nibble selects a byte and the high nibble selects a bit in that byte.
+    // This lets a byte shuffle look up sixteen characters at once.
+    ascii: [u8; 16],
 }
 
 impl CharRanges {
     pub fn new(ranges: Vec<CharRange>) -> Self {
-        let mut ascii = [0u64; 2];
+        let mut ascii = [0u8; 16];
         for range in &ranges {
             for code_point in range.start..=range.end.min(0x7F) {
-                ascii[(code_point / 64) as usize] |= 1 << (code_point % 64);
+                ascii[(code_point % 16) as usize] |= 1 << (code_point / 16);
             }
         }
         Self { ranges, ascii }
@@ -289,9 +370,101 @@ impl CharRanges {
     #[inline(always)]
     pub fn contains(&self, code_point: u32) -> bool {
         if code_point < 0x80 {
-            return self.ascii[(code_point / 64) as usize] & (1 << (code_point % 64)) != 0;
+            return self.ascii[(code_point % 16) as usize] & (1 << (code_point / 16)) != 0;
         }
         crate::vm::char_in_ranges(code_point, &self.ranges)
+    }
+
+    /// The first code unit that matches the class. In an ASCII class, non-ASCII units can
+    /// only match when the class is negated, so they never need a search through the ranges.
+    #[inline(always)]
+    pub(crate) fn find<T: Copy + Into<u16>>(&self, units: &[T], negated: bool) -> Option<usize> {
+        if self.last().is_none_or(|range| range.end < 128) {
+            #[cfg(any(
+                all(target_arch = "x86_64", target_feature = "ssse3"),
+                all(target_arch = "aarch64", target_feature = "neon")
+            ))]
+            if units.len() >= 16 {
+                return self.find_ascii(units, negated);
+            }
+            return units.iter().position(|&unit| {
+                let code_point = u32::from(unit.into());
+                (code_point < 128 && self.contains(code_point)) != negated
+            });
+        }
+        units
+            .iter()
+            .position(|&unit| self.contains(u32::from(unit.into())) != negated)
+    }
+
+    #[cfg(any(
+        all(target_arch = "x86_64", target_feature = "ssse3"),
+        all(target_arch = "aarch64", target_feature = "neon")
+    ))]
+    #[inline(always)]
+    fn find_ascii<T: Copy + Into<u16>>(&self, units: &[T], negated: bool) -> Option<usize> {
+        debug_assert!(self.last().is_none_or(|range| range.end < 128));
+        let last = units.len().checked_sub(16)?;
+        let mut offset = 0;
+        loop {
+            // SAFETY: The final block can overlap its predecessor. The offset never exceeds
+            //         len - 16, so there are 16 units to read with the alignment of [T; 16].
+            let block = unsafe { units.as_ptr().add(offset).cast::<[T; 16]>().read() };
+            // Saturate non-Latin-1 code units so their low bytes can't match an ASCII character.
+            let bytes = block.map(|unit| unit.into().min(0xff) as u8);
+            if let Some(first) = self.first_matching_lane(&bytes, negated) {
+                return Some(offset + first);
+            }
+            if offset == last {
+                return None;
+            }
+            offset = (offset + 16).min(last);
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+    #[inline(always)]
+    fn first_matching_lane(&self, bytes: &[u8; 16], negated: bool) -> Option<usize> {
+        use core::arch::x86_64::*;
+
+        // SAFETY: SSSE3 is enabled. The bitmap and `bytes` each hold 16 bytes.
+        unsafe {
+            let table = _mm_loadu_si128(self.ascii.as_ptr().cast());
+            let bits = _mm_setr_epi8(1, 2, 4, 8, 16, 32, 64, -128, 0, 0, 0, 0, 0, 0, 0, 0);
+            let input = _mm_loadu_si128(bytes.as_ptr().cast());
+            // PSHUFB yields zero for a non-ASCII byte, which is outside this class.
+            let masks = _mm_shuffle_epi8(table, input);
+            let high = _mm_and_si128(_mm_srli_epi16::<4>(input), _mm_set1_epi8(15));
+            let selected = _mm_and_si128(masks, _mm_shuffle_epi8(bits, high));
+            let absent = _mm_movemask_epi8(_mm_cmpeq_epi8(selected, _mm_setzero_si128())) as u16;
+            let matches = if negated { absent } else { !absent };
+            (matches != 0).then(|| matches.trailing_zeros() as usize)
+        }
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[inline(always)]
+    fn first_matching_lane(&self, bytes: &[u8; 16], negated: bool) -> Option<usize> {
+        use core::arch::aarch64::*;
+
+        // SAFETY: NEON is enabled. Each load reads a 16-byte array.
+        unsafe {
+            let table = vld1q_u8(self.ascii.as_ptr());
+            let input = vld1q_u8(bytes.as_ptr());
+            let masks = vqtbl1q_u8(table, vandq_u8(input, vdupq_n_u8(15)));
+            // A non-ASCII unit shifts the bit out of the byte, even after saturation.
+            let high = vreinterpretq_s8_u8(vshrq_n_u8::<4>(input));
+            let members = vtstq_u8(masks, vshlq_u8(vdupq_n_u8(1), high));
+            // Replace non-matching lane indices with 255 and take the first match.
+            let indices = vld1q_u8([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15].as_ptr());
+            let positions = if negated {
+                vorrq_u8(indices, members)
+            } else {
+                vornq_u8(indices, members)
+            };
+            let first = vminvq_u8(positions);
+            (first != u8::MAX).then_some(usize::from(first))
+        }
     }
 
     pub fn into_vec(self) -> Vec<CharRange> {
@@ -338,11 +511,13 @@ impl Program {
             literals: Vec::new(),
             classes: Vec::new(),
             unicode_properties: Vec::new(),
+            matchers: Vec::new(),
             backref_names: Vec::new(),
             repeat_checks: Vec::new(),
             string_properties: Vec::new(),
             register_lists: Vec::new(),
             loops: Vec::new(),
+            literal_alternatives: Vec::new(),
         }
     }
 
@@ -374,6 +549,11 @@ impl Program {
     #[inline(always)]
     pub fn unicode_property(&self, index: u32) -> &UnicodePropertyData {
         &self.unicode_properties[index as usize]
+    }
+
+    #[inline(always)]
+    pub fn matcher(&self, index: u32) -> &SimpleMatch {
+        &self.matchers[index as usize]
     }
 
     #[inline(always)]

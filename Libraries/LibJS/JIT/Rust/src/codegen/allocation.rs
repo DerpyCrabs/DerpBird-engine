@@ -5,18 +5,15 @@
  */
 
 //! Allocation in JIT code, per the allocation contract (see
-//! `ObjectAllocationInfo`): a cell from the size class's local free list or
-//! its never-allocated cells, entirely inline, and a call of the runtime out
-//! of line when there is no local free cell or the heap wants to collect
-//! garbage.
+//! `ObjectAllocationInfo`). Take one of the size class's local free cells
+//! inline and call the runtime when there is none or the heap wants to
+//! collect garbage.
 
 use ak::ZoneVec;
 
 use super::Codegen;
-use super::RegisterList;
 use super::call::ConstantField;
 use super::call::Field;
-use super::slow_path_calls::slow_path_saved_registers;
 use crate::CompileFailure;
 use crate::asm::Address;
 use crate::asm::Condition;
@@ -46,8 +43,8 @@ pub(super) enum AllocationCall {
     /// the environments in the node's inputs.
     Function(SampleSlot),
     /// `RuntimeInfo::create_lexical_environment` with the parent in the
-    /// node's input, the environment shape cache and the capacity.
-    Environment(u32, u32),
+    /// node's input and the environment layout index.
+    Environment(u32),
     /// `RopeAllocationInfo::slow_path` with the strings in the node's
     /// inputs.
     Rope,
@@ -213,11 +210,8 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             self.annotate(super::CodeAnnotation::Deferred(allocation.node));
             let output = self.output(allocation.node);
             self.masm.bind(allocation.entry);
-            let saved = slow_path_saved_registers::<M>()
-                .without(output)
-                .iter()
-                .collect::<RegisterList<_>>();
-            self.emit_save_registers(&saved);
+            let saved = self.registers_live_across_call(allocation.node);
+            self.emit_save_across_call(allocation.node, &saved);
             let arguments = M::ARGUMENT_GPRS;
             match allocation.call {
                 AllocationCall::Object(shape, reserve) => {
@@ -243,7 +237,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                     self.masm.move_imm64(arguments[1], sample_slot.0);
                     self.masm.call_absolute(self.runtime.function_allocation.slow_path);
                 }
-                AllocationCall::Environment(shape_cache, capacity) => {
+                AllocationCall::Environment(layout) => {
                     let parent = self.input(allocation.node, 0);
                     let scratch = self.pinned.scratch;
                     self.emit_unbox_cell(scratch, parent);
@@ -253,8 +247,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                     //     move it.
                     let running = self.frame_field(self.runtime.offsets.execution_context_executable);
                     self.masm.load64(arguments[2], &running);
-                    self.masm.move_imm32(arguments[3], shape_cache);
-                    self.masm.move_imm32(arguments[4], capacity);
+                    self.masm.move_imm32(arguments[3], layout);
                     self.masm.call_absolute(self.runtime.create_lexical_environment);
                 }
                 AllocationCall::Rope => {
@@ -268,6 +261,8 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                     self.masm.call_absolute(self.runtime.rope_allocation.slow_path);
                 }
             }
+            // NB: These constants were live before the allocation. If it collected, they are old too.
+            //     No collection can intervene before the stores.
             for (offset, bits) in allocation.constant_fields {
                 self.store_value(&Address::new(M::RETURN_GPRS[0], *offset as i32), *bits);
             }
@@ -277,7 +272,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                 AllocationCall::Rope => self.box_cell_with_tag(output, output, value::STRING_TAG),
                 _ => self.box_object(output),
             }
-            self.emit_restore_registers(&saved, None);
+            self.emit_restore_after_call(allocation.node, &saved);
             self.masm.jump(allocation.resume);
         }
     }
@@ -303,7 +298,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             self.masm.load64(storage, &storage_field);
             self.named_property_address(storage, offset)?
         };
-        self.masm.store64(&slot, self.input(node, 1));
+        self.store_value_in_cell(&slot, self.input(node, 1));
         Ok(())
     }
 
@@ -360,33 +355,22 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.emit_pop_free_list_of(scratch, cell, temp, slow);
     }
 
-    /// Takes a local free cell of the allocator in `allocator` into `cell`:
-    /// the head of its local free list, or else its next never-allocated
-    /// cell, or branches to `slow` if there is neither. Clobbers `temp`.
+    /// Takes a local free cell of the allocator in `allocator` into `cell`,
+    /// or branches to `slow` if there is none. Clobbers `temp`.
     pub(super) fn emit_pop_free_list_of(&mut self, allocator: Gpr, cell: Gpr, temp: Gpr, slow: Label) {
         let info = &self.runtime.object_allocation;
-        let head = Address::new(allocator, info.local_free_list_offset as i32);
-        let (next, link_mask) = (info.freelist_next_offset as i32, u64::from(info.freelist_link_mask));
         let cursor = Address::new(allocator, info.local_cursor_offset as i32);
         let end = Address::new(allocator, info.local_end_offset as i32);
-        let cell_size = Address::new(allocator, info.local_cell_size_offset as i32);
-        let (bump, done) = (self.masm.new_label(), self.masm.new_label());
-        self.masm.load64(cell, &head);
-        self.masm.branch_test64(Condition::Zero, cell, link_mask, bump);
-        // NB: The next cell is the cell's address with the link's bits under
-        //     the mask, so it is in the cell's block whatever the link is.
-        self.masm.load64(temp, &Address::new(cell, next));
-        self.masm.xor64(temp, temp, cell);
-        self.masm.and64_imm(temp, temp, link_mask);
-        self.masm.xor64(temp, temp, cell);
-        self.masm.store64(&head, temp);
-        self.masm.jump(done);
-        self.masm.bind(bump);
+        let stride = Address::new(allocator, info.local_stride_offset as i32);
+        let done = self.masm.new_label();
         self.masm.load64(cell, &cursor);
         self.masm.branch64_memory(Condition::BelowOrEqual, &end, cell, slow);
-        self.masm.load64(temp, &cell_size);
+        self.masm.load64(temp, &stride);
         self.masm.add64(temp, temp, cell);
         self.masm.store64(&cursor, temp);
+        // A word stride steps through addresses instead of cells.
+        self.masm.branch64_memory_imm(Condition::NotEqual, &stride, 8, done);
+        self.masm.load64(cell, &Address::new(cell, 0));
         self.masm.bind(done);
     }
 
@@ -394,16 +378,10 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// free cell. Clobbers `temp`.
     fn emit_branch_if_no_local_free_cell(&mut self, allocator: Gpr, temp: Gpr, slow: Label) {
         let info = &self.runtime.object_allocation;
-        let head = Address::new(allocator, info.local_free_list_offset as i32);
         let cursor = Address::new(allocator, info.local_cursor_offset as i32);
         let end = Address::new(allocator, info.local_end_offset as i32);
-        let has_cell = self.masm.new_label();
-        self.masm.load64(temp, &head);
-        self.masm
-            .branch_test64(Condition::NonZero, temp, u64::from(info.freelist_link_mask), has_cell);
         self.masm.load64(temp, &cursor);
         self.masm.branch64_memory(Condition::BelowOrEqual, &end, temp, slow);
-        self.masm.bind(has_cell);
     }
 
     /// The array of `count` packed elements, all undefined (see
@@ -531,25 +509,19 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.emit_unbox_cell(elements, self.input(node, 0));
         let elements_field = Address::new(elements, self.runtime.layout.object_indexed_elements as i32);
         self.masm.load64(elements, &elements_field);
-        self.masm.store64(&slot, self.input(node, 1));
+        self.store_value_in_cell(&slot, self.input(node, 1));
         Ok(())
     }
 
-    /// A lexical environment of the compiled function's
-    /// `CreateLexicalEnvironment` with environment shape cache `shape_cache`
+    /// A declarative environment of the compiled function with layout `layout`
     /// (see `LexicalEnvironmentTemplateSnapshot`).
-    pub(super) fn emit_allocate_environment(
-        &mut self,
-        node: NodeId,
-        shape_cache: u32,
-        capacity: u32,
-    ) -> Result<(), CompileFailure> {
+    pub(super) fn emit_allocate_environment(&mut self, node: NodeId, layout: u32) -> Result<(), CompileFailure> {
         let template = self.snapshot[self.snapshot.executables[0].lexical_environment_templates]
-            .get(shape_cache as usize)
+            .get(layout as usize)
             .copied()
             .flatten()
             .ok_or(CompileFailure::CodeGeneration)?;
-        let (entry, resume) = self.defer_allocation(node, AllocationCall::Environment(shape_cache, capacity));
+        let (entry, resume) = self.defer_allocation(node, AllocationCall::Environment(layout));
         // NB: The fallback to the runtime call takes no temps, but the lowering declares them for the fast path.
         let (environment, temp) = (self.temp(node, 0), self.temp(node, 1));
         let template_bytes = 8 * template.words.len() as u64;
@@ -581,9 +553,9 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         )?;
         self.emit_constant_fields(environment, temp, &mut fields)?;
         self.spare_fields = fields;
-        if template.inline_binding_values {
+        if template.inline_values_offset != 0 {
             self.masm
-                .load_effective_address(temp, &Address::new(environment, super::checked_i32(template_bytes)?));
+                .load_effective_address(temp, &Address::new(environment, template.inline_values_offset as i32));
             self.masm
                 .store64(&at(environment, template.binding_values_offset), temp);
         } else {

@@ -10,7 +10,7 @@
 #include <LibUnicode/Segmenter.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Text.h>
-#include <LibWeb/Layout/Box.h>
+#include <LibWeb/Layout/Node.h>
 
 namespace Web::DOM {
 
@@ -54,26 +54,6 @@ RustFFI::TextCore& Text::ensure_text_core()
     return static_cast<RareData&>(ensure_rare_data()).text_core;
 }
 
-Optional<size_t> Text::max_length() const
-{
-    auto const* core = text_core();
-    if (!core || core->max_length == RustFFI::TEXT_NO_MAX_LENGTH)
-        return {};
-    return core->max_length;
-}
-
-void Text::set_max_length(Optional<size_t> max_length)
-{
-    VERIFY(!max_length.has_value() || *max_length < RustFFI::TEXT_NO_MAX_LENGTH);
-    if (!max_length.has_value()) {
-        // NB: A Text node without rare data has no maximum length.
-        if (text_core())
-            ensure_text_core().max_length = RustFFI::TEXT_NO_MAX_LENGTH;
-        return;
-    }
-    ensure_text_core().max_length = static_cast<u32>(*max_length);
-}
-
 Element* Text::assigned_slot_in_core() const
 {
     auto const* core = text_core();
@@ -112,31 +92,6 @@ Text::Text(VtableProbe probe)
 GC::Ref<Text> Text::create(Document& document, Utf16String data)
 {
     return static_cast<Text&>(*RustFFI::rust_dom_create_text(&document, move(data).into_raw()));
-}
-
-// https://dom.spec.whatwg.org/#dom-text-splittext
-// https://dom.spec.whatwg.org/#concept-text-split
-WebIDL::ExceptionOr<GC::Ref<Text>> Text::split_text(size_t offset)
-{
-    // 1. Let length be node’s length.
-    auto length = this->length();
-
-    // 2. If offset is greater than length, then throw an "IndexSizeError" DOMException.
-    if (offset > length)
-        return WebIDL::IndexSizeError::create("Split offset is greater than length"_utf16);
-
-    // 3. Let count be length minus offset.
-    // 4. Let new data be the result of substringing data with node node, offset offset, and count count.
-    // 5. Let new node be a new Text node, with the same node document as node. Set new node’s data to new data.
-    // 6. Let parent be node’s parent.
-    // 7. If parent is not null, then:
-    // 8. Replace data with node node, offset offset, count count, and data the empty string.
-    // 9. Return new node.
-    // NB: libweb_rust runs these steps, see Rust/src/dom/character_data.rs.
-    GC::Ptr<Text> new_node = static_cast<Text*>(RustFFI::rust_dom_split_text(this, offset));
-    if (!new_node)
-        return WebIDL::IndexSizeError::create("Replacement offset out of range."_utf16);
-    return GC::Ref { *new_node };
 }
 
 void Text::set_style_node_id(CSS::StyleNodeID style_node_id)

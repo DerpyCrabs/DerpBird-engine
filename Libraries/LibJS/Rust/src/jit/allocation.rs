@@ -8,9 +8,8 @@
 //! its siblings), and the runtime functions it calls when it cannot: plain objects in their size classes, arrays with
 //! packed elements in ValueStorage cells, rope strings and the function objects of closures.
 //!
-//! JIT code pops the local free lists of the heap's allocators inline, the same way the heap itself allocates (see
-//! gc_heap_allocator_local_free_list()). The contract's `allocator` of a size class is the address of the head of its
-//! local free list, so its `local_free_list_offset` is 0.
+//! JIT code takes local free cells inline the same way the heap itself allocates. The contract's
+//! `allocator` is the address returned by gc_heap_allocator_local_free_list().
 
 use core::ptr::NonNull;
 
@@ -27,7 +26,6 @@ use crate::bytecode::executable::Executable;
 use crate::gc::class::{Extends, GcCell, class_of};
 use crate::gc::defer_gc::{DeferGc, Deferred};
 use crate::gc::visitor::{SlotKind, record_cell_slots};
-use crate::interpreter::slow_paths::bindings::create_lexical_environment;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::{CellHeader, Gc};
 use crate::layout::environment::{DeclarativeEnvironment, Environment, PrivateEnvironment};
@@ -38,6 +36,7 @@ use crate::layout::primitive_string::PrimitiveString;
 use crate::layout::realm::Realm;
 use crate::layout::shape::Shape;
 use crate::layout::value::Value;
+use crate::runtime::abstract_operations::MAX_JS_STRING_LENGTH;
 use crate::runtime::array::Array;
 use crate::runtime::completion::Must;
 use crate::runtime::declarative_environment::{DECLARATIVE_ENVIRONMENT_CELL_SIZES, inline_binding_size_class};
@@ -51,14 +50,14 @@ use crate::runtime::object::{
 use crate::runtime::primitive_string::{
     ROPE_STRING_LHS_OFFSET, ROPE_STRING_MIN_LENGTH, ROPE_STRING_RHS_OFFSET, RopeString,
 };
-use crate::runtime::shared_function_instance_data::{ClosureCount, FunctionKind, SharedFunctionInstanceData, ThisMode};
+use crate::runtime::shared_function_instance_data::{ClosureCount, FunctionKind, SharedFunctionInstanceData};
 use crate::runtime::value_storage::{self, SIZE_CLASS_CAPACITIES, VALUES_OFFSET};
 
 fn size(size: usize) -> u32 {
     u32::try_from(size).expect("cells are smaller than 4 GiB")
 }
 
-fn address(local_free_list: Option<NonNull<*mut core::ffi::c_void>>) -> u64 {
+fn address(local_free_list: Option<NonNull<core::ffi::c_void>>) -> u64 {
     local_free_list.map_or(0, |list| list.as_ptr() as u64)
 }
 
@@ -152,12 +151,9 @@ pub fn allocation_infos<'d>(
         heap_allocated_bytes_offset: heap_offset(inline.allocated_bytes_since_last_gc),
         heap_threshold_offset: heap_offset(inline.gc_bytes_threshold),
         heap_total_allocated_bytes_offset: heap_offset(inline.total_allocated_bytes),
-        local_free_list_offset: 0,
-        freelist_next_offset: offset(inline.free_cell_next_offset),
-        freelist_link_mask: u32::try_from(inline.free_cell_link_mask).expect("links are offsets within a block"),
         local_cursor_offset: offset(inline.local_cursor_offset),
         local_end_offset: offset(inline.local_end_offset),
-        local_cell_size_offset: offset(inline.local_cell_size_offset),
+        local_stride_offset: offset(inline.local_stride_offset),
         template: object_image.words,
         template_slots: object_image.slots,
         shape_offset: offset(core::mem::offset_of!(Object, shape)),
@@ -226,7 +222,8 @@ pub fn allocation_infos<'d>(
         rhs_offset: offset(ROPE_STRING_RHS_OFFSET),
         length_offset: offset(core::mem::offset_of!(PrimitiveString, length_in_utf16_code_units)),
         min_length: ROPE_STRING_MIN_LENGTH,
-        slow_path: jit_function_address!(libjs_jit_create_rope_string),
+        max_length: MAX_JS_STRING_LENGTH,
+        slow_path: jit_function_address!(libjs_jit_concatenate_strings),
     };
 
     let function = FunctionAllocationInfo {
@@ -283,10 +280,7 @@ fn function_environment_size_class(has_function_fields: bool, binding_count: usi
 
 /// The local free list function environments of a size class (see `function_environment_size_class()`) come from,
 /// and the size of their cells, if the heap gives the address of the list.
-fn function_environment_size_class_allocator(
-    vm: &Vm,
-    size_class: usize,
-) -> Option<(NonNull<*mut core::ffi::c_void>, u32)> {
+fn function_environment_size_class_allocator(vm: &Vm, size_class: usize) -> Option<(NonNull<core::ffi::c_void>, u32)> {
     let heap = vm.heap();
     if size_class >= DECLARATIVE_CALL_ENVIRONMENT_SIZE_CLASSES {
         let size_class = size_class - DECLARATIVE_CALL_ENVIRONMENT_SIZE_CLASSES;
@@ -316,7 +310,7 @@ fn function_environment_allocator(
     vm: &Vm,
     has_function_fields: bool,
     binding_count: usize,
-) -> Option<(NonNull<*mut core::ffi::c_void>, u32)> {
+) -> Option<(NonNull<core::ffi::c_void>, u32)> {
     function_environment_size_class_allocator(vm, function_environment_size_class(has_function_fields, binding_count)?)
 }
 
@@ -383,7 +377,7 @@ pub fn make_call_environment_template(vm: &Vm, function: Gc<EcmascriptFunctionOb
     let has_inline_binding_values = binding_count != 0;
     if !environment.rare_data.is_null()
         || environment.binding_values_are_inline() != has_inline_binding_values
-        || environment.binding_count.get() != 0
+        || environment.binding_count.get() as usize != binding_count
         || (has_inline_binding_values && environment.shape.get().is_none())
     {
         return;
@@ -393,16 +387,20 @@ pub fn make_call_environment_template(vm: &Vm, function: Gc<EcmascriptFunctionOb
     } else {
         size_of::<DeclarativeEnvironment>()
     };
+    // A one past the last slot tells the shared call stub when to stop.
+    let initial_values =
+        (1u32 << binding_count) | environment.shape.get().map_or(0, |shape| shape.inline_undefined_mask);
     let mut template = CallEnvironmentTemplate {
+        initial_values,
         header: CellHeader::for_class(CallEnvironmentTemplate::CLASS),
         size_class: size_class as u64,
         cell_size: u64::from(cell_size),
         binding_values_offset: if has_inline_binding_values {
-            cell_bytes as u64
+            offset(cell_bytes)
         } else {
             0
         },
-        binds_this: u64::from(function.uses_this() && function.this_mode() != ThisMode::Lexical),
+        binds_this: u64::from(function.uses_this()),
         has_function_fields: u64::from(has_function_fields),
         words: [0; FUNCTION_ENVIRONMENT_WORDS],
     };
@@ -451,7 +449,7 @@ pub fn function_environment_template(
         .inline_call_environment(vm, None)?
         .downcast::<DeclarativeEnvironment>()?;
     // NB: Calls that bind `this` store it in the environment, as resolve_and_bind_this() does.
-    let binds_this = has_function_fields && function.uses_this() && function.this_mode() != ThisMode::Lexical;
+    let binds_this = has_function_fields && function.uses_this();
     if binds_this {
         sample
             .downcast::<FunctionEnvironment>()?
@@ -465,15 +463,12 @@ pub fn function_environment_template(
     if shape.is_none() && binding_count != 0 {
         return None;
     }
-    let image = cell_image(
-        snapshot,
-        sample,
-        if has_function_fields {
-            size_of::<FunctionEnvironment>()
-        } else {
-            size_of::<DeclarativeEnvironment>()
-        },
-    )?;
+    let header_size = if has_function_fields {
+        size_of::<FunctionEnvironment>()
+    } else {
+        size_of::<DeclarativeEnvironment>()
+    };
+    let image = cell_image(snapshot, sample, header_size + binding_count * size_of::<Value>())?;
     let cells = snapshot.begin();
     if let Some(shape) = shape {
         snapshot.push(cell(header_of(shape)));
@@ -488,7 +483,7 @@ pub fn function_environment_template(
         cell_size,
         words: image.words,
         slots: image.slots,
-        inline_binding_values: binding_count != 0,
+        inline_values_offset: if binding_count != 0 { offset(header_size) } else { 0 },
         binding_values_offset: offset(core::mem::offset_of!(DeclarativeEnvironment, binding_values)),
         binds_this,
         this_value_offset: offset(FUNCTION_ENVIRONMENT_THIS_VALUE_OFFSET),
@@ -496,9 +491,9 @@ pub fn function_environment_template(
     })
 }
 
-/// The templates of the lexical environments the `CreateLexicalEnvironment` instructions of `executable` create (see
-/// `LexicalEnvironmentTemplateSnapshot`), indexed by environment shape cache, for the caches that have their final
-/// shape. This allocates samples, so it may collect garbage. The templates refer to their shapes, which `cell` gets.
+/// Allocation templates for the lexical and variable environments of `executable` that fit in a cell,
+/// indexed by layout. This allocates samples, so it may collect garbage. The templates refer to their
+/// shapes, which `cell` gets.
 pub fn lexical_environment_templates(
     vm: &Vm,
     executable: Gc<Executable>,
@@ -508,10 +503,9 @@ pub fn lexical_environment_templates(
 ) -> List<Option<LexicalEnvironmentTemplateSnapshot>> {
     let heap = vm.heap();
     let templates = snapshot.begin();
-    for index in 0..executable.environment_shape_cache_count() {
+    for index in 0..executable.environment_shape_count() {
         let template = (|| {
-            let cache = executable.environment_shape_cache(index);
-            let shape = cache.shape();
+            let shape = executable.environment_shape(index);
             let binding_count = shape.map_or(0, |shape| shape.size());
             let (allocator, cell_size) = match inline_binding_size_class(binding_count) {
                 Some(size_class) => {
@@ -525,24 +519,26 @@ pub fn lexical_environment_templates(
                 ),
                 None => return None,
             };
-            let sample = create_lexical_environment(
-                vm,
-                realm.global_environment().upcast(),
-                cache,
-                u32::try_from(binding_count).ok()?,
-                false,
-            );
+            let sample =
+                DeclarativeEnvironment::create_with_shape(vm, Some(realm.global_environment().upcast()), shape);
             if !sample.rare_data.is_null() || sample.binding_values_are_inline() != (binding_count != 0) {
                 return None;
             }
-            let image = cell_image(snapshot, sample, size_of::<DeclarativeEnvironment>())?;
+            let image = cell_image(
+                snapshot,
+                sample,
+                size_of::<DeclarativeEnvironment>() + binding_count * size_of::<Value>(),
+            )?;
             Some(LexicalEnvironmentTemplateSnapshot {
                 allocator: allocator.as_ptr() as u64,
                 cell_size,
                 words: image.words,
                 slots: image.slots,
-                binding_count: u32::try_from(binding_count).ok()?,
-                inline_binding_values: binding_count != 0,
+                inline_values_offset: if binding_count != 0 {
+                    offset(size_of::<DeclarativeEnvironment>())
+                } else {
+                    0
+                },
                 binding_values_offset: offset(core::mem::offset_of!(DeclarativeEnvironment, binding_values)),
                 outer_offset: offset(core::mem::offset_of!(Environment, outer)),
                 shape: shape.map(|shape| cell(header_of(shape))),
@@ -553,8 +549,7 @@ pub fn lexical_environment_templates(
     snapshot.end(templates)
 }
 
-/// `Environment* libjs_jit_create_lexical_environment(VM*, Environment* parent, Executable*, u32 shape_cache, u32
-/// capacity)`: what CreateLexicalEnvironment without a catch environment creates, for JIT code.
+/// `Environment* libjs_jit_create_lexical_environment(VM*, Environment* parent, Executable*, u32 layout)`: allocates a declarative environment for JIT code.
 ///
 /// JIT code calls this with its VM, a live parent environment and the executable of its frame.
 #[jit_abi]
@@ -562,17 +557,9 @@ pub extern "C" fn libjs_jit_create_lexical_environment(
     vm: &Vm,
     parent: Gc<Environment>,
     executable: Gc<Executable>,
-    shape_cache: u32,
-    capacity: u32,
+    layout: u32,
 ) -> *mut DeclarativeEnvironment {
-    create_lexical_environment(
-        vm,
-        parent,
-        executable.environment_shape_cache(shape_cache),
-        capacity,
-        false,
-    )
-    .as_ptr()
+    DeclarativeEnvironment::create_with_shape(vm, Some(parent), executable.environment_shape(layout)).as_ptr()
 }
 
 /// The sample of each closure template with its words, by shared function data index.
@@ -673,18 +660,17 @@ pub extern "C" fn libjs_jit_allocate_object(vm: &Vm, shape: Gc<Shape>, reserve: 
     Object::create_with_premade_shape_and_reserve(vm, shape, reserve).as_ptr()
 }
 
-/// `PrimitiveString* libjs_jit_create_rope_string(VM*, PrimitiveString* lhs, PrimitiveString* rhs)`: the rope string of
+/// `PrimitiveString* libjs_jit_concatenate_strings(VM*, PrimitiveString* lhs, PrimitiveString* rhs)`: the concatenation of
 /// `lhs` and `rhs`.
 ///
-/// JIT code calls this with its VM and live non-empty strings, whose lengths add up to at least `ROPE_STRING_MIN_LENGTH`
-/// and less than `u32::MAX`.
+/// JIT code calls this with its VM and live non-empty strings, whose lengths add up to at most `MAX_JS_STRING_LENGTH`.
 #[jit_abi]
-pub extern "C" fn libjs_jit_create_rope_string(
+pub extern "C" fn libjs_jit_concatenate_strings(
     vm: &Vm,
     lhs: Gc<PrimitiveString>,
     rhs: Gc<PrimitiveString>,
 ) -> *mut PrimitiveString {
-    PrimitiveString::create_rope(vm, lhs, rhs).as_ptr()
+    PrimitiveString::concatenate_non_empty(vm, lhs, rhs).as_ptr()
 }
 
 /// `Array* libjs_jit_allocate_array(VM*, u32 count)`: an array of the running realm with `count` packed undefined

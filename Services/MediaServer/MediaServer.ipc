@@ -2,28 +2,17 @@
 #include <LibAudio/PlaybackGroupId.h>
 #include <LibCore/AnonymousBuffer.h>
 #include <LibGfx/Size.h>
-#include <LibIPC/TransportHandle.h>
 #include <LibMediaCodecs/CodecID.h>
-#include <LibMediaCodecs/DecoderCapabilities.h>
-#include <LibMedia/MediaSourceExtensions/SourceBufferProcessor.h>
-#include <LibMedia/MediaSupport.h>
-#include <LibMedia/PlaybackMode.h>
-#include <LibMedia/SeekMode.h>
-#include <LibMedia/TimeRanges.h>
-#include <LibMedia/Track.h>
-#include <LibMedia/VideoSinkHandle.h>
+#include <LibMediaCodecs/VideoFrameMetadata.h>
 
 endpoint MediaServer
 {
-
-    connect_new_client() => (Optional<IPC::TransportHandle> handle, int client_id)
-    video_decoder_server_connection_ready(u64 request_id, Optional<IPC::TransportHandle> handle) =|
-    connect_video_presentation_channel(int client_id, IPC::TransportHandle handle) =|
-
     request_file_media_support(u64 request_id, String type, String subtype, Optional<String> codecs_parameter) =|
     request_decoder_capabilities(u64 request_id, String codecs_parameter) =|
 
     decode_audio_data(u64 request_id, Core::AnonymousBuffer data, u32 output_sample_rate) =|
+    // The coded frames that start the first video track of a whole media file, for a renderer's tests.
+    demux_video_frames(u64 request_id, Core::AnonymousBuffer media) =|
 
     create_media_stream(u64 stream_id) =|
     destroy_media_stream(u64 stream_id) =|
@@ -46,24 +35,46 @@ endpoint MediaServer
     set_audio_group(u64 session_id, Audio::PlaybackGroupId audio_group) =|
     set_duration(u64 session_id, AK::Duration duration) =|
     set_live_seekable_range(u64 session_id, Optional<Media::TimeRanges::Range> range) =|
-    set_audio_track_enabled(u64 session_id, u64 seek_request_id, Media::Track track, bool enabled, bool resume_ended_playback) =|
-    reserve_video_sink(u64 session_id, u64 seek_request_id, Media::Track track, Media::VideoSinkHandle handle, bool resume_ended_playback) =|
+    set_audio_track_enabled(u64 session_id, u64 seek_request_id, u64 track_identifier, bool enabled, bool resume_ended_playback) =|
+    reserve_video_sink(u64 session_id, u64 seek_request_id, u64 track_identifier, Media::VideoSinkHandle handle, bool resume_ended_playback) =|
     disable_video_sink(u64 session_id, u64 seek_request_id, Media::VideoSinkHandle handle) =|
     set_video_sink_ticking(u64 session_id, Media::VideoSinkHandle handle, bool ticking) =|
 
-    // A live source is one track of media that the renderer provides as it is produced. Its audio is interleaved
-    // 32-bit float PCM.
-    add_live_audio_source(u64 session_id, u64 source_id, u32 sample_rate, u8 channel_count, Utf16String label) =|
+    // A live source is one track of a playback.
     add_live_video_source(u64 session_id, u64 source_id, Utf16String label) =|
-    // Media plays at a fixed delay after it was captured. Audio's capture time is that of its first frame.
-    add_to_live_audio_source(u64 session_id, u64 source_id, MonotonicTime captured_at, ByteBuffer interleaved_samples) =|
+    // Media plays at a fixed delay after it was captured.
     add_to_live_video_source(u64 session_id, u64 source_id, Media::CodecID codec_id, bool is_keyframe, MonotonicTime captured_at, ByteBuffer data) =|
+    // Play raw video from the latest picture on.
+    play_live_picture_source(u64 session_id, u64 source_id, u64 picture_source_id) =|
     // The source's track plays out what it has been given, and then has reached its end.
     end_live_source(u64 session_id, u64 source_id) =|
     // A disabled video source shows black instead of what it is given.
     set_live_source_enabled(u64 session_id, u64 source_id, bool enabled, Optional<Gfx::IntSize> picture_size) =|
     // Takes the source's track out of playback, and forgets the source.
     remove_live_source(u64 session_id, u64 seek_request_id, u64 source_id) =|
+
+    // A track supplies interleaved float PCM once, in the producer's format. Its time counts dropped samples too.
+    create_live_audio_source(u64 audio_source_id) =|
+    destroy_live_audio_source(u64 audio_source_id) =|
+    add_samples_to_live_audio_source(u64 audio_source_id, MonotonicTime captured_at, i64 start_time_ns, u32 sample_rate, u8 channel_count, ByteBuffer interleaved_samples) =|
+    // The playback learns whether the source was available through live_source_added or live_source_failed.
+    play_live_audio_source(u64 session_id, u64 source_id, u64 audio_source_id, u32 sample_rate, u8 channel_count, Utf16String label) =|
+
+    // A picture source keeps the latest picture of a camera or canvas.
+    create_live_picture_source(u64 picture_source_id) =|
+    destroy_live_picture_source(u64 picture_source_id) =|
+    // The server copies the planes and answers with live_video_picture_taken.
+    add_picture_to_live_picture_source(u64 picture_source_id, u64 picture_id, MonotonicTime captured_at, Media::VideoFrameMetadata metadata, Core::AnonymousBuffer pixels) =|
+
+    create_audio_encoder(u64 encoder_id, Media::CodecID codec_id, u64 audio_source_id) =|
+    destroy_audio_encoder(u64 encoder_id) =|
+    audio_frame_taken(u64 encoder_id) =|
+
+    // Each encoder takes the latest picture when it is ready for another.
+    create_video_encoder(u64 encoder_id, Media::CodecID codec_id, u64 picture_source_id) =|
+    destroy_video_encoder(u64 encoder_id) =|
+    // Encode the latest picture even if it has already been encoded.
+    request_video_encoder_keyframe(u64 encoder_id) =|
 
     create_source_buffer(u64 session_id, u64 source_buffer_id) =|
     destroy_source_buffer(u64 session_id, u64 source_buffer_id) =|

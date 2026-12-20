@@ -172,6 +172,7 @@ static constexpr unsigned read_only_open_flags = [] {
 #define IF_DEFINED_madvise(if_defined, if_not_defined) if_defined
 #define IF_DEFINED_membarrier(if_defined, if_not_defined) if_defined
 #define IF_DEFINED_memfd_create(if_defined, if_not_defined) if_defined
+#define IF_DEFINED_mincore(if_defined, if_not_defined) if_defined
 #define IF_DEFINED_mkdir(if_defined, if_not_defined) if_defined
 #define IF_DEFINED_mkdirat(if_defined, if_not_defined) if_defined
 #define IF_DEFINED_mmap(if_defined, if_not_defined) if_defined
@@ -376,6 +377,10 @@ static constexpr unsigned read_only_open_flags = [] {
 #ifndef __NR_memfd_create
 #    undef IF_DEFINED_memfd_create
 #    define IF_DEFINED_memfd_create(if_defined, if_not_defined) if_not_defined
+#endif
+#ifndef __NR_mincore
+#    undef IF_DEFINED_mincore
+#    define IF_DEFINED_mincore(if_defined, if_not_defined) if_not_defined
 #endif
 #ifndef __NR_mkdir
 #    undef IF_DEFINED_mkdir
@@ -891,6 +896,9 @@ static char const* syscall_name(long syscall_number)
 #endif
 #ifdef __NR_memfd_create
         CASE_SYSCALL_NAME(memfd_create);
+#endif
+#ifdef __NR_mincore
+        CASE_SYSCALL_NAME(mincore);
 #endif
 #ifdef __NR_mkdir
         CASE_SYSCALL_NAME(mkdir);
@@ -2521,6 +2529,24 @@ void SeccompPolicy::refuse_writable_file_opens()
 #endif
 }
 
+void SeccompPolicy::refuse_executable_mappings()
+{
+    append(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_mmap, 0, 5));
+    append(SECCOMP_LOAD_ARGUMENT(2));
+    append(BPF_STMT(BPF_ALU | BPF_AND | BPF_K, PROT_EXEC));
+    append(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, 0));
+    append(SECCOMP_ERRNO(EPERM));
+    append(SECCOMP_LOAD_SYSCALL_NR);
+#ifdef __NR_mmap2
+    append(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_mmap2, 0, 5));
+    append(SECCOMP_LOAD_ARGUMENT(2));
+    append(BPF_STMT(BPF_ALU | BPF_AND | BPF_K, PROT_EXEC));
+    append(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, 0));
+    append(SECCOMP_ERRNO(EPERM));
+    append(SECCOMP_LOAD_SYSCALL_NR);
+#endif
+}
+
 // NB: Seccomp cannot follow the sockaddr pointer that connect() is given, and Landlock does not
 //     mediate UNIX socket connections, so neither mechanism can restrict which endpoint a process
 //     reaches. The domain argument of socket() is the only part of this the kernel lets us filter,
@@ -2904,6 +2930,9 @@ void SeccompPolicy::allow_gpu_device_operations()
     append(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_get_mempolicy, 0, 1));
     append(SECCOMP_ALLOW);
 #endif
+
+    // EGL loaders call mincore() to check that a native display pointer is mapped before they dereference it.
+    SECCOMP_APPEND_ALLOW_SYSCALL_IF_DEFINED(*this, mincore);
 
 #ifdef __NR_kcmp
     append(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_kcmp, 0, 1));

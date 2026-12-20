@@ -8,12 +8,13 @@ use crate::cow_column::{CowColumn, CowVec, RowMut};
 use crate::layout::LayoutNodeArena;
 use crate::layout::fragment_tree;
 use crate::layout::node_data::{NodeFlag, NodeSlotId};
+use crate::painting::fragment_ownership::FragmentOwnershipFilter;
 use crate::painting::node_painting;
 use crate::painting::paint_read::{GeometryRead, PaintRead};
 use crate::painting::paintable_data::*;
 use crate::painting::published_frame::PublishedRows;
 use crate::painting::record::change_ticks::{PaintChangeStamps, PaintGenerations, RowPaintChange};
-use crate::painting::stacking_context::entries::{StackingContextEntryColumn, drop_table};
+use crate::painting::stacking_context::entries::StackingContextEntryColumn;
 use crate::painting::visual_context::dirty::{RemovedBoxBlocks, VisualContextBoxDirtyKind, VisualContextUpdateScope};
 use crate::painting::visual_context::{
     BoxVisualContextNodeHandles, EMPTY_BOX_VISUAL_CONTEXT_NODE_HANDLES, PaintableVisualContextRecord,
@@ -21,7 +22,6 @@ use crate::painting::visual_context::{
 };
 use smallvec::{SmallVec, smallvec};
 use std::cell::RefCell;
-use std::ffi::c_void;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
@@ -101,16 +101,57 @@ mod tests {
         arena.write_shape(root).set_kind(NodeKind::BlockContainer);
         arena.populate_paintable_row(root);
         arena.paintable_rows_mut().paintable_data_mut(node).containing_block = root;
-        let mut content = InlineContent {
-            inline_box_pieces: vec![InlineBoxPieceRecord {
-                node,
-                border_box_rect: rect.into(),
-                ..InlineBoxPieceRecord::default()
-            }],
-            ..InlineContent::default()
-        };
+        let mut content = InlineContent::default();
+        content.inline_box_pieces = Box::new([InlineBoxPieceRecord {
+            node,
+            border_box_rect: rect.into(),
+            ..InlineBoxPieceRecord::default()
+        }]);
         content.index_inline_boxes();
         arena.committed_side_data_mut(root).inline_content = Some(Arc::new(content));
+    }
+
+    #[test]
+    fn a_repopulated_row_starts_without_paint_data_from_the_previous_box() {
+        let mut arena = LayoutNodeArena::new();
+        let node = arena.allocate_for_test().slot;
+        arena
+            .write_shape(node)
+            .set_kind(crate::layout::node_data::NodeKind::BlockContainer);
+        arena.populate_paintable_row(node);
+        arena.committed_side_data_mut(node).containing_block_fragment = 3;
+        arena.ensure_stacking_context_entries_for_root(node);
+        assert!(arena.stacking_context_entries(node).is_some());
+
+        arena.clear_committed_box(node);
+        arena.populate_paintable_row(node);
+        assert!(arena.committed_side_data(node) == &CommittedSideData::default());
+        assert!(arena.stacking_context_entries(node).is_none());
+    }
+
+    #[test]
+    fn only_a_recommitted_box_keeps_its_previous_fragment_filter() {
+        let mut arena = LayoutNodeArena::new();
+        let node = arena.allocate_for_test().slot;
+        arena
+            .write_shape(node)
+            .set_kind(crate::layout::node_data::NodeKind::BlockContainer);
+        arena.populate_paintable_row(node);
+        let filter = Arc::new(FragmentOwnershipFilter::default());
+        arena.committed_side_data_mut(node).fragment_ownership = Some(filter.clone());
+        arena.paintable_rows_mut().begin_paintable_row_recommit(node);
+        assert!(arena.committed_side_data(node).fragment_ownership.is_none());
+        assert!(Arc::ptr_eq(
+            &arena.take_previous_fragment_ownership(node).unwrap(),
+            &filter
+        ));
+        assert!(arena.take_previous_fragment_ownership(node).is_none());
+
+        arena.committed_side_data_mut(node).fragment_ownership = Some(filter);
+        arena.paintable_rows_mut().begin_paintable_row_recommit(node);
+        arena.clear_committed_box(node);
+        arena.populate_paintable_row(node);
+        assert!(arena.take_previous_fragment_ownership(node).is_none());
     }
 
     #[test]
@@ -139,31 +180,6 @@ mod tests {
         let rows = arena.paintable_rows();
         assert_eq!(paintable_geometry::scrollable_overflow_rect(&rows, node), Some(rect));
         assert!(!paintable_geometry::has_scrollable_overflow(&rows, node));
-    }
-}
-
-/// How the document's chrome state hears that a row was reset.
-pub(crate) type ChromeStateCallback = (
-    *mut c_void,
-    unsafe extern "C" fn(*mut c_void, NodeSlotId, PaintableRowResetKind),
-);
-
-#[derive(Clone, Copy)]
-pub(crate) struct PaintableRowReset {
-    slot: NodeSlotId,
-    kind: PaintableRowResetKind,
-}
-
-impl PaintableRowReset {
-    /// Tells the document's chrome state, if it listens, that the row was reset.
-    pub(crate) fn tell(self, main_thread: &crate::stage::MainThread) {
-        let callback = main_thread
-            .host_tables()
-            .and_then(|host_tables| host_tables.chrome_state_callback.get());
-        if let Some((context, callback)) = callback {
-            // SAFETY: Registration and unregistration keep the callback context live.
-            unsafe { callback(context, self.slot, self.kind) };
-        }
     }
 }
 
@@ -199,13 +215,36 @@ impl PartialEq for CommittedFragmentLinkSlot {
 // for, so a slot that has been recycled since answers for the new row and not the old one.
 #[derive(Clone, Default)]
 pub(crate) struct UniqueNodeIdColumn {
-    ids: crate::fork_vec::ForkVec<(NodeSlotId, i64)>,
+    ids: crate::fork_vec::ForkVec<StampedUniqueNodeId>,
+}
+
+/// OPTIMIZATION: The id is held as two halves, so an entry packs into 12 bytes, not 16.
+#[derive(Clone, Copy, Default)]
+struct StampedUniqueNodeId {
+    stamped_for: NodeSlotId,
+    id: [u32; 2],
+}
+
+const _: () = assert!(std::mem::size_of::<StampedUniqueNodeId>() == 12);
+
+impl StampedUniqueNodeId {
+    fn new(stamped_for: NodeSlotId, id: i64) -> Self {
+        let id = id as u64;
+        Self {
+            stamped_for,
+            id: [id as u32, (id >> 32) as u32],
+        }
+    }
+
+    fn id(self) -> i64 {
+        (u64::from(self.id[0]) | (u64::from(self.id[1]) << 32)) as i64
+    }
 }
 
 impl UniqueNodeIdColumn {
     pub(crate) fn id(&self, slot: NodeSlotId) -> i64 {
         match self.ids.get(slot.slot_index() as usize) {
-            Some(&(stamped_for, id)) if !slot.is_invalid() && stamped_for == slot => id,
+            Some(entry) if !slot.is_invalid() && entry.stamped_for == slot => entry.id(),
             _ => 0,
         }
     }
@@ -227,12 +266,12 @@ impl UniqueNodeIdColumn {
         // OPTIMIZATION: The column makes room for every chunk adopted with this one at once, and for no more.
         self.ids.reserve_for_len(end_slot_index);
         self.ids.resize_with_default(first_slot_index);
-        let block: Vec<(NodeSlotId, i64)> = ids
+        let block: Vec<StampedUniqueNodeId> = ids
             .iter()
             .enumerate()
             .map(|(offset, &id)| match id {
                 0 => Default::default(),
-                id => (NodeSlotId::new((first_slot_index + offset) as u32, generation), id),
+                id => StampedUniqueNodeId::new(NodeSlotId::new((first_slot_index + offset) as u32, generation), id),
             })
             .collect();
         self.ids.extend_from_slice(&block);
@@ -246,7 +285,7 @@ impl UniqueNodeIdColumn {
         if self.ids.len() <= index {
             self.ids.resize_with_default(index + 1);
         }
-        self.ids[index] = (slot, id);
+        self.ids[index] = StampedUniqueNodeId::new(slot, id);
     }
 }
 
@@ -261,8 +300,9 @@ pub(crate) struct PaintableRowStore {
     pub(crate) ink_overflow_audit_sequence: u64,
     pub(crate) ink_overflow_dirty: crate::fork_vec::ForkVec<bool>,
     pub(crate) ink_overflow_requests: Vec<NodeSlotId>,
-    /// In chunks a fork of the arena shares until either side writes one, so forking does not copy every row's.
-    side_data: CowVec<PaintableSideData, PAINTABLE_SLOTS_PER_CHUNK>,
+    /// Filters withdrawn during recommit, for comparison when assigning ownership again.
+    /// The column shares its empty chunks until a box with a filter recommits.
+    previous_fragment_ownership: CowVec<Option<Arc<FragmentOwnershipFilter>>, PAINTABLE_SLOTS_PER_CHUNK>,
     committed_side_data: CowColumn<CommittedSideData, PAINTABLE_SLOTS_PER_CHUNK>,
     pub(crate) paint_change_stamps: CowColumn<PaintChangeStamps, PAINTABLE_SLOTS_PER_CHUNK>,
     pub(crate) paint_generations: PaintGenerations,
@@ -326,15 +366,10 @@ impl Clone for PaintableRowsRef<'_> {
 pub(crate) trait PaintableRowsRead: PaintRead + Deref<Target = LayoutNodeArena> {}
 
 /// A row's paintable data, for writing. See [`RowMut`].
-pub(crate) type PaintableDataMut<'a> =
-    RowMut<&'a mut CowColumn<PaintableData, PAINTABLE_SLOTS_PER_CHUNK>, PaintableData, PAINTABLE_SLOTS_PER_CHUNK>;
+pub(crate) type PaintableDataMut<'a> = RowMut<'a, PaintableData, PAINTABLE_SLOTS_PER_CHUNK>;
 
 /// A row's committed side data, for writing. See [`RowMut`].
-pub(crate) type CommittedSideDataMut<'a> = RowMut<
-    &'a mut CowColumn<CommittedSideData, PAINTABLE_SLOTS_PER_CHUNK>,
-    CommittedSideData,
-    PAINTABLE_SLOTS_PER_CHUNK,
->;
+pub(crate) type CommittedSideDataMut<'a> = RowMut<'a, CommittedSideData, PAINTABLE_SLOTS_PER_CHUNK>;
 
 /// A view of the live rows that writes them, and the rest of the arena.
 pub(crate) trait PaintableRowsWrite: PaintableRowsRead + DerefMut<Target = LayoutNodeArena> {
@@ -404,17 +439,6 @@ where
             }
         }
     }
-
-    pub(crate) fn prepare_paintable_row_recommit_notification(&self, id: NodeSlotId) -> PaintableRowReset {
-        assert!(self.paintable_row_is_populated(id));
-        // The host hears which row is the viewport's here: a layout pass is under way, so it cannot read the rows.
-        let kind = if id == self.arena.bound_viewport_row() {
-            PaintableRowResetKind::ViewportRecommitted
-        } else {
-            PaintableRowResetKind::Recommitted
-        };
-        self.arena.prepare_paintable_row_reset(id, kind)
-    }
 }
 
 impl<Arena> PaintableRows<Arena>
@@ -473,11 +497,7 @@ where
             return;
         }
         let filter = self.arena.committed_side_data_mut(id).fragment_ownership.take();
-        if filter.is_some() {
-            self.arena
-                .paintable_side_data_mut(id)
-                .fragment_ownership_before_recommit = filter;
-        }
+        self.arena.paintable_rows.previous_fragment_ownership[id.slot_index() as usize] = filter;
     }
 }
 
@@ -528,8 +548,8 @@ impl PaintableRowStore {
         let first = first_slot / PAINTABLE_SLOTS_PER_CHUNK;
         for chunk in first..first + count / PAINTABLE_SLOTS_PER_CHUNK {
             self.rows.release_chunk_if_default(chunk);
-            self.side_data
-                .release_chunk_if_all(chunk, PaintableSideData::is_default);
+            self.previous_fragment_ownership
+                .release_chunk_if_all(chunk, Option::is_none);
             self.ink_overflow.release_chunk_if_default(chunk);
             self.committed_side_data.release_chunk_if_default(chunk);
             self.paint_change_stamps.release_chunk_if_default(chunk);
@@ -544,10 +564,12 @@ impl PaintableRowStore {
     pub(crate) fn report_memory(&self, report: &mut crate::layout::memory_report::LayoutMemoryReport) {
         use crate::layout::memory_report::LayoutMemoryOwner;
         let mut links = Vec::new();
-        let committed_links = self.committed_fragment_links.heap_size(&mut report.sizer, |slot, _| {
-            links.extend(slot.link.as_ref().map(|link| link.fragment.clone()));
-            slot.link.as_ref().map_or(0, |link| link.placement.heap_bytes())
-        });
+        let committed_links = self
+            .committed_fragment_links
+            .heap_size(&mut report.sizer, |slot, sizer| {
+                links.extend(slot.link.as_ref().map(|link| link.fragment.clone()));
+                slot.link.as_ref().map_or(0, |link| link.placement.heap_bytes(sizer))
+            });
         report.add(LayoutMemoryOwner::CommittedLinks, committed_links);
         for fragment in &links {
             report.add_fragment_tree(fragment);
@@ -556,10 +578,10 @@ impl PaintableRowStore {
         let rows = self.rows.heap_size(&mut report.sizer, |_, _| 0)
             + self.ink_overflow.heap_size(&mut report.sizer, |_, _| 0)
             + self.ink_overflow_dirty.row_bytes()
-            + self.side_data.heap_size(&mut report.sizer, |_, _| 0)
+            + self.previous_fragment_ownership.heap_size(&mut report.sizer, |_, _| 0)
             + self.committed_side_data.heap_size(&mut report.sizer, |row, _| {
                 contents.extend(row.inline_content.clone());
-                0
+                row.svg_filter_bounds.as_deref().map_or(0, size_of_val)
             })
             + self.paint_change_stamps.heap_size(&mut report.sizer, |_, _| 0)
             + self.stacking_context_entries.heap_size(&mut report.sizer, |_, _| 0)
@@ -641,15 +663,23 @@ impl PaintableRowStore {
         }
     }
 
+    pub(crate) fn committed_fragment_link(
+        &self,
+        layout_slot_index: u32,
+        layout_slot_generation: u8,
+    ) -> Option<&fragment_tree::FragmentLink> {
+        self.committed_fragment_links
+            .get(layout_slot_index as usize)
+            .and_then(|slot| slot.link_for(layout_slot_generation))
+    }
+
     pub(crate) fn committed_fragment_link_cloned(
         &self,
         layout_slot_index: u32,
         layout_slot_generation: u8,
     ) -> Option<fragment_tree::FragmentLink> {
-        self.committed_fragment_links
-            .get(layout_slot_index as usize)
-            .filter(|slot| slot.layout_slot_generation == layout_slot_generation)
-            .and_then(|slot| slot.link.clone())
+        self.committed_fragment_link(layout_slot_index, layout_slot_generation)
+            .cloned()
     }
 
     pub(crate) fn with_committed_fragment_link<R>(
@@ -658,12 +688,7 @@ impl PaintableRowStore {
         layout_slot_generation: u8,
         read: impl FnOnce(Option<&fragment_tree::FragmentLink>) -> R,
     ) -> R {
-        let slots = &self.committed_fragment_links;
-        read(
-            slots
-                .get(layout_slot_index as usize)
-                .and_then(|slot| slot.link_for(layout_slot_generation)),
-        )
+        read(self.committed_fragment_link(layout_slot_index, layout_slot_generation))
     }
 
     pub(crate) fn set_committed_fragment_link(
@@ -726,9 +751,7 @@ impl LayoutNodeArena {
             return;
         }
         let inputs = crate::painting::paint_order_plan::PaintOrderInputs::gather(&self.paintable_rows(), row);
-        if self.update_paint_order_inputs(row, inputs) {
-            self.note_paint_order_changed(row);
-        }
+        self.update_paint_order_inputs(row, inputs);
     }
 
     // A row whose ordering decisions changed is placed differently by its ancestors' plans and
@@ -774,8 +797,6 @@ impl LayoutNodeArena {
             nodes,
             paint_facts,
             rows: store.rows.publish(),
-            // Borrowed rather than reached through `&mut`, so a publication that a host read makes while
-            // a writer of the columns is still on the stack panics instead of racing it.
             fragment_links: store.committed_fragment_links.publish(),
             side_data: store.committed_side_data.publish(),
             stacking_context_entries: store.stacking_context_entries.publish(),
@@ -818,10 +839,6 @@ impl LayoutNodeArena {
             .with_committed_fragment_link(node.slot_index(), node.generation(), read)
     }
 
-    fn prepare_paintable_row_reset(&self, slot: NodeSlotId, kind: PaintableRowResetKind) -> PaintableRowReset {
-        PaintableRowReset { slot, kind }
-    }
-
     /// What the absolute rects memoized for the rows are valid for, which moves on with every write that moves a row.
     pub(crate) fn absolute_rect_memo_epoch(&self) -> u64 {
         self.paintable_rows.absolute_rect_memo_epoch
@@ -833,25 +850,32 @@ impl LayoutNodeArena {
     }
 
     pub(crate) fn paintable_row_count(&self) -> usize {
-        self.paintable_rows.side_data.len()
+        self.paintable_rows.previous_fragment_ownership.len()
     }
 
     pub(crate) fn populate_paintable_row(&mut self, layout_node: NodeSlotId) {
-        let overflow_style = self
-            .node_style_if_live(layout_node)
-            .map(crate::painting::scrollable_overflow::OverflowStyle::new);
         let store = &mut self.paintable_rows;
         let index = layout_node.slot_index() as usize;
-        store.rows.grow_to(index + 1);
-        store.visual_context_records.grow_to(index + 1);
-        store.committed_side_data.grow_to(index + 1);
-        store.visual_context_node_handles.grow_to(index + 1);
-        store.stacking_context_entries.grow_to(index + 1);
-        store.paint_change_stamps.grow_to(index + 1);
-        if store.side_data.len() <= index {
-            store.side_data.resize_with_default(index + 1);
+        // All six columns grow here in chunks of PAINTABLE_SLOTS_PER_CHUNK.
+        if index >= store.rows.len() {
+            store.rows.grow_to(index + 1);
+            store.visual_context_records.grow_to(index + 1);
+            store.committed_side_data.grow_to(index + 1);
+            store.visual_context_node_handles.grow_to(index + 1);
+            store.stacking_context_entries.grow_to(index + 1);
+            store.paint_change_stamps.grow_to(index + 1);
+        }
+        if store.previous_fragment_ownership.len() <= index {
+            store.previous_fragment_ownership.resize_with_default(index + 1);
         }
 
+        // Growing the columns gives us default rows. Reused slots are just as empty:
+        // reset_paintable_row clears them when the old box goes away.
+        debug_assert!(store.rows.get(index).is_some_and(|row| row.slot_generation == 0));
+        debug_assert!(store.committed_side_data.get(index) == Some(&CommittedSideData::default()));
+        debug_assert!(matches!(store.visual_context_records.get(index), Some(None)));
+        debug_assert!(matches!(store.visual_context_node_handles.get(index), Some(None)));
+        debug_assert!(matches!(store.stacking_context_entries.get(index), Some(None)));
         store.population_writes += 1;
         store.rows.set(
             index,
@@ -860,35 +884,35 @@ impl LayoutNodeArena {
                 ..PaintableData::default()
             },
         );
-        store.side_data[index] = PaintableSideData {
-            overflow_style,
-            ..Default::default()
-        };
-        store.committed_side_data.set(index, CommittedSideData::default());
         store.paint_change_stamps.set(
             index,
             PaintChangeStamps::of_a_row_new_to_the_document(store.paint_generations.generation_writes_stamp_with()),
         );
-        store.visual_context_records.set(index, None);
-        set_visual_context_node_handles(&mut store.visual_context_node_handles, index, None);
-        drop_table(&mut store.stacking_context_entries, index);
         if let Some(dirty) = self.paintable_rows.ink_overflow_dirty.get_mut(index) {
             *dirty = false;
         }
         self.request_ink_overflow_recalculation(layout_node);
-        self.note_hit_test_items_changed();
+        // commit_replacing() already invalidated hit testing for the whole commit.
         self.notify_committed_box_changed(layout_node);
     }
 
-    fn reset_paintable_row(&mut self, row_is_still_linked: bool, reset: PaintableRowReset) {
-        let id = reset.slot;
+    fn reset_paintable_row(&mut self, id: NodeSlotId) {
+        // A surviving box's absolute rect can depend on this row as its containing block.
+        self.clear_absolute_rect_memo();
         self.forget_ink_overflow_of_row_being_reset(id);
         self.note_hit_test_items_changed();
-        if row_is_still_linked {
-            // A cleared row is still linked, so the ancestor whose plans listed it is known now.
-            self.note_enclosing_paint_order_change(id);
-        }
-        if let Some((record, node_handles)) = self.take_paintable_visual_context_record(id) {
+        let index = id.slot_index() as usize;
+        let record = self
+            .paintable_rows
+            .visual_context_records
+            .replace(index, None)
+            .flatten();
+        let handles = self
+            .paintable_rows
+            .visual_context_node_handles
+            .replace(index, None)
+            .flatten();
+        if let Some(record) = record {
             self.withdraw_stacking_context_state_of_reset_row(id, Some(record.stacking_context));
             let former_paint_parent =
                 crate::painting::paint_order::paint_parent(&self.paintable_rows(), id).unwrap_or(NodeSlotId::INVALID);
@@ -901,30 +925,22 @@ impl LayoutNodeArena {
                 .dirty_boxes
                 .note_removed(RemovedBoxBlocks {
                     slot: id,
-                    node_handles,
+                    node_handles: handles,
                     former_paint_parent,
                 });
         } else {
             self.withdraw_stacking_context_state_of_reset_row(id, None);
             self.paint_state_mut().visual_context.dirty_boxes.forget_box(id);
         }
-        self.clear_absolute_rect_memo();
         let store = &mut self.paintable_rows;
-        let index = id.slot_index() as usize;
         store.population_writes += 1;
         store.rows.set(index, PaintableData::default());
         // OPTIMIZATION: A write copies the chunk a snapshot shares, and makes one where the column stores none.
-        if store.side_data.get(index).is_some_and(|row| !row.is_default()) {
-            store.side_data[index] = PaintableSideData::default();
+        if store.previous_fragment_ownership[index].is_some() {
+            store.previous_fragment_ownership[index] = None;
         }
         store.committed_side_data.set(index, CommittedSideData::default());
         store.paint_change_stamps.set(index, PaintChangeStamps::default());
-        store.visual_context_records.set(index, None);
-        set_visual_context_node_handles(&mut store.visual_context_node_handles, index, None);
-        drop_table(&mut store.stacking_context_entries, index);
-        if reset.kind == crate::painting::paintable_data::PaintableRowResetKind::Freed {
-            store.image_map_areas.forget(id);
-        }
         self.notify_committed_box_changed(id);
     }
 
@@ -954,31 +970,6 @@ impl LayoutNodeArena {
             .visual_context_records
             .get(id.slot_index() as usize)
             .and_then(Option::as_deref)
-    }
-
-    /// A row's visual context record and node handles, which the row no longer has.
-    pub(crate) fn take_paintable_visual_context_record(
-        &mut self,
-        id: NodeSlotId,
-    ) -> Option<(HeldVisualContextRecord, BoxVisualContextNodeHandles)> {
-        if !self.paintable_row_is_populated(id) {
-            return None;
-        }
-        let index = id.slot_index() as usize;
-        let record = self
-            .paintable_rows
-            .visual_context_records
-            .row_mut(index)
-            .and_then(|mut record| record.take())
-            .map(|record| *record)?;
-        let node_handles = self
-            .paintable_rows
-            .visual_context_node_handles
-            .row_mut(index)
-            .and_then(|mut handles| handles.take())
-            .map(Arc::unwrap_or_clone)
-            .unwrap_or_default();
-        Some((record, node_handles))
     }
 
     pub(crate) fn set_paintable_visual_context_record(
@@ -1013,9 +1004,7 @@ impl LayoutNodeArena {
             .visual_context_records
             .set(id.slot_index() as usize, Some(Box::new(record)));
         if let Some(inputs) = inputs {
-            if self.update_paint_order_inputs(id, inputs) {
-                self.note_paint_order_changed(id);
-            }
+            self.update_paint_order_inputs(id, inputs);
         } else {
             // Some resource paintables are first prepared outside a layout commit.
             self.refresh_paint_order_inputs(id);
@@ -1023,7 +1012,7 @@ impl LayoutNodeArena {
     }
 
     pub(crate) fn drop_all_visual_context_records(&mut self) {
-        let rows = self.paintable_rows.side_data.len();
+        let rows = self.paintable_rows.previous_fragment_ownership.len();
         let records = &mut self.paintable_rows.visual_context_records;
         for index in 0..rows {
             records.set(index, None);
@@ -1150,31 +1139,23 @@ impl LayoutNodeArena {
             .request_full_rebuild(scope);
     }
 
-    pub(crate) fn prepare_paintable_row_freed_reset(&self, layout_slot_index: u32) -> Option<PaintableRowReset> {
-        if layout_slot_index as usize >= self.paintable_row_count() {
-            return None;
+    pub(crate) fn free_paintable_row(&mut self, id: NodeSlotId) {
+        // An image can publish its map before layout populates its row.
+        self.paintable_rows.image_map_areas.forget(id);
+        if self.paintable_row_is_populated(id) {
+            self.reset_paintable_row(id);
         }
-        let generation = self.paintable_data_by_index(layout_slot_index).slot_generation;
-        if generation == 0 {
-            return None;
+    }
+
+    /// Clear a box's committed link and paintable row. Its caller invalidates any
+    /// ancestor whose geometry depends on the box.
+    pub(crate) fn clear_committed_box(&mut self, id: NodeSlotId) {
+        self.clear_committed_fragment_link(id);
+        if self.paintable_row_is_populated(id) {
+            // The row is still linked, so we can identify its enclosing paint order.
+            self.note_enclosing_paint_order_change(id);
+            self.reset_paintable_row(id);
         }
-        Some(self.prepare_paintable_row_reset(
-            NodeSlotId::new(layout_slot_index, generation),
-            PaintableRowResetKind::Freed,
-        ))
-    }
-
-    pub(crate) fn paintable_row_freed(&mut self, reset: PaintableRowReset) {
-        self.reset_paintable_row(false, reset);
-    }
-
-    pub(crate) fn prepare_paintable_row_cleared_reset(&self, layout_node: NodeSlotId) -> Option<PaintableRowReset> {
-        self.paintable_row_is_populated(layout_node)
-            .then(|| self.prepare_paintable_row_reset(layout_node, PaintableRowResetKind::Cleared))
-    }
-
-    pub(crate) fn paintable_row_cleared(&mut self, reset: PaintableRowReset) {
-        self.reset_paintable_row(true, reset);
     }
 
     pub(crate) fn paintable_row_is_populated(&self, id: NodeSlotId) -> bool {
@@ -1200,13 +1181,6 @@ impl LayoutNodeArena {
             "paintable arena read a stale or unused slot"
         );
         data
-    }
-
-    fn paintable_data_by_index(&self, index: u32) -> &PaintableData {
-        self.paintable_rows
-            .rows
-            .get(index as usize)
-            .expect("invalid paintable arena slot index")
     }
 
     pub(crate) fn transfer_fragments_to_replacement_node(
@@ -1256,6 +1230,7 @@ impl LayoutNodeArena {
             return false;
         }
         self.committed_side_data_mut(row).order_inputs = inputs;
+        self.note_paint_order_changed(row);
         true
     }
 
@@ -1274,14 +1249,15 @@ impl LayoutNodeArena {
             .expect("a populated row has side data")
     }
 
-    pub(crate) fn paintable_side_data(&self, id: NodeSlotId) -> &PaintableSideData {
-        debug_assert!(self.paintable_row_is_populated(id));
-        &self.paintable_rows.side_data[id.slot_index() as usize]
-    }
-
-    pub(crate) fn paintable_side_data_mut(&mut self, id: NodeSlotId) -> &mut PaintableSideData {
-        debug_assert!(self.paintable_row_is_populated(id));
-        &mut self.paintable_rows.side_data[id.slot_index() as usize]
+    /// Takes the filter a row was assigned or the one it held before its recommit.
+    pub(crate) fn take_previous_fragment_ownership(&mut self, id: NodeSlotId) -> Option<Arc<FragmentOwnershipFilter>> {
+        if self.committed_side_data(id).fragment_ownership.is_some() {
+            return self.committed_side_data_mut(id).fragment_ownership.take();
+        }
+        let index = id.slot_index() as usize;
+        let previous = &mut self.paintable_rows.previous_fragment_ownership;
+        previous[index].as_ref()?;
+        previous[index].take()
     }
 }
 

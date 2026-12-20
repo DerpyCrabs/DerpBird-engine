@@ -16,7 +16,6 @@ use std::fmt;
 
 use liburl_rust::url::{is_double_dot_path_segment, is_single_dot_path_segment, is_url_scheme_string};
 
-use super::extension_files::FileReader;
 use super::registry::{Extension, ResourceAccess, ResourceSource};
 
 /// Why an extension has no popup that the browser opens.
@@ -83,7 +82,12 @@ pub fn popup_url_path_of(manifest_path: &str) -> Result<String, PopupError> {
     if segments.is_empty() {
         return Err(PopupError::InvalidPath("names no file"));
     }
-    Ok(format!("/{}{suffix}", segments.join("/")))
+    let url_path = format!("/{}{suffix}", segments.join("/"));
+    // NB: Without its dot segments, a path such as "popup.html /." ends with a space that the URL parser drops.
+    if url_path.ends_with(' ') {
+        return Err(PopupError::InvalidPath("ends with a space"));
+    }
+    Ok(url_path)
 }
 
 /// The path of the extension URL of the extension's popup, if it has one that names a file of the extension.
@@ -96,6 +100,12 @@ pub fn popup_url_path(extension: &Extension) -> Result<String, PopupError> {
     else {
         return Err(PopupError::NoPopup);
     };
+    popup_file_url_path(extension, manifest_path)
+}
+
+/// The path of the extension URL of the popup that the path names, as the manifest or the action API gives it, if it
+/// names a file of the extension.
+pub fn popup_file_url_path(extension: &Extension, manifest_path: &str) -> Result<String, PopupError> {
     let url_path = popup_url_path_of(manifest_path)?;
     let file_path = match url_path.find(['?', '#']) {
         Some(index) => &url_path[..index],
@@ -107,8 +117,7 @@ pub fn popup_url_path(extension: &Extension) -> Result<String, PopupError> {
         .locate_resource(file_path, ResourceAccess::All)
         .map_err(|_| PopupError::MissingFile)?;
     match located.source {
-        ResourceSource::File(FileReader::File(path)) if path.is_file() => Ok(url_path),
-        ResourceSource::File(FileReader::ArchiveEntry { .. }) => Ok(url_path),
+        ResourceSource::File(reader) if reader.is_file() => Ok(url_path),
         _ => Err(PopupError::MissingFile),
     }
 }
@@ -139,6 +148,8 @@ mod tests {
         };
         let (extension, _directory) = load(&manifest("popup/index.html?view=popup"), &["popup/index.html"]);
         assert_eq!(popup_url_path(&extension).unwrap(), "/popup/index.html?view=popup");
+        let (extension, _directory) = load(&manifest("popup.css"), &["popup.css"]);
+        assert_eq!(popup_url_path(&extension).unwrap(), "/popup.css");
         let (extension, _directory) = load(&manifest("missing.html"), &["popup.html"]);
         assert_eq!(popup_url_path(&extension).unwrap_err(), PopupError::MissingFile);
         let (extension, _directory) = load(&manifest("popup"), &["popup/index.html"]);
@@ -172,6 +183,7 @@ mod tests {
             popup_url_path_of("popup/index.html?uilocation=popup#top").unwrap(),
             "/popup/index.html?uilocation=popup#top"
         );
+        assert_eq!(popup_url_path_of("popup.html%20/.").unwrap(), "/popup.html%20");
         // NB: A query or a fragment may have what a path may not.
         assert_eq!(
             popup_url_path_of("popup.html?next=../a").unwrap(),
@@ -201,6 +213,7 @@ mod tests {
             "popup\u{7f}.html",
             " popup.html",
             "popup.html ",
+            "popup.html /.",
             "/",
             "./",
         ] {

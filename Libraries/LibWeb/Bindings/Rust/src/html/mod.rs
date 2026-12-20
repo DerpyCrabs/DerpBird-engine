@@ -16,6 +16,8 @@ pub(crate) mod predefined_color_space;
 
 // What follows runs on the JS runtime, which the tests of the crate do not link.
 #[cfg(not(test))]
+pub(crate) mod animation_frame_callbacks;
+#[cfg(not(test))]
 pub(crate) mod async_wait_hooks;
 #[cfg(not(test))]
 pub(crate) mod audio_track;
@@ -29,6 +31,8 @@ pub(crate) mod bar_prop;
 pub(crate) mod before_unload_event;
 #[cfg(not(test))]
 pub(crate) mod broadcast_channel;
+#[cfg(not(test))]
+pub(crate) mod callback_map;
 #[cfg(not(test))]
 pub(crate) mod canvas_compositing;
 #[cfg(not(test))]
@@ -68,6 +72,8 @@ pub(crate) mod canvas_text_drawing_styles;
 #[cfg(not(test))]
 pub(crate) mod canvas_transform;
 #[cfg(not(test))]
+pub(crate) mod chrome_object;
+#[cfg(not(test))]
 pub(crate) mod close_event;
 #[cfg(not(test))]
 pub(crate) mod close_watcher;
@@ -75,6 +81,8 @@ pub(crate) mod close_watcher;
 pub(crate) mod command_event;
 #[cfg(not(test))]
 pub(crate) mod console_input_completion;
+#[cfg(not(test))]
+pub(crate) mod cors_setting_attribute;
 #[cfg(not(test))]
 pub(crate) mod create_image_bitmap;
 #[cfg(not(test))]
@@ -132,6 +140,10 @@ pub(crate) mod exports;
 #[cfg(not(test))]
 pub(crate) mod external;
 #[cfg(not(test))]
+pub(crate) mod fetch_client;
+#[cfg(not(test))]
+pub(crate) mod fetching;
+#[cfg(not(test))]
 pub(crate) mod finalization_registry_cleanup;
 #[cfg(not(test))]
 pub(crate) mod form_associated_element;
@@ -174,6 +186,8 @@ pub(crate) mod html_embed_element;
 #[cfg(not(test))]
 pub(crate) mod html_field_set_element;
 #[cfg(not(test))]
+pub(crate) mod html_form_controls_collection;
+#[cfg(not(test))]
 pub(crate) mod html_form_element;
 #[cfg(not(test))]
 pub(crate) mod html_frame_element;
@@ -183,6 +197,8 @@ pub(crate) mod html_iframe_element;
 pub(crate) mod html_image_element;
 #[cfg(not(test))]
 pub(crate) mod html_input_element;
+#[cfg(not(test))]
+pub(crate) mod html_insertion;
 #[cfg(not(test))]
 pub(crate) mod html_label_element;
 #[cfg(not(test))]
@@ -274,11 +290,15 @@ pub(crate) mod mime_type_array;
 #[cfg(not(test))]
 pub(crate) mod module_loading;
 #[cfg(not(test))]
+pub(crate) mod module_map;
+#[cfg(not(test))]
 pub(crate) mod named_items;
 #[cfg(not(test))]
 pub(crate) mod navigable;
 #[cfg(not(test))]
 pub(crate) mod navigable_container;
+#[cfg(not(test))]
+pub(crate) mod navigable_scrolling;
 #[cfg(not(test))]
 pub(crate) mod navigate_event;
 #[cfg(not(test))]
@@ -291,6 +311,8 @@ pub(crate) mod navigation_current_entry_change_event;
 pub(crate) mod navigation_destination;
 #[cfg(not(test))]
 pub(crate) mod navigation_history_entry;
+#[cfg(not(test))]
+pub(crate) mod navigation_params;
 #[cfg(not(test))]
 pub(crate) mod navigation_precommit_controller;
 #[cfg(not(test))]
@@ -320,11 +342,15 @@ pub(crate) mod plugin;
 #[cfg(not(test))]
 pub(crate) mod plugin_array;
 #[cfg(not(test))]
+pub(crate) mod policy_container;
+#[cfg(not(test))]
 pub(crate) mod pop_state_event;
 #[cfg(not(test))]
 pub(crate) mod popover_target_attributes;
 #[cfg(not(test))]
 pub(crate) mod port_channel;
+#[cfg(not(test))]
+pub(crate) mod preload_entry;
 #[cfg(not(test))]
 pub(crate) mod promise_rejection_event;
 #[cfg(not(test))]
@@ -342,11 +368,14 @@ pub(crate) mod script_compilation;
 #[cfg(not(test))]
 pub(crate) mod script_debugger;
 #[cfg(not(test))]
+pub(crate) mod script_fetch_options;
+#[cfg(not(test))]
 pub(crate) mod script_interrupter;
 #[cfg(not(test))]
 pub(crate) mod script_registry;
 #[cfg(not(test))]
 pub(crate) mod scripts;
+pub(crate) mod serialization_tag;
 #[cfg(not(test))]
 pub(crate) mod session_history_entry;
 #[cfg(not(test))]
@@ -355,6 +384,8 @@ pub(crate) mod shared_resource_request;
 pub(crate) mod shared_worker;
 #[cfg(not(test))]
 pub(crate) mod shared_worker_global_scope;
+#[cfg(not(test))]
+pub(crate) mod speculative_html_parser;
 #[cfg(not(test))]
 pub(crate) mod storage;
 #[cfg(not(test))]
@@ -377,6 +408,8 @@ pub(crate) mod text_track_cue_list;
 pub(crate) mod text_track_list;
 #[cfg(not(test))]
 pub(crate) mod time_ranges;
+#[cfg(not(test))]
+pub(crate) mod timers;
 #[cfg(not(test))]
 pub(crate) mod toggle_event;
 #[cfg(not(test))]
@@ -411,5 +444,7 @@ pub(crate) mod worker_global_scope;
 pub(crate) mod worker_location;
 #[cfg(not(test))]
 pub(crate) mod worker_navigator;
+#[cfg(not(test))]
+pub(crate) mod worklet;
 #[cfg(not(test))]
 pub(crate) mod xml_serializer;

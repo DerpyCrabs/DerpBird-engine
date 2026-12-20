@@ -18,6 +18,7 @@ use ak::{Utf16String, Utf16StringUnits};
 use libgc_api::{Trace, Visitor};
 
 use crate::dom::editability;
+use crate::dom::element::as_element;
 use crate::dom::element_core::{
     INPUT_TYPE_STATE_EMAIL, INPUT_TYPE_STATE_SEARCH, INPUT_TYPE_STATE_TELEPHONE, INPUT_TYPE_STATE_TEXT,
     INPUT_TYPE_STATE_URL,
@@ -28,17 +29,18 @@ use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::rooted_nodes::with_rooted_nodes;
 use crate::dom::strings::{units_equal, units_slice};
+use crate::editing::algorithms::is_html_element;
 use crate::editing::document_editing::{
     EDITING_SERVICE_INPUT_METHOD_COMPOSING, EDITING_SERVICE_WRITING_SUGGESTIONS,
     EDITING_TASK_WRITING_SUGGESTION_REQUEST, EDITING_TASK_WRITING_SUGGESTION_SELECTION_CHECK, caret_text_position,
-    editing_of, ensure_editing, update_follows_caret,
+    editing_of, ensure_editing, host_outside_user_agent_shadow_trees, schedule_task, update_follows_caret,
 };
 use crate::editing::exec_command::is_mutable;
 use crate::editing::history::HeldNode;
 use crate::fast_hash::FastMap;
 use crate::html::html_element;
 use crate::html::input_state;
-use crate::html::presentational_hints::{attribute, equals_ignoring_case};
+use crate::html::presentational_hints::attribute;
 use crate::layout::layout_changes;
 use crate::stage::MainThread;
 
@@ -98,15 +100,14 @@ unsafe impl Trace for State {
 }
 
 /// The writing suggestions of a document, which only the functions below borrow, and never across a call into C++.
+#[derive(Default)]
 pub(crate) struct WritingSuggestions {
     state: RefCell<State>,
 }
 
 impl WritingSuggestions {
     pub(crate) fn new() -> Self {
-        Self {
-            state: RefCell::new(State::default()),
-        }
+        Self::default()
     }
 
     /// Visits the nodes of the writing suggestions in place, in the allocation the document owns.
@@ -148,14 +149,7 @@ fn is_eligible(main_thread: &mut MainThread<'_>, caret_container: NodeRef) -> bo
     // algorithm given element returns true:
 
     // NB: The element is a text control, for text in its user-agent shadow tree, or else the element the caret is in.
-    let mut node = caret_container;
-    loop {
-        let root = node.root();
-        if !root.is_user_agent_internal_shadow_root() {
-            break;
-        }
-        node = root.host().expect("a shadow root has a host");
-    }
+    let node = host_outside_user_agent_shadow_trees(caret_container);
     let element = if node.is_element() {
         Some(node)
     } else {
@@ -194,13 +188,7 @@ fn is_eligible(main_thread: &mut MainThread<'_>, caret_container: NodeRef) -> bo
 
     // 3. If element has an inclusive ancestor with a writingsuggestions content attribute that's not in the Default and
     //    the nearest such ancestor's writingsuggestions content attribute is in the False state, then return false.
-    let mut html_element = Some(element);
-    while let Some(candidate) = html_element
-        && !candidate.class_id().is_a(NodeClassId::HTMLElement)
-    {
-        html_element = candidate.parent();
-    }
-    if let Some(html_element) = html_element
+    if let Some(html_element) = element.inclusive_ancestors().find(|&node| is_html_element(node))
         && html_element::writing_suggestions(main_thread, html_element) == "false"
     {
         return false;
@@ -208,17 +196,15 @@ fn is_eligible(main_thread: &mut MainThread<'_>, caret_container: NodeRef) -> bo
 
     // AD-HOC: The spec doesn't consider autocomplete. But a page that turns autocomplete off on a field likely doesn't
     //         want text predicted in it either.
-    let element_data = element.read(main_thread).as_element().expect("the node is an element");
-    if attribute(element_data, "autocomplete").is_some_and(|value| equals_ignoring_case(value.units(), "off")) {
+    let element_data = as_element(main_thread, element);
+    if attribute(element_data, ak::fly_string_raw!("autocomplete"))
+        .is_some_and(|value| value.units().eq_ignore_ascii_case("off"))
+    {
         return false;
     }
 
     // 4. Otherwise, return true.
     true
-}
-
-fn data_length(main_thread: &MainThread<'_>, text: NodeRef) -> usize {
-    text.read(main_thread).length()
 }
 
 fn text_before<'a>(main_thread: &'a MainThread<'_>, text: NodeRef, offset: usize) -> Utf16StringUnits<'a> {
@@ -237,22 +223,18 @@ fn set_showing(main_thread: &mut MainThread<'_>, document: NodeRef, showing: Opt
                 // NB: The suggestion that showed is out of the state, so the list keeps its node alive meanwhile.
                 old.push(old_showing.text.node());
             }
-            let new = showing.as_ref().map(|showing| {
-                let text = showing.text.node();
-                (text, showing.offset, showing.remainder.clone())
+            let new_text = showing.as_ref().map(|showing| showing.text.node());
+            let (offset, remainder) = showing.as_ref().map_or((0, Utf16String::default()), |showing| {
+                (showing.offset, showing.remainder.clone())
             });
-            if let Some((text, offset, _)) = new {
-                state.showing_text_length = data_length(main_thread, text);
+            if let Some(text) = new_text {
+                state.showing_text_length = text.read(main_thread).length();
                 state.showing_prefix = Utf16String::from_units_concatenation([text_before(main_thread, text, offset)]);
             }
             state.showing = showing;
-            match new {
-                Some((text, offset, remainder)) => (Some(text), offset, remainder),
-                None => (None, 0, Utf16String::default()),
-            }
+            (new_text, offset, remainder)
         };
-        let old_text = (!old.is_empty()).then(|| old.get(0));
-        if let Some(old_text) = old_text {
+        if let Some(&old_text) = old.as_slice().first() {
             hooks::writing_suggestion_changed(main_thread, old_text);
         }
         publish_showing(main_thread, document, new_text, offset, &remainder);
@@ -308,7 +290,7 @@ fn showing_of(suggestions: &WritingSuggestions) -> Option<(NodeRef, usize, Utf16
 }
 
 /// Whether a suggestion is showing, with the caret still where it shows.
-fn caret_is_at_showing_suggestion(main_thread: &mut MainThread<'_>, document: NodeRef) -> bool {
+pub(crate) fn caret_is_at_showing_suggestion(main_thread: &mut MainThread<'_>, document: NodeRef) -> bool {
     let Some(suggestions) = suggestions_of(&document) else {
         return false;
     };
@@ -323,7 +305,7 @@ fn caret_is_at_showing_suggestion(main_thread: &mut MainThread<'_>, document: No
     }
     {
         let state = suggestions.state.borrow();
-        if data_length(main_thread, text) != state.showing_text_length
+        if text.read(main_thread).length() != state.showing_text_length
             || !units_equal(text_before(main_thread, text, offset), state.showing_prefix.as_units())
         {
             return false;
@@ -354,29 +336,24 @@ pub(crate) fn did_user_edit(main_thread: &mut MainThread<'_>, document: NodeRef,
     let suggestions = ensure_suggestions(&document);
     suggestions.state.borrow_mut().generation += 1;
     if let Some((text, offset, remainder)) = showing_of(suggestions) {
-        let caret = caret_text_position(main_thread, document);
-        let typed_through = caret.filter(|caret| {
+        let showing = caret_text_position(main_thread, document).and_then(|caret| {
             if !caret.is_collapsed || caret.text != text || caret.offset <= offset {
-                return false;
+                return None;
             }
             let typed = caret.offset - offset;
             let data = text.read(main_thread).data().units();
             let remainder = remainder.as_units();
-            typed < remainder.len()
+            let typed_through = typed < remainder.len()
                 && data.len() == suggestions.state.borrow().showing_text_length + typed
                 && units_equal(
                     units_slice(data, offset, offset + typed),
                     units_slice(remainder, 0, typed),
-                )
-        });
-        let showing = typed_through.map(|caret| {
-            let typed = caret.offset - offset;
-            let remainder = remainder.as_units();
-            Showing {
+                );
+            typed_through.then(|| Showing {
                 text: HeldNode::new(Some(text)),
                 offset: caret.offset,
                 remainder: Utf16String::from_units_concatenation([units_slice(remainder, typed, remainder.len())]),
-            }
+            })
         });
         set_showing(main_thread, document, showing);
     }
@@ -422,12 +399,10 @@ pub(crate) fn did_change_selection(document: NodeRef) -> u8 {
 }
 
 fn schedule_selection_check(suggestions: &WritingSuggestions) -> u8 {
-    let mut state = suggestions.state.borrow_mut();
-    if state.selection_check_scheduled {
-        return 0;
-    }
-    state.selection_check_scheduled = true;
-    EDITING_TASK_WRITING_SUGGESTION_SELECTION_CHECK
+    schedule_task(
+        &mut suggestions.state.borrow_mut().selection_check_scheduled,
+        EDITING_TASK_WRITING_SUGGESTION_SELECTION_CHECK,
+    )
 }
 
 pub(crate) fn run_selection_check(main_thread: &mut MainThread<'_>, document: NodeRef) {
@@ -447,12 +422,10 @@ pub(crate) fn run_selection_check(main_thread: &mut MainThread<'_>, document: No
 }
 
 fn schedule_request(suggestions: &WritingSuggestions) -> u8 {
-    let mut state = suggestions.state.borrow_mut();
-    if state.request_scheduled {
-        return 0;
-    }
-    state.request_scheduled = true;
-    EDITING_TASK_WRITING_SUGGESTION_REQUEST
+    schedule_task(
+        &mut suggestions.state.borrow_mut().request_scheduled,
+        EDITING_TASK_WRITING_SUGGESTION_REQUEST,
+    )
 }
 
 pub(crate) fn run_request(main_thread: &mut MainThread<'_>, document: NodeRef, services: u8) {
@@ -538,17 +511,15 @@ fn did_receive(main_thread: &mut MainThread<'_>, document: NodeRef, request_id: 
         // A script may have changed the text, or the element, while the request was out.
         let sent = request.sent_text.as_units();
         let caret_offset = request.caret_offset as usize;
-        {
-            if caret_offset > sent.len() || data_length(main_thread, text) != request.text_length {
-                return;
-            }
-            let data = text.read(main_thread).data().units();
-            if !units_equal(
-                units_slice(data, request.offset - caret_offset, request.offset),
-                units_slice(sent, 0, caret_offset),
-            ) {
-                return;
-            }
+        if caret_offset > sent.len() || text.read(main_thread).length() != request.text_length {
+            return;
+        }
+        let data = text.read(main_thread).data().units();
+        if !units_equal(
+            units_slice(data, request.offset - caret_offset, request.offset),
+            units_slice(sent, 0, caret_offset),
+        ) {
+            return;
         }
         if !is_eligible(main_thread, text) || !hooks::can_draw_writing_suggestion_at(main_thread, text) {
             return;
@@ -605,9 +576,7 @@ pub unsafe extern "C" fn rust_editing_did_receive_writing_suggestion(
     text: usize,
 ) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The document is live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
     let suggestion = has_suggestion.then(|| Suggestion {
         replacement_start,
         replacement_length,
@@ -626,11 +595,8 @@ pub unsafe extern "C" fn rust_editing_did_receive_writing_suggestion(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_editing_did_start_input_method_composition(document: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The document is live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
-    dismiss(&mut main_thread, document);
-    update_follows_caret(document);
+    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
+    dismiss_suggestion(&mut main_thread, document);
 }
 
 /// Drops the writing suggestion that shows in `document`, if any.
@@ -641,9 +607,7 @@ pub unsafe extern "C" fn rust_editing_did_start_input_method_composition(documen
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_editing_dismiss_writing_suggestion(document: &NodeCell) {
     // SAFETY: Guaranteed by the caller.
-    let mut main_thread = unsafe { main_thread() };
-    // SAFETY: The document is live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    let (mut main_thread, document) = unsafe { main_thread_and_node(document) };
     dismiss_suggestion(&mut main_thread, document);
 }
 
@@ -651,11 +615,6 @@ pub unsafe extern "C" fn rust_editing_dismiss_writing_suggestion(document: &Node
 pub(crate) fn dismiss_suggestion(main_thread: &mut MainThread<'_>, document: NodeRef) {
     dismiss(main_thread, document);
     update_follows_caret(document);
-}
-
-/// Whether a writing suggestion shows in `document`, with the caret still where it shows.
-pub(crate) fn can_accept(main_thread: &mut MainThread<'_>, document: NodeRef) -> bool {
-    caret_is_at_showing_suggestion(main_thread, document)
 }
 
 /// Drops the writing suggestion that shows in `document`, and gives what it would add where the caret is still where it
@@ -683,9 +642,7 @@ pub unsafe extern "C" fn rust_editing_showing_writing_suggestion(
     remainder: Option<&mut usize>,
 ) -> bool {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The document is live.
-    let document = unsafe { NodeRef::from_cell(document, &main_thread) };
+    let (_, document) = unsafe { main_thread_and_node(document) };
     let Some(showing) = suggestions_of(&document).and_then(showing_of) else {
         return false;
     };
@@ -703,7 +660,6 @@ pub unsafe extern "C" fn rust_editing_showing_writing_suggestion(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_editing_writing_suggestions_are_settled(document: &NodeCell) -> bool {
     // SAFETY: Guaranteed by the caller.
-    let main_thread = unsafe { main_thread() };
-    // SAFETY: The document is live.
-    is_settled(unsafe { NodeRef::from_cell(document, &main_thread) })
+    let (_, document) = unsafe { main_thread_and_node(document) };
+    is_settled(document)
 }

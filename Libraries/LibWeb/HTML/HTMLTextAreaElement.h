@@ -38,13 +38,11 @@ public:
     virtual void did_receive_focus() override;
 
     virtual void inserted() override;
-    virtual void attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_) override;
 
     virtual void children_changed(ChildrenChangedMetadata const&) override;
 
     // NB: libweb_rust keeps the raw value and the API value, see Rust/src/html/text_area.rs.
     Utf16String value() const { return api_value(); }
-    virtual Utf16String form_value() const override;
 
     // https://html.spec.whatwg.org/multipage/form-elements.html#the-textarea-element:concept-fe-api-value-3
     Utf16String api_value() const;
@@ -52,49 +50,25 @@ public:
     // NB: libweb_rust runs these for the element, see Rust/src/dom/hooks.rs.
     void run_text_area_step(DOM::RustFFI::TextAreaStep);
 
-    bool user_validity() const { return has_text_control_flag(DOM::RustFFI::TEXT_CONTROL_USER_VALIDITY); }
-    void set_user_validity(bool);
-
-    WebIDL::Long max_length() const;
-
     WebIDL::UnsignedLong cols() const;
     WebIDL::UnsignedLong rows() const;
 
     // ^FormAssociatedTextControlElement
     virtual HTMLElement& text_control_to_html_element() override { return *this; }
-    virtual GC::Ptr<DOM::Element> text_control_scroll_container() override { return this; }
+    virtual GC::Ptr<DOM::Element const> text_control_scroll_container() const override { return this; }
 
     // https://html.spec.whatwg.org/multipage/form-elements.html#the-textarea-element:concept-fe-mutable
     virtual bool is_mutable() const override;
 
     bool shows_placeholder() const;
 
-    void update_placeholder_visibility();
-
 private:
     explicit HTMLTextAreaElement(DOM::RustMadePrefix);
 
-    virtual EventResult handle_return_key(Utf16FlyString const& ui_input_type) override;
-
     virtual void visit_edges(Cell::Visitor&) override;
-
-    void set_raw_value(Utf16String);
-
-    // ^DOM::Element
-    virtual i32 default_tab_index_value() const override;
-
-    void create_shadow_tree_if_needed();
-    void create_placeholder_element_if_needed();
-
-    void handle_maxlength_attribute();
 
     // NB: libweb_rust finds this right after the bases of the element, see Rust/src/html/text_area.rs.
     DOM::RustFFI::TextAreaCore m_text_area_core {};
-
-    GC::Member<DOM::Element> m_placeholder_element;
-    GC::Member<DOM::Text> m_placeholder_text_node;
-
-    GC::Member<DOM::Element> m_inner_text_element;
 };
 
 }

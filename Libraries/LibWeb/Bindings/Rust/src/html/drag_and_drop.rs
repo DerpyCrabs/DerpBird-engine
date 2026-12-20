@@ -10,53 +10,36 @@
 //! moment the user agent initiates it until it ends, which C++ also takes as the sign to suppress device input events.
 //! The event handler hit tests the pointer and computes the coordinates of the DND events; this runs the steps.
 
+use crate::bindings::world::on_main_thread;
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::ptr::NonNull;
+use libweb_rust::dom::bindings::OnMainThread;
 use std::rc::Rc;
 
 use ak::{Utf16FlyString, Utf16String};
 use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, Trace, Vm};
-use libweb_rust::dom::bindings as dom_bindings;
+use libweb_rust::dom::bindings::{self as dom_bindings, event_target_of_node};
+use libweb_rust::dom::event::EventKind;
 use libweb_rust::dom::node_class::NodeClassId;
 use libweb_rust::html::drag_and_drop as dom_steps;
-use libwebcommon_rust::mime_sniff::resource::{SniffingContext, sniff};
 
-use super::drag_data_store::{DragDataStore, FileBytes, NativeDragImage, NativeFileBytes};
+use super::drag_data_store::{DragDataStore, DragImage, FileBytes, NativeFileBytes};
 use super::drag_event::DragEvent;
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::dom_node::DomNode;
-use crate::bindings::event_target::{
-    CppEvent, UIEventKind, current_high_resolution_time_of_node_document, web_bindings_dispatch_event,
-};
-use crate::bindings::interface::Ref;
+use crate::bindings::event_target::{current_high_resolution_time_of_node_document, web_bindings_dispatch_event};
+use crate::bindings::interface::{Ref, cell_into_abi};
 use crate::bindings::lent_string::LentUtf16String;
-use crate::bindings::services::web_bindings_node_document;
-use crate::ui_events::mouse_event::{MODIFIER_ALT, MODIFIER_CTRL, MODIFIER_META, MODIFIER_SHIFT, MouseEventData};
+use crate::dom::event::EventInterface;
+use crate::ui_events::mouse_event::{
+    MODIFIER_ALT, MODIFIER_CTRL, MODIFIER_META, MODIFIER_SHIFT, MouseEvent, MouseEventData,
+};
+use crate::ui_events::ui_event::{UIEvent, UIEventData};
 
 unsafe extern "C" {
     /// The WindowProxy of the relevant Window of the node, which it writes to `window` if that is not null.
     fn web_html_relevant_window_proxy(node: *mut c_void, window: *mut *mut c_void) -> *mut c_void;
-    /// The drag data store default feedback for a drag of the element that started at the point, in the coordinates of
-    /// the viewport: an image that LibWeb allocates with new, and the point in it under the drag origin. Null if the
-    /// element has no rendering.
-    fn web_drag_data_store_generate_default_feedback(
-        element: *mut c_void,
-        drag_origin_x: f64,
-        drag_origin_y: f64,
-        hot_spot_x: &mut f64,
-        hot_spot_y: &mut f64,
-    ) -> *mut NativeDragImage;
-    /// Shows the image over the document, with the hot spot at the point in the viewport, or shows nothing over it if
-    /// the image is null.
-    fn web_drag_data_store_set_drag_image_overlay(
-        document: *mut c_void,
-        image: *const NativeDragImage,
-        hot_spot_x: f64,
-        hot_spot_y: f64,
-        x: f64,
-        y: f64,
-    );
 }
 
 /// The UIEvents::KeyModifier flags that the event handler passes.
@@ -81,6 +64,8 @@ pub(crate) struct DragAndDropInput {
     button: u32,
     buttons: u32,
     modifiers: u32,
+    /// The input event the iteration runs for, or 0 for input that did not come through the compositor.
+    input_event_id: u64,
 }
 
 impl DragAndDropInput {
@@ -213,7 +198,7 @@ fn is_element(node: DomNode) -> bool {
 }
 
 fn none() -> Utf16FlyString {
-    Utf16FlyString::from_utf8("none")
+    ak::fly_string!("none")
 }
 
 impl DragAndDropOperation {
@@ -249,41 +234,39 @@ impl DragAndDropOperation {
         // NB: The event is composed, as the "create an event" AO in step 9 should make it.
         // SAFETY: The document is live.
         let time_stamp = unsafe { current_high_resolution_time_of_node_document(document.as_ptr()) };
-        let r#type = Utf16String::from_utf8(name);
+        let r#type = Utf16FlyString::from_utf8(name);
         let cancelable = name != "dragleave" && name != "dragend";
-        // SAFETY: The view is null or the relevant WindowProxy of a live node, which LibWeb returns live.
-        let event = unsafe {
-            CppEvent::create_ui_event_for_owner_at(
-                time_stamp,
-                &r#type,
-                true,
-                cancelable,
-                true,
-                view,
-                0,
-                UIEventKind::MouseEvent,
-            )
+        let event = UIEventData {
+            r#type: r#type.raw_identity(),
+            time_stamp,
+            view,
+            detail: 0,
+            bubbles: true,
+            cancelable,
+            composed: true,
         };
-        // SAFETY: The related target is a live node.
-        unsafe { event.set_related_target_raw(related_target.map_or(core::ptr::null_mut(), |node| node.as_ptr())) };
+        // SAFETY: The view is null or the relevant WindowProxy of a live node, which LibWeb returns live.
+        let ui_event = unsafe { UIEvent::from_data::<DragEvent>(EventKind::MouseEvent, &event) };
 
         // 11. Initialize event's mouse and key attributes according to the state of the input devices as they would be
         //     for user interaction events.
         let drag_event = DragEvent::create_for_drag_data_store(
             vm,
-            event.clone(),
-            input.mouse_event_data(),
+            MouseEvent::new(ui_event, input.mouse_event_data()),
             &self.drag_data_store(),
             &self.current_drag_operation.borrow(),
         );
+        drag_event
+            .event()
+            .set_related_target(related_target.as_ref().map(|node| event_target_of_node(node.cell())));
 
         // 12. Dispatch event at the specified target element.
         if let Some(target) = target {
             // SAFETY: The target and the event are live.
-            unsafe { web_bindings_dispatch_event(target.as_ptr(), event.as_ptr()) };
+            unsafe { web_bindings_dispatch_event(target.as_ptr(), cell_into_abi(drag_event)) };
         }
 
-        drag_event.finish();
+        drag_event.finish(vm);
         drag_event
     }
 
@@ -321,44 +304,31 @@ impl DragAndDropOperation {
 
     /// Whether the node is a text control or an editing host or editable element, and the drag data store item list has
     /// an item with the drag data item type string "text/plain" and the drag data item kind text.
-    fn allow_text_drop(&self, node: DomNode) -> bool {
-        // SAFETY: The node is live, and the call is made on the main thread.
-        self.drag_data_store().has_text_item() && unsafe { dom_steps::is_text_drop_target(node.cell()) }
+    fn allow_text_drop(&self, cx: impl OnMainThread, node: DomNode) -> bool {
+        self.drag_data_store().has_text_item() && dom_steps::is_text_drop_target(cx, node.cell())
     }
 
     fn show_drag_feedback(&self, input: &DragAndDropInput) {
         let Some(document) = self.feedback_document else {
             return;
         };
-        self.drag_data_store().with_feedback(|feedback| {
-            let Some(feedback) = feedback else {
-                return;
-            };
-            // SAFETY: The document and the image are live.
-            unsafe {
-                web_drag_data_store_set_drag_image_overlay(
-                    document.as_ptr(),
-                    feedback.image.as_ptr(),
-                    feedback.hot_spot.0,
-                    feedback.hot_spot.1,
-                    input.client_x,
-                    input.client_y,
-                );
-            }
-        });
+        self.drag_data_store()
+            .show_feedback(document, (input.client_x, input.client_y), input.input_event_id);
     }
 
     /// When the drag-and-drop operation has completed, we no longer need the drag data store and its related fields.
     /// The cell goes along with them, and with it what suppresses other input events. What remains is the feedback.
     fn reset(&self) {
+        self.drop_feedback();
         self.drag_data_store.take();
         self.immediate_user_selection.set(None);
         self.current_target_element.set(None);
-        if let Some(document) = self.feedback_document {
-            // SAFETY: The document is live.
-            unsafe {
-                web_drag_data_store_set_drag_image_overlay(document.as_ptr(), core::ptr::null(), 0.0, 0.0, 0.0, 0.0);
-            }
+    }
+
+    /// Hides the drag image, and has the compositor forget it without waiting for the operation to be collected.
+    fn drop_feedback(&self) {
+        if let Some(drag_data_store) = self.drag_data_store.borrow().as_ref() {
+            drag_data_store.drop_feedback();
         }
     }
 
@@ -397,7 +367,7 @@ impl DragAndDropOperation {
         // 2. Fire a DND event named drag at the source node. If this event is canceled, the user agent must set the
         //    current drag operation to "none" (no drag operation).
         let drag_event = fire(self.source_node, "drag", None);
-        let drag_event_cancelled = drag_event.event().canceled();
+        let drag_event_cancelled = drag_event.event().core().canceled();
         if drag_event_cancelled {
             *self.current_drag_operation.borrow_mut() = none();
         }
@@ -440,8 +410,10 @@ impl DragAndDropOperation {
                 // FIXME: Spec isue: Contrary to the spec, all browsers do not require the user script to cancel the
                 //        dragenter event. See: https://github.com/whatwg/html/issues/11608
                 let immediate_user_selection = self.immediate_user_selection.get().expect("it was set above");
-                // SAFETY: The node is live, and the call is made on the main thread.
-                let element = unsafe { dom_steps::inclusive_ancestor_element(immediate_user_selection.cell()) };
+                // SAFETY: The node is wrapped before anything calls into C++.
+                let element = unsafe {
+                    dom_steps::inclusive_ancestor_element(on_main_thread(vm), immediate_user_selection.cell())
+                };
                 self.current_target_element.set(element.map(dom_node_of_cell));
             }
 
@@ -460,15 +432,15 @@ impl DragAndDropOperation {
                 let drag_event = fire(Some(current_target_element), "dragover", None);
 
                 // If the dragover event is not canceled, run the appropriate step from the following list:
-                let operation = if !drag_event.event().canceled() {
+                let operation = if !drag_event.event().core().canceled() {
                     // -> If the current target element is a text control (e.g., textarea, or an input element whose
                     //    type attribute is in the Text state) or an editing host or editable element, and the drag
                     //    data store item list has an item with the drag data item type string "text/plain" and the drag
                     //    data item kind text.
-                    if self.allow_text_drop(current_target_element) {
+                    if self.allow_text_drop(on_main_thread(vm), current_target_element) {
                         // Set the current drag operation to either "copy" or "move", as appropriate given the platform
                         // conventions.
-                        Utf16FlyString::from_utf8("copy")
+                        ak::fly_string!("copy")
                     }
                     // -> Otherwise
                     else {
@@ -523,7 +495,7 @@ impl DragAndDropOperation {
         let fire = |target: Option<DomNode>, name: &str| {
             self.fire_a_drag_and_drop_event(vm, document, target, name, input, None)
         };
-        let result = self.run_the_last_iteration(cancelled, fire);
+        let result = self.run_the_last_iteration(vm, cancelled, fire);
         self.reset();
         result
     }
@@ -531,6 +503,7 @@ impl DragAndDropOperation {
     /// Step 4 of the drag-and-drop processing model, which ends the operation.
     fn run_the_last_iteration(
         &self,
+        vm: &Vm,
         cancelled: Cancelled,
         fire: impl Fn(Option<DomNode>, &str) -> Ref<DragEvent>,
     ) -> DragAndDropResult {
@@ -580,7 +553,7 @@ impl DragAndDropOperation {
 
             // 3. If the event is canceled, set the current drag operation to the value of the dropEffect attribute of
             //    the DragEvent object's dataTransfer object as it stood after the event dispatch finished.
-            if let Some(drag_event) = drag_event.filter(|drag_event| drag_event.event().canceled()) {
+            if let Some(drag_event) = drag_event.filter(|drag_event| drag_event.event().core().canceled()) {
                 *self.current_drag_operation.borrow_mut() = drag_event.drop_effect();
             }
             // Otherwise, the event is not canceled; perform the event's default action, which depends on the exact
@@ -590,7 +563,7 @@ impl DragAndDropOperation {
                 //    attribute is in the Text state) or an editing host or editable element, and the drag data store
                 //    item list has an item with the drag data item type string "text/plain" and the drag data item
                 //    kind text
-                if self.allow_text_drop(current_target) {
+                if self.allow_text_drop(on_main_thread(vm), current_target) {
                     // FIXME: Insert the actual data of the first item in the drag data store item list to have a drag
                     //        data item type string of "text/plain" and a drag data item kind that is text into the
                     //        text control or editing host or editable element in a manner consistent with
@@ -649,6 +622,7 @@ pub unsafe extern "C" fn web_html_start_drag_and_drop(
     file_count: usize,
 ) -> *mut c_void {
     let vm = document.vm();
+    let cx = on_main_thread(vm);
     // SAFETY: The caller passes `file_count` files, whose contents pass to the call.
     let files: Vec<DraggedFile<'_>> = (0..file_count)
         .map(|index| unsafe { core::ptr::read(files.add(index)) })
@@ -662,11 +636,14 @@ pub unsafe extern "C" fn web_html_start_drag_and_drop(
     //    Otherwise, the drag operation was invoked outside the user agent's purview. What is being dragged is defined by
     //    the document or application where the drag was started.
     let dragged_node = match dom_node(drag_target) {
-        // SAFETY: The node is live, and the call is made on the main thread.
-        Some(drag_target) => match unsafe { dom_steps::draggable_inclusive_ancestor(drag_target.cell()) } {
-            Some(element) => Some(dom_node_of_cell(element)),
-            None => return core::ptr::null_mut(),
-        },
+        Some(drag_target) => {
+            // SAFETY: Nothing calls into C++ before the element is wrapped.
+            let element = unsafe { dom_steps::draggable_inclusive_ancestor(cx, drag_target.cell()) };
+            match element {
+                Some(element) => Some(dom_node_of_cell(element)),
+                None => return core::ptr::null_mut(),
+            }
+        }
         None => None,
     };
 
@@ -707,16 +684,17 @@ pub unsafe extern "C" fn web_html_start_drag_and_drop(
     //        File
     //    The actual data
     //        The file's contents and name.
+    // AD-HOC: A dropped file's type is the one its name stands for, as for a file picked in a file input, and empty
+    //         rather than application/octet-stream when the name doesn't say, since sites check it against the name.
     for file in files {
-        let mime_type = sniff(file.contents.as_slice(), SniffingContext::None, "", None, false);
+        let mime_type = crate::file_system::entry::type_of_file_name(&String::from_utf16_lossy(
+            &file.name.to_utf16_string().to_utf16(),
+        ));
         drag_data_store.add_file_data(
-            Utf16FlyString::from_utf8(&format!(
-                "{}/{}",
-                mime_type.essence().type_,
-                mime_type.essence().subtype
-            )),
+            Utf16FlyString::from_utf8(&mime_type),
             FileBytes::Native(file.contents),
             file.name.to_utf16_string(),
+            None,
         );
     }
 
@@ -733,10 +711,7 @@ pub unsafe extern "C" fn web_html_start_drag_and_drop(
     {
         // 1. Let urls be « ».
         // 2. For each node in the list of dragged nodes:
-        // SAFETY: The node is live, and the call is made on the main thread.
-        let urls = source_node.map_or(Vec::new(), |node| unsafe {
-            dom_steps::urls_of_dragged_node(node.cell())
-        });
+        let urls = source_node.map_or(Vec::new(), |node| dom_steps::urls_of_dragged_node(cx, node.cell()));
 
         // 3. If urls is still empty, then return.
         if !urls.is_empty() {
@@ -765,24 +740,12 @@ pub unsafe extern "C" fn web_html_start_drag_and_drop(
     //    selection, then the selection would likely be the basis for this feedback; if the user is dragging an element,
     //    then that element's rendering would be used; if the drag began outside the user agent, then the platform
     //    conventions for determining the drag feedback should be used).
-    if let Some(element) = source_node {
-        let (mut hot_spot_x, mut hot_spot_y) = (0.0, 0.0);
-        // SAFETY: The element is live, and LibWeb hands over an image that it allocated with new, or null.
-        let image = unsafe {
-            super::drag_data_store::DragImage::adopt(web_drag_data_store_generate_default_feedback(
-                element.as_ptr(),
-                drag_origin_x,
-                drag_origin_y,
-                &mut hot_spot_x,
-                &mut hot_spot_y,
-            ))
-        };
-        if let Some(image) = image {
-            drag_data_store.set_default_feedback(image, (hot_spot_x, hot_spot_y));
-        }
-    }
-    // SAFETY: The source node is live, and LibWeb returns its live node document.
-    let feedback_document = source_node.and_then(|node| dom_node(unsafe { web_bindings_node_document(node.as_ptr()) }));
+    drag_data_store.set_default_feedback(
+        source_node.and_then(|element| DragImage::default_feedback_of(element, (drag_origin_x, drag_origin_y))),
+    );
+    // SAFETY: The source node is live, and the operation keeps its node document alive before anything calls into C++.
+    let feedback_document =
+        source_node.map(|node| unsafe { DomNode::from_cell(dom_bindings::node_document(cx, node.cell())) });
 
     let operation = DRAG_AND_DROP_OPERATION_CLASS.allocate(vm, |_| DragAndDropOperation {
         drag_data_store: RefCell::new(Some(drag_data_store)),
@@ -834,7 +797,7 @@ fn fire_drag_start(
         operation.fire_a_drag_and_drop_event(vm, document, operation.source_node, "dragstart", input, None);
 
     // If the event is canceled, then the drag-and-drop operation should not occur; return.
-    if drag_event.event().canceled() {
+    if drag_event.event().core().canceled() {
         operation.reset();
         return DragAndDropResult::Cancelled;
     }
@@ -914,4 +877,15 @@ pub unsafe extern "C" fn web_html_end_drag_and_drop(
 pub unsafe extern "C" fn web_html_abandon_drag_and_drop(operation: NonNull<c_void>) {
     // SAFETY: Guaranteed by the caller.
     unsafe { operation_from_abi(operation) }.reset();
+}
+
+/// The document that the drag-and-drop operation started in is gone from its navigable, and with it the drag image.
+///
+/// # Safety
+///
+/// `operation` must be a live cell of the class.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_html_drop_drag_feedback(operation: NonNull<c_void>) {
+    // SAFETY: Guaranteed by the caller.
+    unsafe { operation_from_abi(operation) }.drop_feedback();
 }

@@ -11,7 +11,7 @@ use ak::parse_ascii_digits;
 use crate::header::{Header, is_one_of_ignoring_ascii_case};
 use crate::header_list::{HeaderList, HeaderListView};
 use crate::http::normalize_header_value;
-use crate::time::{Duration, UnixDateTime, days_from_civil};
+use ak::time::{Duration, UnixDateTime, days_since_epoch};
 
 pub const TEST_CACHE_ENABLED_HEADER: &str = "X-Ladybird-Enable-Disk-Cache";
 pub const TEST_CACHE_STATUS_HEADER: &str = "X-Ladybird-Disk-Cache-Status";
@@ -159,7 +159,7 @@ fn parse_http_date(date: &[u8]) -> Option<UnixDateTime> {
     }
 
     let month = u32::try_from(month).ok()? + 1;
-    let seconds = (days_from_civil(year, month, 1) + day - 1) * 86_400 + hour * 3600 + minute * 60 + second;
+    let seconds = days_since_epoch(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second;
 
     // NB: This is what timegm() returns for a time it cannot represent.
     if seconds == -1 {
@@ -271,6 +271,13 @@ mod keys {
             //
             // NB: Offset present-field counts to distinguish absent and empty fields.
             let values = normalize_request_vary_header_values(field_name, request_headers);
+
+            // AD-HOC: RequestServer adds stored credentials after cache lookup, so a request without an `Authorization`
+            //         header cannot be matched against a response that varies on it.
+            if values.is_none() && field_name == b"authorization" {
+                return None;
+            }
+
             hasher.update_with_count(values.as_ref().map_or(0, |values| values.len() + 1));
 
             for value in values.iter().flatten() {
@@ -299,7 +306,10 @@ mod keys {
 pub use keys::{cache_entry_file_name, create_cache_key, create_vary_key, path_for_cache_entry};
 
 /// Calls `callback` with each member of the Vary headers, until it returns false.
-fn for_each_vary_header<'a>(headers: &'a (impl HeaderListView + ?Sized), mut callback: impl FnMut(&'a [u8]) -> bool) {
+pub fn for_each_vary_header<'a>(
+    headers: &'a (impl HeaderListView + ?Sized),
+    mut callback: impl FnMut(&'a [u8]) -> bool,
+) {
     for value in headers.values_of(b"Vary") {
         for header in value.split(|&byte| byte == b',').filter(|header| !header.is_empty()) {
             if !callback(normalize_header_value(header)) {
@@ -450,6 +460,12 @@ pub fn is_cacheable_response(status_code: u32, headers: &(impl HeaderListView + 
 
     // FIXME: Neither the disk cache nor the memory cache handle partial responses yet. So we don't cache them for now.
     if status_code == 206 {
+        return false;
+    }
+
+    // AD-HOC: A response that asks for credentials is not stored. The request that sends the credentials would get the
+    //         stored response otherwise.
+    if status_code == 401 || status_code == 407 {
         return false;
     }
 
@@ -616,7 +632,7 @@ fn calculate_heuristic_freshness_lifetime(headers: &(impl HeaderListView + ?Size
     // If the response has a Last-Modified header field, caches are encouraged to use a heuristic expiration value that
     // is no more than some fraction of the interval since that time. A typical setting of this fraction might be 10%.
     let Some(last_modified) = headers.get(b"Last-Modified").and_then(|date| parse_http_date(&date)) else {
-        return Duration::ZERO;
+        return Duration::zero();
     };
 
     // 10% heuristic, clamped at >= 0.
@@ -667,7 +683,7 @@ fn calculate_freshness_lifetime_at(
         // A cache recipient MUST interpret invalid date formats, especially the value "0", as representing a time in
         // the past (i.e., "already expired").
         let Some(expires) = parse_http_date(&expires_header) else {
-            return Duration::ZERO;
+            return Duration::zero();
         };
 
         let date = headers
@@ -699,7 +715,7 @@ fn calculate_freshness_lifetime_at(
     }
 
     // No explicit expiration time, and heuristics not allowed or not applicable.
-    Duration::ZERO
+    Duration::zero()
 }
 
 // https://httpwg.org/specs/rfc9111.html#age.calculations
@@ -728,7 +744,7 @@ fn calculate_age_at(
     let age_value = headers
         .get(b"Age")
         .and_then(|age| parse_delta_seconds(&age))
-        .unwrap_or(Duration::ZERO);
+        .unwrap_or(Duration::zero());
 
     // The term "now" means the current value of this implementation's clock (Section 5.6.7 of [HTTP]).
 
@@ -740,7 +756,7 @@ fn calculate_age_at(
         .and_then(|date| parse_http_date(&date))
         .unwrap_or(now);
 
-    let apparent_age = (response_time - date_value).max(Duration::ZERO);
+    let apparent_age = (response_time - date_value).max(Duration::zero());
 
     let response_delay = response_time - request_time;
     let corrected_age_value = age_value + response_delay;
@@ -761,7 +777,7 @@ pub fn calculate_stale_while_revalidate_lifetime(
         .and_then(|cache_control| {
             extract_cache_control_duration_directive(&cache_control, b"stale-while-revalidate", None)
         })
-        .map_or(Duration::ZERO, |stale_while_revalidate| {
+        .map_or(Duration::zero(), |stale_while_revalidate| {
             freshness_lifetime + stale_while_revalidate
         })
 }
@@ -865,7 +881,7 @@ pub fn cache_lifetime_status(
         // freshness lifetime. If a value is present, then the client is willing to accept a response that has exceeded
         // its freshness lifetime by no more than the specified number of seconds. If no value is assigned to max-stale,
         // then the client will accept a stale response of any age.
-        if extract_cache_control_duration_directive(request_cache_control, b"max-stale", Some(Duration::MAX))
+        if extract_cache_control_duration_directive(request_cache_control, b"max-stale", Some(Duration::max()))
             .is_some_and(|max_stale| freshness_lifetime + max_stale > current_age)
         {
             return CacheLifetimeStatus::Fresh;
@@ -1236,13 +1252,13 @@ pub fn compute_current_time_offset_for_testing(
     request_headers: &(impl HeaderListView + ?Sized),
 ) -> Duration {
     if !is_testing_cache {
-        return Duration::ZERO;
+        return Duration::zero();
     }
 
     request_headers
         .get(TEST_CACHE_REQUEST_TIME_OFFSET.as_bytes())
         .and_then(|header| std::str::from_utf8(header.trim_ascii()).ok()?.parse::<i64>().ok())
-        .map_or(Duration::ZERO, Duration::from_seconds)
+        .map_or(Duration::zero(), Duration::from_seconds)
 }
 
 #[cfg(test)]
@@ -1333,9 +1349,9 @@ mod tests {
         };
         assert_eq!(duration("max-stale=5", None), Some(seconds(5)));
         assert_eq!(duration("max-stale", None), None);
-        assert_eq!(duration("max-stale", Some(Duration::MAX)), Some(Duration::MAX));
-        assert_eq!(duration("max-stale=x", Some(Duration::MAX)), None);
-        assert_eq!(duration("public", Some(Duration::MAX)), None);
+        assert_eq!(duration("max-stale", Some(Duration::max())), Some(Duration::max()));
+        assert_eq!(duration("max-stale=x", Some(Duration::max())), None);
+        assert_eq!(duration("public", Some(Duration::max())), None);
     }
 
     #[test]
@@ -1380,6 +1396,9 @@ mod tests {
         assert!(cacheable(302, &[("Cache-Control", "max-age=1")]));
         assert!(cacheable(302, &[("Cache-Control", "private")]));
         assert!(!cacheable(302, &[("Cache-Control", "max-age")]));
+        assert!(cacheable(403, &[("Cache-Control", "max-age=1")]));
+        assert!(!cacheable(401, &[("Cache-Control", "max-age=1")]));
+        assert!(!cacheable(407, &[("Cache-Control", "max-age=1")]));
         assert!(!cacheable(200, &[("Vary", "*")]));
         assert!(!cacheable(200, &[("Vary", "cookie")]));
         assert!(cacheable(200, &[("Vary", "Accept")]));
@@ -1507,22 +1526,22 @@ mod tests {
             ),
             seconds(60)
         );
-        assert_eq!(lifetime(200, &[("Expires", "0")]), Duration::ZERO);
+        assert_eq!(lifetime(200, &[("Expires", "0")]), Duration::zero());
         assert_eq!(lifetime(301, &[]), seconds(365 * 24 * 60 * 60));
         assert_eq!(lifetime(308, &[]), seconds(365 * 24 * 60 * 60));
-        assert_eq!(lifetime(302, &[]), Duration::ZERO);
-        assert_eq!(lifetime(200, &[]), Duration::ZERO);
+        assert_eq!(lifetime(302, &[]), Duration::zero());
+        assert_eq!(lifetime(200, &[]), Duration::zero());
         assert_eq!(
             lifetime(200, &[("Last-Modified", "Thu, 03 Dec 2026 01:00:23 GMT")]),
             seconds(10)
         );
         assert_eq!(
             lifetime(200, &[("Last-Modified", "Thu, 03 Dec 2026 02:00:00 GMT")]),
-            Duration::ZERO
+            Duration::zero()
         );
         assert_eq!(
             lifetime(302, &[("Last-Modified", "Thu, 03 Dec 2026 01:00:23 GMT")]),
-            Duration::ZERO
+            Duration::zero()
         );
         assert_eq!(
             lifetime(
@@ -1734,10 +1753,13 @@ mod tests {
     fn time_offsets_for_testing() {
         let headers = list(&[(TEST_CACHE_REQUEST_TIME_OFFSET, " -30 ")]);
         assert_eq!(compute_current_time_offset_for_testing(true, &headers), seconds(-30));
-        assert_eq!(compute_current_time_offset_for_testing(false, &headers), Duration::ZERO);
+        assert_eq!(
+            compute_current_time_offset_for_testing(false, &headers),
+            Duration::zero()
+        );
         assert_eq!(
             compute_current_time_offset_for_testing(true, &list(&[])),
-            Duration::ZERO
+            Duration::zero()
         );
     }
 

@@ -9,8 +9,8 @@
 
 use crate::cpp_object::{CppObject, FfiCppObject};
 use crate::overlays::{OverlayLabel, OverlayLabelShaper};
+use ak::time::Duration;
 use libcompositing_rust::scrolling::CompositorContextId;
-use libcompositing_rust::time::Duration;
 use libgfx_rust::IntRect;
 use libipc_rust::cpp_connection::RawAttachment;
 use libipc_rust::wire::EndpointMessage;
@@ -97,6 +97,8 @@ pub enum Timer {
     SynchronizedResizeHold,
     /// Lets go of what remote layers stopped showing once the window server can no longer be reading it.
     ReleaseContentWindowServerLetGoOf,
+    /// Has the remote layer show nothing where the context it was given to show has not presented a frame yet.
+    RemoteLayerAwaitsFrame(u64),
     CanvasesComeToRest,
 }
 
@@ -289,7 +291,7 @@ impl Host {
             }
         };
         // SAFETY: The host outlives this.
-        unsafe { (self.ffi.set_timer)(self.ffi.host, number, delay.nanoseconds()) };
+        unsafe { (self.ffi.set_timer)(self.ffi.host, number, delay.to_nanoseconds()) };
     }
 
     pub fn unschedule(&self, timer: Timer) {

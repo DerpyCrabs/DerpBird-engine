@@ -6,6 +6,9 @@
 
 #include <AK/AnyOf.h>
 #include <LibCore/Notifier.h>
+#include <LibMediaCodecs/I420Conversion.h>
+#include <LibMediaCodecs/VideoFrame.h>
+#include <LibMediaCodecs/VideoFramePool.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <unistd.h>
 #include <AK/Hex.h>
@@ -20,7 +23,6 @@
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Event.h>
-#include <LibWeb/DOM/IDLEventListener.h>
 #include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
@@ -54,10 +56,25 @@ static Utf16FlyString const& AUDIO_INPUT_KIND = *new Utf16FlyString("audioinput"
 static Utf16FlyString const& AUDIO_OUTPUT_KIND = *new Utf16FlyString("audiooutput"_utf16_fly_string);
 static Utf16FlyString const& VIDEO_INPUT_KIND = *new Utf16FlyString("videoinput"_utf16_fly_string);
 
-using ConstrainDOMString = Variant<Utf16String, Vector<Utf16String>, ConstrainDOMStringParameters>;
+// Bindings/Rust/src/media_capture/media_devices.rs shares these layouts.
+struct DeviceIdConstraintABI {
+    ReadonlySpan<FlatPtr> device_ids;
+    bool is_required;
+};
 
-static Optional<DeviceIdConstraint> extract_device_id_constraint(Optional<ConstrainDOMString> const& device_id_value);
-static Camera::StreamRequest stream_request_from(MediaTrackConstraints const&);
+struct VideoRequestABI {
+    DeviceIdConstraintABI const* device_id_constraint;
+    Camera::StreamRequest stream_request;
+    RequiredRange width;
+    RequiredRange height;
+    RequiredRange frame_rate;
+};
+
+extern "C" {
+// Called by Bindings/Rust/src/media_capture/media_devices.rs.
+void web_media_devices_get_user_media(MediaDevices*, bool audio_requested, DeviceIdConstraintABI const* audio_device_id_constraint, VideoRequestABI const* video_request, WebIDL::Promise*);
+}
+
 static Optional<StringView> unsatisfied_required_video_constraint(VideoRequest const&, u32 width, u32 height, double frame_rate);
 
 GC_DEFINE_ALLOCATOR(MediaDevices);
@@ -73,6 +90,13 @@ void MediaDevices::set_display_request(int (*request)(Web::PageClient&))
 {
     request_display = request;
 }
+
+static constexpr Media::CodingIndependentCodePoints DISPLAY_PICTURE_CODE_POINTS {
+    Media::ColorPrimaries::Unspecified,
+    Media::TransferCharacteristics::Unspecified,
+    Media::MatrixCoefficients::BT601,
+    Media::VideoFullRangeFlag::Studio,
+};
 
 // Only the portal helper has the PipeWire remote. WebContent receives packed I420
 // planes, with a three-word header (width, height, portal source type) per frame.
@@ -98,12 +122,17 @@ public:
     Function<void(bool, u32, u32, bool)> on_ready;
 
 private:
-    void did_lose_last_track() override { close_channel(); }
+    void did_lose_last_track() override
+    {
+        close_channel();
+        m_frame_pool = nullptr;
+    }
     void close_channel()
     {
         if (m_fd < 0)
             return;
         m_read->set_enabled(false);
+        m_to_fill.clear();
         close(exchange(m_fd, -1));
     }
 
@@ -111,8 +140,8 @@ private:
     {
         for (;;) {
             Bytes bytes = { reinterpret_cast<u8*>(m_header), sizeof(m_header) };
-            if (m_picture)
-                bytes = m_plane == 0 ? m_picture->y() : m_plane == 1 ? m_picture->u() : m_picture->v();
+            if (m_to_fill.has_value())
+                bytes = m_plane == 0 ? m_to_fill->planes.y_data() : m_plane == 1 ? m_to_fill->planes.u_data() : m_to_fill->planes.v_data();
             auto count = read(m_fd, bytes.data() + m_offset, bytes.size() - m_offset);
             if (count < 0)
                 return errno == EAGAIN || errno == EINTR;
@@ -122,22 +151,31 @@ private:
             if (m_offset != bytes.size())
                 continue;
             m_offset = 0;
-            if (!m_picture) {
+            if (!m_to_fill.has_value()) {
                 if (!m_header[0] || !m_header[1] || m_header[0] > 8192 || m_header[1] > 8192)
                     return false;
-                auto result = Media::I420Picture::create(m_header[0], m_header[1]);
+                if (!m_frame_pool) {
+                    auto pool = Media::VideoFramePool::create();
+                    if (pool.is_error())
+                        return false;
+                    m_frame_pool = pool.release_value();
+                }
+                auto size = Gfx::IntSize { static_cast<int>(m_header[0]), static_cast<int>(m_header[1]) };
+                auto result = Media::acquire_video_frame_to_fill(*m_frame_pool, Media::i420_frame_metadata(size, DISPLAY_PICTURE_CODE_POINTS));
                 if (result.is_error())
                     return false;
-                m_picture = result.release_value();
+                m_to_fill = result.release_value();
                 continue;
             }
             if (++m_plane < 3)
                 continue;
             m_plane = 0;
+            auto frame = move(m_to_fill->frame);
+            m_to_fill.clear();
             if (auto callback = move(on_ready))
                 callback(true, m_header[0], m_header[1], m_header[2] == 2);
             if (has_tracks())
-                deliver(m_picture.release_nonnull(), MonotonicTime::now());
+                deliver(move(frame), MonotonicTime::now());
             return true;
         }
     }
@@ -147,7 +185,8 @@ private:
     u32 m_header[3] {};
     size_t m_offset { 0 };
     unsigned m_plane { 0 };
-    RefPtr<Media::I420Picture> m_picture;
+    RefPtr<Media::VideoFramePool> m_frame_pool;
+    Optional<Media::VideoFrameToFill> m_to_fill;
 };
 
 void MediaDevices::get_display_media(Bindings::DisplayMediaOptions const& options, GC::Ref<WebIDL::Promise> promise)
@@ -156,8 +195,8 @@ void MediaDevices::get_display_media(Bindings::DisplayMediaOptions const& option
         WebIDL::reject_promise(promise, WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, "Display capture requires video"_utf16 });
         return;
     }
-    if (options.video.has<MediaTrackConstraints>()) {
-        auto const& video = options.video.get<MediaTrackConstraints>();
+    if (options.video.has<Bindings::MediaTrackConstraints>()) {
+        auto const& video = options.video.get<Bindings::MediaTrackConstraints>();
         auto invalid = []<typename T, typename Range>(Optional<Variant<T, Range>> const& constraint) {
             if (!constraint.has_value() || !constraint->template has<Range>())
                 return false;
@@ -198,14 +237,9 @@ void MediaDevices::get_display_media(Bindings::DisplayMediaOptions const& option
         }
         auto stream = MediaStream::create();
         auto track = MediaStreamTrack::create(MediaStreamTrackKind::Video, window ? "Window"_utf16 : "Screen"_utf16);
-        MediaTrackSettings settings;
-        settings.display_surface = window ? "window"_utf16 : "monitor"_utf16;
-        settings.width = width;
-        settings.height = height;
-        settings.aspect_ratio = static_cast<double>(width) / height;
-        track->set_settings(move(settings));
-        track->set_media_devices({}, *self, {});
-        track->set_video_picture_source(opened.release_nonnull());
+        track->set_display_settings(window ? "window"_utf16 : "monitor"_utf16, width, height);
+        track->media().set_media_devices({}, *self, {});
+        track->media().set_video_picture_source(opened.release_nonnull());
         stream->add_track(track);
         self->m_media_stream_track_sources.append(track);
         resolve_media_stream_promise(*promise, stream);
@@ -243,11 +277,10 @@ MediaDevices::MediaDevices(HTML::Window& window)
 
 void MediaDevices::initialize_pending_request_state_change_listener()
 {
-    auto pending_request_state_change_callback = WebIDL::create_native_callback(m_window->relevant_settings_object(), GC::create_function(GC::Heap::the(), GC::captures(*this), [](MediaDevices& media_devices, DOM::Event*) {
+    m_pending_request_state_change_listener = WebIDL::create_native_callback(m_window->relevant_settings_object(), GC::create_function(GC::Heap::the(), GC::captures(*this), [](MediaDevices& media_devices, DOM::Event*) {
         media_devices.process_pending_enumerate_devices_requests();
         media_devices.process_pending_get_user_media_requests();
     }));
-    m_pending_request_state_change_listener = DOM::IDLEventListener::create(pending_request_state_change_callback);
 
     m_window->associated_document().add_event_listener(HTML::EventNames::visibilitychange, m_pending_request_state_change_listener, {});
     m_window->add_event_listener(HTML::EventNames::focus, m_pending_request_state_change_listener, {});
@@ -375,7 +408,7 @@ bool MediaDevices::has_live_device_of_kind(Utf16FlyString const& kind) const
 {
     for (auto const& weak_track : m_media_stream_track_sources) {
         auto track = weak_track.ptr();
-        if (track && !track->get_settings().display_surface.has_value()
+        if (track && !track->is_display_capture()
             && track->track_ready_state() == MediaStreamTrackState::Live && track->is_video() == (kind == VIDEO_INPUT_KIND))
             return true;
     }
@@ -779,14 +812,10 @@ void MediaDevices::queue_get_user_media_task(GC::Ref<WebIDL::Promise> promise, O
                     MediaStreamTrackKind::Audio,
                     Utf16String::from_utf8_with_replacement_character(granted_device.label.view()));
 
-                MediaTrackSettings settings;
-                settings.device_id = salted_identifier(media_devices->device_id_salt(), granted_device_id);
-                settings.sample_rate = granted_device.sample_rate_hz;
-                settings.channel_count = granted_device.channel_count;
-                track->set_settings(move(settings));
-                track->set_media_devices({}, *media_devices, granted_device_id);
+                track->set_microphone_settings(salted_identifier(media_devices->device_id_salt(), granted_device_id), granted_device.sample_rate_hz, granted_device.channel_count);
+                track->media().set_media_devices({}, *media_devices, granted_device_id);
 
-                track->start_audio_capture(GC::create_function(GC::Heap::the(), GC::captures(promise, media_devices, stream, track, move(granted_device_id), video_request), [](auto& promise, auto& media_devices, auto& stream, auto& track, auto& granted_device_id, auto& video_request, ErrorOr<void> access) {
+                track->media().start_audio_capture(GC::create_function(GC::Heap::the(), GC::captures(promise, media_devices, stream, track, move(granted_device_id), video_request), [](auto& promise, auto& media_devices, auto& stream, auto& track, auto& granted_device_id, auto& video_request, ErrorOr<void> access) {
                     HTML::TemporaryExecutionContext execution_context { WebIDL::promise_relevant_settings_object(*promise), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
 
                     if (access.is_error()) {
@@ -940,53 +969,40 @@ void MediaDevices::run_device_change_notification_steps(Vector<StoredDevice> con
         }));
 }
 
-// https://w3c.github.io/mediacapture-main/#dom-mediadevices-getusermedia
-void MediaDevices::get_user_media(Optional<MediaStreamConstraints> const& constraints, GC::Ref<WebIDL::Promise> promise)
+static Optional<DeviceIdConstraint> device_id_constraint_from_abi(DeviceIdConstraintABI const* constraint)
 {
-    bool audio_requested = false;
-    bool video_requested = false;
-    Optional<DeviceIdConstraint> device_id_constraint;
-    Optional<VideoRequest> video_request;
+    if (!constraint)
+        return {};
+    Vector<Utf16String> device_ids;
+    device_ids.ensure_capacity(constraint->device_ids.size());
+    for (auto device_id : constraint->device_ids)
+        device_ids.unchecked_append(Utf16String::from_raw(device_id));
+    return DeviceIdConstraint { .device_ids = move(device_ids), .is_required = constraint->is_required };
+}
 
-    // 1. Let constraints be the method's first argument.
-    if (!constraints.has_value()) {
-        WebIDL::reject_promise(promise, WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, "getUserMedia requires constraints"_utf16 });
-        return;
-    }
-
-    // 2. Let requestedMediaTypes be the set of media types in constraints with either a dictionary value or a value of true.
-    auto const& constraints_value = constraints.value();
-    auto const& audio_value = constraints_value.audio;
-    if (audio_value.has<bool>()) {
-        audio_requested = audio_value.get<bool>();
-    } else {
-        audio_requested = true;
-        auto const& audio_constraints = audio_value.get<MediaTrackConstraints>();
-        device_id_constraint = extract_device_id_constraint(audio_constraints.device_id);
-    }
-
-    auto const& video_value = constraints_value.video;
-    if (video_value.has<bool>()) {
-        video_requested = video_value.get<bool>();
-        if (video_requested)
-            video_request = VideoRequest {};
-    } else {
-        video_requested = true;
-        auto const& video_constraints = video_value.get<MediaTrackConstraints>();
-        video_request = VideoRequest {
-            .device_id_constraint = extract_device_id_constraint(video_constraints.device_id),
-            .stream_request = stream_request_from(video_constraints),
-            .width = video_constraints.width,
-            .height = video_constraints.height,
-            .frame_rate = video_constraints.frame_rate,
+void web_media_devices_get_user_media(MediaDevices* media_devices, bool audio_requested, DeviceIdConstraintABI const* audio_device_id_constraint, VideoRequestABI const* video_request, WebIDL::Promise* promise)
+{
+    Optional<VideoRequest> requested_video;
+    if (video_request) {
+        auto stream_request = video_request->stream_request;
+        stream_request.width = min(stream_request.width, Camera::MAXIMUM_PICTURE_DIMENSION);
+        stream_request.height = min(stream_request.height, Camera::MAXIMUM_PICTURE_DIMENSION);
+        requested_video = VideoRequest {
+            .device_id_constraint = device_id_constraint_from_abi(video_request->device_id_constraint),
+            .stream_request = stream_request,
+            .width = video_request->width,
+            .height = video_request->height,
+            .frame_rate = video_request->frame_rate,
         };
     }
+    media_devices->get_user_media(*promise, audio_requested, device_id_constraint_from_abi(audio_device_id_constraint), move(requested_video));
+}
 
-    // 3. If requestedMediaTypes is the empty set, return a promise rejected with a TypeError.
-    if (!audio_requested && !video_requested) {
-        WebIDL::reject_promise(promise, WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, "No media types requested"_utf16 });
-        return;
-    }
+// https://w3c.github.io/mediacapture-main/#dom-mediadevices-getusermedia
+void MediaDevices::get_user_media(GC::Ref<WebIDL::Promise> promise, bool audio_requested, Optional<DeviceIdConstraint> device_id_constraint, Optional<VideoRequest> video_request)
+{
+    // NB: Bindings/Rust/src/media_capture/media_devices.rs runs steps 1 to 3.
+    auto video_requested = video_request.has_value();
 
     // 4. Let document be the relevant global object's associated Document.
     auto const& document = m_window->associated_document();
@@ -1227,16 +1243,9 @@ void MediaDevices::acquire_video_track(GC::Ref<WebIDL::Promise> promise, GC::Ref
                         //        mediaDevices. The source of the MediaStreamTrack MUST NOT change.
                         auto track = MediaStreamTrack::create(MediaStreamTrackKind::Video, Utf16String::from_utf8_with_replacement_character(device.label.view()));
                         // NB: Use the CameraServer's output settings after cropping and scaling to the request.
-                        MediaTrackSettings settings;
-                        settings.device_id = salted_identifier(media_devices->device_id_salt(), granted_device_id);
-                        settings.width = source->width();
-                        settings.height = source->height();
-                        settings.frame_rate = source->frame_rate();
-                        if (source->height() != 0)
-                            settings.aspect_ratio = static_cast<double>(source->width()) / source->height();
-                        track->set_settings(move(settings));
-                        track->set_media_devices({}, *media_devices, granted_device_id);
-                        track->set_video_picture_source(source);
+                        track->set_camera_settings(salted_identifier(media_devices->device_id_salt(), granted_device_id), source->width(), source->height(), source->frame_rate());
+                        track->media().set_media_devices({}, *media_devices, granted_device_id);
+                        track->media().set_video_picture_source(source);
 
                         // 11.9.6 Add track to stream's track set.
                         stream->add_track(track);
@@ -1362,9 +1371,9 @@ void MediaDevices::end_tracks_of_removed_devices()
         auto track = weak_track.ptr();
         if (!track || track->track_ready_state() == MediaStreamTrackState::Ended)
             return true;
-        if (track->get_settings().display_surface.has_value())
+        if (track->is_display_capture())
             return false;
-        auto device_id = track->device_id();
+        auto device_id = track->media().device_id();
         auto const& present_device_ids = track->is_video() ? present_camera_ids : present_microphone_ids;
         if (!device_id.has_value() || present_device_ids.contains_slow(device_id.value()))
             return false;
@@ -1399,7 +1408,7 @@ void MediaDevices::end_tracks_without_permission()
 
 bool MediaDevices::may_capture_for(MediaStreamTrack const& track) const
 {
-    if (track.get_settings().display_surface.has_value())
+    if (track.is_display_capture())
         return true;
     auto& settings = HTML::relevant_settings_object(*m_window);
     auto name = track.is_video() ? Web::Permissions::PermissionName::Camera : Web::Permissions::PermissionName::Microphone;
@@ -1408,7 +1417,7 @@ bool MediaDevices::may_capture_for(MediaStreamTrack const& track) const
 
 // A clone of a device's track captures from the device too, so it ends with the permission like its original. A clone
 // made once the permission is gone (from an ended listener of another track, e.g.) ends at once.
-void MediaDevices::track_was_cloned(Badge<MediaStreamTrack>, MediaStreamTrack& clone)
+void MediaDevices::track_was_cloned(Badge<TrackMedia>, MediaStreamTrack& clone)
 {
     if (!may_capture_for(clone)) {
         GC::RootVector<GC::Ref<MediaStreamTrack>> tracks_to_end;
@@ -1419,7 +1428,7 @@ void MediaDevices::track_was_cloned(Badge<MediaStreamTrack>, MediaStreamTrack& c
     m_media_stream_track_sources.append(clone);
 }
 
-void MediaDevices::track_source_ended(Badge<MediaStreamTrack>, MediaStreamTrack& track)
+void MediaDevices::track_source_ended(Badge<TrackMedia>, MediaStreamTrack& track)
 {
     GC::RootVector<GC::Ref<MediaStreamTrack>> tracks_to_end;
     tracks_to_end.append(track);
@@ -1461,124 +1470,15 @@ void MediaDevices::stop_all_sources()
     }
 }
 
-// https://w3c.github.io/mediacapture-main/#dfn-fitness-distance
-// NB: What a constraint would most like, which is as far as this goes: the camera is asked for it and gives the closest
-//     it does. A bare value is an ideal one, and a range without one is taken for its upper end, or else its lower.
-template<typename T, typename Range>
-static Optional<T> preferred_value(Optional<Variant<T, Range>> const& constraint)
-{
-    if (!constraint.has_value())
-        return {};
-    if (constraint->template has<T>())
-        return constraint->template get<T>();
-    auto const& range = constraint->template get<Range>();
-    if (range.exact.has_value())
-        return range.exact;
-    if (range.ideal.has_value())
-        return range.ideal;
-    if (range.max.has_value())
-        return range.max;
-    return range.min;
-}
-
-// https://w3c.github.io/mediacapture-main/#dfn-fitness-distance
-// If the constraint is required (constraintValue either contains one or more members named 'min', 'max', or 'exact',
-// or is itself a bare value and bare values are to be treated as 'exact'), and the settings dictionary's value for the
-// constraint does not satisfy the constraint, the fitness distance is positive infinity.
-// NB: A bare value is an ideal one here.
-template<typename T, typename Range>
-static bool satisfies_required(Optional<Variant<T, Range>> const& constraint, double value)
-{
-    if (!constraint.has_value() || !constraint->template has<Range>())
-        return true;
-    auto const& range = constraint->template get<Range>();
-    if (range.exact.has_value() && value != static_cast<double>(*range.exact))
-        return false;
-    if (range.min.has_value() && value < static_cast<double>(*range.min))
-        return false;
-    if (range.max.has_value() && value > static_cast<double>(*range.max))
-        return false;
-    return true;
-}
-
 static Optional<StringView> unsatisfied_required_video_constraint(VideoRequest const& request, u32 width, u32 height, double frame_rate)
 {
-    if (!satisfies_required(request.width, width))
+    if (!request.width.contains(width))
         return "width"sv;
-    if (!satisfies_required(request.height, height))
+    if (!request.height.contains(height))
         return "height"sv;
-    if (!satisfies_required(request.frame_rate, frame_rate))
+    if (!request.frame_rate.contains(frame_rate))
         return "frameRate"sv;
     return {};
-}
-
-static Camera::StreamRequest stream_request_from(MediaTrackConstraints const& constraints)
-{
-    // FIXME: Take the advanced constraint sets, aspectRatio, facingMode and resizeMode into account.
-    Camera::StreamRequest request;
-    request.width = min(preferred_value(constraints.width).value_or(0), Camera::MAXIMUM_PICTURE_DIMENSION);
-    request.height = min(preferred_value(constraints.height).value_or(0), Camera::MAXIMUM_PICTURE_DIMENSION);
-    if (auto frame_rate = preferred_value(constraints.frame_rate); frame_rate.has_value() && *frame_rate >= 1)
-        request.frame_rate = static_cast<u32>(min(*frame_rate, 240.0));
-    return request;
-}
-
-static Optional<Vector<Utf16String>> dom_string_values_from_variant(Variant<Utf16String, Vector<Utf16String>> const& value)
-{
-    Vector<Utf16String> values;
-    if (value.has<Utf16String>()) {
-        auto const& string_value = value.get<Utf16String>();
-        if (!string_value.is_empty())
-            values.append(string_value);
-    } else {
-        for (auto const& entry : value.get<Vector<Utf16String>>()) {
-            if (!entry.is_empty())
-                values.append(entry);
-        }
-    }
-    return values.is_empty() ? Optional<Vector<Utf16String>> {} : Optional<Vector<Utf16String>> { move(values) };
-}
-
-static Optional<Vector<Utf16String>> extract_dom_string_constraint_values(ConstrainDOMString const& constraint)
-{
-    // https://w3c.github.io/mediacapture-main/#dom-constraindomstring
-    // ConstrainDOMString is (DOMString or sequence<DOMString> or ConstrainDOMStringParameters).
-    // https://w3c.github.io/mediacapture-main/#dom-constraindomstringparameters
-    // ConstrainDOMStringParameters members:
-    // - exact: (DOMString or sequence<DOMString>) The exact required value for this property.
-    // - ideal: (DOMString or sequence<DOMString>) The ideal (target) value for this property.
-    // https://w3c.github.io/mediacapture-main/#constraint-types
-    // List values MUST be interpreted as disjunctions.
-    if (constraint.has<ConstrainDOMStringParameters>()) {
-        auto const& parameters = constraint.get<ConstrainDOMStringParameters>();
-        if (parameters.exact.has_value())
-            return dom_string_values_from_variant(*parameters.exact);
-        if (parameters.ideal.has_value())
-            return dom_string_values_from_variant(*parameters.ideal);
-        return {};
-    }
-
-    if (constraint.has<Utf16String>())
-        return dom_string_values_from_variant(Variant<Utf16String, Vector<Utf16String>> { constraint.get<Utf16String>() });
-
-    return dom_string_values_from_variant(Variant<Utf16String, Vector<Utf16String>> { constraint.get<Vector<Utf16String>>() });
-}
-
-static Optional<DeviceIdConstraint> extract_device_id_constraint(Optional<ConstrainDOMString> const& device_id_value)
-{
-    if (!device_id_value.has_value())
-        return {};
-
-    // https://w3c.github.io/mediacapture-main/#dfn-required-constraints
-    // A bare value is an ideal one, so only exact makes the device a requirement.
-    auto is_required = device_id_value->has<ConstrainDOMStringParameters>() && device_id_value->get<ConstrainDOMStringParameters>().exact.has_value();
-    auto device_ids = extract_dom_string_constraint_values(*device_id_value).value_or({});
-
-    // NB: Device ids are never empty, so an exact constraint without any other id is one that no device satisfies, such
-    //     as the empty ids that enumerateDevices() exposes before the page may capture.
-    if (device_ids.is_empty() && !is_required)
-        return {};
-    return DeviceIdConstraint { .device_ids = move(device_ids), .is_required = is_required };
 }
 
 }

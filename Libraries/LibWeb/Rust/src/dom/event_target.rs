@@ -9,6 +9,7 @@
 //! https://dom.spec.whatwg.org/#interface-eventtarget
 
 use core::cell::Cell;
+use core::cell::OnceCell;
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::marker::PhantomPinned;
@@ -16,7 +17,7 @@ use core::num::NonZeroU32;
 use core::ptr::NonNull;
 
 use libgc_api::Trace;
-use libgc_api::member::write_barrier;
+use libgc_api::member::store_member;
 
 use super::event_handlers::EventHandlerMaps;
 use super::event_listeners::EventListenerList;
@@ -41,9 +42,12 @@ pub struct EventTargetDataField(UnsafeCell<*mut EventTargetData>);
 
 /// The data of an event target that ever needed it: its event listener list and its event handler maps, which C++
 /// sees as an opaque type.
+#[derive(Default)]
 pub struct EventTargetData {
     pub(super) listener_list: EventListenerList,
-    pub(super) event_handlers: EventHandlerMaps,
+    // A listener registered with addEventListener() needs neither the main
+    // world's event handler map nor those of the other worlds.
+    pub(super) event_handlers: OnceCell<Box<EventHandlerMaps>>,
 }
 
 super::trace::member_fields!(EventTargetMember);
@@ -55,7 +59,9 @@ unsafe impl Trace for EventTargetDataField {
         // SAFETY: The field is that of a live event target, whose data does not change while its edges are visited.
         if let Some(data) = unsafe { self.data() } {
             data.listener_list.trace(visitor);
-            data.event_handlers.trace(visitor);
+            if let Some(handlers) = data.event_handlers.get() {
+                handlers.trace(visitor);
+            }
         }
     }
 }
@@ -92,10 +98,7 @@ impl EventTargetDataField {
         // SAFETY: Guaranteed by the caller.
         unsafe {
             if (*self.0.get()).is_null() {
-                *self.0.get() = Box::into_raw(Box::new(EventTargetData {
-                    listener_list: EventListenerList::new(),
-                    event_handlers: EventHandlerMaps::default(),
-                }));
+                *self.0.get() = Box::into_raw(Box::default());
             }
             &**self.0.get()
         }
@@ -113,8 +116,7 @@ pub unsafe extern "C" fn rust_dom_event_target_data_destroy(data: *mut EventTarg
         return;
     }
     // SAFETY: Guaranteed by the caller; Rust allocated the data as a Box.
-    let data = unsafe { Box::from_raw(data) };
-    data.listener_list.free();
+    drop(unsafe { Box::from_raw(data) });
 }
 
 /// The size of the memory outside the heap that the data of an event target holds, or 0 for null.
@@ -130,7 +132,9 @@ pub unsafe extern "C" fn rust_dom_event_target_data_external_memory_size(data: *
     };
     size_of::<EventTargetData>()
         + data.listener_list.external_memory_size()
-        + data.event_handlers.external_memory_size()
+        + data.event_handlers.get().map_or(0, |handlers| {
+            size_of::<EventHandlerMaps>() + handlers.external_memory_size()
+        })
 }
 
 // The flags of an event target's core, a bit each in its flags byte, which C++ sets as it constructs the target, from
@@ -350,13 +354,18 @@ impl EventTargetMember {
     #[inline(always)]
     pub(super) fn set(&self, target: Option<EventTargetRef>) {
         let compressed = target.map_or(0, EventTargetRef::compressed);
-        write_barrier(self.0.as_ptr(), compressed);
-        self.0.set(compressed);
+        store_member(&self.0, compressed);
     }
 
     #[inline(always)]
     pub(super) fn is_some(&self) -> bool {
         self.0.get() != 0
+    }
+
+    /// Whether the field holds `target`.
+    #[inline(always)]
+    pub(super) fn holds(&self, target: EventTargetRef) -> bool {
+        self.0.get() == target.compressed()
     }
 }
 

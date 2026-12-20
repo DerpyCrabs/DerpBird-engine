@@ -219,12 +219,9 @@ impl<'a> Node<'a> {
             NodeType::TEXT_NODE
             | NodeType::CDATA_SECTION_NODE
             | NodeType::PROCESSING_INSTRUCTION_NODE
-            | NodeType::COMMENT_NODE => match self.data().units() {
-                ak::Utf16StringUnits::Ascii(units) | ak::Utf16StringUnits::Latin1(units) => units.len(),
-                ak::Utf16StringUnits::Utf16(units) => units.len(),
-            },
+            | NodeType::COMMENT_NODE => self.data().units().len(),
             // 3. Return the number of node’s children.
-            _ => core::iter::successors(self.first_child(), |child| child.next_sibling()).count(),
+            _ => self.children().count(),
         }
     }
 
@@ -244,13 +241,18 @@ impl<'a> Node<'a> {
         self.fragment_core().style_engine_tree_scope()
     }
 
-    /// The core of the node's node document.
+    /// The node's node document.
     /// https://dom.spec.whatwg.org/#concept-node-document
     #[inline(always)]
+    pub fn document(self) -> Node<'a> {
+        // SAFETY: A node the DOM keeps alive keeps its node document alive.
+        unsafe { Self::decode(self.core().document()) }
+    }
+
+    #[inline(always)]
     pub fn document_core(self) -> &'a DocumentCore {
-        // SAFETY: A node the DOM keeps alive keeps its node document alive, and every document starts with a
-        //         DocumentPrefix, which Document.cpp asserts.
-        unsafe { &prefix_of::<DocumentPrefix, _>(Self::decode(self.core().document()).cell).core }
+        // SAFETY: Every document starts with a DocumentPrefix, which Document.cpp asserts.
+        unsafe { &prefix_of::<DocumentPrefix, _>(self.document().cell).core }
     }
 
     #[inline(always)]

@@ -15,9 +15,8 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use libjs_rust::api::{
-    AgentRecord, EmbedderAgent, EmbedderClass, EmbedderValue, ForeignCellSlot, FunctionObject, Gc, HeapFunction,
-    JSAgent, JSGoalCondition, JSVM, JobCallback, Object, OwnedExecutionContext, Realm, ScriptOrModule,
-    ThrowCompletionOr, Trace, Value, Vm, call,
+    AgentRecord, EmbedderClass, EmbedderValue, ForeignCellSlot, FunctionObject, Gc, JobCallback, Object,
+    OwnedExecutionContext, PromiseJob, Realm, ScriptOrModule, ThrowCompletionOr, Trace, Value, Vm, call,
 };
 
 use crate::bindings::callback::CallbackFunction;
@@ -44,13 +43,6 @@ use crate::indexed_db::internal::algorithms::cleanup_indexed_database_transactio
 use crate::web_assembly::memory::{host_grow_shared_array_buffer, host_resize_array_buffer};
 
 unsafe extern "C" {
-    /// Spins the event loop, an HTML::EventLoop, until goal_condition(goal_context) is true.
-    fn web_html_spin_event_loop_until(
-        event_loop: *mut c_void,
-        goal_condition: JSGoalCondition,
-        goal_context: *mut c_void,
-    );
-
     /// Runs the steps of a microtask that C++ queued, a GC::Function<void()>, in the decoded SVG document if it is not
     /// null, as a task runs its steps.
     fn web_html_run_microtask_steps(steps: *mut c_void, decoded_svg_document: *mut c_void);
@@ -87,14 +79,19 @@ pub(crate) struct MicrotaskCheckpointState {
     script_forbidden_depth: Cell<u32>,
     microtasks_run: Cell<u64>,
     microtask_queue_size: Cell<u64>,
+    microtasks_run_when_task_started: Cell<u64>,
+    /// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#timer-nesting-level
+    timer_nesting_level: Cell<u32>,
+    /// https://html.spec.whatwg.org/multipage/webappapis.html#currently-running-task
+    has_currently_running_task: Cell<bool>,
 }
 
-const _: () = assert!(size_of::<MicrotaskCheckpointState>() == 32);
+const _: () = assert!(size_of::<MicrotaskCheckpointState>() == 48);
 
 /// A microtask, https://html.spec.whatwg.org/multipage/webappapis.html#microtask, by what its steps are.
 #[derive(Trace)]
 pub(crate) enum Microtask {
-    PromiseJob(PromiseJob),
+    PromiseJob(PromiseJobMicrotask),
     Callback(CallbackMicrotask),
     Steps(StepsMicrotask),
     CppSteps(CppStepsMicrotask),
@@ -102,8 +99,8 @@ pub(crate) enum Microtask {
 
 /// The steps that HostEnqueuePromiseJob queues a microtask to perform.
 #[derive(Trace)]
-pub(crate) struct PromiseJob {
-    job: Gc<HeapFunction>,
+pub(crate) struct PromiseJobMicrotask {
+    job: PromiseJob,
     /// The realm whose settings object is the job settings, if any.
     realm: Option<Gc<Realm>>,
     script_or_module: ScriptOrModule,
@@ -272,7 +269,7 @@ fn run_microtask(vm: &Vm, microtask: Microtask) {
 
 /// The steps that HostEnqueuePromiseJob queues a microtask to perform.
 // https://html.spec.whatwg.org/multipage/webappapis.html#hostenqueuepromisejob
-fn run_promise_job(vm: &Vm, job: &PromiseJob) {
+fn run_promise_job(vm: &Vm, job: &PromiseJobMicrotask) {
     if job
         .realm
         .and_then(|realm| wrapper_world_if_set_up(vm, realm))
@@ -313,10 +310,10 @@ fn run_promise_job(vm: &Vm, job: &PromiseJob) {
 
     // 2. Let result be job().
     let result = match job.realm.zip(job_settings.as_ref()) {
-        Some((realm, job_settings)) => run_in_realm_of_world(vm, realm, job_settings, job.script_or_module, || {
-            HeapFunction::call(job.job, vm)
-        }),
-        None => HeapFunction::call(job.job, vm),
+        Some((realm, job_settings)) => {
+            run_in_realm_of_world(vm, realm, job_settings, job.script_or_module, || job.job.run(vm))
+        }
+        None => job.job.run(vm),
     };
 
     // 3. If job settings is not null, then clean up after running script with job settings.
@@ -431,7 +428,7 @@ pub(crate) fn perform_a_microtask_checkpoint(vm: &Vm) {
 }
 
 /// HostEnqueuePromiseJob(job, realm), https://html.spec.whatwg.org/multipage/webappapis.html#hostenqueuepromisejob
-fn host_enqueue_promise_job(vm: &Vm, job: Gc<HeapFunction>, realm: Option<Gc<Realm>>) {
+fn host_enqueue_promise_job(vm: &Vm, job: PromiseJob, realm: Option<Gc<Realm>>) {
     if realm
         .and_then(|realm| wrapper_world_if_set_up(vm, realm))
         .is_some_and(|world| world.is_detached())
@@ -458,7 +455,7 @@ fn host_enqueue_promise_job(vm: &Vm, job: Gc<HeapFunction>, realm: Option<Gc<Rea
         active_script_realm(script_or_module).and_then(|script_realm| decoded_svg_document_of_realm(vm, script_realm));
     queue_a_microtask(
         vm,
-        Microtask::PromiseJob(PromiseJob {
+        Microtask::PromiseJob(PromiseJobMicrotask {
             job,
             realm,
             script_or_module,
@@ -487,19 +484,37 @@ fn active_script_realm(record: ScriptOrModule) -> Option<Gc<Realm>> {
 }
 
 /// The active script, https://html.spec.whatwg.org/multipage/webappapis.html#active-script, as the cell of its
-/// HTML::Script, or null if there is none, for C++.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_html_active_script() -> *mut c_void {
+/// HTML::Script, or None if there is none.
+pub(crate) fn active_script(vm: &Vm) -> Option<NonNull<c_void>> {
     // 1. Let record be GetActiveScriptOrModule().
-    let record = Vm::of_this_thread().get_active_script_or_module();
+    let record = vm.get_active_script_or_module();
     // 2. If record is null, return null.
     // 3. Return record.[[HostDefined]].
-    let host_defined = match record {
+    match record {
         ScriptOrModule::Empty => None,
         ScriptOrModule::Script(script) => script.host_defined(),
         ScriptOrModule::Module(module) => module.host_defined(),
-    };
-    host_defined.map_or(core::ptr::null_mut(), |script| script.as_ptr().cast())
+    }
+}
+
+/// The timer nesting level of the surrounding agent's event loop's currently running task, or 0 if it has none,
+/// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#timer-nesting-level
+pub(crate) fn timer_nesting_level_of_currently_running_task(vm: &Vm) -> u32 {
+    let data = agent_data(vm);
+    let state = data.event_loop().checkpoint_state();
+    // AD-HOC: The spec gives a microtask no timer nesting level, so a timer it schedules starts over at 0 — even in the
+    //         checkpoint that ends a deeply-nested timer callback. A page that re-arms a 0ms timer from a promise
+    //         reaction then never reaches the 4ms clamp, and spins. Instead, a microtask carries the nesting level of
+    //         the task whose checkpoint runs it, just as the timer callback itself would have.
+    if state.running_a_microtask.get() {
+        return state.timer_nesting_level.get();
+    }
+    if state.has_currently_running_task.get()
+        && state.microtasks_run_when_task_started.get() == state.microtasks_run.get()
+    {
+        return state.timer_nesting_level.get();
+    }
+    0
 }
 
 /// The [[HostDefined]] field of a JobCallback Record that HostMakeJobCallback makes.
@@ -609,18 +624,6 @@ fn host_call_job_callback(
     result
 }
 
-/// Agent::spin_event_loop_until() of the agent of the event loop, which is the data of the agent of the VM.
-unsafe extern "C" fn spin_event_loop_of_agent_until(
-    event_loop: *mut c_void,
-    _vm: *mut JSVM,
-    goal_condition: JSGoalCondition,
-    goal_context: *mut c_void,
-) {
-    // SAFETY: The agent keeps its event loop alive for as long as the VM has the agent, and the VM passes a goal
-    //         condition that takes the goal context.
-    unsafe { web_html_spin_event_loop_until(event_loop, goal_condition, goal_context) };
-}
-
 /// Sets the agent up with its event loop and [[CanBlock]], and has its VM call the host hooks of this module and of
 /// import_meta, for C++. With a weak reference to the event loop of the agent's thread, which the hooks then own, the
 /// VM schedules its asynchronous atomic waits on it as well.
@@ -636,14 +639,7 @@ pub unsafe extern "C" fn web_html_initialize_agent(
     can_block: bool,
 ) {
     let vm = event_loop.vm();
-    vm.set_agent(AgentRecord {
-        can_block,
-        embedder_agent: Some(EmbedderAgent::of(&JSAgent {
-            can_block,
-            spin_event_loop_until: Some(spin_event_loop_of_agent_until),
-            data: core::ptr::from_ref(event_loop).cast_mut().cast(),
-        })),
-    });
+    vm.set_agent(AgentRecord { can_block });
     set_up_agent_data(
         vm,
         EventLoopOfAgent {
@@ -668,6 +664,8 @@ pub unsafe extern "C" fn web_html_initialize_agent(
     vm.set_host_console_will_print(crate::webdriver::bidi::console_steps);
     vm.set_host_realm_may_see_frames_of_realm(Some(host_realm_may_see_frames_of_realm));
     install_diagnostic_hooks(vm);
+    #[cfg(web_idl_bindings)]
+    crate::bindings::interface::install_direct_indexed_getter(vm);
     if let Some(async_wait_event_loop) = async_wait_event_loop {
         // SAFETY: Guaranteed by the caller.
         unsafe { install_async_wait_hooks(vm, async_wait_event_loop) };

@@ -24,11 +24,9 @@ pub(crate) mod conversions;
 pub(crate) mod cpp_cell;
 pub(crate) mod cpp_steps;
 pub(crate) mod custom_element_prototype;
-pub(crate) mod dom_event;
 pub(crate) mod dom_event_target;
 pub(crate) mod dom_node;
 mod derpbird;
-pub(crate) mod dom_range;
 pub(crate) mod environment_settings_object;
 #[cfg(web_idl_bindings)]
 pub(crate) mod event_handlers;
@@ -40,7 +38,6 @@ pub(crate) mod interface;
 pub(crate) mod intrinsics;
 pub(crate) mod iterable;
 pub(crate) mod lent_string;
-pub(crate) mod location;
 pub(crate) mod maplike;
 pub(crate) mod new_global_object;
 pub(crate) mod pending_exception;
@@ -61,10 +58,10 @@ pub(crate) mod wrapper;
 
 use ak::Utf16String;
 use libjs_rust::api::{ErrorKind, Gc, Realm, Throw, ThrowCompletionOr, Value, Vm};
+use libweb_rust::dom::bindings::OnMainThreadByContract;
 
-use crate::bindings::services::{web_bindings_pop_element_queue_and_invoke_reactions, web_bindings_push_element_queue};
 use crate::bindings::world::BrandedCallContext;
-use crate::webidl::dom_exception::{self, DOMExceptionFields};
+use crate::webidl::dom_exception;
 
 /// Runs the steps of a [CEReactions] construct, https://html.spec.whatwg.org/multipage/custom-elements.html#cereactions
 /// An exception of the steps is in the result, which the caller rethrows after the reactions ran.
@@ -73,22 +70,10 @@ use crate::webidl::dom_exception::{self, DOMExceptionFields};
     allow(dead_code, reason = "only the generated bindings use the function")
 )]
 pub(crate) fn with_custom_element_reactions<R>(original_steps: impl FnOnce() -> R) -> R {
-    // 1. Push a new element queue onto this object's relevant agent's custom element reactions stack.
     // SAFETY: The bindings run on the main thread.
-    let reactions_stack = unsafe { web_bindings_push_element_queue() };
+    let cx = unsafe { OnMainThreadByContract::new() };
 
-    // 2. Run the originally-specified steps for this construct, catching any exceptions. If the steps return a value,
-    //    let value be the returned value. If they throw an exception, let exception be the thrown exception.
-    let value_or_exception = original_steps();
-
-    // 3. Let queue be the result of popping from this object's relevant agent's custom element reactions stack.
-    // 4. Invoke custom element reactions in queue.
-    // SAFETY: The bindings run on the main thread, and the queue is the one this function pushed.
-    unsafe { web_bindings_pop_element_queue_and_invoke_reactions(reactions_stack) };
-
-    // 5. If an exception exception was thrown by the original steps, rethrow exception.
-    // 6. If a value value was returned from the original steps, return value.
-    value_or_exception
+    libweb_rust::dom::bindings::with_custom_element_reactions(cx, original_steps)
 }
 
 /// What the bindings pass the implementation of an interface: the VM, and the realm that the implementation creates
@@ -161,13 +146,11 @@ impl Exception {
             Self::Thrown(throw) => Throw::new(world::value_for_world_of_realm(vm, cx.realm(), throw.value())),
             Self::TypeError(message) => thrown(vm.throw_completion_with_utf16_message(ErrorKind::TypeError, message)),
             Self::RangeError(message) => thrown(vm.throw_completion_with_utf16_message(ErrorKind::RangeError, message)),
-            Self::Dom(name, message) => {
-                let fields = DOMExceptionFields {
-                    name: Utf16String::from_utf8(name),
-                    message,
-                };
-                Throw::new(Value::from_object(dom_exception::create(cx.realm(), &fields)))
-            }
+            Self::Dom(name, message) => Throw::new(Value::from_object(dom_exception::create(
+                cx.realm(),
+                Utf16String::from_utf8(name),
+                message,
+            ))),
         }
     }
 }

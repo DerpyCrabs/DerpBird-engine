@@ -214,9 +214,9 @@ pub struct FfiHoverLinkReporter {
     /// Whether the given style node is a link.
     pub is_link: Option<unsafe extern "C" fn(*const std::ffi::c_void, u32) -> bool>,
     /// Tells the page of the link the given style node is, or of no link where it is none.
-    pub report: Option<unsafe extern "C" fn(*const std::ffi::c_void, u32)>,
+    pub report: Option<unsafe extern "C" fn(*const std::ffi::c_void, u32, u64)>,
     /// Tells the page that the pointer left the document, which ends the link it showed over the document.
-    pub withdraw: Option<unsafe extern "C" fn(*const std::ffi::c_void)>,
+    pub withdraw: Option<unsafe extern "C" fn(*const std::ffi::c_void, u64)>,
 }
 
 /// What tells a document's page the link a hover is over, which a plan holds a reference to.
@@ -258,19 +258,19 @@ impl HoverLinkReporter {
 
     /// Tells the page of the link `link` describes, as an element's lookup answers: the link, none for no link, and
     /// nothing at all where only the host knows, which tells as it handles the move.
-    fn report(&self, link: Option<Option<StyleNodeID>>) {
+    fn report(&self, link: Option<Option<StyleNodeID>>, input_event_id: u64) {
         let (Some(link), Some(report)) = (link, self.0.report) else {
             return;
         };
         // SAFETY: The reference keeps the reporter live.
-        unsafe { report(self.0.reporter, link.map_or(0, StyleNodeID::raw)) };
+        unsafe { report(self.0.reporter, link.map_or(0, StyleNodeID::raw), input_event_id) };
     }
 
     /// Tells the page that the pointer left the document.
-    fn withdraw(&self) {
+    fn withdraw(&self, input_event_id: u64) {
         if let Some(withdraw) = self.0.withdraw {
             // SAFETY: The reference keeps the reporter live.
-            unsafe { withdraw(self.0.reporter) };
+            unsafe { withdraw(self.0.reporter, input_event_id) };
         }
     }
 }
@@ -376,20 +376,21 @@ impl HoverPlan {
     }
 
     /// Tells the page of the link around what `hit` landed on.
-    fn report_link_of_hit(&self, state: &RenderState, hit: CursorHit) {
+    fn report_link_of_hit(&self, state: &RenderState, hit: CursorHit, input_event_id: u64) {
         if let Some(reporter) = &self.link_reporter {
             reporter.report(
                 state
                     .engine_ref()
                     .hover_enclosing_link(hit.element, |element| reporter.is_link(element)),
+                input_event_id,
             );
         }
     }
 
     /// Tells the page that the pointer left the document.
-    fn pointer_left(&self) {
+    fn pointer_left(&self, input_event_id: u64) {
         if let Some(reporter) = &self.link_reporter {
-            reporter.withdraw();
+            reporter.withdraw(input_event_id);
         }
     }
 
@@ -833,12 +834,12 @@ impl Lane {
         };
         let placed = pointer.buttons == 0 && !(pointer.scrolled_since_frame && self.scroll_offsets.is_empty());
         if pointer.position.is_none() {
-            plan.pointer_left();
+            plan.pointer_left(pointer.input_event_id);
         } else if placed
             && let Some(position) = pointer.position
             && let Ok(HoverTarget::Element(hit)) = self.hit_test(state, &plan, position, frame_time_nanoseconds)
         {
-            plan.report_link_of_hit(state, hit);
+            plan.report_link_of_hit(state, hit, pointer.input_event_id);
             if let Some(page_cursor) = &plan.page_cursor
                 && let Some(cursor) = cursor_for_hit(state, hit)
             {
@@ -891,11 +892,11 @@ impl Lane {
         // the move: the host shows the cursor of what it finds there as it handles the move. A move handed to an iframe
         // shows the cursor its lane finds.
         if pointer.position.is_none() {
-            plan.pointer_left();
+            plan.pointer_left(pointer.input_event_id);
         } else if !matches!(hovered, Err(HoverDeclined::Handed(_)))
             && let Some(hit) = cursor_hit
         {
-            plan.report_link_of_hit(state, hit);
+            plan.report_link_of_hit(state, hit, pointer.input_event_id);
             if let Some(page_cursor) = &plan.page_cursor
                 && let Some(cursor) = cursor_for_hit(state, hit)
             {
@@ -1242,7 +1243,7 @@ impl Lane {
                                  records {}->{}) refused: {refusal}",
                                 log_time(),
                                 row.style_node,
-                                row.reaction,
+                                row.reaction(),
                                 row.owes_an_animation_plan,
                                 row.owes_a_transition_step,
                                 row.composed_by_the_host,
@@ -1397,7 +1398,7 @@ impl Lane {
         let mut nested = None;
         let target = (|| {
             let Some(position) = pointer.position else {
-                plan.pointer_left();
+                plan.pointer_left(pointer.input_event_id);
                 return Some(None);
             };
             if pointer.scrolled_since_frame && self.scroll_offsets.is_empty() {
@@ -1490,6 +1491,7 @@ impl Lane {
                     frame
                         .cursors
                         .enclosing_link(target, |element| reporter.is_link(element)),
+                    pointer.input_event_id,
                 );
             }
             use crate::css::css_enums::cursor_predefined;
@@ -1737,14 +1739,14 @@ impl Lane {
         // style node it carries.
         if is_anonymous(row)
             && arena.node(row).is_some_and(|data| data.generated_for() != 0)
-            && let Some(generator) = arena.node(row).and_then(|row| row.style_node())
+            && let Some(generator) = arena.node_style_node(row)
         {
             node = generator;
         }
         // A text node stands for the nearest element its box is in, starting with the box that admitted the hit.
         while node.text_index().is_some() {
             if !is_anonymous(row)
-                && let Some(row_node) = arena.node(row).and_then(|row| row.style_node())
+                && let Some(row_node) = arena.node_style_node(row)
                 && row_node != node
             {
                 node = row_node;
@@ -1813,11 +1815,7 @@ fn cursor_for_hit(state: &mut RenderState, hit: CursorHit) -> Option<u8> {
 
 /// Hands the clock lanes of `host`'s document that the pointer rests where the compositor's animations move what is
 /// under it, ticks them at `frame_time_nanoseconds`, and waits as [`document_host_inject_pointer`] does. For a test.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_inject_pointer_rest(
-    host: &crate::render_state::DocumentHost,
-    frame_time_nanoseconds: i64,
-) {
+pub(crate) fn inject_pointer_rest_for_testing(host: &crate::render_state::DocumentHost, frame_time_nanoseconds: i64) {
     super::settle_lanes_for_testing();
     host.clock_ticks().inject_pointer_rest(frame_time_nanoseconds);
     super::settle_lanes_for_testing();
@@ -1868,11 +1866,7 @@ pub extern "C" fn document_host_inject_pointer(
 
 /// Hands the clock lanes of `host`'s document the pointer leaving it, ticks them at `frame_time_nanoseconds`, and waits
 /// as [`document_host_inject_pointer`] does. For a test.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_inject_pointer_left(
-    host: &crate::render_state::DocumentHost,
-    frame_time_nanoseconds: i64,
-) {
+pub(crate) fn inject_pointer_left_for_testing(host: &crate::render_state::DocumentHost, frame_time_nanoseconds: i64) {
     super::settle_lanes_for_testing();
     host.clock_ticks().inject_pointer(
         PendingPointer {

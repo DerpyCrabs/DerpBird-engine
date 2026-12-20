@@ -70,3 +70,70 @@ test("string values of every short length", () => {
         "caf\u00e9",
     ]);
 });
+
+test("short non-ASCII strings keep all their code units", () => {
+    const values = ["☃", "é", "☺", "☃☃", "☃é", "é☃", "☃☃☃", "☃é☃", "☃☃é", "é☃☃"];
+    const repeated = values.concat(values);
+    expect(JSON.parse(JSON.stringify(repeated))).toEqual(repeated);
+});
+
+test("UTF-16 string values with the same first and last four code units", () => {
+    const values = [];
+    for (let length = 4; length <= 32; ++length) {
+        const word = "質".repeat(length);
+        values.push(word, word);
+        for (let index = 4; index < length - 4; ++index)
+            values.push(word.slice(0, index) + "a" + word.slice(index + 1), word);
+    }
+    expect(JSON.parse(JSON.stringify(values))).toEqual(values);
+});
+
+test("long strings with common prefixes and suffixes", () => {
+    for (const unit of ["A", "質"]) {
+        for (const length of [17, 33, 255, 256, 257]) {
+            const word = unit.repeat(length);
+            const other = word.slice(0, 9) + "b" + word.slice(10);
+            const values = [word, word, other, other, word];
+            expect(JSON.parse(JSON.stringify(values))).toEqual(values);
+        }
+    }
+});
+
+test("escaped values are compared after decoding and checked for malformed escapes", () => {
+    const padding = "a".repeat(32);
+    const quoted = escape => '"' + padding + escape + padding + '"';
+    const text = "[" + [quoted("\\uDC00"), quoted("\\uDC01"), quoted("\\udc00")].join() + "]";
+    const first = padding + "\udc00" + padding;
+    const second = padding + "\udc01" + padding;
+    expect(JSON.parse(text)).toEqual([first, second, first]);
+    gc();
+    expect(JSON.parse(text)).toEqual([first, second, first]);
+    expect(() => JSON.parse(quoted("\\uDC0x"))).toThrow(SyntaxError);
+});
+
+test("ASCII bytes can match the sampled UTF-16 code units of a different string", () => {
+    // The UTF-16 code unit U+4141 packs the same way as two ASCII A's.
+    const ascii = "A".repeat(16);
+    const end = "\u4141".repeat(4);
+    const other = end + "A".repeat(8) + end;
+    for (const string of [ascii, other, ascii, other]) {
+        expect(JSON.parse(JSON.stringify(string))).toBe(string);
+    }
+});
+
+test("repeated object shapes keep each object's property values in order", () => {
+    const objects = JSON.parse(
+        '[{"a":1,"b":2},{"a":3,"b":4},' +
+            '{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6},{"a":7,"b":8,"c":9,"d":10,"e":11,"f":12},' +
+            '{"a":1,"b":2,"a":3,"0":4},{"a":5,"b":6,"a":7,"0":8}]'
+    );
+    expect(objects).toEqual([
+        { a: 1, b: 2 },
+        { a: 3, b: 4 },
+        { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6 },
+        { a: 7, b: 8, c: 9, d: 10, e: 11, f: 12 },
+        { 0: 4, a: 3, b: 2 },
+        { 0: 8, a: 7, b: 6 },
+    ]);
+    expect(Object.keys(objects[5])).toEqual(["0", "a", "b"]);
+});

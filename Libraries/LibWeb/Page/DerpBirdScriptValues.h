@@ -1,5 +1,4 @@
 #pragma once
-#include <LibJS/Runtime/ArrayBuffer.h>
 
 #include <AK/HashMap.h>
 #include <AK/RefCounted.h>
@@ -7,19 +6,13 @@
 #include <AK/WeakPtr.h>
 #include <LibGC/Root.h>
 #include <LibGC/RootVector.h>
-#include <LibJS/Runtime/Array.h>
-#include <LibJS/Runtime/AbstractOperations.h>
-#include <LibJS/Runtime/Error.h>
 #include <LibJS/Runtime/NativeFunction.h>
-#include <LibJS/Runtime/PrimitiveString.h>
 #include <LibJS/HostClassBuilder.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/Page/DerpBirdScriptBindings.h>
 #include <LibWeb/Page/DerpBirdValueCodec.h>
 #include <LibWeb/Page/DerpBirdValueProtocol.h>
 #include <LibWeb/WebIDL/Promise.h>
-#include <LibJS/Runtime/PromiseCapability.h>
-#include <LibJS/Runtime/PromiseConstructor.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/Platform/Timer.h>
@@ -103,10 +96,10 @@ public:
             if (!grants.contains_slow(binding.grant)) continue;
             auto function = JS::NativeFunction::create(*m_realm, GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr(), binding.method), [](auto& weak, auto& method, JS::VM& vm) -> JS::ThrowCompletionOr<JS::Value> {
                 if (!weak) {
-                    auto& realm = *vm.current_realm();
+                    auto& realm = *derpbird_js_current_realm();
                     auto promise = create_promise(realm);
-                    MUST(JS::call(vm, *promise->reject(), JS::js_undefined(), derpbird_wrap(realm, *WebIDL::InvalidStateError::create("Userscript world was revoked"_utf16))));
-                    return promise->promise();
+                    derpbird_js_reject_promise(*promise, JS::HostABI::value_to_abi(&derpbird_make_dom_exception(realm, "InvalidStateError"sv, "Userscript world was revoked"_utf16)));
+                    return derpbird_js_promise_object(*promise);
                 }
                 NonnullRefPtr owner { *weak };
                 return owner->invoke(method, vm);
@@ -130,7 +123,7 @@ public:
                  Binding { "GM_removeValueChangeListener"_utf16_fly_string, "GM_removeValueChangeListener"sv, Protocol::Method::Unsubscribe, 1 } }) {
             if (!grants.contains_slow(binding.grant)) continue;
             auto function = JS::NativeFunction::create(*m_realm, GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr(), binding.method), [](auto& weak, auto& method, JS::VM& vm) -> JS::ThrowCompletionOr<JS::Value> {
-                if (!weak) return vm.throw_completion<JS::TypeError>("Userscript world was revoked"_utf16);
+                if (!weak) return derpbird_throw_type_error(*derpbird_js_current_realm(), "Userscript world was revoked"_utf16);
                 NonnullRefPtr owner { *weak };
                 return owner->invoke_sync(method, vm);
             }), binding.length, binding.name, GC::Ptr<JS::Realm> { m_realm.ptr() });
@@ -182,7 +175,7 @@ public:
         auto key = DerpBirdValueKey::decode(event.key);
         if (key.is_error()) return false;
         GC::RootVector<JS::Value> arguments;
-        arguments.append(JS::PrimitiveString::create(m_realm->vm(), key.release_value()));
+        arguments.append(derpbird_make_js_string(key.release_value()));
         for (auto const* value : { &event.old_value, &event.new_value }) {
             if (!value->has_value()) arguments.append(JS::js_undefined());
             else {
@@ -193,7 +186,7 @@ public:
         }
         arguments.append(JS::Value(event.remote));
         found->value->revision = event.revision;
-        auto result = JS::call(m_realm->vm(), JS::Value(callback.ptr()), JS::js_undefined(), arguments.span());
+        auto result = derpbird_call_js(JS::Value(callback.ptr()), JS::js_undefined(), arguments.span());
         if (result.is_error()) derpbird_report_exception(m_realm.ptr(), JS::HostABI::value_to_abi(result.release_error().value()));
         return true;
 
@@ -201,9 +194,9 @@ public:
     size_t pending() const { return m_pending.size(); }
 
 private:
-    static GC::Ref<JS::PromiseCapability> create_promise(JS::Realm& realm)
+    static GC::Ref<WebIDL::Promise> create_promise(JS::Realm& realm)
     {
-        return MUST(JS::new_promise_capability(realm.vm(), realm.intrinsics().promise_constructor()));
+        return *derpbird_js_create_promise(realm);
     }
 
     struct Listener {
@@ -222,9 +215,9 @@ private:
     }
     struct Pending {
         AK_ALLOC_WITH_KMALLOC;
-        Pending(GC::Ref<JS::PromiseCapability> promise, Protocol::Request request, JS::Value fallback, size_t bytes)
+        Pending(GC::Ref<WebIDL::Promise> promise, Protocol::Request request, JS::Value fallback, size_t bytes)
             : promise(promise), request(move(request)), fallback({ fallback }), bytes(bytes) { }
-        GC::Root<JS::PromiseCapability> promise;
+        GC::Root<WebIDL::Promise> promise;
         Protocol::Request request;
         GC::RootVector<JS::Value> fallback;
         size_t bytes;
@@ -242,18 +235,18 @@ private:
         Protocol::Request request { method, true, {}, {}, {} };
         if (method == Protocol::Method::Audio || method == Protocol::Method::AudioLegacy) {
             auto action = TRY(vm.argument(0).to_utf16_string(vm));
-            request.key = TRY_OR_THROW_OOM(vm, action.utf16_view().to_utf8());
+            request.key = TRY(derpbird_try_or_throw_oom(*m_realm, action.utf16_view().to_utf8()));
             auto text = TRY(vm.argument(1).to_utf16_string(vm));
-            auto bytes = TRY_OR_THROW_OOM(vm, text.utf16_view().to_utf8());
-            if (bytes.bytes().size() > 1024) return derpbird_dom_error(*m_realm, *WebIDL::QuotaExceededError::create("Audio options exceed limit"_utf16));
-            request.updates.append({ "audio"_string, TRY_OR_THROW_OOM(vm, ByteBuffer::copy(bytes.bytes())) });
+            auto bytes = TRY(derpbird_try_or_throw_oom(*m_realm, text.utf16_view().to_utf8()));
+            if (bytes.bytes().size() > 1024) return derpbird_throw_dom_exception(*m_realm, "QuotaExceededError"sv, "Audio options exceed limit"_utf16);
+            request.updates.append({ "audio"_string, TRY(derpbird_try_or_throw_oom(*m_realm, ByteBuffer::copy(bytes.bytes()))) });
             return request;
         }
         if (method == Protocol::Method::WindowClose || method == Protocol::Method::WindowFocus) return request;
         if (method == Protocol::Method::TabGet || method == Protocol::Method::TabGetLegacy
             || method == Protocol::Method::TabsGet || method == Protocol::Method::TabsGetLegacy) return request;
         if (method == Protocol::Method::TabSave || method == Protocol::Method::TabSaveLegacy) {
-            if (!vm.argument(0).is_object()) return JS::throw_completion(JS::TypeError::create(*m_realm, "Expected tab data object"_utf16));
+            if (!vm.argument(0).is_object()) return derpbird_throw_type_error(*m_realm, "Expected tab data object"_utf16);
             request.updates.append({ "tab-data"_string, TRY(encode_derpbird_value(*m_realm, vm.argument(0))) });
             return request;
         }
@@ -261,52 +254,56 @@ private:
             || method == Protocol::Method::MenuRemove || method == Protocol::Method::MenuRemoveLegacy || method == Protocol::Method::MenuWait) {
             bool adding = method == Protocol::Method::MenuRegister || method == Protocol::Method::MenuRegisterLegacy;
             auto id = TRY(vm.argument(adding ? 1 : 0).to_utf16_string(vm));
-            request.key = TRY_OR_THROW_OOM(vm, id.utf16_view().to_utf8());
+            request.key = TRY(derpbird_try_or_throw_oom(*m_realm, id.utf16_view().to_utf8()));
             if (adding) {
                 auto options = TRY(vm.argument(0).to_utf16_string(vm));
-                auto utf8 = TRY_OR_THROW_OOM(vm, options.utf16_view().to_utf8());
-                if (utf8.bytes().size()>4096) return derpbird_dom_error(*m_realm, *WebIDL::QuotaExceededError::create("Menu command exceeds 4 KiB"_utf16));
-                request.updates.append({ "menu"_string, TRY_OR_THROW_OOM(vm, ByteBuffer::copy(utf8.bytes())) });
+                auto utf8 = TRY(derpbird_try_or_throw_oom(*m_realm, options.utf16_view().to_utf8()));
+                if (utf8.bytes().size()>4096) return derpbird_throw_dom_exception(*m_realm, "QuotaExceededError"sv, "Menu command exceeds 4 KiB"_utf16);
+                request.updates.append({ "menu"_string, TRY(derpbird_try_or_throw_oom(*m_realm, ByteBuffer::copy(utf8.bytes()))) });
             }
             return request;
         }
         if (method == Protocol::Method::Cookie || method == Protocol::Method::CookieLegacy) {
             auto operation = TRY(vm.argument(0).to_utf16_string(vm));
-            request.key = TRY_OR_THROW_OOM(vm, operation.utf16_view().to_utf8());
+            request.key = TRY(derpbird_try_or_throw_oom(*m_realm, operation.utf16_view().to_utf8()));
             auto text = TRY(vm.argument(1).to_utf16_string(vm));
-            auto utf8 = TRY_OR_THROW_OOM(vm, text.utf16_view().to_utf8());
-            if (utf8.bytes().size() > 16384) return derpbird_dom_error(*m_realm, *WebIDL::QuotaExceededError::create("Cookie request exceeds 16 KiB"_utf16));
-            request.updates.append({ "cookie"_string, TRY_OR_THROW_OOM(vm, ByteBuffer::copy(utf8.bytes())) });
+            auto utf8 = TRY(derpbird_try_or_throw_oom(*m_realm, text.utf16_view().to_utf8()));
+            if (utf8.bytes().size() > 16384) return derpbird_throw_dom_exception(*m_realm, "QuotaExceededError"sv, "Cookie request exceeds 16 KiB"_utf16);
+            request.updates.append({ "cookie"_string, TRY(derpbird_try_or_throw_oom(*m_realm, ByteBuffer::copy(utf8.bytes()))) });
             return request;
         }
         if (method == Protocol::Method::NotifyActivate) {
-            auto id=TRY(vm.argument(0).to_utf16_string(vm));request.key=TRY_OR_THROW_OOM(vm,id.utf16_view().to_utf8());
-            if(!vm.argument(1).is_boolean())return JS::throw_completion(JS::TypeError::create(*m_realm,"Expected notification action boolean"_utf16));
+            auto id=TRY(vm.argument(0).to_utf16_string(vm));request.key=TRY(derpbird_try_or_throw_oom(*m_realm,id.utf16_view().to_utf8()));
+            if(!vm.argument(1).is_boolean())return derpbird_throw_type_error(*m_realm,"Expected notification action boolean"_utf16);
             u8 allow=vm.argument(1).as_bool()?1:0;
-            request.updates.append({"allow"_string,TRY_OR_THROW_OOM(vm,ByteBuffer::copy(ReadonlyBytes{&allow,1}))});return request;
+            request.updates.append({"allow"_string,TRY(derpbird_try_or_throw_oom(*m_realm,ByteBuffer::copy(ReadonlyBytes{&allow,1})))});return request;
         }
         if (method == Protocol::Method::Notify || method == Protocol::Method::NotifyLegacy || method == Protocol::Method::NotifyWait) {
             bool adding = method != Protocol::Method::NotifyWait;
             auto id = TRY(vm.argument(adding ? 1 : 0).to_utf16_string(vm));
-            request.key = TRY_OR_THROW_OOM(vm, id.utf16_view().to_utf8());
+            request.key = TRY(derpbird_try_or_throw_oom(*m_realm, id.utf16_view().to_utf8()));
             if (adding) {
                 auto text = TRY(vm.argument(0).to_utf16_string(vm));
-                auto utf8 = TRY_OR_THROW_OOM(vm, text.utf16_view().to_utf8());
-                if (utf8.bytes().size() > 65536) return derpbird_dom_error(*m_realm, *WebIDL::QuotaExceededError::create("Notification exceeds64KiB"_utf16));
-                request.updates.append({ "notification"_string, TRY_OR_THROW_OOM(vm, ByteBuffer::copy(utf8.bytes())) });
+                auto utf8 = TRY(derpbird_try_or_throw_oom(*m_realm, text.utf16_view().to_utf8()));
+                if (utf8.bytes().size() > 65536) return derpbird_throw_dom_exception(*m_realm, "QuotaExceededError"sv, "Notification exceeds64KiB"_utf16);
+                request.updates.append({ "notification"_string, TRY(derpbird_try_or_throw_oom(*m_realm, ByteBuffer::copy(utf8.bytes()))) });
             }
             return request;
         }
         if (method == Protocol::Method::DownloadChunk || method == Protocol::Method::DownloadFinish) {
             auto id = TRY(vm.argument(0).to_utf16_string(vm));
-            request.key = TRY_OR_THROW_OOM(vm, id.utf16_view().to_utf8());
+            request.key = TRY(derpbird_try_or_throw_oom(*m_realm, id.utf16_view().to_utf8()));
             if (method == Protocol::Method::DownloadChunk) {
-                if (!vm.argument(1).is_object() || !is<JS::ArrayBuffer>(vm.argument(1).as_object()))
-                    return JS::throw_completion(JS::TypeError::create(*m_realm, "Expected download ArrayBuffer"_utf16));
-                auto& buffer = static_cast<JS::ArrayBuffer&>(vm.argument(1).as_object());
-                if (buffer.is_detached() || buffer.is_shared_array_buffer() || buffer.byte_length() > 131072)
-                    return derpbird_dom_error(*m_realm, *WebIDL::QuotaExceededError::create("Invalid or oversized download chunk"_utf16));
-                request.updates.append({ "chunk"_string, TRY_OR_THROW_OOM(vm, buffer.copy_to_byte_buffer()) });
+                ErrorOr<ByteBuffer> chunk = ByteBuffer {};
+                auto status = derpbird_js_copy_array_buffer(JS::HostABI::value_to_abi(vm.argument(1)), 131072, &chunk,
+                    [](void* output, u8 const* data, size_t size) {
+                        *static_cast<ErrorOr<ByteBuffer>*>(output) = ByteBuffer::copy(data, size);
+                    });
+                if (status == 1)
+                    return derpbird_throw_type_error(*m_realm, "Expected download ArrayBuffer"_utf16);
+                if (status == 2)
+                    return derpbird_throw_dom_exception(*m_realm, "QuotaExceededError"sv, "Invalid or oversized download chunk"_utf16);
+                request.updates.append({ "chunk"_string, TRY(derpbird_try_or_throw_oom(*m_realm, move(chunk))) });
             }
             return request;
         }
@@ -314,12 +311,12 @@ private:
             || method == Protocol::Method::DownloadAbort || method == Protocol::Method::DownloadWatch) {
             bool opening = method == Protocol::Method::Download || method == Protocol::Method::DownloadLegacy;
             auto id = TRY(vm.argument(opening ? 1 : 0).to_utf16_string(vm));
-            request.key = TRY_OR_THROW_OOM(vm, id.utf16_view().to_utf8());
+            request.key = TRY(derpbird_try_or_throw_oom(*m_realm, id.utf16_view().to_utf8()));
             if (opening) {
                 auto options = TRY(vm.argument(0).to_utf16_string(vm));
-                auto utf8 = TRY_OR_THROW_OOM(vm, options.utf16_view().to_utf8());
-                if (utf8.bytes().size() > 65536) return derpbird_dom_error(*m_realm, *WebIDL::QuotaExceededError::create("Download options exceed 64 KiB"_utf16));
-                request.updates.append({ "download"_string, TRY_OR_THROW_OOM(vm, ByteBuffer::copy(utf8.bytes())) });
+                auto utf8 = TRY(derpbird_try_or_throw_oom(*m_realm, options.utf16_view().to_utf8()));
+                if (utf8.bytes().size() > 65536) return derpbird_throw_dom_exception(*m_realm, "QuotaExceededError"sv, "Download options exceed 64 KiB"_utf16);
+                request.updates.append({ "download"_string, TRY(derpbird_try_or_throw_oom(*m_realm, ByteBuffer::copy(utf8.bytes()))) });
             }
             return request;
         }
@@ -327,71 +324,67 @@ private:
             || method == Protocol::Method::TabClose || method == Protocol::Method::TabWatch) {
             bool opening = method == Protocol::Method::TabOpen || method == Protocol::Method::TabOpenLegacy;
             auto id = TRY(vm.argument(opening ? 1 : 0).to_utf16_string(vm));
-            request.key = TRY_OR_THROW_OOM(vm, id.utf16_view().to_utf8());
+            request.key = TRY(derpbird_try_or_throw_oom(*m_realm, id.utf16_view().to_utf8()));
             if (opening) {
                 auto options = TRY(vm.argument(0).to_utf16_string(vm));
-                auto utf8 = TRY_OR_THROW_OOM(vm, options.utf16_view().to_utf8());
-                if (utf8.bytes().size() > 65536) return derpbird_dom_error(*m_realm, *WebIDL::QuotaExceededError::create("Tab options exceed 64 KiB"_utf16));
-                request.updates.append({ "tab"_string, TRY_OR_THROW_OOM(vm, ByteBuffer::copy(utf8.bytes())) });
+                auto utf8 = TRY(derpbird_try_or_throw_oom(*m_realm, options.utf16_view().to_utf8()));
+                if (utf8.bytes().size() > 65536) return derpbird_throw_dom_exception(*m_realm, "QuotaExceededError"sv, "Tab options exceed 64 KiB"_utf16);
+                request.updates.append({ "tab"_string, TRY(derpbird_try_or_throw_oom(*m_realm, ByteBuffer::copy(utf8.bytes()))) });
             }
             return request;
         }
         if (method == Protocol::Method::Clipboard || method == Protocol::Method::ClipboardLegacy) {
             auto data = TRY(vm.argument(0).to_utf16_string(vm));
-            auto utf8 = TRY_OR_THROW_OOM(vm, data.utf16_view().to_utf8());
-            if (utf8.bytes().size() > Protocol::max_value) return derpbird_dom_error(*m_realm, *WebIDL::QuotaExceededError::create("Clipboard exceeds 1 MiB"_utf16));
+            auto utf8 = TRY(derpbird_try_or_throw_oom(*m_realm, data.utf16_view().to_utf8()));
+            if (utf8.bytes().size() > Protocol::max_value) return derpbird_throw_dom_exception(*m_realm, "QuotaExceededError"sv, "Clipboard exceeds 1 MiB"_utf16);
             auto type = TRY(vm.argument(1).to_utf16_string(vm));
-            request.key = TRY_OR_THROW_OOM(vm, type.utf16_view().to_utf8());
-            request.updates.append({ "clipboard"_string, TRY_OR_THROW_OOM(vm, ByteBuffer::copy(utf8.bytes())) });
+            request.key = TRY(derpbird_try_or_throw_oom(*m_realm, type.utf16_view().to_utf8()));
+            request.updates.append({ "clipboard"_string, TRY(derpbird_try_or_throw_oom(*m_realm, ByteBuffer::copy(utf8.bytes()))) });
             return request;
         }
         if (method == Protocol::Method::Network || method == Protocol::Method::NetworkLegacy || method == Protocol::Method::NetworkAbort || method == Protocol::Method::NetworkRead) {
             auto key = TRY(vm.argument((method == Protocol::Method::NetworkAbort || method == Protocol::Method::NetworkRead) ? 0 : 1).to_utf16_string(vm));
-            request.key = TRY_OR_THROW_OOM(vm, key.utf16_view().to_utf8());
+            request.key = TRY(derpbird_try_or_throw_oom(*m_realm, key.utf16_view().to_utf8()));
             if (method != Protocol::Method::NetworkAbort && method != Protocol::Method::NetworkRead) {
                 auto json = TRY(vm.argument(0).to_utf16_string(vm));
-                auto utf8 = TRY_OR_THROW_OOM(vm, json.utf16_view().to_utf8());
-                if (utf8.bytes().size() > Protocol::max_value) return derpbird_dom_error(*m_realm, *WebIDL::QuotaExceededError::create("Userscript request exceeds 1 MiB"_utf16));
-                request.updates.append({ "request"_string, TRY_OR_THROW_OOM(vm, ByteBuffer::copy(utf8.bytes())) });
+                auto utf8 = TRY(derpbird_try_or_throw_oom(*m_realm, json.utf16_view().to_utf8()));
+                if (utf8.bytes().size() > Protocol::max_value) return derpbird_throw_dom_exception(*m_realm, "QuotaExceededError"sv, "Userscript request exceeds 1 MiB"_utf16);
+                request.updates.append({ "request"_string, TRY(derpbird_try_or_throw_oom(*m_realm, ByteBuffer::copy(utf8.bytes()))) });
             }
             return request;
         }
         if (method == Protocol::Method::List) return request;
         if (method == Protocol::Method::Subscribe) {
-            if (!vm.argument(1).is_function()) return JS::throw_completion(JS::TypeError::create(*m_realm, "Expected a value listener callback"_utf16));
+            if (!derpbird_value_is_function(vm.argument(1))) return derpbird_throw_type_error(*m_realm, "Expected a value listener callback"_utf16);
             request.key = TRY(encode_derpbird_value_key(vm, vm.argument(0)));
             return request;
         }
         if (method == Protocol::Method::Unsubscribe) {
             auto text = TRY(vm.argument(0).to_utf16_string(vm));
             if (text.utf16_view().length_in_code_units() > 16)
-                return JS::throw_completion(JS::TypeError::create(*m_realm, "Invalid value listener ID"_utf16));
-            request.key = TRY_OR_THROW_OOM(vm, text.utf16_view().to_utf8());
+                return derpbird_throw_type_error(*m_realm, "Invalid value listener ID"_utf16);
+            request.key = TRY(derpbird_try_or_throw_oom(*m_realm, text.utf16_view().to_utf8()));
             auto id = Protocol::subscription_id(request.key);
             if (!id.has_value() || *id > 9007199254740991ULL)
-                return JS::throw_completion(JS::TypeError::create(*m_realm, "Invalid value listener ID"_utf16));
+                return derpbird_throw_type_error(*m_realm, "Invalid value listener ID"_utf16);
             return request;
         }
         if (method == Protocol::Method::GetMany || method == Protocol::Method::SetMany || method == Protocol::Method::DeleteMany) {
             auto input = vm.argument(0);
-            if (!input.is_object()) return JS::throw_completion(JS::TypeError::create(*m_realm, "Expected a values object or keys array"_utf16));
-            auto array = TRY(input.is_array(vm));
+            if (!input.is_object()) return derpbird_throw_type_error(*m_realm, "Expected a values object or keys array"_utf16);
+            auto array = TRY(derpbird_value_is_array(input));
             if (method == Protocol::Method::DeleteMany && !array)
-                return JS::throw_completion(JS::TypeError::create(*m_realm, "Expected a keys array"_utf16));
+                return derpbird_throw_type_error(*m_realm, "Expected a keys array"_utf16);
             bool keys_array = array && method != Protocol::Method::SetMany;
             auto& object = input.as_object();
             GC::RootVector<JS::Value> keys;
             if (keys_array) {
-                auto length = TRY(JS::length_of_array_like(vm, object));
-                if (length > 256) return derpbird_dom_error(*m_realm, *WebIDL::QuotaExceededError::create("Too many userscript value keys"_utf16));
+                auto length = TRY(derpbird_length_of_array_like(object));
+                if (length > 256) return derpbird_throw_dom_exception(*m_realm, "QuotaExceededError"sv, "Too many userscript value keys"_utf16);
                 for (size_t i = 0; i < length; ++i) keys.append(TRY(object.get(i)));
             } else {
-                for (auto key : TRY(object.internal_own_property_keys())) {
-                    if (!key.is_string()) continue;
-                    auto descriptor = TRY(object.internal_get_own_property(key.as_string().utf16_string()));
-                    if (descriptor.has_value() && descriptor->enumerable.value_or(false)) keys.append(key);
-                    if (keys.size() > 256) return derpbird_dom_error(*m_realm, *WebIDL::QuotaExceededError::create("Too many userscript value keys"_utf16));
-                }
+                TRY(derpbird_own_string_keys(object, true, 256, keys));
+                if (keys.size() > 256) return derpbird_throw_dom_exception(*m_realm, "QuotaExceededError"sv, "Too many userscript value keys"_utf16);
             }
             HashTable<String> seen;
             size_t bytes = 0;
@@ -401,16 +394,16 @@ private:
                 seen.set(encoded);
                 bytes += encoded.bytes().size();
                 if (method == Protocol::Method::GetMany) {
-                    auto fallback = keys_array ? JS::js_undefined() : TRY(object.get(key.as_string().utf16_string()));
+                    auto fallback = keys_array ? JS::js_undefined() : TRY(object.get(MUST(key.to_utf16_string(vm))));
                     selection.define_direct_property(Utf16String::from_utf8(encoded), fallback, JS::default_attributes);
                     request.updates.append({ move(encoded), {} });
                 } else {
                     Optional<ByteBuffer> value;
                     if (method == Protocol::Method::SetMany) {
-                        value = TRY(encode_derpbird_value(*m_realm, TRY(object.get(key.as_string().utf16_string()))));
+                        value = TRY(encode_derpbird_value(*m_realm, TRY(object.get(MUST(key.to_utf16_string(vm))))));
                         bytes += value->size();
                     }
-                    if (bytes > Protocol::max_values) return derpbird_dom_error(*m_realm, *WebIDL::QuotaExceededError::create("Userscript value batch exceeds limit"_utf16));
+                    if (bytes > Protocol::max_values) return derpbird_throw_dom_exception(*m_realm, "QuotaExceededError"sv, "Userscript value batch exceeds limit"_utf16);
                     request.updates.append({ move(encoded), move(value) });
                 }
             }
@@ -449,27 +442,27 @@ private:
     }
     JS::ThrowCompletionOr<JS::Value> invoke_sync(Protocol::Method method, JS::VM& vm)
     {
-        if (!active()) return derpbird_dom_error(*m_realm, *WebIDL::InvalidStateError::create("Userscript world was revoked"_utf16));
+        if (!active()) return derpbird_throw_dom_exception(*m_realm, "InvalidStateError"sv, "Userscript world was revoked"_utf16);
         GC::Root selection = JS::Object::create(*m_realm, nullptr);
         auto request = TRY(prepare(method, vm, *selection));
         // Conversion can execute getters, recursively call APIs or revoke us.
-        if (!active()) return derpbird_dom_error(*m_realm, *WebIDL::InvalidStateError::create("Userscript world was revoked"_utf16));
+        if (!active()) return derpbird_throw_dom_exception(*m_realm, "InvalidStateError"sv, "Userscript world was revoked"_utf16);
         if (method == Protocol::Method::Subscribe && listener_slots() >= 128)
-            return derpbird_dom_error(*m_realm, *WebIDL::QuotaExceededError::create("Too many value listeners"_utf16));
+            return derpbird_throw_dom_exception(*m_realm, "QuotaExceededError"sv, "Too many value listeners"_utf16);
         GC::RootVector<JS::Value> fallback;
         fallback.append((method == Protocol::Method::Get || method == Protocol::Method::Subscribe) ? vm.argument(1)
             : method == Protocol::Method::GetMany ? JS::Value(selection.ptr()) : JS::js_undefined());
         if (method == Protocol::Method::GetMany && request.updates.is_empty())
-            return JS::Object::create(*m_realm, m_realm->intrinsics().object_prototype());
+            return JS::Object::create(*m_realm, derpbird_js_object_prototype(*m_realm));
         if (m_token.is_empty()) {
             if (!m_opening) open();
             if (!wait_for_sync() || m_token.is_empty())
-                return derpbird_dom_error(*m_realm, *WebIDL::InvalidStateError::create("Userscript storage could not open"_utf16));
+                return derpbird_throw_dom_exception(*m_realm, "InvalidStateError"sv, "Userscript storage could not open"_utf16);
         }
         request.asynchronous = false;
         request.identity = m_token;
         auto encoded = Protocol::encode(request);
-        if (encoded.is_error()) return derpbird_dom_error(*m_realm, *WebIDL::QuotaExceededError::create("Invalid userscript storage request"_utf16));
+        if (encoded.is_error()) return derpbird_throw_dom_exception(*m_realm, "QuotaExceededError"sv, "Invalid userscript storage request"_utf16);
         // Shared state outlives a timeout/revocation and any late IPC completion.
         auto response = adopt_ref(*new SyncWait);
         auto sent = m_send(encoded.release_value(), [response](ErrorOr<ByteBuffer> result) { response->response = move(result); });
@@ -477,47 +470,47 @@ private:
         // revocation in the native provider, not the storage RPC deadline.
         bool network = method == Protocol::Method::Network || method == Protocol::Method::NetworkLegacy;
         if (sent.is_error() || !wait_for_sync(response, !network) || response->response->is_error())
-            return derpbird_dom_error(*m_realm, *WebIDL::InvalidStateError::create("Userscript storage request failed"_utf16));
+            return derpbird_throw_dom_exception(*m_realm, "InvalidStateError"sv, "Userscript storage request failed"_utf16);
         auto decoded = Protocol::decode_response(response->response->value().bytes());
-        if (decoded.is_error()) return derpbird_dom_error(*m_realm, *WebIDL::InvalidStateError::create("Invalid userscript storage reply"_utf16));
+        if (decoded.is_error()) return derpbird_throw_dom_exception(*m_realm, "InvalidStateError"sv, "Invalid userscript storage reply"_utf16);
         return result_value(request, fallback[0], decoded.release_value());
     }
     JS::Value invoke(Protocol::Method method, JS::VM& vm)
     {
         auto promise = create_promise(*m_realm);
-        if (!active()) return promise->promise();
+        if (!active()) return derpbird_js_promise_object(*promise);
         if (m_pending.size() >= 128 || m_next_id == NumericLimits<u64>::max()) {
-            MUST(JS::call(m_realm->vm(), *promise->reject(), JS::js_undefined(), derpbird_wrap(*m_realm, *WebIDL::QuotaExceededError::create("Userscript value queue is full"_utf16))));
-            return promise->promise();
+            derpbird_js_reject_promise(*promise, JS::HostABI::value_to_abi(&derpbird_make_dom_exception(*m_realm, "QuotaExceededError"sv, "Userscript value queue is full"_utf16)));
+            return derpbird_js_promise_object(*promise);
         }
         GC::Root selection = JS::Object::create(*m_realm, nullptr);
         auto prepared = prepare(method, vm, *selection);
         // Both ToString and structured serialization can invoke getters that
         // close/revoke the world. Never dispatch after either reentrant operation.
-        if (!active()) return promise->promise();
+        if (!active()) return derpbird_js_promise_object(*promise);
         if (prepared.is_error()) {
-            MUST(JS::call(m_realm->vm(), *promise->reject(), JS::js_undefined(), prepared.release_error().value()));
-            return promise->promise();
+            derpbird_js_reject_promise(*promise, JS::HostABI::value_to_abi(prepared.release_error().value()));
+            return derpbird_js_promise_object(*promise);
         }
         // Argument conversion can recursively enqueue more requests.
         if (m_pending.size() >= 128 || m_next_id == NumericLimits<u64>::max()) {
-            MUST(JS::call(m_realm->vm(), *promise->reject(), JS::js_undefined(), derpbird_wrap(*m_realm, *WebIDL::QuotaExceededError::create("Userscript value queue is full"_utf16))));
-            return promise->promise();
+            derpbird_js_reject_promise(*promise, JS::HostABI::value_to_abi(&derpbird_make_dom_exception(*m_realm, "QuotaExceededError"sv, "Userscript value queue is full"_utf16)));
+            return derpbird_js_promise_object(*promise);
         }
         if (method == Protocol::Method::Subscribe && listener_slots() >= 128) {
-            MUST(JS::call(m_realm->vm(), *promise->reject(), JS::js_undefined(), derpbird_wrap(*m_realm, *WebIDL::QuotaExceededError::create("Too many value listeners"_utf16))));
-            return promise->promise();
+            derpbird_js_reject_promise(*promise, JS::HostABI::value_to_abi(&derpbird_make_dom_exception(*m_realm, "QuotaExceededError"sv, "Too many value listeners"_utf16)));
+            return derpbird_js_promise_object(*promise);
         }
         auto request = prepared.release_value();
         if (method == Protocol::Method::GetMany && request.updates.is_empty()) {
-            MUST(JS::call(m_realm->vm(), *promise->resolve(), JS::js_undefined(), JS::Object::create(*m_realm, m_realm->intrinsics().object_prototype())));
-            return promise->promise();
+            derpbird_js_resolve_promise(*promise, JS::HostABI::value_to_abi(JS::Object::create(*m_realm, derpbird_js_object_prototype(*m_realm))));
+            return derpbird_js_promise_object(*promise);
         }
         size_t bytes = 256 + request.key.bytes().size();
         for (auto const& entry : request.updates) bytes += entry.key.bytes().size() + (entry.value.has_value() ? entry.value->size() : 0);
         if (bytes > 16 * 1024 * 1024 - m_reserved) {
-            MUST(JS::call(m_realm->vm(), *promise->reject(), JS::js_undefined(), derpbird_wrap(*m_realm, *WebIDL::QuotaExceededError::create("Userscript value queue exceeds memory limit"_utf16))));
-            return promise->promise();
+            derpbird_js_reject_promise(*promise, JS::HostABI::value_to_abi(&derpbird_make_dom_exception(*m_realm, "QuotaExceededError"sv, "Userscript value queue exceeds memory limit"_utf16)));
+            return derpbird_js_promise_object(*promise);
         }
         auto id = m_next_id++;
         m_reserved += bytes;
@@ -527,7 +520,7 @@ private:
             m_waiting.append(id);
             if (!m_opening) open();
         }
-        return promise->promise();
+        return derpbird_js_promise_object(*promise);
     }
     void open()
     {
@@ -581,20 +574,20 @@ private:
         m_reserved -= (*pending)->bytes;
         if (!active()) return;
         HTML::TemporaryExecutionContext context(derpbird_settings_for_realm(*m_realm));
-        auto promise = (*pending)->promise.ptr();
+        auto& promise = *(*pending)->promise;
         if (response.is_error()) {
-            MUST(JS::call(m_realm->vm(), *promise->reject(), JS::js_undefined(), derpbird_wrap(*m_realm, *WebIDL::InvalidStateError::create("Userscript storage request failed"_utf16))));
+            derpbird_js_reject_promise(promise, JS::HostABI::value_to_abi(&derpbird_make_dom_exception(*m_realm, "InvalidStateError"sv, "Userscript storage request failed"_utf16)));
             return;
         }
         auto decoded = Protocol::decode_response(response.value().bytes());
         if (decoded.is_error()) {
-            MUST(JS::call(m_realm->vm(), *promise->reject(), JS::js_undefined(), derpbird_wrap(*m_realm, *WebIDL::InvalidStateError::create("Invalid userscript storage reply"_utf16))));
+            derpbird_js_reject_promise(promise, JS::HostABI::value_to_abi(&derpbird_make_dom_exception(*m_realm, "InvalidStateError"sv, "Invalid userscript storage reply"_utf16)));
             return;
         }
         auto value = result_value((*pending)->request, (*pending)->fallback[0], decoded.release_value());
         if (!active()) return;
-        if (value.is_error()) MUST(JS::call(m_realm->vm(), *promise->reject(), JS::js_undefined(), value.release_error().value()));
-        else MUST(JS::call(m_realm->vm(), *promise->resolve(), JS::js_undefined(), value.release_value()));
+        if (value.is_error()) derpbird_js_reject_promise(promise, JS::HostABI::value_to_abi(value.release_error().value()));
+        else derpbird_js_resolve_promise(promise, JS::HostABI::value_to_abi(value.release_value()));
     }
     JS::ThrowCompletionOr<JS::Value> result_value(Protocol::Request const& request, JS::Value fallback, Protocol::Response response)
     {
@@ -602,14 +595,14 @@ private:
         switch (request.method) {
         case Protocol::Method::TabGet: case Protocol::Method::TabGetLegacy:
             if (response.kind != Protocol::Kind::Value) break;
-            if (!response.value.has_value()) return JS::Object::create(*m_realm, m_realm->intrinsics().object_prototype());
+            if (!response.value.has_value()) return JS::Object::create(*m_realm, derpbird_js_object_prototype(*m_realm));
             return decode_derpbird_value(vm, response.value->bytes(), *m_realm);
         case Protocol::Method::TabsGet: case Protocol::Method::TabsGetLegacy: {
             if (response.kind != Protocol::Kind::TabSnapshot) break;
-            auto result = JS::Object::create(*m_realm, m_realm->intrinsics().object_prototype());
+            auto result = JS::Object::create(*m_realm, derpbird_js_object_prototype(*m_realm));
             for (auto const& entry : response.entries) {
                 auto value = entry.value.has_value() ? TRY(decode_derpbird_value(vm, entry.value->bytes(), *m_realm))
-                    : JS::Value(JS::Object::create(*m_realm, m_realm->intrinsics().object_prototype()));
+                    : JS::Value(JS::Object::create(*m_realm, derpbird_js_object_prototype(*m_realm)));
                 result->define_direct_property(Utf16String::from_utf8(entry.key.bytes_as_string_view()), value, JS::default_attributes);
             }
             return result;
@@ -626,7 +619,7 @@ private:
         case Protocol::Method::TabWatch:
         case Protocol::Method::Network: case Protocol::Method::NetworkLegacy:
             if (response.kind == Protocol::Kind::Network && response.value.has_value())
-                return JS::PrimitiveString::create(vm, Utf16String::from_utf8(StringView { response.value->bytes() }));
+                return derpbird_make_js_string(Utf16String::from_utf8(StringView { response.value->bytes() }));
             break;
         case Protocol::Method::MenuRegister: case Protocol::Method::MenuRegisterLegacy: case Protocol::Method::MenuRemove: case Protocol::Method::MenuRemoveLegacy:
         case Protocol::Method::WindowClose: case Protocol::Method::WindowFocus:
@@ -664,12 +657,15 @@ private:
             auto& selection = fallback.as_object();
             HashMap<String, Protocol::Entry const*> stored;
             for (auto const& entry : response.entries) stored.set(entry.key, &entry);
-            auto result = JS::Object::create(*m_realm, m_realm->intrinsics().object_prototype());
-            for (auto key : TRY(selection.internal_own_property_keys())) {
-                auto encoded = TRY_OR_THROW_OOM(vm, key.as_string().utf16_string_view().to_utf8());
+            auto result = JS::Object::create(*m_realm, derpbird_js_object_prototype(*m_realm));
+            GC::RootVector<JS::Value> selection_keys;
+            TRY(derpbird_own_string_keys(selection, false, NumericLimits<size_t>::max(), selection_keys));
+            for (auto key : selection_keys) {
+                auto key_string = MUST(key.to_utf16_string(vm));
+                auto encoded = TRY(derpbird_try_or_throw_oom(*m_realm, key_string.utf16_view().to_utf8()));
                 auto decoded = DerpBirdValueKey::decode(encoded);
-                if (decoded.is_error()) return derpbird_dom_error(*m_realm, *WebIDL::InvalidStateError::create("Invalid userscript selection key"_utf16));
-                auto value = TRY(selection.get(key.as_string().utf16_string()));
+                if (decoded.is_error()) return derpbird_throw_dom_exception(*m_realm, "InvalidStateError"sv, "Invalid userscript selection key"_utf16);
+                auto value = TRY(selection.get(key_string));
                 auto entry = stored.find(encoded);
                 if (entry != stored.end() && entry->value->value.has_value())
                     value = TRY(decode_derpbird_value(vm, entry->value->value->bytes(), *m_realm));
@@ -682,14 +678,14 @@ private:
             GC::RootVector<JS::Value> keys;
             for (auto const& entry : response.entries) {
                 auto key = DerpBirdValueKey::decode(entry.key);
-                if (key.is_error()) return derpbird_dom_error(*m_realm, *WebIDL::InvalidStateError::create("Invalid stored userscript key"_utf16));
-                keys.append(JS::PrimitiveString::create(vm, key.release_value()));
+                if (key.is_error()) return derpbird_throw_dom_exception(*m_realm, "InvalidStateError"sv, "Invalid stored userscript key"_utf16);
+                keys.append(derpbird_make_js_string(key.release_value()));
             }
-            return JS::Array::create_from(*m_realm, keys.span());
+            return &derpbird_make_js_array(*m_realm, keys.span());
         }
         default: break;
         }
-        return derpbird_dom_error(*m_realm, *WebIDL::InvalidStateError::create("Unexpected userscript storage reply"_utf16));
+        return derpbird_throw_dom_exception(*m_realm, "InvalidStateError"sv, "Unexpected userscript storage reply"_utf16);
     }
     GC::Root<JS::Realm> m_realm;
     String m_script_id;

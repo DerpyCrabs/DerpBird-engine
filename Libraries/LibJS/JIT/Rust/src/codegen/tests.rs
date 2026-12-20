@@ -59,9 +59,8 @@ fn offsets() -> RuntimeOffsets {
         execution_context_variable_environment: 96,
         execution_context_frame_id: 104,
         execution_context_yield_continuation: 112,
-        execution_context_yield_is_await: 116,
-        execution_context_yield_value_is_iterator_result: 117,
-        execution_context_caller_is_construct: 118,
+        execution_context_suspend_kind: 118,
+        execution_context_caller_is_construct: 116,
         execution_context_this_value: 120,
         execution_context_caller_frame: (8 * FRAME_CALLER_WORD) as u32,
         execution_context_passed_argument_count: 136,
@@ -72,6 +71,7 @@ fn offsets() -> RuntimeOffsets {
         execution_context_returns_to_native_caller: 156,
         execution_context_runs_jit_code: 157,
         execution_context_caller_is_derived_construct: 158,
+        execution_context_returns_promise_to_caller: 159,
         execution_context_new_target: 160,
         ecmascript_function_environment: 0,
         ecmascript_function_private_environment: 8,
@@ -89,32 +89,18 @@ const VM_WORDS: usize = 9;
 /// The word of the fake VM with its native function table.
 const VM_NATIVE_FUNCTION_TABLE_WORD: usize = 8;
 
-/// A fake heap block for code that pops local free lists: a link in a free
-/// cell only leads within the block of the cell (see
-/// `ObjectAllocationInfo`), so free cells must be in a block.
+/// Storage for a cell allocated by the generated code.
 #[cfg(target_arch = "x86_64")]
-#[repr(C, align(16384))]
-struct FakeBlock([u64; 2048]);
+struct FakeBlock(Vec<u64>);
 
 #[cfg(target_arch = "x86_64")]
 impl FakeBlock {
-    const LINK_MASK: u32 = 16384 - 1;
-    /// Where its one free cell is, in words.
-    const CELL: usize = 8;
-
-    /// A block with a free cell of `words` words, `filler` beyond the link.
-    fn new(words: usize, filler: u64) -> Box<Self> {
-        let mut block = Box::new(Self([0; 2048]));
-        block.0[Self::CELL + 1..Self::CELL + words].fill(filler);
-        block
+    fn new(words: usize, filler: u64) -> Self {
+        Self(vec![filler; words])
     }
 
     fn cell(&self) -> &[u64] {
-        &self.0[Self::CELL..]
-    }
-
-    fn address(&self) -> u64 {
-        self.0.as_ptr() as u64
+        &self.0
     }
 }
 
@@ -149,6 +135,8 @@ struct TestState {
     generic_calls: u32,
     /// How often `libjs_jit_create_arguments` ran.
     arguments_created: u32,
+    /// The receiver, site cache and property name passed to `libjs_jit_remember_vm_cache_get`.
+    vm_cache_lesson: Option<(u64, u64, u64)>,
     /// What direct calls did.
     direct: direct_calls::DirectCallState,
 }
@@ -452,6 +440,12 @@ extern "C" fn to_boolean(value: u64) -> u64 {
     u64::from(value != value::UNDEFINED && value != value::NULL && value != NAN_BASE_TAG << 48)
 }
 
+/// A fake `asm_helper_strictly_equals`, for values that are equal only if their bits are.
+#[jit_abi]
+extern "C" fn strictly_equals(lhs: u64, rhs: u64) -> u64 {
+    u64::from(lhs == rhs)
+}
+
 /// A fake `libjs_jit_exit` that writes the exit's values into the frame,
 /// like the runtime does. Leaves neither count as exits nor move the pc.
 #[jit_abi]
@@ -639,9 +633,16 @@ fn fake_function_words(words: [u64; 4]) -> Vec<u64> {
     function
 }
 
+fn fake_slow_path(address: u64) -> Option<crate::snapshot::SlowPath> {
+    Some(crate::snapshot::SlowPath {
+        symbol: "fake_slow_path",
+        address,
+    })
+}
+
 fn runtime() -> RuntimeInfo {
-    let mut slow_paths = vec![0; NUM_OPCODES as usize];
-    let mut set = |opcode: OpCode, address: u64| slow_paths[opcode as usize] = address;
+    let mut slow_paths = vec![None; NUM_OPCODES as usize];
+    let mut set = |opcode: OpCode, address: u64| slow_paths[opcode as usize] = fake_slow_path(address);
     set(OpCode::Add, add_values as *const () as u64);
     set(OpCode::AddRhsInt32, add_values as *const () as u64);
     set(OpCode::Exp, add_values as *const () as u64);
@@ -659,10 +660,10 @@ fn runtime() -> RuntimeInfo {
         jit_call: jit_call as *const () as u64,
         jit_exit: jit_exit as *const () as u64,
         to_boolean: to_boolean as *const () as u64,
+        strictly_equals: strictly_equals as *const () as u64,
         create_arguments: create_arguments as *const () as u64,
         call_forwarding_arguments: call_forwarding_arguments as *const () as u64,
         finish_direct_call: direct_calls::finish_direct_call as *const () as u64,
-        no_yield_continuation: u32::MAX,
         heap_region_offset_mask: (1 << 48) - 1,
         primitive_storage_cage_base: PRIMITIVE_STORAGE_CAGE_BASE,
         shifted_is_cell_pattern: 0xFFF8 << 48,
@@ -946,7 +947,7 @@ impl Machine {
 
     #[cfg(target_arch = "x86_64")]
     fn run(&mut self, snapshot: &Snapshot, compiled: &CompiledCode) -> JitResult {
-        self.run_at(snapshot, compiled, compiled.entry_offset)
+        self.run_at(snapshot, compiled, 0)
     }
 
     /// Runs the code from `offset` on, like the entry point.
@@ -1080,7 +1081,7 @@ fn back_edge_pc(program: &Program) -> u32 {
     crate::bytecode::decode_all(&program.bytes, crate::test_zone())
         .unwrap()
         .iter()
-        .find(|decoded| crate::builder::is_loop_back_edge(decoded.instruction.opcode()))
+        .find(|decoded| decoded.instruction.opcode().is_loop_back_edge())
         .expect("the program has a loop")
         .pc
 }
@@ -1385,10 +1386,9 @@ mod execution {
                 Instruction::Mov { dst: l(0), src: c(0) },
                 Instruction::Mov { dst: r(6), src: c(0) },
                 Instruction::Jump { target: label(11) },
-                Instruction::JumpIf {
+                Instruction::JumpFalse {
                     condition: a(0),
-                    true_target: label(5),
-                    false_target: label(10),
+                    target: label(10),
                 },
                 Instruction::Mov { dst: r(5), src: c(0) },
                 add(l(0), l(0), r(5)),
@@ -1453,10 +1453,9 @@ mod execution {
     fn truthiness_branches_use_the_fast_paths_and_the_helper() {
         let program = assemble(|label| {
             vec![
-                Instruction::JumpIf {
+                Instruction::JumpFalse {
                     condition: a(0),
-                    true_target: label(1),
-                    false_target: label(2),
+                    target: label(2),
                 },
                 Instruction::Return { value: c(1) },
                 Instruction::Return { value: c(0) },
@@ -1914,7 +1913,6 @@ mod execution {
                     }
                 }
                 Instruction::Mov { dst, src } => slots[dst.raw() as usize] = read(&slots, src),
-                Instruction::MovSrcUndefined { dst } => slots[dst.raw() as usize] = value::UNDEFINED,
                 Instruction::Add { dst, lhs, rhs, .. } => {
                     slots[dst.raw() as usize] = reference_add(read(&slots, lhs), read(&slots, rhs));
                 }
@@ -1977,17 +1975,6 @@ mod execution {
                     return ReferenceEnd::Returned(if value == value::EMPTY { value::UNDEFINED } else { value });
                 }
                 Instruction::Jump { target } => next_pc = target.0,
-                Instruction::JumpIf {
-                    condition,
-                    true_target,
-                    false_target,
-                } => {
-                    next_pc = if truthy(read(&slots, condition)) {
-                        true_target.0
-                    } else {
-                        false_target.0
-                    };
-                }
                 Instruction::JumpTrue { condition, target } => {
                     if truthy(read(&slots, condition)) {
                         next_pc = target.0;
@@ -2342,10 +2329,9 @@ fn jumps_skip_blocks_that_only_jump_on() {
     // The builder splits the edges of a truthiness branch into blocks of their own, which only jump on.
     let program = assemble(|label| {
         vec![
-            Instruction::JumpIf {
+            Instruction::JumpFalse {
                 condition: a(0),
-                true_target: label(1),
-                false_target: label(2),
+                target: label(2),
             },
             Instruction::Return { value: c(1) },
             Instruction::Return { value: c(0) },
@@ -2467,10 +2453,9 @@ fn aarch64_code_disassembles() {
                 element_count: 2,
                 elements: crate::test_zone().alloc_slice_copy(&[l(0), a(0)]),
             },
-            Instruction::JumpIf {
+            Instruction::JumpFalse {
                 condition: r(6),
-                true_target: label(5),
-                false_target: label(6),
+                target: label(6),
             },
             Instruction::Jump { target: label(2) },
             Instruction::Return { value: l(0) },
@@ -2534,7 +2519,7 @@ fn aarch64_code_disassembles() {
         assert!(dump.contains("Exit NoFeedback [fs"), "{dump}");
         assert!(dump.contains("exit #0 (NoFeedback) of v"), "{dump}");
         assert!(dump.contains("exit stub (shared by all exits):\n"), "{dump}");
-        assert!(dump.contains("; asm_slow_path_jump_less_than_values\n"), "{dump}");
+        assert!(dump.contains("; fake_slow_path\n"), "{dump}");
         assert!(dump.contains("; libjs_jit_exit\n"), "{dump}");
         assert!(dump.contains("leave stub (shared by all leaves):\n"), "{dump}");
         assert!(
@@ -2603,11 +2588,36 @@ fn slow_paths_share_initialization_of_large_frames() {
 }
 
 #[test]
+fn slow_paths_save_live_registers_inputs_and_exit_values() {
+    fn check<M: PortableMacroAssembler>() {
+        let clobbered: Vec<_> = slow_path_calls::slow_path_saved_registers::<M>().iter().collect();
+        let allocation = crate::regalloc::NodeAllocation {
+            live_gprs: crate::asm::GprSet::of(&[clobbered[0]]),
+            live_fprs: crate::asm::FprSet::EMPTY,
+            moves_before: &[],
+            inputs: &[Location::Register(clobbered[1].0), Location::Register(clobbered[1].0)],
+            temps: &[],
+            output: Some(Location::Register(clobbered[1].0)),
+            spill_slot: None,
+            exit_values: &[(0, Location::Register(clobbered[2].0))],
+        };
+        assert_eq!(
+            &*slow_path_calls::slow_path_saved_registers_of::<M>(allocation),
+            &clobbered[..3]
+        );
+    }
+    check::<crate::asm::x86_64::MacroAssembler>();
+    check::<crate::asm::aarch64::MacroAssembler>();
+}
+
+#[test]
 fn slow_paths_save_no_more_registers_than_the_saves_area_holds() {
     fn check<M: PortableMacroAssembler>() {
         let words = slow_path_calls::slow_path_saved_registers::<M>().len();
         for register in target_registers::<M>().0.allocatable_gprs.iter() {
             let allocation = crate::regalloc::NodeAllocation {
+                live_gprs: crate::asm::GprSet::EMPTY,
+                live_fprs: crate::asm::FprSet::EMPTY,
                 moves_before: &[],
                 inputs: &[Location::Register(register)],
                 temps: &[],
@@ -3167,17 +3177,23 @@ fn aarch64_property_access_disassembles() {
     });
     let mut snapshot = crate::builder::tests::snapshot_for(&program, test_layout());
     snapshot.runtime = runtime();
-    let mut prototype_entry = own(GetPropertyInPrototypeChain, 0x1_2345_6780, 3);
-    prototype_entry.prototype = Some(CellId::from_address(0x2_0000_1000));
-    prototype_entry.prototype_chain_validity = Some(CellId::from_address(0x2_0000_2000));
+    const BASE: u64 = 1 << 39;
+    snapshot.runtime.heap_region_base = BASE;
+    snapshot.runtime.heap_region_offset_mask = (1 << 35) - 1;
+    let mut prototype_entry = own(GetPropertyInPrototypeChain, BASE + 0x1_2345_6780, 3);
+    prototype_entry.prototype = Some(CellId::from_address(BASE + 0x2_0000_1000));
+    prototype_entry.prototype_chain_validity = Some(CellId::from_address(BASE + 0x2_0000_2000));
     prototype_entry.shape_dictionary_generation = 9;
     prototype_entry.shape_is_dictionary = true;
     snapshot.executables[0].property_caches = add_caches(
         &mut snapshot,
         &[
-            cache(vec![own(GetOwnProperty, 0x1000, 1), own(GetOwnProperty, 0x2000, 4)]),
+            cache(vec![
+                own(GetOwnProperty, BASE + 0x1000, 1),
+                own(GetOwnProperty, BASE + 0x2000, 4),
+            ]),
             cache(vec![prototype_entry]),
-            cache(vec![own(ChangeOwnProperty, 0x3000, 2)]),
+            cache(vec![own(ChangeOwnProperty, BASE + 0x3000, 2)]),
         ],
     );
     let compiled =
@@ -3185,6 +3201,11 @@ fn aarch64_property_access_disassembles() {
             .unwrap();
     let text = crate::asm::disassembler::aarch64(&compiled.code[..compiled.data_offset as usize]).join("\n");
     assert!(text.contains("ldrb"), "{text}");
+    assert!(
+        text.lines()
+            .any(|line| line.contains("orr ") && line.contains("#0x8000000000")),
+        "{text}"
+    );
     // Object check, shape switch and two loads; object, shape, chain and
     // holder load checks; object, shape and store checks.
     assert_eq!(compiled.artifact().site_count(), 11, "{text}");
@@ -3358,27 +3379,21 @@ mod inlining {
         assert_eq!(machine.slot(r(6)), machine.slot(c(1)));
     }
 
-    /// `function plus(v) { return v + other; }`, with `other` from `src`.
-    fn plus(src: Instruction<'static>) -> Program {
-        assemble(|_| {
+    #[test]
+    fn slow_paths_of_arithmetic_in_inlined_callees_run_in_published_frames() {
+        let callee = assemble(|_| {
             vec![
                 Instruction::Enter,
-                src.clone(),
                 Instruction::Add {
                     arith_feedback: 0,
                     dst: r(5),
                     lhs: a(0),
-                    rhs: r(6),
+                    rhs: c(0),
                 },
                 Instruction::Return { value: r(5) },
             ]
-        })
-    }
-
-    #[test]
-    fn slow_paths_of_arithmetic_in_inlined_callees_run_in_published_frames() {
+        });
         // 10 + 5 in the callee, then 10 more in the caller, without pushing a frame.
-        let callee = plus(Instruction::Mov { dst: r(6), src: c(0) });
         let (result, machine, compiled) = run_inlined(
             &caller(),
             &callee,
@@ -3397,8 +3412,11 @@ mod inlining {
         // which compiled code publishes, and continues after popping it: 10
         // + undefined (as an int32, 0) in the callee, then 10 more in the
         // caller.
-        let callee = plus(Instruction::MovSrcUndefined { dst: r(6) });
-        let (result, machine, compiled) = run_inlined(&caller(), &callee, |function| function, |_| {}, |_| {});
+        let set_undefined = |snapshot: &mut Snapshot| {
+            let constants = snapshot.executables[1].constants;
+            snapshot[constants][0] = value::UNDEFINED;
+        };
+        let (result, machine, compiled) = run_inlined(&caller(), &callee, |function| function, set_undefined, |_| {});
         assert_eq!(result, returned(value::int32(int(value::UNDEFINED).wrapping_add(20))));
         assert!(machine.state.borrow().exits_taken.is_empty());
         assert_eq!(machine.vm[0], machine.frame.as_ptr() as u64);
@@ -3408,12 +3426,12 @@ mod inlining {
 
         // A slow path that does not continue leaves the interpreter in the
         // callee's frame.
-        let add_pc = callee.offsets[2];
+        let add_pc = callee.offsets[1];
         let (result, machine, _) = run_inlined(
             &caller(),
             &callee,
             |function| function,
-            |_| {},
+            set_undefined,
             |machine| machine.state.borrow_mut().fail = Some((add_pc, (CONTINUATION_BIT | 0x40) as i64)),
         );
         assert_eq!(result.status, RESUME);
@@ -3513,9 +3531,7 @@ mod virtual_arguments {
                 Instruction::Enter,
                 Instruction::CreateArguments {
                     dst: Some(l(0)),
-                    kind: 1,
-                    is_immutable: false,
-                    creates_parameter_bindings: false,
+                    kind: libjs_abi::ArgumentsKind::Unmapped as u8,
                 },
                 Instruction::GetLength {
                     keyed_feedback: 0,
@@ -3795,13 +3811,37 @@ mod direct_calls {
     }
 
     fn compile_caller(target: DirectCallTarget) -> (Snapshot, CompiledCode) {
-        compile_program_with(&caller(), caller_layout(), &[], |snapshot| {
+        compile_direct_call(&caller(), target)
+    }
+
+    fn compile_direct_call(program: &Program, target: DirectCallTarget) -> (Snapshot, CompiledCode) {
+        compile_program_with(program, caller_layout(), &[], |snapshot| {
             snapshot.executables[0].feedback.call = snapshot.add(&[CallFeedbackSnapshot {
                 target: Some(target.function.function),
                 direct_call: Some(target),
                 ..CallFeedbackSnapshot::default()
             }]);
         })
+    }
+
+    #[test]
+    fn direct_call_fallbacks_keep_the_callers_live_values() {
+        let callee = Callee::new();
+        let program = assemble(|_| {
+            vec![
+                Instruction::Enter,
+                Instruction::Mov {
+                    dst: l(0),
+                    src: argument(1),
+                },
+                call(r(5), argument(0), argument(2), vec![argument(1), c(1)]),
+                Instruction::Return { value: l(0) },
+            ]
+        });
+        let (_, compiled) = compile_direct_call(&program, callee.target(true, false));
+        assert!(compiled.artifact().sites().any(|site| {
+            site.kind() == SiteKind::Leave && site.frame(0).values().any(|(slot, _)| slot == l(0).raw())
+        }));
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -3888,7 +3928,7 @@ mod direct_calls {
             assert_eq!(word(8), FUNCTION_WORDS[0], "lexical environment");
             assert_eq!(word(104), 0, "no frame id yet");
             assert_eq!(half(0), 0, "program counter");
-            assert_eq!((byte(118), byte(24)), (0, 0), "not a construct call, not initialized");
+            assert_eq!((byte(116), byte(24)), (0, 0), "not a construct call, not initialized");
             assert_eq!(word(120), value::EMPTY, "no this value");
             assert_eq!(word(32), callee.executable.as_ptr() as u64);
             assert_eq!(word(8 * FRAME_CALLER_WORD), machine.frame.as_ptr() as u64);
@@ -3989,35 +4029,38 @@ mod direct_calls {
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum FreeCell {
             InList,
-            NeverAllocated,
+            InRun,
             None,
         }
 
         #[test]
         fn direct_calls_allocate_the_function_environments_of_their_callees() {
             // A fake heap (allocated, threshold and total bytes), and the
-            // local free cells: a list of one cell, which has room for 12
-            // words and two binding values, and links to the next cell with
-            // `link`, or else that cell as the only never-allocated cell.
-            let run = |threshold: u64, free_cell: FreeCell, link: u64| {
+            // local free cells with room for 12 words and two binding values.
+            let run = |threshold: u64, free_cell: FreeCell| {
                 let mut callee = Callee::new();
                 let mut heap = vec![100u64, threshold, 1000];
-                let mut block = FakeBlock::new(14, 0x5a5a_5a5a_5a5a_5a5a);
-                block.0[FakeBlock::CELL] = link;
-                // NB: The head of the free list, then the cursor, the end and the cell size of the never-allocated cells.
+                let block = FakeBlock::new(14, 0x5a5a_5a5a_5a5a_5a5a);
                 let address = block.cell().as_ptr() as u64;
+                let addresses = [address];
+                let start = addresses.as_ptr() as u64;
                 let mut free_list = match free_cell {
-                    FreeCell::InList => vec![address, 0, 0, 14 * 8],
-                    FreeCell::NeverAllocated => vec![0, address, address + 14 * 8, 14 * 8],
-                    FreeCell::None => vec![0, 0, 0, 14 * 8],
+                    FreeCell::InList => vec![start, start + 8, 8],
+                    FreeCell::InRun => vec![address, address + 14 * 8, 14 * 8],
+                    FreeCell::None => vec![0, 0, 14 * 8],
                 };
                 let allocator = free_list.as_mut_ptr() as u64;
                 let template = |snapshot: &mut Snapshot| crate::snapshot::EnvironmentTemplateSnapshot {
                     allocator,
                     cell_size: 14 * 8,
-                    words: snapshot.add(&(0..12).map(|index| 0x1000 + index).collect::<Vec<_>>()),
+                    words: snapshot.add(
+                        &(0..12)
+                            .map(|index| 0x1000 + index)
+                            .chain([value::EMPTY, value::UNDEFINED])
+                            .collect::<Vec<_>>(),
+                    ),
                     slots: crate::snapshot::List::default(),
-                    inline_binding_values: true,
+                    inline_values_offset: 96,
                     binding_values_offset: 48,
                     binds_this: true,
                     this_value_offset: 72,
@@ -4040,12 +4083,9 @@ mod direct_calls {
                     allocation.heap_allocated_bytes_offset = 0;
                     allocation.heap_threshold_offset = 8;
                     allocation.heap_total_allocated_bytes_offset = 16;
-                    allocation.local_free_list_offset = 0;
-                    allocation.freelist_next_offset = 0;
-                    allocation.freelist_link_mask = FakeBlock::LINK_MASK;
-                    allocation.local_cursor_offset = 8;
-                    allocation.local_end_offset = 16;
-                    allocation.local_cell_size_offset = 24;
+                    allocation.local_cursor_offset = 0;
+                    allocation.local_end_offset = 8;
+                    allocation.local_stride_offset = 16;
                 });
                 assert!(
                     compiled
@@ -4077,8 +4117,8 @@ mod direct_calls {
                 )
             };
 
-            for free_cell in [FreeCell::InList, FreeCell::NeverAllocated] {
-                let (result, frames, generic_calls, heap, block, free_list, popped) = run(10_000, free_cell, 0);
+            for free_cell in [FreeCell::InList, FreeCell::InRun] {
+                let (result, frames, generic_calls, heap, block, free_list, popped) = run(10_000, free_cell);
                 assert_eq!((result, generic_calls), (returned(value::int32(99)), 0));
                 let cell = block.cell();
                 let address = cell.as_ptr() as u64;
@@ -4086,11 +4126,13 @@ mod direct_calls {
                 expected[6] = address + 96;
                 expected[9] = value::TRUE;
                 assert_eq!(cell[..12], expected[..]);
+                assert_eq!(&cell[12..14], &[value::EMPTY, value::UNDEFINED]);
                 assert_eq!(heap, [100 + 112, 10_000, 1000 + 112]);
                 if free_cell == FreeCell::InList {
-                    assert_eq!(free_list[0], block.address(), "the end of the free list");
+                    assert_eq!(free_list[0], free_list[1], "the end of the batch");
+                    assert_eq!(free_list[2], 8);
                 } else {
-                    assert_eq!(free_list[..3], [0, address + 112, address + 112], "the advanced cursor");
+                    assert_eq!(free_list, [address + 112, address + 112, 112], "the advanced cursor");
                 }
                 // The callee's lexical and variable environments, and its `this`.
                 let frame = &frames[0];
@@ -4098,19 +4140,14 @@ mod direct_calls {
                 assert!(popped);
             }
 
-            // Whatever a free cell's link was overwritten with, the next cell
-            // is in the cell's block.
-            let (_, _, _, _, block, free_list, _) = run(10_000, FreeCell::InList, 0x7f12_3456_0000_0040);
-            assert_eq!(free_list[0], block.address() + 0x40, "the next cell");
-
             // Without room before the next collection, or without free
             // cells, the call takes the generic path and frees its frame.
             for (threshold, free_cell) in [
                 (150, FreeCell::InList),
-                (150, FreeCell::NeverAllocated),
+                (150, FreeCell::InRun),
                 (10_000, FreeCell::None),
             ] {
-                let (result, frames, generic_calls, heap, _, _, popped) = run(threshold, free_cell, 0);
+                let (result, frames, generic_calls, heap, _, _, popped) = run(threshold, free_cell);
                 assert_eq!(result.status, RETURNED);
                 assert_eq!((frames.len(), generic_calls, heap[0]), (0, 1, 100));
                 assert!(popped);
@@ -4229,7 +4266,7 @@ mod direct_calls {
                 shared_data_executable: 0,
                 shared_data_asm_call_metadata: 8,
                 metadata_can_inline_call: CAN_INLINE_CALL,
-                metadata_needs_environment_or_this_value_resolution: NEEDS_ENVIRONMENT,
+                metadata_function_environment_needed: NEEDS_ENVIRONMENT,
                 metadata_uses_this: USES_THIS,
                 metadata_strict: STRICT,
                 executable_registers_and_locals_and_constants_count: (8 * EXECUTABLE_ARGUMENTS_BASE_WORD) as u32,
@@ -4262,6 +4299,15 @@ mod direct_calls {
                     ..CallFeedbackSnapshot::default()
                 }]);
             });
+            run_dynamic_code(callee, arguments, &snapshot, &compiled)
+        }
+
+        fn run_dynamic_code(
+            callee: &mut DynamicCallee,
+            arguments: &[u64],
+            snapshot: &Snapshot,
+            compiled: &CompiledCode,
+        ) -> (JitResult, Machine) {
             let mut machine = Machine::new(caller_layout(), arguments);
             let stack = callee.callee.interpreter_stack.as_mut_ptr() as u64;
             machine.vm[3] = stack;
@@ -4271,7 +4317,7 @@ mod direct_calls {
                 std::ptr::from_ref::<RefCell<TestState>>(&machine.state) as u64;
             machine.state.borrow_mut().direct.callee_result = Some((value::int32(99), RETURNED));
             machine.state.borrow_mut().direct.finish_result = value::int32(6);
-            let result = machine.run(&snapshot, &compiled);
+            let result = machine.run(snapshot, compiled);
             (result, machine)
         }
 
@@ -4475,24 +4521,15 @@ mod direct_calls {
                 let mut callee = DynamicCallee::new(1, flags);
                 let mut heap = vec![100u64, 10_000, 1000];
                 let block = FakeBlock::new(8, 0x5a5a);
-                // NB: The head of the free list, then an empty range of never-allocated cells.
-                let mut free_list = vec![
-                    if case.free_cell {
-                        block.cell().as_ptr() as u64
-                    } else {
-                        0
-                    },
-                    0,
-                    0,
-                    64,
-                ];
+                let address = block.cell().as_ptr() as u64;
+                let mut free_list = vec![address, if case.free_cell { address + 64 } else { address }, 64];
                 // The free lists of size classes 0 to 3: the template's size
                 // class 6 masks to 2.
                 let free_lists = vec![0, 0, free_list.as_mut_ptr() as u64, 0];
                 let mut template = vec![
                     6,
                     64,
-                    if case.inline { 48 } else { 0 },
+                    if case.inline { 48 | (0b110u64 << 32) } else { 0 }, // Empty, undefined, end.
                     u64::from(case.binds_this),
                     u64::from(case.function_fields),
                 ];
@@ -4518,6 +4555,7 @@ mod direct_calls {
                     layout.call_environment_template_binding_values_offset = 16;
                     layout.call_environment_template_binds_this = 24;
                     layout.call_environment_template_has_function_fields = 32;
+                    layout.call_environment_template_initial_values = 20;
                     layout.call_environment_template_words = 40;
                     layout.function_environment_words = 6;
                     layout.declarative_environment_words = 4;
@@ -4530,10 +4568,9 @@ mod direct_calls {
                     allocation.heap_allocated_bytes_offset = 0;
                     allocation.heap_threshold_offset = 8;
                     allocation.heap_total_allocated_bytes_offset = 16;
-                    allocation.freelist_link_mask = FakeBlock::LINK_MASK;
-                    allocation.local_cursor_offset = 8;
-                    allocation.local_end_offset = 16;
-                    allocation.local_cell_size_offset = 24;
+                    allocation.local_cursor_offset = 0;
+                    allocation.local_end_offset = 8;
+                    allocation.local_stride_offset = 16;
                     install_call_stub(&mut snapshot.runtime);
                     snapshot.executables[0].feedback.call = snapshot.add(&[CallFeedbackSnapshot {
                         target: Some(CellId::from_address(call_function_cell())),
@@ -4584,6 +4621,9 @@ mod direct_calls {
                 assert_eq!(frame[120 / 8], this, "this");
                 assert_eq!(&cell[..2], &[0x1000, 0x1001]);
                 assert_eq!(cell[2], if in_cell { address + 48 } else { 0 });
+                if in_cell {
+                    assert_eq!(&cell[6..8], &[value::EMPTY, value::UNDEFINED]);
+                }
                 assert_eq!(cell[3] as u32, FUNCTION_WORDS[0] as u32, "compressed outer environment");
                 assert_eq!(
                     cell[4] as u32,
@@ -4627,6 +4667,53 @@ mod direct_calls {
                 assert_eq!((frame[1], frame[120 / 8]), (0xe9e9_0000, value::int32(5)));
                 assert_eq!(heap[0], 100);
             }
+        }
+
+        #[test]
+        fn apply_copies_packed_arguments_within_capacity() {
+            let caller = assemble(|_| {
+                vec![
+                    Instruction::Enter,
+                    call(r(5), argument(0), argument(2), vec![c(1), argument(1)]),
+                    Instruction::Return { value: r(5) },
+                ]
+            });
+            let mut callee = DynamicCallee::new(1, CAN_INLINE_CALL | STRICT | USES_THIS);
+            let apply = fake_heap::cell(&[0]).as_ptr() as u64;
+            let (snapshot, compiled) = compile_program_with(&caller, caller_layout(), &[], |snapshot| {
+                dynamic_runtime(&mut snapshot.runtime, &callee);
+                let layout = &mut snapshot.runtime.layout;
+                layout.object_indexed_elements = 16;
+                layout.object_indexed_storage_kind = 24;
+                layout.object_indexed_array_like_size = 28;
+                layout.indexed_elements_capacity = -8;
+                layout.indexed_storage_kind_packed = 1;
+                layout.object_flag_has_magical_length = 2;
+                snapshot.executables[0].feedback.call = snapshot.add(&[CallFeedbackSnapshot {
+                    target: Some(CellId::from_address(apply)),
+                    target_intrinsic: Some(crate::snapshot::Intrinsic::FunctionPrototypeApply),
+                    ..CallFeedbackSnapshot::default()
+                }]);
+            });
+            let elements = [2, value::int32(11), value::int32(12)];
+            let array = fake_heap::cell(&[0, 2, elements[1..].as_ptr() as u64, 1 | (2 << 32)]);
+            let arguments = [
+                fake_heap::object_value(apply),
+                fake_heap::object_value(array.as_ptr() as u64),
+                callee.value(),
+            ];
+            let (result, machine) = run_dynamic_code(&mut callee, &arguments, &snapshot, &compiled);
+            assert_eq!(result, returned(value::int32(99)));
+            let state = machine.state.borrow();
+            let frame = &state.direct.callee_frames[0];
+            assert_eq!(frame[120 / 8], value::int32(10));
+            assert_eq!(frame[136 / 8] as u32, 2);
+            assert_eq!(frame[FRAME_HEADER_WORDS + 9..FRAME_HEADER_WORDS + 11], elements[1..]);
+
+            // A length beyond the buffer must take the generic path before copying.
+            array[3] = 1 | (3 << 32);
+            let (_, machine) = run_dynamic_code(&mut callee, &arguments, &snapshot, &compiled);
+            assert_eq!(machine.state.borrow().generic_calls, 1);
         }
 
         #[test]
@@ -4675,10 +4762,33 @@ mod direct_calls {
             }
         }
 
+        /// `fake_native()` as a raw native function that gives its result through a pointer, by the C calling
+        /// convention of the host.
+        extern "C" fn fake_native_through_pointer(result: *mut JitResult, vm: *mut u64) {
+            // SAFETY: The caller passes room for the result.
+            unsafe { result.write(fake_native(vm)) };
+        }
+
         #[test]
         fn dynamic_calls_call_raw_native_functions_in_their_frame() {
+            use crate::snapshot::RawNativeResult;
+
             const RAW_NATIVE_FLAG: u16 = 1 << 7;
-            for through_call in [false, true] {
+            let cases = [false, true].into_iter().flat_map(|through_call| {
+                [
+                    (
+                        through_call,
+                        RawNativeResult::Registers,
+                        fake_native as *const () as u64,
+                    ),
+                    (
+                        through_call,
+                        RawNativeResult::Memory,
+                        fake_native_through_pointer as *const () as u64,
+                    ),
+                ]
+            });
+            for (through_call, raw_native_result, native_entry) in cases {
                 let mut callee = DynamicCallee::new(0, 0);
                 let realm = fake_heap::cell(&[0]).as_ptr() as u64;
                 let shape = fake_heap::cell(&[fake_heap::compressed(realm)]);
@@ -4688,7 +4798,7 @@ mod direct_calls {
                     u64::from(RAW_NATIVE_FLAG),
                     0x1_0001,
                 ]);
-                let table = vec![0, 0, fake_native as *const () as u64, 0];
+                let table = vec![0, 0, native_entry, 0];
                 let native_value = (u64::from(value::OBJECT_TAG) << 48) | native.as_ptr() as u64;
                 let call_function = fake_heap::object_value(call_function_cell());
                 // `a0.call(a2, a1, 10)`: with Function.prototype.call in a0,
@@ -4701,6 +4811,7 @@ mod direct_calls {
                 let (snapshot, compiled) = compile_program_with(&caller(), caller_layout(), &[], |snapshot| {
                     dynamic_runtime(&mut snapshot.runtime, &callee);
                     snapshot.runtime.raw_native_exception = 1;
+                    snapshot.runtime.raw_native_result = raw_native_result;
                     let layout = &mut snapshot.runtime.dynamic_calls;
                     layout.object_flag_is_raw_native_function = RAW_NATIVE_FLAG;
                     layout.raw_native_function_index = 16;

@@ -7,6 +7,8 @@
 use core::cell::Cell;
 use core::ptr::NonNull;
 
+use libjs_abi::SuspendKind;
+
 use super::cell::Gc;
 use super::environment::{Environment, PrivateEnvironment};
 use super::executable::ExecutableHead;
@@ -65,10 +67,6 @@ impl ScriptOrModuleSlot {
     pub fn word(&self) -> u64 {
         self.0.get()
     }
-
-    pub fn from_word(word: u64) -> Self {
-        Self(Cell::new(word))
-    }
 }
 
 /// Mirrors JS::ExecutionContext field for field: the interpreter builds whole frames inline, so a field it does not
@@ -97,12 +95,12 @@ pub struct ExecutionContext {
     /// Vm::frame_id_of()).
     pub frame_id: Cell<u64>,
     pub program_counter: Cell<u32>,
-    /// The yield fields are only valid in frames of code that can yield or await, which the runtime makes.
+    /// Only valid in frames of code that can yield or await.
     pub yield_continuation: Cell<u32>,
-    pub yield_is_await: Cell<bool>,
-    pub yield_value_is_iterator_result: Cell<bool>,
     pub caller_is_construct: Cell<bool>,
     pub frame_initialized: Cell<bool>,
+    /// Only valid while `is_suspended()` is true.
+    pub suspend_kind: Cell<SuspendKind>,
     /// The empty value means the frame has no this value.
     pub this_value: Cell<Value>,
     pub executable: Cell<Option<Gc<ExecutableHead>>>,
@@ -125,6 +123,11 @@ pub struct ExecutionContext {
     /// gone. Such a frame has `caller_is_construct` set too, which keeps a single test on the return path of other
     /// frames.
     pub caller_is_derived_construct: Cell<bool>,
+    /// Non-standard: Set on an inline frame of an async function until the function returns, throws or awaits for
+    /// the first time, which returns the function's promise to the frame's caller (see
+    /// `Vm::return_promise_from_running_frame()`). Such a frame has `caller_is_construct` set too, which keeps a
+    /// single test on the return path of other frames.
+    pub returns_promise_to_caller: Cell<bool>,
     /// The [[NewTarget]] of the call, or undefined. Frames of functions whose environment has no this binding read
     /// new.target and the new target of super() from here rather than from a function environment.
     pub new_target: Cell<Value>,

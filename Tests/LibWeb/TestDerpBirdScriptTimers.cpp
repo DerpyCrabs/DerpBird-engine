@@ -19,7 +19,6 @@
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/DOM/Event.h>
-#include <LibWeb/DOM/IDLEventListener.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/HTMLDocument.h>
@@ -104,7 +103,7 @@ TEST_CASE(derpbird_function_timers_keep_receiver_in_script_world)
     auto world = TRY_OR_FAIL(Web::DerpBirdScriptWorld::create(*document));
     auto run = [&](Utf16View source) {
         auto result = MUST(world->run(source));
-        VERIFY(!result.is_abrupt());
+        VERIFY(result.type() == JS::Completion::Type::Normal);
         return result.release_value();
     };
     run(R"JS(
@@ -172,7 +171,7 @@ TEST_CASE(derpbird_function_timers_keep_receiver_in_script_world)
         };
         geoCallback;
     )JS"_utf16));
-    VERIFY(!geo_callback_result.is_abrupt());
+    VERIFY(geo_callback_result.type() == JS::Completion::Type::Normal);
     run("navigator.geolocation.getCurrentPosition(geoCallback, geoCallback)"_utf16);
     expired = false;
     deadline->start();
@@ -192,9 +191,9 @@ TEST_CASE(derpbird_function_timers_keep_receiver_in_script_world)
         setInterval(() => document.documentElement.setAttribute('data-closed-interval', 'ran'), 0);
     )JS"_utf16);
     auto surviving_world = TRY_OR_FAIL(Web::DerpBirdScriptWorld::create(*document));
-    EXPECT(!MUST(surviving_world->run(R"JS(
+    EXPECT(MUST(surviving_world->run(R"JS(
         setTimeout(() => document.documentElement.setAttribute('data-surviving-timeout', 'ran'), 0);
-    )JS"_utf16)).is_abrupt());
+    )JS"_utf16)).type() == JS::Completion::Type::Normal);
     page_run(R"JS(
         globalThis.pageTimerDone = false;
         setTimeout(function() { pageTimerDone = this === window; }, 30);
