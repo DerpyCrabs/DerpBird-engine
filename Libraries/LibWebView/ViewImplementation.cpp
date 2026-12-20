@@ -5643,9 +5643,19 @@ void ViewImplementation::handle_web_content_process_crash(WebContentCrashReason 
         failed_url = *browser_ui_load_url;
     } else if (lost_navigation.has_value() && lost_navigation->url != URL::about_blank()) {
         failed_url = lost_navigation->url;
+    } else if (auto ongoing = navigation_to_retry_for_ongoing_navigation(); ongoing.has_value() && ongoing->url != URL::about_blank() && failed_url == URL::about_blank()) {
+        failed_url = ongoing->url;
+    } else if (m_crash_state.has_value() && m_crash_state->navigation_to_retry.has_value()
+        && (!m_crash_state->recovery_started || failed_url == URL::about_blank())) {
+        // The replacement process can die before Reload or while retrying.
+        // Its placeholder document does not supersede the failed navigation.
+        lost_navigation = m_crash_state->navigation_to_retry.release_value();
+        failed_url = lost_navigation->url;
     } else if (failed_url == URL::about_blank()) {
-        if (auto ongoing = navigation_to_retry_for_ongoing_navigation(); ongoing.has_value() && ongoing->url != URL::about_blank())
-            failed_url = ongoing->url;
+        if (auto recoverable = recoverable_session_url(); recoverable.has_value())
+            failed_url = recoverable.release_value();
+        else if (auto const& entry = traversable().session_history().current_entry(); entry.url != URL::about_blank())
+            failed_url = entry.url;
     }
     Optional<NavigationToRetry> navigation_to_retry;
     if (traversable().session_history().current_entry().url != failed_url) {

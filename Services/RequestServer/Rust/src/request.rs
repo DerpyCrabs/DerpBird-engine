@@ -388,6 +388,10 @@ pub struct Request {
 
     cookie_request_id: Option<u64>,
     appended_cookie_header: bool,
+    basic_authorization: Vec<u8>,
+    required_challenge: Vec<u8>,
+    retry_basic: bool,
+    retried_basic: bool,
 
     response_storage_state: ResponseStorageState,
     response_storage_request_id: Option<u64>,
@@ -787,6 +791,17 @@ unsafe extern "C" fn on_header_received(
         if let Some(status_code) = request.current_header_status_code
             && !(100..200).contains(&status_code)
         {
+            if status_code == 401
+                && !request.retried_basic
+                && !request.required_challenge.is_empty()
+                // A 401 rejects the request before processing. Fetch bodies are buffered, so the
+                // authenticated attempt can replay a POST (including Connect RPC) byte for byte.
+                && (is_safe_method(&request.method) || request.method == b"POST")
+                && request.response_headers.get(b"WWW-Authenticate").as_deref() == Some(request.required_challenge.as_slice())
+            {
+                request.retry_basic = true;
+                return CURL_WRITEFUNC_ERROR;
+            }
             request.response_headers_complete = true;
             request.expected_content_length = request.parse_expected_content_length(status_code);
         }
@@ -933,6 +948,10 @@ impl Request {
                 state: State::Init,
                 cookie_request_id: None,
                 appended_cookie_header: false,
+                basic_authorization: Vec::new(),
+                required_challenge: Vec::new(),
+                retry_basic: false,
+                retried_basic: false,
                 response_storage_state: ResponseStorageState::NotStarted,
                 response_storage_request_id: None,
                 response_storage_continuation: None,
@@ -1946,8 +1965,15 @@ impl Request {
         self.inform_client_request_started()
     }
 
+    fn sends_basic_authorization(&self) -> bool {
+        !self.basic_authorization.is_empty() && (self.required_challenge.is_empty() || self.retried_basic)
+    }
+
     /// Asks the disk cache for an entry to store the response in. Gives nothing if the response is not to be stored.
     fn create_disk_cache_entry(&self) -> Result<Option<CacheEntryWriter>, CacheHasOpenEntry> {
+        if self.sends_basic_authorization() {
+            return Ok(None);
+        }
         let (Some(disk_cache), Some(partition)) = (&self.disk_cache, &self.disk_cache_partition) else {
             return Ok(None);
         };
@@ -2046,7 +2072,13 @@ impl Request {
 
     /// Takes the cookie string that the UI process retrieved for the request. Returns false if the request was not
     /// waiting for one.
-    pub fn notify_retrieved_http_cookie(&mut self, cookie_request_id: u64, cookie: &[u8]) -> bool {
+    pub fn notify_retrieved_http_cookie(
+        &mut self,
+        cookie_request_id: u64,
+        cookie: &[u8],
+        authorization: &[u8],
+        challenge: &[u8],
+    ) -> bool {
         if self.cookie_request_id != Some(cookie_request_id) {
             return true;
         }
@@ -2055,6 +2087,16 @@ impl Request {
         }
 
         self.mark_lifecycle_event(LifecycleEvent::CookieCompleted);
+        // The session may have changed while retrying. Never use a different realm's credentials.
+        if self.request_headers.contains(b"Authorization")
+            || (self.retried_basic && self.required_challenge != challenge)
+        {
+            self.basic_authorization.clear();
+            self.required_challenge.clear();
+        } else {
+            self.basic_authorization = authorization.to_vec();
+            self.required_challenge = challenge.to_vec();
+        }
 
         // The cookie string goes out as UTF-8. Isomorphic encoding would narrow non-Latin-1 characters to unrelated
         // bytes, CR and LF among them.
@@ -2294,6 +2336,13 @@ impl Request {
     }
 
     fn handle_fetch_complete(&mut self, result_code: c_int) {
+        if std::mem::take(&mut self.retry_basic) {
+            self.free_curl_structs();
+            self.retried_basic = true;
+            self.reset_for_retry();
+            self.transition_to_state(State::RetrieveCookie);
+            return;
+        }
         let continuation = ResponseStorageContinuation::FetchComplete(result_code);
         if result_code == CURLE_OK && self.defer_until_response_cookies_and_hsts_policy_are_stored(continuation) {
             return;
@@ -3886,6 +3935,10 @@ impl Request {
             curl_headers.append(header);
         }
 
+        // Browser credentials never enter the renderer's request header policy or the disk cache.
+        if self.sends_basic_authorization() {
+            curl_headers.append([b"Authorization: ".as_slice(), &self.basic_authorization].concat());
+        }
         self.set_string_list_option(CURLOPT_HTTPHEADER, curl_headers);
     }
 

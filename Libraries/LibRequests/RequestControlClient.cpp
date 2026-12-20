@@ -77,7 +77,10 @@ void RequestControlClient::retrieve_http_cookie(int client_id, u64 request_id, R
     if (on_retrieve_http_cookie)
         cookie = on_retrieve_http_cookie(client_id, url, partition_context, same_site_context);
 
-    async_retrieved_http_cookie(client_id, request_id, request_type, cookie_request_id, cookie);
+    HTTPAuthorization authorization;
+    if (on_retrieve_http_authorization && request_type == RequestServer::RequestType::Fetch)
+        authorization = on_retrieve_http_authorization(client_id, url, partition_context);
+    async_retrieved_http_cookie(client_id, request_id, request_type, cookie_request_id, cookie, authorization.authorization, authorization.required_challenge);
 }
 
 void RequestControlClient::look_up_known_hsts_host(int client_id, u64 lookup_id, String host)

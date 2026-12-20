@@ -5,6 +5,9 @@
  */
 
 #include <AK/AnyOf.h>
+#include <LibCore/Notifier.h>
+#include <LibWeb/HTML/LocalNavigable.h>
+#include <unistd.h>
 #include <AK/Hex.h>
 #include <AK/Random.h>
 #include <LibAudio/AudioDevices.h>
@@ -62,6 +65,151 @@ GC_DEFINE_ALLOCATOR(MediaDevices);
 static void resolve_media_stream_promise(WebIDL::Promise& promise, GC::Ref<MediaStream> stream)
 {
     WebIDL::resolve_promise(promise, stream);
+}
+
+static int (*request_display)(Web::PageClient&);
+
+void MediaDevices::set_display_request(int (*request)(Web::PageClient&))
+{
+    request_display = request;
+}
+
+// Only the portal helper has the PipeWire remote. WebContent receives packed I420
+// planes, with a three-word header (width, height, portal source type) per frame.
+class DisplaySource final : public VideoPictureSource {
+public:
+    explicit DisplaySource(int fd)
+        : m_fd(fd)
+        , m_read(Core::Notifier::construct(fd, Core::Notifier::Type::Read))
+    {
+        m_read->on_activation = [this] {
+            NonnullRefPtr protector = *this;
+            if (read_frame())
+                return;
+            close_channel();
+            if (auto callback = move(on_ready))
+                callback(false, 0, 0, false);
+            else
+                end_tracks_for_lost_source();
+        };
+    }
+
+    ~DisplaySource() override { close_channel(); }
+    Function<void(bool, u32, u32, bool)> on_ready;
+
+private:
+    void did_lose_last_track() override { close_channel(); }
+    void close_channel()
+    {
+        if (m_fd < 0)
+            return;
+        m_read->set_enabled(false);
+        close(exchange(m_fd, -1));
+    }
+
+    bool read_frame()
+    {
+        for (;;) {
+            Bytes bytes = { reinterpret_cast<u8*>(m_header), sizeof(m_header) };
+            if (m_picture)
+                bytes = m_plane == 0 ? m_picture->y() : m_plane == 1 ? m_picture->u() : m_picture->v();
+            auto count = read(m_fd, bytes.data() + m_offset, bytes.size() - m_offset);
+            if (count < 0)
+                return errno == EAGAIN || errno == EINTR;
+            if (count == 0)
+                return false;
+            m_offset += count;
+            if (m_offset != bytes.size())
+                continue;
+            m_offset = 0;
+            if (!m_picture) {
+                if (!m_header[0] || !m_header[1] || m_header[0] > 8192 || m_header[1] > 8192)
+                    return false;
+                auto result = Media::I420Picture::create(m_header[0], m_header[1]);
+                if (result.is_error())
+                    return false;
+                m_picture = result.release_value();
+                continue;
+            }
+            if (++m_plane < 3)
+                continue;
+            m_plane = 0;
+            if (auto callback = move(on_ready))
+                callback(true, m_header[0], m_header[1], m_header[2] == 2);
+            if (has_tracks())
+                deliver(m_picture.release_nonnull(), MonotonicTime::now());
+            return true;
+        }
+    }
+
+    int m_fd;
+    NonnullRefPtr<Core::Notifier> m_read;
+    u32 m_header[3] {};
+    size_t m_offset { 0 };
+    unsigned m_plane { 0 };
+    RefPtr<Media::I420Picture> m_picture;
+};
+
+void MediaDevices::get_display_media(Bindings::DisplayMediaOptions const& options, GC::Ref<WebIDL::Promise> promise)
+{
+    if (options.video.has<bool>() && !options.video.get<bool>()) {
+        WebIDL::reject_promise(promise, WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, "Display capture requires video"_utf16 });
+        return;
+    }
+    if (options.video.has<MediaTrackConstraints>()) {
+        auto const& video = options.video.get<MediaTrackConstraints>();
+        auto invalid = []<typename T, typename Range>(Optional<Variant<T, Range>> const& constraint) {
+            if (!constraint.has_value() || !constraint->template has<Range>())
+                return false;
+            auto const& range = constraint->template get<Range>();
+            return range.min.has_value() || range.exact.has_value();
+        };
+        if (video.advanced.has_value() || invalid(video.width) || invalid(video.height) || invalid(video.aspect_ratio) || invalid(video.frame_rate)) {
+            WebIDL::reject_promise(promise, WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, "Display capture does not accept advanced, min or exact constraints"_utf16 });
+            return;
+        }
+    }
+    auto& document = m_window->associated_document();
+    if (!get_user_media_can_proceed() || !m_window->has_transient_activation() || m_pending_display) {
+        WebIDL::reject_promise(promise, WebIDL::InvalidStateError::create("Display capture requires a focused page and user activation"_utf16));
+        return;
+    }
+    if (!request_display || !document.navigable() || document.navigable()->parent()
+        || !document.is_allowed_to_use_feature(DOM::PolicyControlledFeature::DisplayCapture)) {
+        WebIDL::reject_promise(promise, WebIDL::NotAllowedError::create("Display capture is not allowed in this document"_utf16));
+        return;
+    }
+    m_window->consume_user_activation();
+    auto fd = request_display(m_window->page().client());
+    if (fd < 0) {
+        WebIDL::reject_promise(promise, WebIDL::NotReadableError::create("Display capture is unavailable"_utf16));
+        return;
+    }
+    auto source = adopt_ref(*new DisplaySource(fd));
+    m_pending_display = source;
+    source->on_ready = [self = GC::Root(*this), promise = GC::Root(promise)](bool ready, u32 width, u32 height, bool window) {
+        auto opened = move(self->m_pending_display);
+        if (!self->m_window->associated_document().is_fully_active())
+            return;
+        HTML::TemporaryExecutionContext context { WebIDL::promise_relevant_settings_object(*promise), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+        if (!ready) {
+            WebIDL::reject_promise(*promise, WebIDL::NotAllowedError::create("Display capture cancelled or unavailable"_utf16));
+            return;
+        }
+        auto stream = MediaStream::create();
+        auto track = MediaStreamTrack::create(MediaStreamTrackKind::Video, window ? "Window"_utf16 : "Screen"_utf16);
+        MediaTrackSettings settings;
+        settings.display_surface = window ? "window"_utf16 : "monitor"_utf16;
+        settings.width = width;
+        settings.height = height;
+        settings.aspect_ratio = static_cast<double>(width) / height;
+        track->set_settings(move(settings));
+        track->set_media_devices({}, *self, {});
+        track->set_video_picture_source(opened.release_nonnull());
+        stream->add_track(track);
+        self->m_media_stream_track_sources.append(track);
+        resolve_media_stream_promise(*promise, stream);
+    };
 }
 
 static void resolve_media_device_info_list_promise(WebIDL::Promise& promise, GC::RootVector<GC::Ref<MediaDeviceInfo>> const& result_list)
@@ -227,7 +375,8 @@ bool MediaDevices::has_live_device_of_kind(Utf16FlyString const& kind) const
 {
     for (auto const& weak_track : m_media_stream_track_sources) {
         auto track = weak_track.ptr();
-        if (track && track->track_ready_state() == MediaStreamTrackState::Live && track->is_video() == (kind == VIDEO_INPUT_KIND))
+        if (track && !track->get_settings().display_surface.has_value()
+            && track->track_ready_state() == MediaStreamTrackState::Live && track->is_video() == (kind == VIDEO_INPUT_KIND))
             return true;
     }
     return false;
@@ -1213,6 +1362,8 @@ void MediaDevices::end_tracks_of_removed_devices()
         auto track = weak_track.ptr();
         if (!track || track->track_ready_state() == MediaStreamTrackState::Ended)
             return true;
+        if (track->get_settings().display_surface.has_value())
+            return false;
         auto device_id = track->device_id();
         auto const& present_device_ids = track->is_video() ? present_camera_ids : present_microphone_ids;
         if (!device_id.has_value() || present_device_ids.contains_slow(device_id.value()))
@@ -1248,6 +1399,8 @@ void MediaDevices::end_tracks_without_permission()
 
 bool MediaDevices::may_capture_for(MediaStreamTrack const& track) const
 {
+    if (track.get_settings().display_surface.has_value())
+        return true;
     auto& settings = HTML::relevant_settings_object(*m_window);
     auto name = track.is_video() ? Web::Permissions::PermissionName::Camera : Web::Permissions::PermissionName::Microphone;
     return PermissionsAPI::permission_state(name, settings) == PermissionsAPI::PermissionState::Granted;
@@ -1295,6 +1448,7 @@ void MediaDevices::end_tracks(GC::RootVector<GC::Ref<MediaStreamTrack>> tracks_t
 // https://w3c.github.io/mediacapture-main/#dfn-stop-all-sources
 void MediaDevices::stop_all_sources()
 {
+    m_pending_display = nullptr;
     // 1. For each MediaStreamTrack object track whose relevant global object is globalObject, set track's
     //    [[ReadyState]] to "ended".
     // 2. If globalObject is a Window, then for each source in globalObject's associated

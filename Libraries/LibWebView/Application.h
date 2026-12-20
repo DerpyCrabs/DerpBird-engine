@@ -332,6 +332,20 @@ public:
     void update_compositor_viewport(Web::CompositorContextId, Gfx::IntSize viewport_size, double device_pixel_ratio, Compositing::WindowResizingInProgress = Compositing::WindowResizingInProgress::No);
     void update_compositor_ui_overlays(Web::CompositorContextId, Compositing::UIOverlays const&);
     void update_compositor_high_dynamic_range_surfaces();
+    void update_compositor_video_super_resolution();
+
+    struct VideoSuperResolutionStatus {
+        bool available { false };
+        bool active { false };
+        u8 effective_quality { 0 };
+        u32 input_width { 0 };
+        u32 input_height { 0 };
+        u32 output_width { 0 };
+        u32 output_height { 0 };
+        double cost_ms { 0.0 };
+    };
+    VideoSuperResolutionStatus const& video_super_resolution_status() const { return m_video_super_resolution_status; }
+    virtual void on_video_super_resolution_status_changed(VideoSuperResolutionStatus const&) { }
     void update_compositor_display_metadata(Web::CompositorContextId, Optional<u64> display_id, double refresh_rate, Optional<float> high_dynamic_range_headroom);
     void update_compositor_context_visibility(Web::CompositorContextId, Web::HTML::VisibilityState);
     void prewarm_compositor_context(Web::CompositorContextId);
@@ -795,6 +809,7 @@ private:
     RefPtr<Core::Timer> m_compositor_relaunch_timer;
     ByteString m_compositor_launched_features;
     bool m_compositor_gpu_painting_enabled { true };
+    VideoSuperResolutionStatus m_video_super_resolution_status;
 
     FeatureOverrides m_feature_overrides;
     HashMap<PlatformFeatures::Feature, String> m_feature_runtime_failures;

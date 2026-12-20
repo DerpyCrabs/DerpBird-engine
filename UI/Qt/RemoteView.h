@@ -84,6 +84,7 @@ public:
 
     // Shows the view that the Hub has made, if any, or else makes a new one.
     RemoteView(QWidget&, Optional<u64> view_id, Hub::View::InitialState);
+    QWidget& widget() { return m_widget; }
     virtual ~RemoteView();
 
     static RemoteView* find(u64 view_id);

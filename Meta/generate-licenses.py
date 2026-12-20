@@ -209,9 +209,20 @@ def collect_vcpkg_ports(installed_dir: pathlib.Path, triplet: str) -> list[Port]
             version = f"{version}#{port_version}"
 
         list_files = list((installed_dir / "vcpkg" / "info").glob(f"{name}_*_{triplet}.list"))
-        if len(list_files) != 1:
+        if len(list_files) == 1:
+            installed_files = read_text(list_files[0]).splitlines()
+        elif not (installed_dir / "vcpkg" / "info").exists():
+            # Exported SDKs retain vcpkg's per-port SPDX binary manifests.
+            manifest = json.loads(read_text(installed_dir / triplet / "share" / name / "vcpkg.spdx.json"))
+            members = {r["relatedSpdxElement"] for r in manifest["relationships"]
+                       if r["spdxElementId"] == "SPDXRef-binary" and r["relationshipType"] == "CONTAINS"}
+            installed_files = [str(pathlib.PurePosixPath(triplet) / f["fileName"])
+                               for f in manifest["files"] if f["SPDXID"] in members]
+            if not installed_files:
+                raise RuntimeError(f"Empty vcpkg binary file manifest for {name}")
+        else:
             raise RuntimeError(f"Expected one file list for the vcpkg port {name}, found {len(list_files)}")
-        if not port_is_shipped(name, read_text(list_files[0]).splitlines(), triplet):
+        if not port_is_shipped(name, installed_files, triplet):
             continue
 
         copyright_file = installed_dir / triplet / "share" / name / "copyright"

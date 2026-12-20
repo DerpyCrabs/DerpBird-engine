@@ -200,6 +200,8 @@ struct ApplicationSettingsObserver final : public SettingsObserver {
             Application::request_server_manager().disk_cache_settings_changed();
         else if (id == ConfigVariableID::DisableHighDynamicRangeSurfaces)
             Application::the().update_compositor_high_dynamic_range_surfaces();
+        else if (id == ConfigVariableID::VideoSuperResolution)
+            Application::the().update_compositor_video_super_resolution();
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
         else if (id == ConfigVariableID::UpdateCheckInterval && Application::the().update_checker())
             Application::the().update_checker()->settings_changed();
@@ -1939,6 +1941,26 @@ void Application::update_compositor_high_dynamic_range_surfaces()
     m_compositor_client->async_set_window_server_may_show_high_dynamic_range(!disabled);
 }
 
+void Application::update_compositor_video_super_resolution()
+{
+    if (!can_send_compositor_process_ipc(m_compositor_client))
+        return;
+    auto const& value = settings().config_variable(ConfigVariableID::VideoSuperResolution);
+    auto mode_name = value.is_string() ? value.as_string().bytes_as_string_view() : "adaptive"sv;
+    u8 mode = 1;
+    if (mode_name == "off"sv)
+        mode = 0;
+    else if (mode_name == "low"sv)
+        mode = 2;
+    else if (mode_name == "medium"sv)
+        mode = 3;
+    else if (mode_name == "high"sv)
+        mode = 4;
+    else if (mode_name == "ultra"sv)
+        mode = 5;
+    m_compositor_client->async_set_video_super_resolution_mode(mode);
+}
+
 void Application::update_compositor_display_metadata(Web::CompositorContextId context_id, Optional<u64> display_id, double refresh_rate, Optional<float> high_dynamic_range_headroom)
 {
     if (!can_send_compositor_process_ipc(m_compositor_client))
@@ -2764,8 +2786,22 @@ ErrorOr<void> Application::launch_compositor_process()
     m_compositor_client->on_screenshot_taken = [this](Compositing::ScreenshotRequestId request_id, Optional<Gfx::ShareableBitmap> screenshot) {
         did_take_screenshot(request_id, move(screenshot));
     };
+    m_compositor_client->on_video_super_resolution_status_changed = [this](bool available, bool active, u8 effective_quality, u32 input_width, u32 input_height, u32 output_width, u32 output_height, double cost_ms) {
+        m_video_super_resolution_status = {
+            .available = available,
+            .active = active,
+            .effective_quality = effective_quality,
+            .input_width = input_width,
+            .input_height = input_height,
+            .output_width = output_width,
+            .output_height = output_height,
+            .cost_ms = cost_ms,
+        };
+        on_video_super_resolution_status_changed(m_video_super_resolution_status);
+    };
 
     update_compositor_high_dynamic_range_surfaces();
+    update_compositor_video_super_resolution();
 
     m_reported_compositor_gpu_presentation_unavailable = false;
     Optional<u64> gpu_presentation_adapter_luid;
@@ -2852,6 +2888,16 @@ void Application::notify_compositor_gpu_presentation_unavailable()
 void Application::handle_compositor_process_death()
 {
     m_compositor_client = nullptr;
+    if (m_video_super_resolution_status.active) {
+        m_video_super_resolution_status.active = false;
+        m_video_super_resolution_status.effective_quality = 0;
+        m_video_super_resolution_status.input_width = 0;
+        m_video_super_resolution_status.input_height = 0;
+        m_video_super_resolution_status.output_width = 0;
+        m_video_super_resolution_status.output_height = 0;
+        m_video_super_resolution_status.cost_ms = 0.0;
+        on_video_super_resolution_status_changed(m_video_super_resolution_status);
+    }
     if (m_compositor_presentation_client) {
         m_compositor_presentation_client->on_death = nullptr;
         // The client can go before it hears that the connection closed, and the snapshots it waits for never come.
@@ -3031,6 +3077,16 @@ void Application::configure_request_server_control_client(Requests::RequestContr
 
         if (hsts_policy.has_value() && url.host().has_value() && url.host()->is_domain())
             session->hsts_store->store_policy(url.host()->get<String>(), *hsts_policy);
+    };
+
+    control_client.on_retrieve_http_authorization = [](int client_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& partition) -> Requests::RequestControlClient::HTTPAuthorization {
+        auto session = the().session_for_request_server_client(client_id);
+        if (!session || session->http_basic_credentials.is_empty() || !the().request_server_client_may_use_cookies_in(client_id, partition))
+            return {};
+        if (!partition.has_value() || partition->has_cross_site_ancestor || URL::Site::serialize_for_partitioning(url.origin()) != partition->top_level_site)
+            return {};
+        auto credentials = session->http_basic_authorization(url, true);
+        return { credentials.authorization, credentials.challenge };
     };
 
     control_client.on_retrieve_http_cookie = [](int client_id, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& partition_context, HTTP::Cookie::SameSiteContext same_site_context) -> String {

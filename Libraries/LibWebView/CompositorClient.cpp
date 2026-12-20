@@ -36,4 +36,10 @@ void CompositorClient::did_take_screenshot(Compositing::ScreenshotRequestId requ
         on_screenshot_taken(request_id, move(screenshot));
 }
 
+void CompositorClient::video_super_resolution_status_changed(bool available, bool active, u8 effective_quality, u32 input_width, u32 input_height, u32 output_width, u32 output_height, double cost_ms)
+{
+    if (on_video_super_resolution_status_changed)
+        on_video_super_resolution_status_changed(available, active, effective_quality, input_width, input_height, output_width, output_height, cost_ms);
+}
+
 }

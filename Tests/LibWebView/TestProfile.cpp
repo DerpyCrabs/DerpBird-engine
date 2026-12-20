@@ -89,7 +89,7 @@ TEST_CASE(startup_recovers_when_stale_pid_matches_current_process)
 
     Core::EventLoop loop;
     WebView::BrowserProcess browser_process;
-    auto disposition = TRY_OR_FAIL(browser_process.connect({}, WebView::NewWindow::No, runtime.path().string(), "test-profile"sv, {}, {}));
+    auto disposition = TRY_OR_FAIL(browser_process.connect({}, WebView::NewWindow::No, {}, runtime.path().string(), "test-profile"sv, {}, {}));
     EXPECT_EQ(disposition, WebView::BrowserProcess::ProcessDisposition::ContinueMainProcess);
 }
 #endif

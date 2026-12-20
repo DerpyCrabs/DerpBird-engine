@@ -75,6 +75,7 @@ inline ErrorOr<JsonValue> derpbird_source_folders(QWidget* parent, QString const
         // A failed scan of one root must not prevent recovery watches for the rest.
         watch_source_path(directory);
     }
+    JsonArray missing_roots;
     JsonObject style_imports;
     auto scanned = [&]() -> ErrorOr<JsonArray> {
     JsonArray files;
@@ -90,6 +91,13 @@ inline ErrorOr<JsonValue> derpbird_source_folders(QWidget* parent, QString const
     for (auto const& directory : directories) {
         auto first_file = files.size();
         QMap<QString, QByteArray> script_dependency_digests;
+        auto root_id = QString::fromLatin1(QCryptographicHash::hash(directory.toUtf8(), QCryptographicHash::Sha256).toHex());
+        // Branch switches can remove a whole script root. Its ancestor is
+        // already watched. Styles share imports across roots and stay atomic.
+        if (scripts && !QFileInfo::exists(directory)) {
+            missing_roots.must_append(ak_string_from_qstring(root_id));
+            continue;
+        }
         if (!QFileInfo(directory).isDir() || !QFileInfo(directory).isReadable())
             return Error::from_string_literal("Source directory is unavailable; installed versions have been retained");
         QDirIterator entries(directory, QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks, QDirIterator::Subdirectories);
@@ -130,7 +138,6 @@ inline ErrorOr<JsonValue> derpbird_source_folders(QWidget* parent, QString const
                     return Error::from_string_literal("Style dependency escaped selected directory");
                 // Synthetic addresses identify already-read files, never grant
                 // a filesystem/network read capability to the compiler.
-                auto root_id = QString::fromLatin1(QCryptographicHash::hash(directory.toUtf8(), QCryptographicHash::Sha256).toHex());
                 QUrl address("https://derpbird-source.invalid");
                 address.setPath("/" + root_id + "/" + relative);
                 style_base = ak_string_from_qstring(address.toString(QUrl::FullyEncoded));
@@ -151,6 +158,7 @@ inline ErrorOr<JsonValue> derpbird_source_folders(QWidget* parent, QString const
             entry.set("id"sv, ak_string_from_qstring("folder_" + QString::fromLatin1(QCryptographicHash::hash(canonical.toUtf8(), QCryptographicHash::Sha256).toHex())));
             entry.set("name"sv, ak_string_from_qstring(QFileInfo(path).fileName()));
             entry.set("source"sv, AK::move(source));
+            if (scripts) entry.set("sourceRoot"sv, ak_string_from_qstring(root_id));
             if (style_base.has_value()) entry.set("sourceBaseURL"sv, *style_base);
             files.must_append(AK::move(entry));
         }
@@ -199,6 +207,7 @@ inline ErrorOr<JsonValue> derpbird_source_folders(QWidget* parent, QString const
     result.set("directories"sv, AK::move(paths));
     bool scan_failed = scanned.is_error();
     result.set("files"sv, scan_failed ? JsonArray {} : scanned.release_value());
+    if (!missing_roots.is_empty()) result.set("missingRoots"sv, AK::move(missing_roots));
     if (!scripts) result.set("imports"sv, scan_failed ? JsonObject {} : AK::move(style_imports));
     if (scan_failed) {
         result.set("error"sv, scripts

@@ -150,13 +150,29 @@ ErrorOr<void> add_gpu_driver_paths(Vector<PathRule>& paths)
     // NB: GPU drivers read these while they set up and while they run. They used to do the setup before Landlock was in
     //     place, and in threads that it never confined.
     TRY(add_path_if_exists(paths, "/proc/self"sv, PathRule::Access::ReadOnly));
+    TRY(add_path_if_exists(paths, "/proc/cmdline"sv, PathRule::Access::ReadOnly));
+    TRY(add_path_if_exists(paths, "/proc/cpuinfo"sv, PathRule::Access::ReadOnly));
+    TRY(add_path_if_exists(paths, "/proc/devices"sv, PathRule::Access::ReadOnly));
+    TRY(add_path_if_exists(paths, "/proc/modules"sv, PathRule::Access::ReadOnly));
     TRY(add_path_if_exists(paths, "/proc/meminfo"sv, PathRule::Access::ReadOnly));
     TRY(add_path_if_exists(paths, "/proc/stat"sv, PathRule::Access::ReadOnly));
     TRY(add_path_if_exists(paths, "/proc/filesystems"sv, PathRule::Access::ReadOnly));
     TRY(add_path_if_exists(paths, "/proc/sys/dev"sv, PathRule::Access::ReadOnly));
+    TRY(add_path_if_exists(paths, "/proc/sys/kernel"sv, PathRule::Access::ReadOnly));
+    TRY(add_path_if_exists(paths, "/proc/sys/vm"sv, PathRule::Access::ReadOnly));
     TRY(add_path_if_exists(paths, "/proc/driver/nvidia"sv, PathRule::Access::ReadOnly));
     TRY(add_path_if_exists(paths, "/etc/nvidia"sv, PathRule::Access::ReadOnly));
+    TRY(add_path_if_exists(paths, "/etc/os-release"sv, PathRule::Access::ReadOnly));
+    TRY(add_path_if_exists(paths, "/etc/ssl/certs"sv, PathRule::Access::ReadOnly));
+    TRY(add_path_if_exists(paths, "/etc/ssl/cert.pem"sv, PathRule::Access::ReadOnly));
+    TRY(add_path_if_exists(paths, "/etc/ca-certificates"sv, PathRule::Access::ReadOnly));
     TRY(add_path_if_exists(paths, "/usr/share/nvidia"sv, PathRule::Access::ReadOnly));
+    if (auto home = Core::Environment::get("HOME"sv); home.has_value() && !home->is_empty())
+        TRY(add_path_if_exists(paths, ByteString::formatted("{}/.nv", *home), PathRule::Access::ReadWrite));
+    TRY(add_path_if_exists(paths, "/tmp/.tmplngxux"sv, PathRule::Access::ReadWrite));
+
+    TRY(add_path_if_exists(paths, "/dev/char"sv, PathRule::Access::ReadOnly));
+    TRY(add_path_if_exists(paths, "/dev/shm"sv, PathRule::Access::ReadWrite));
 
     TRY(add_path_if_exists(paths, "/dev/nvidiactl"sv, PathRule::Access::ReadWrite));
     TRY(add_path_if_exists(paths, "/dev/nvidia-modeset"sv, PathRule::Access::ReadWrite));

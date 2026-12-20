@@ -143,6 +143,8 @@ fn retrieved_http_cookie(
         request_type,
         cookie_request_id,
         cookie: "".into(),
+        authorization: "".into(),
+        required_challenge: "".into(),
     });
 }
 

@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <AK/Time.h>
 #include <AK/HashMap.h>
 #include <AK/HashTable.h>
 #include <AK/Optional.h>
@@ -16,6 +17,8 @@
 #include <LibGC/Forward.h>
 #include <LibGC/Root.h>
 #include <LibGC/Weak.h>
+#include <LibWeb/Export.h>
+#include <LibWeb/MediaCapture/VideoPictureSource.h>
 #include <LibWeb/Bindings/MediaStreamConstraints.h>
 #include <LibWeb/DOM/EventTarget.h>
 #include <LibWeb/DOM/IDLEventListener.h>
@@ -68,6 +71,8 @@ public:
 
     MediaTrackSupportedConstraints get_supported_constraints();
     void enumerate_devices(GC::Ref<WebIDL::Promise>);
+    WEB_API static void set_display_request(int (*)(Web::PageClient&));
+    void get_display_media(Bindings::DisplayMediaOptions const&, GC::Ref<WebIDL::Promise>);
     void get_user_media(Optional<MediaStreamConstraints> const& constraints, GC::Ref<WebIDL::Promise>);
 
 private:
@@ -158,6 +163,7 @@ private:
     bool m_can_expose_microphone_info { false };
     // [[mediaStreamTrackSources]]
     // FIXME: Replace the tracks with concrete source objects when MediaCapture source modeling lands.
+    RefPtr<VideoPictureSource> m_pending_display;
     Vector<GC::Weak<MediaStreamTrack>> m_media_stream_track_sources;
     Vector<PendingEnumerateDevicesRequest> m_pending_enumerate_devices_requests;
     Vector<PendingGetUserMediaRequest> m_pending_get_user_media_requests;

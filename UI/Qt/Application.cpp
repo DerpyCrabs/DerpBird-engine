@@ -1476,7 +1476,11 @@ BrowserWindow& Application::new_window(Vector<URL::URL> const& initial_urls, Win
     auto* window = new BrowserWindow(initial_urls, is_popup_window, is_private, hub_view_id, {}, agent_id, configuration.app_id);
 
     if (!agent_id.isEmpty()) {
-        window->setWindowRole("derpbird-agent");
+        // Qt 6.12+ maps windowRole() to the Wayland xdg_session_v1 toplevel restore ID.
+        // Ephemeral agent windows must not share a session restore ID, or a second agent
+        // window triggers XDG_SESSION_V1_ERROR_NAME_IN_USE and terminates the browser.
+        if (!QGuiApplication::platformName().startsWith("wayland"))
+            window->setWindowRole("derpbird-agent");
         window->setAttribute(Qt::WA_ShowWithoutActivating);
         window->setWindowTitle("DerpBird");
 #ifdef LADYBIRD_HAS_WAYLAND_CLIENT
@@ -3663,5 +3667,24 @@ ErrorOr<void> Application::invoke_derpbird_script_command(RemoteView const& view
     if (document.has_value()) payload.set("document"sv, MUST(String::formatted("{}:{}", document->namespace_id, document->local_id)));
     TRY(HubConnection::the().request_derpbird_sync(view.view_id(), "scripts.invoke"_string, move(payload)));
     return {};
+}
+
+void Application::update_video_super_resolution_status(VideoSuperResolutionStatus status)
+{
+    m_video_super_resolution_status = status;
+    for (auto& [owner, listener] : m_video_super_resolution_status_listeners) {
+        if (listener)
+            listener();
+    }
+}
+
+void Application::add_video_super_resolution_status_listener(void const* owner, Function<void()> listener)
+{
+    m_video_super_resolution_status_listeners.set(owner, move(listener));
+}
+
+void Application::remove_video_super_resolution_status_listener(void const* owner)
+{
+    m_video_super_resolution_status_listeners.remove(owner);
 }
 }

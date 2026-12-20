@@ -1,3 +1,4 @@
+#include <LibWeb/MediaCapture/MediaDevices.h>
 #include <LibWeb/Page/DerpBirdCredentialFields.h>
 #include <LibWeb/WebDriver/ElementReference.h>
 /*
@@ -196,6 +197,13 @@ PageClient::PageClient(PageHost& owner, Web::PageId id, Optional<Web::HTML::Cros
     , m_pending_root_navigable_id(pending_root_navigable_id)
     , m_network_activity_observers(Web::HTML::surrounding_agent().network_activity_observers)
 {
+    Web::MediaCapture::MediaDevices::set_display_request([](Web::PageClient& base) {
+        auto& page = static_cast<PageClient&>(base);
+        auto reply = page.client().send_sync_but_allow_failure<Messages::WebContentClient::DidRequestDisplayCapture>(page.m_id);
+        if (!reply || !reply->channel().has_value())
+            return -1;
+        return reply->channel()->take_fd();
+    });
     setup_palette();
 
     // A hover of the render clock asks for its cursor on the Render thread, as the main thread does on its own: both

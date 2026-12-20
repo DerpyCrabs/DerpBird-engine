@@ -6,6 +6,11 @@
 
 #include <AK/JsonValue.h>
 #include <LibCore/Promise.h>
+#include <QProcess>
+#include <UI/Qt/BrowserWindow.h>
+#include <UI/Qt/DerpBirdChrome.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <QTimer>
 #include <QApplication>
 #include <QClipboard>
@@ -26,6 +31,9 @@
 #include <UI/Qt/RemoteView.h>
 #include <UI/Qt/Tab.h>
 #include <UI/Qt/WebUIPage.h>
+#include <AK/ScopeGuard.h>
+#include <UI/Qt/DerpBirdDialog.h>
+#include <memory>
 
 namespace Ladybird {
 
@@ -560,6 +568,20 @@ void HubConnection::pip_close(u64 view_id)
 // FIXME: Show the toolbar buttons of extensions, and their popups.
 void HubConnection::extension_actions_changed(Vector<Hub::ExtensionAction>)
 {
+}
+
+void HubConnection::video_super_resolution_status_changed(bool available, bool active, u8 effective_quality, u32 input_width, u32 input_height, u32 output_width, u32 output_height, double cost_ms)
+{
+    Application::the().update_video_super_resolution_status({
+        .available = available,
+        .active = active,
+        .effective_quality = effective_quality,
+        .input_width = input_width,
+        .input_height = input_height,
+        .output_width = output_width,
+        .output_height = output_height,
+        .cost_ms = cost_ms,
+    });
 }
 
 void HubConnection::extension_popup_open(u64, u64, String, Gfx::IntSize)
@@ -1190,6 +1212,75 @@ void HubConnection::view_request_confirm(u64 view_id, Utf16String message)
         view->on_request_confirm(move(message));
 }
 
+static Tab* authentication_tab(u64 view_id)
+{
+    for (auto* widget : QApplication::topLevelWidgets()) {
+        auto* window = as_if<BrowserWindow>(widget);
+        if (!window || !window->derpbird_chrome())
+            continue;
+        for (int i = 0; i < window->tab_count(); ++i) {
+            auto* tab = window->tab_at(i);
+            if (!tab->is_loaded() || tab->view().view_id() != view_id)
+                continue;
+            return tab;
+        }
+    }
+    return nullptr;
+}
+
+void HubConnection::view_http_authentication_succeeded(u64 view_id, String origin, String authorization)
+{
+    auto* tab = authentication_tab(view_id);
+    if (!tab || !authorization.bytes_as_string_view().starts_with("Basic "sv)) return;
+    auto decoded = QByteArray::fromBase64(qstring_from_ak_string(authorization).mid(6).toLatin1());
+    auto split = decoded.indexOf(':');
+    if (split < 0) return;
+    auto* window = as_if<BrowserWindow>(tab->window());
+    if (window && window->derpbird_chrome())
+        window->derpbird_chrome()->offer_credentials(*tab, move(origin), ak_string_from_qstring(QString::fromUtf8(decoded.left(split))), ak_string_from_qstring(QString::fromUtf8(decoded.mid(split + 1))));
+}
+
+void HubConnection::view_http_authentication(u64 view_id, u64 challenge_id, String origin, bool retry)
+{
+    // Resetting or destroying a tab without an answer must also release the pending fetch.
+    auto cancel = std::make_unique<ArmedScopeGuard<Function<void()>>>([challenge_id] {
+        if (auto* connection = HubConnection::the_if_connected())
+            connection->async_view_http_authentication_closed(challenge_id, {});
+    });
+    auto* tab = authentication_tab(view_id);
+    if (!tab) return;
+    auto* dialog = tab->page_dialog();
+    if (!dialog || dialog->legacy || dialog->is_open())
+        return;
+    dialog->show("http-auth", qstring_from_ak_string(origin), retry ? "Sign-in failed. Check your username and password." : "", {}, "Sign in",
+        [challenge_id, cancel = move(cancel)](bool accepted, QString const& value) mutable {
+            auto* connection = HubConnection::the_if_connected();
+            if (!accepted || !connection || !value.contains(':'))
+                return;
+            cancel->disarm();
+            auto header = QStringLiteral("Basic ") + QString::fromLatin1(value.toUtf8().toBase64());
+            connection->async_view_http_authentication_closed(challenge_id, ak_string_from_qstring(header));
+        });
+    auto* window = as_if<BrowserWindow>(tab->window());
+    if (!window || window->is_private() == WebView::IsPrivate::Yes) return;
+    auto token = dialog->state().get_string("id"sv).value();
+    JsonObject request;
+    request.set("type"sv, "credentials.for-origin"sv);
+    request.set("origin"sv, origin);
+    request.set("id"sv, ""sv);
+    request.set("revision"sv, "0"sv);
+    Application::the().derpbird_credentials_request(request, false,
+        [target = QPointer(tab), token](ErrorOr<JsonValue> result) {
+            if (!target || !target->is_loaded() || result.is_error() || !result.value().is_object()) return;
+            auto* current = target->page_dialog();
+            if (!current || !current->matches(token)) return;
+            auto items = result.value().as_object().get_array("items"sv);
+            if (!items.has_value() || items->is_empty()) return;
+            current->configure("accounts"sv, *items);
+            if (current->changed) current->changed();
+        });
+}
+
 void HubConnection::view_request_prompt(u64 view_id, Utf16String message, Utf16String default_value)
 {
     if (auto* view = RemoteView::find(view_id); view && view->on_request_prompt)
@@ -1333,6 +1424,40 @@ void HubConnection::view_cancel_paste_confirmation(u64 view_id)
 {
     if (auto* view = RemoteView::find(view_id); view && view->on_cancel_paste_confirmation)
         view->on_cancel_paste_confirmation();
+}
+
+void HubConnection::view_display_capture(u64 view_id, IPC::File channel)
+{
+    auto* view = RemoteView::find(view_id);
+    if (!view || !view->widget().isVisible() || !view->widget().isActiveWindow())
+        return;
+    auto* window = qobject_cast<BrowserWindow*>(view->widget().window());
+    if (!window || !window->derpbird_chrome())
+        return;
+    auto* chrome = window->derpbird_chrome();
+    auto* process = new QProcess(chrome);
+    QObject::connect(&view->widget(), &QObject::destroyed, process, &QProcess::closeWriteChannel);
+    process->setProcessChannelMode(QProcess::ForwardedErrorChannel);
+    process->setChildProcessModifier([fd = channel.fd()] {
+        if (dup2(fd, 3) < 0 || fcntl(3, F_SETFD, 0) < 0)
+            _exit(1);
+    });
+    QObject::connect(process, &QProcess::readyReadStandardOutput, chrome, [chrome, process] {
+        if (process->readAllStandardOutput().contains("ready")) {
+            process->setObjectName("displayCapture");
+            chrome->queue_snapshot();
+        }
+    });
+    QObject::connect(process, &QProcess::finished, chrome, [chrome, process] {
+        process->setObjectName({});
+        chrome->queue_snapshot();
+    });
+    QObject::connect(process, &QProcess::finished, process, &QObject::deleteLater);
+    QObject::connect(process, &QProcess::errorOccurred, process, [process](auto error) {
+        if (error == QProcess::FailedToStart)
+            process->deleteLater();
+    });
+    process->start(QCoreApplication::applicationDirPath() + "/../libexec/DisplayCapture", QStringList {});
 }
 
 void HubConnection::view_tab_indicator_change(u64 view_id, WebView::TabIndicator indicator, bool visible)

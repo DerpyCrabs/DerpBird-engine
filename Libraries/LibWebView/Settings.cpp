@@ -218,6 +218,14 @@ static auto const& CONFIG_VARIABLE_DEFINITIONS = *new Array<ConfigVariableDefini
         .array_element_type = {},
     },
     {
+        .id = ConfigVariableID::VideoSuperResolution,
+        .name = "media.video_super_resolution"sv,
+        .title = "NVIDIA RTX Video Super Resolution"sv,
+        .description = "Upscale lower-resolution video playback on supported NVIDIA RTX GPUs (off, adaptive, low, medium, high, ultra)."sv,
+        .default_value = "adaptive"_string,
+        .array_element_type = {},
+    },
+    {
         .id = ConfigVariableID::OfferToTrustSelfSignedCertificates,
         .name = "security.certificates.offer_to_trust_self_signed"sv,
         .title = "Offer to trust self-signed certificates"sv,
@@ -457,6 +465,12 @@ static bool config_variable_value_is_valid(ConfigVariableDefinition const& varia
         auto size = value.get_integer<u64>();
         return size.has_value() && *size > 0 && *size <= NumericLimits<i64>::max() / MiB
             && value.get_double_with_precision_loss() == size;
+    }
+
+    if (variable.id == ConfigVariableID::VideoSuperResolution) {
+        if (!value.is_string())
+            return false;
+        return value.as_string().is_one_of("off"sv, "adaptive"sv, "low"sv, "medium"sv, "high"sv, "ultra"sv);
     }
 
     if (variable.default_value.is_array() && variable.array_element_type.has_value())

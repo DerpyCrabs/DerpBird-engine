@@ -485,6 +485,11 @@ void MediaStreamTrack::deliver_video_picture(NonnullRefPtr<Media::I420Picture> p
     if (m_state != MediaStreamTrackState::Live)
         return;
     auto size_changed = !m_last_video_picture || m_last_video_picture->width() != picture->width() || m_last_video_picture->height() != picture->height();
+    if (size_changed && m_settings.display_surface.has_value()) {
+        m_settings.width = picture->width();
+        m_settings.height = picture->height();
+        m_settings.aspect_ratio = static_cast<double>(picture->width()) / picture->height();
+    }
     m_last_video_picture = move(picture);
     // The sinks of a disabled track are given no pictures, so they hear of their size this way.
     if (!m_enabled && size_changed)

@@ -225,6 +225,11 @@ TEST_CASE(uncommitted_initial_navigation_preserves_session_url)
         EXPECT_EQ(stopped_snapshot.entries.size(), 1uz);
         EXPECT_EQ(stopped_snapshot.entries[0].url, pending_url);
         TRY_OR_FAIL(WebView::validate_snapshot_is_restorable(stopped_snapshot.entries, stopped_snapshot.used_steps, stopped_snapshot.current_used_step_index));
+
+        view->debug_request("crash-current-page"sv);
+        Core::EventLoop::current().spin_until([&] { return view->crash_overlay_active(); });
+        EXPECT_EQ(view->displayed_url(), pending_url);
+        EXPECT_EQ(view->crash_overlay_failed_url(), pending_url.serialize());
     }
 
     // 2. Crash before initial commit preserves URL in displayed_url and session_history_snapshot.
@@ -242,9 +247,23 @@ TEST_CASE(uncommitted_initial_navigation_preserves_session_url)
         EXPECT_EQ(view->url(), URL::about_blank());
         EXPECT_EQ(view->displayed_url(), crashed_url);
         EXPECT_EQ(view->crash_overlay_failed_url(), crashed_url.serialize());
+        // A replacement process may itself die before Reload, while its document
+        // is still about:blank. Keep the original URL and the retry descriptor.
+        IGNORE_USE_IN_ESCAPING_LAMBDA bool replacement_crashed = false;
+        view->on_crash_overlay_state_change = [&](bool active) { replacement_crashed = active; };
+        view->debug_request("crash-current-page"sv);
+        Core::EventLoop::current().spin_until([&] { return replacement_crashed; });
+        view->on_crash_overlay_state_change = nullptr;
+        EXPECT_EQ(view->displayed_url(), crashed_url);
+        EXPECT_EQ(view->crash_overlay_failed_url(), crashed_url.serialize());
         auto crashed_snapshot = view->session_history_snapshot();
         EXPECT_EQ(crashed_snapshot.entries.size(), 1uz);
         EXPECT_EQ(crashed_snapshot.entries[0].url, crashed_url);
         TRY_OR_FAIL(WebView::validate_snapshot_is_restorable(crashed_snapshot.entries, crashed_snapshot.used_steps, crashed_snapshot.current_used_step_index));
+
+        view->reload();
+        Core::EventLoop::current().spin_until([&] { return held_requests >= 3 || !view->is_loading(); });
+        EXPECT_EQ(held_requests, 3uz);
+        EXPECT_EQ(view->displayed_url(), crashed_url);
     }
 }

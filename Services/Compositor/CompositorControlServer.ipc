@@ -33,6 +33,7 @@ endpoint CompositorControlServer
     [RustReceiver] set_display_metadata(Web::CompositorContextId context_id, Optional<u64> display_id, double refresh_rate, Optional<float> high_dynamic_range_headroom) =|
 
     set_context_visibility(Web::CompositorContextId context_id, Compositing::ContextVisibility visibility) =|
+    set_video_super_resolution_mode(u8 mode) =|
     [RustReceiver] prewarm_context(Web::CompositorContextId context_id) =|
 
     // Waits for the WebContent process to name the context and area of the screenshot, which it is told of after this

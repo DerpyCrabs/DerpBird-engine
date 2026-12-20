@@ -253,6 +253,9 @@ private:
     virtual void view_node_picker_cancel(u64 view_id) override;
     virtual void view_alert_closed(u64 view_id) override;
     virtual void view_confirm_closed(u64 view_id, bool accepted) override;
+    virtual void view_http_authentication_closed(u64, Optional<String>) override;
+    u64 m_next_http_challenge { 0 };
+    HashMap<u64, Function<void(Optional<String>)>> m_http_challenges;
     virtual void view_prompt_closed(u64 view_id, Optional<Utf16String> response) override;
     virtual void view_color_picker_update(u64 view_id, Optional<Color> picked_color, Web::HTML::ColorPickerUpdateState state) override;
     virtual void view_date_picker_closed(u64 view_id, Optional<Utf16String> picked_value) override;

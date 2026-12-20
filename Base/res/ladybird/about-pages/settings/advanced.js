@@ -111,6 +111,10 @@ function loadConfigVariables(settings) {
         if (variable.name === "ui.window.use_client_side_decorations") {
             return;
         }
+        // This one has its own selector on the Browsing tab.
+        if (variable.name === "media.video_super_resolution") {
+            return;
+        }
 
         const previous = CONFIG_VARIABLES.get(variable.name);
         if (previous && JSON.stringify(previous.value) === JSON.stringify(variable.value)) {

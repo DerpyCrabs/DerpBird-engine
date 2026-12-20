@@ -13,6 +13,7 @@
 #include <LibCore/ImmutableBytes.h>
 #include <LibFetch/ContentSecurityPolicy/FetchIntegration.h>
 #include <LibFetch/Export.h>
+#include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibFetch/Fetch/Engine/FetchEngineRecord.h>
 #include <LibFetch/Fetch/Infrastructure/NetworkPartitionKey.h>
 #include <LibHTTP/Cookie/IncludeCredentials.h>
@@ -31,6 +32,10 @@ class WholeBodyTransport;
 namespace Web::Fetch::Fetching {
 
 class PendingResponse;
+
+using BasicPrompt = void (*)(HTML::CrossProcessId, URL::URL const&, bool, Function<void(Optional<String>)>);
+using BasicSuccess = void (*)(HTML::CrossProcessId, URL::URL const&, String, String);
+FETCH_API void set_basic_authentication_callbacks(BasicPrompt, BasicSuccess);
 
 // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
 // If the sum of contentLength and inflightKeepaliveBytes is greater than 64 kibibytes, then return a network error.
@@ -66,7 +71,7 @@ NonnullRefPtr<PendingResponse> http_fetch(Infrastructure::FetchParams const&, Ma
 using RedirectHopPreparation = Variant<NonnullRefPtr<Infrastructure::Response>, Recursive>;
 [[nodiscard]] FETCH_API RedirectHopPreparation prepare_redirect_hop(Infrastructure::FetchParams const&, Infrastructure::Response&);
 FETCH_API NonnullRefPtr<PendingResponse> http_redirect_fetch(Infrastructure::FetchParams const&, Infrastructure::Response&);
-NonnullRefPtr<PendingResponse> http_network_or_cache_fetch(Infrastructure::FetchParams const&, IsAuthenticationFetch is_authentication_fetch = IsAuthenticationFetch::No, IsNewConnectionFetch is_new_connection_fetch = IsNewConnectionFetch::No);
+NonnullRefPtr<PendingResponse> http_network_or_cache_fetch(Infrastructure::FetchParams const&, IsAuthenticationFetch is_authentication_fetch = IsAuthenticationFetch::No, IsNewConnectionFetch is_new_connection_fetch = IsNewConnectionFetch::No, Optional<String> authorization = {}, String challenge = {});
 NonnullRefPtr<PendingResponse> nonstandard_resource_loader_file_or_http_network_fetch(Infrastructure::FetchParams const&, HTTP::Cookie::IncludeCredentials include_credentials = HTTP::Cookie::IncludeCredentials::No, IsNewConnectionFetch is_new_connection_fetch = IsNewConnectionFetch::No, Optional<Utf16String> http_cache = {});
 NonnullRefPtr<PendingResponse> cors_preflight_fetch(Infrastructure::FetchParams const&);
 // Stopping the transport ends the load, and cancels the channel if it is open or still holds unread bytes.

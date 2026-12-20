@@ -89,6 +89,21 @@ public:
     using BookmarkPromise = Core::Promise<BookmarkDialogResult>;
     using ClipboardType = WebView::Application::ClipboardType;
 
+    struct VideoSuperResolutionStatus {
+        bool available { false };
+        bool active { false };
+        u8 effective_quality { 0 };
+        u32 input_width { 0 };
+        u32 input_height { 0 };
+        u32 output_width { 0 };
+        u32 output_height { 0 };
+        double cost_ms { 0.0 };
+    };
+    VideoSuperResolutionStatus const& video_super_resolution_status() const { return m_video_super_resolution_status; }
+    void update_video_super_resolution_status(VideoSuperResolutionStatus);
+    void add_video_super_resolution_status_listener(void const* owner, Function<void()>);
+    void remove_video_super_resolution_status_listener(void const* owner);
+
     static ErrorOr<NonnullOwnPtr<Application>> create(Main::Arguments const&);
     static Application& the() { return *s_the; }
 #ifdef LADYBIRD_HUB_IN_OWN_PROCESS
@@ -580,6 +595,8 @@ private:
     };
     // Kept until a window shows it: on macOS, the last window can close while the system probe is still running.
     Optional<OpenSSLMismatch> m_openssl_mismatch_awaiting_window;
+    VideoSuperResolutionStatus m_video_super_resolution_status;
+    HashMap<void const*, Function<void()>> m_video_super_resolution_status_listeners;
 };
 
 Web::Clipboard::SystemClipboardItem clipboard_item_from_mime_data(QMimeData const&);

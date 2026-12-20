@@ -29,10 +29,14 @@ public:
             },
         })
     {
-        m_bidi.set_enabled_events({ "log.entryAdded"_string, "network.beforeRequestSent"_string,
+        Vector<String> events { "log.entryAdded"_string, "network.beforeRequestSent"_string,
             "network.responseStarted"_string, "network.responseCompleted"_string, "network.fetchError"_string,
             "browsingContext.contextCreated"_string, "browsingContext.contextDestroyed"_string,
-            "browsingContext.navigationStarted"_string, "browsingContext.load"_string }, {});
+            "browsingContext.navigationStarted"_string, "browsingContext.load"_string };
+        HashMap<String, Optional<Vector<String>>> event_contexts;
+        for (auto const& name : events)
+            event_contexts.set(name, {});
+        m_bidi.set_enabled_events(events, AK::move(event_contexts));
     }
     void request(String method, JsonValue params, Reply reply)
     {

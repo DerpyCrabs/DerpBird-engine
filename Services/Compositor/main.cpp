@@ -11,6 +11,7 @@
 #include <Compositor/Sandbox.h>
 #include <Compositor/SkiaBackendContext.h>
 #include <Compositor/VideoFrameSkia.h>
+#include <Compositor/VideoSuperResolution.h>
 #include <LibCore/ArgsParser.h>
 #include <LibCore/CrashHandler.h>
 #include <LibCore/EventLoop.h>
@@ -141,6 +142,11 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     if (features.is_enabled(PlatformFeatures::Feature::GpuPainting))
         Gfx::SkiaBackendContext::initialize_gpu_backend(preferred_gpu_device);
     auto skia_backend_context = Gfx::SkiaBackendContext::the_main_thread_context();
+#if defined(AK_OS_LINUX) && defined(USE_VULKAN)
+    // Initialize CUDA/VFX driver handles while Landlock is already in place and before Seccomp locks down setup syscalls.
+    if (skia_backend_context)
+        Compositor::VideoSuperResolutionProcessor::the().prewarm(*skia_backend_context);
+#endif
 
     auto& event_loop = Core::EventLoop::initialize_for_current_thread();
 #ifdef AK_OS_MACOS

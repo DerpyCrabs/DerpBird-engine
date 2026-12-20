@@ -487,14 +487,20 @@ void DisplayListPlayerSkia::play_command(DrawVideoFrame const& command)
     if (!frame)
         return;
 
+    auto dst_rect = to_skia_rect(command.dst_rect);
+    auto& canvas = surface().canvas();
+    auto mapped_dst = canvas.getTotalMatrix().mapRect(dst_rect);
+    Gfx::IntSize target_physical_size {
+        static_cast<int>(roundf(mapped_dst.width())),
+        static_cast<int>(roundf(mapped_dst.height())),
+    };
+
     Gfx::IntSize visible_size;
-    auto image = raster_cache().image_for_video_sink(command.video_sink_handle, *frame, m_skia_backend_context, visible_size);
+    auto image = raster_cache().image_for_video_sink(command.video_sink_handle, *frame, m_skia_backend_context, visible_size, target_physical_size);
     if (!image)
         return;
 
-    auto dst_rect = to_skia_rect(command.dst_rect);
     SkRect src_rect = SkRect::MakeIWH(min(visible_size.width(), image->width()), min(visible_size.height(), image->height()));
-    auto& canvas = surface().canvas();
     SkPaint paint;
     paint.setAntiAlias(true);
     canvas.drawImageRect(image.get(), src_rect, dst_rect, to_skia_sampling_options(command.scaling_mode), &paint, SkCanvas::kStrict_SrcRectConstraint);

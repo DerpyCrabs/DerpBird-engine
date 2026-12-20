@@ -13,6 +13,7 @@
 #include <Compositor/SkiaBackendContext.h>
 #include <Compositor/SkiaUtils.h>
 #include <Compositor/VideoFrameSkia.h>
+#include <Compositor/VideoSuperResolution.h>
 #include <LibCompositing/DisplayList/DisplayListCommand.h>
 #include <LibCompositing/DisplayList/DisplayListResources.h>
 #include <LibGfx/Bitmap.h>
@@ -86,6 +87,9 @@ struct DisplayListRasterCache::VideoSinkImage {
     RefPtr<Gfx::SkiaBackendContext> skia_backend_context;
     sk_sp<SkImage> image;
     Gfx::IntSize visible_size;
+    sk_sp<SkImage> vsr_image;
+    Gfx::IntSize vsr_output_size;
+    u64 vsr_mode_generation { 0 };
 };
 
 struct DisplayListRasterCache::RepeatedTileRaster {
@@ -294,6 +298,7 @@ sk_sp<SkImage> DisplayListRasterCache::image_for_image_frame(Gfx::DecodedImageFr
 void DisplayListRasterCache::forget_video_sink(Media::VideoSinkHandle handle)
 {
     m_video_sink_images.remove(handle.value());
+    VideoSuperResolutionProcessor::the().forget_video_sink(handle);
 }
 
 void DisplayListRasterCache::forget_vector_images_other_than(ReadonlySpan<u64> drawn_vector_image_ids)
@@ -311,7 +316,7 @@ void DisplayListRasterCache::forget_vector_images_other_than(ReadonlySpan<u64> d
     });
 }
 
-sk_sp<SkImage> DisplayListRasterCache::image_for_video_sink(Media::VideoSinkHandle handle, Media::VideoFrame const& frame, RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context, Gfx::IntSize& visible_size)
+sk_sp<SkImage> DisplayListRasterCache::image_for_video_sink(Media::VideoSinkHandle handle, Media::VideoFrame const& frame, RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context, Gfx::IntSize& visible_size, Gfx::IntSize target_physical_size)
 {
     auto& cached_image = *m_video_sink_images.ensure(handle.value(), [] { return make<VideoSinkImage>(); });
     auto cached_image_matches = [&] {
@@ -321,23 +326,50 @@ sk_sp<SkImage> DisplayListRasterCache::image_for_video_sink(Media::VideoSinkHand
             return false;
         return cached_image.frame_id == frame.id();
     }();
-    if (cached_image_matches) {
+    if (!cached_image_matches) {
+        auto image = sk_image_from_video_frame(frame, skia_backend_context);
+        if (!image)
+            return nullptr;
+
+        cached_image.frame_id = frame.id();
         cached_image.drawn_frame = frame;
-        visible_size = cached_image.visible_size;
-        return cached_image.image;
+        cached_image.skia_backend_context = skia_backend_context;
+        cached_image.image = image;
+        cached_image.visible_size = frame.size().to_type<int>();
+        cached_image.vsr_image.reset();
+        cached_image.vsr_output_size = {};
+        cached_image.vsr_mode_generation = 0;
+    } else {
+        cached_image.drawn_frame = frame;
     }
 
-    auto image = sk_image_from_video_frame(frame, skia_backend_context);
-    if (!image)
-        return nullptr;
+    auto mode = video_super_resolution_mode();
+    auto generation = video_super_resolution_mode_generation();
+    if (mode != VideoSuperResolutionMode::Off && !target_physical_size.is_empty()) {
+        auto desired_out_size = choose_video_super_resolution_output_size(cached_image.visible_size, target_physical_size);
+        if (!desired_out_size.is_empty()) {
+            if (cached_image.vsr_image && cached_image.vsr_output_size == desired_out_size && cached_image.vsr_mode_generation == generation) {
+                visible_size = cached_image.vsr_output_size;
+                return cached_image.vsr_image;
+            }
+            auto upscaled = VideoSuperResolutionProcessor::the().maybe_upscale(
+                handle,
+                cached_image.image,
+                cached_image.visible_size,
+                target_physical_size,
+                skia_backend_context);
+            if (upscaled) {
+                cached_image.vsr_image = upscaled;
+                cached_image.vsr_output_size = { upscaled->width(), upscaled->height() };
+                cached_image.vsr_mode_generation = generation;
+                visible_size = cached_image.vsr_output_size;
+                return upscaled;
+            }
+        }
+    }
 
-    cached_image.frame_id = frame.id();
-    cached_image.drawn_frame = frame;
-    cached_image.skia_backend_context = skia_backend_context;
-    cached_image.image = image;
-    cached_image.visible_size = frame.size().to_type<int>();
     visible_size = cached_image.visible_size;
-    return image;
+    return cached_image.image;
 }
 
 sk_sp<SkImage> DisplayListRasterCache::repeated_tile_raster(u64 tile_key, Gfx::IntSize tile_size, RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context)

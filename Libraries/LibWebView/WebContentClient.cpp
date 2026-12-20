@@ -55,7 +55,27 @@
 #include <LibWebView/WebUI.h>
 #include <LibWebView/WorkerAgentManager.h>
 
+#include <sys/socket.h>
+#include <fcntl.h>
+
 namespace WebView {
+
+Messages::WebContentClient::DidRequestDisplayCaptureResponse WebContentClient::did_request_display_capture(Web::PageId id)
+{
+    auto* owner = page(id);
+    if (!owner || !owner->is_open() || !owner->view().on_display_capture
+        || !owner->hosts_a_document_allowed_to_use(Web::PermissionsPolicy::PolicyControlledFeature::DisplayCapture))
+        return Optional<IPC::File> {};
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) < 0)
+        return Optional<IPC::File> {};
+    auto reader = IPC::File::adopt_fd(pair[0]);
+    auto writer = IPC::File::adopt_fd(pair[1]);
+    if (fcntl(reader.fd(), F_SETFL, O_NONBLOCK) < 0)
+        return Optional<IPC::File> {};
+    owner->view().on_display_capture(move(writer));
+    return Optional<IPC::File> { move(reader) };
+}
 
 Messages::WebContentClient::DidRequestFileSystemOperationResponse WebContentClient::did_request_file_system_operation(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, Web::FileSystem::Request request)
 {

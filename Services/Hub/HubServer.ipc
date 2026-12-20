@@ -319,6 +319,7 @@ endpoint HubServer
     view_node_picker_cancel(u64 view_id) =|
     view_alert_closed(u64 view_id) =|
     view_confirm_closed(u64 view_id, bool accepted) =|
+    view_http_authentication_closed(u64 challenge_id, Optional<String> authorization) =|
     view_prompt_closed(u64 view_id, Optional<Utf16String> response) =|
     view_color_picker_update(u64 view_id, Optional<Color> picked_color, Web::HTML::ColorPickerUpdateState state) =|
     view_date_picker_closed(u64 view_id, Optional<Utf16String> picked_value) =|

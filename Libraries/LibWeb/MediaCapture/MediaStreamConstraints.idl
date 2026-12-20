@@ -71,6 +71,11 @@ dictionary MediaTrackConstraints : MediaTrackConstraintSet {
 };
 
 // https://w3c.github.io/mediacapture-main/#mediastreamconstraints
+dictionary DisplayMediaOptions {
+    (boolean or MediaTrackConstraints) video = true;
+    (boolean or MediaTrackConstraints) audio = false;
+};
+
 dictionary MediaStreamConstraints {
     (boolean or MediaTrackConstraints) video = false;
     (boolean or MediaTrackConstraints) audio = false;
@@ -118,6 +123,7 @@ dictionary MediaTrackCapabilities {
 
 // https://w3c.github.io/mediacapture-main/#dom-mediatracksettings
 dictionary MediaTrackSettings {
+    DOMString displaySurface;
     unsigned long width;
     unsigned long height;
     double aspectRatio;

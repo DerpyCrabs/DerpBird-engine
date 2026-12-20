@@ -579,9 +579,8 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
         auto& application = Application::the();
         addAction(application.reload_action());
         addAction(application.reload_bypassing_cache_action());
-        setWindowFlag(Qt::FramelessWindowHint, false);
-        // Drop the old frameless border inset as well as its decoration flag.
-        // A stale 1-DIP inset shifts the shell onto fractional device pixels.
+        setWindowFlag(Qt::FramelessWindowHint, m_derpbird_chrome->wants_client_frame());
+        // Clear any native border inset computed before the web chrome was created.
         update_window_border();
     }
     setCentralWidget(main_widget);
@@ -1124,6 +1123,7 @@ Tab& BrowserWindow::insert_new_tab(Tab& new_tab, Web::HTML::ActivateTab activate
 
 void BrowserWindow::initialize_tab(Tab* tab, Optional<SessionStore::ReopenedTab> reopened)
 {
+    bool is_existing_session_tab = tab->session_tab_id().has_value() || reopened.has_value();
     if (m_session_window_id.has_value() && !tab->session_tab_id().has_value()) {
         auto insertion_index = tab_index(tab);
         SessionStore::TabOpened opened {
@@ -1157,7 +1157,7 @@ void BrowserWindow::initialize_tab(Tab* tab, Optional<SessionStore::ReopenedTab>
 
     initialize_tab_buttons(tab);
     if (m_derpbird_chrome)
-        m_derpbird_chrome->observe_tab(*tab);
+        m_derpbird_chrome->observe_tab(*tab, is_existing_session_tab);
 }
 
 void BrowserWindow::initialize_tab_view(Tab* tab)
@@ -1736,6 +1736,8 @@ ErrorOr<void> BrowserWindow::set_window_name(Optional<String> name)
         return Error::from_string_literal("Window has no session identity");
     TRY(session().set_window_name(*m_session_window_id, AK::move(name)));
     apply_window_identity();
+    if (m_derpbird_chrome)
+        m_derpbird_chrome->apply_client_frame();
     Application::the().broadcast_windows_changed();
     return {};
 }
@@ -2717,7 +2719,9 @@ bool BrowserWindow::should_draw_window_border() const
     // Windows draws the border of the window itself.
     return false;
 #else
-    return windowFlags().testFlag(Qt::FramelessWindowHint) && !isFullScreen() && !isMaximized();
+    // DerpBird paints its chrome edge to edge. The native Ladybird inset
+    // would expose the Qt window palette around the web surface.
+    return !m_derpbird_chrome && windowFlags().testFlag(Qt::FramelessWindowHint) && !isFullScreen() && !isMaximized();
 #endif
 }
 

@@ -31,6 +31,10 @@
 #include <LibWebView/WebContentPage.h>
 #include <LibWebView/WebUI/ApplicationWebUI.h>
 
+#include <LibFetch/Fetch/Fetching/EngineFetching.h>
+#include <LibWebView/BrowsingSession.h>
+#include <LibWebView/CanonicalTraversable.h>
+
 namespace Hub {
 
 static ConnectionFromUI* s_the;
@@ -39,6 +43,32 @@ ConnectionFromUI::ConnectionFromUI(NonnullOwnPtr<IPC::Transport> transport)
     : IPC::ConnectionFromClient<HubClientEndpoint, HubServerEndpoint>(*this, move(transport), 1)
 {
     s_the = this;
+    Web::Fetch::Fetching::set_basic_authentication_callbacks(
+        [](Web::HTML::CrossProcessId id, URL::URL const& url, bool retry, Function<void(Optional<String>)> done) {
+            auto* target = WebView::CanonicalTraversable::traversable_containing(id);
+            if (!target || !target->view().has_value() || !s_the || s_the->m_http_challenges.size() >= 32) {
+                done({});
+                return;
+            }
+            auto& view = *target->view();
+            auto& session = view.session();
+            if (!session.http_basic_authorization(url).authorization.is_empty()) {
+                retry = true;
+                session.set_http_basic_authorization(url, {});
+            }
+            auto challenge = ++s_the->m_next_http_challenge;
+            s_the->m_http_challenges.set(challenge, move(done));
+            s_the->async_view_http_authentication(view.view_id(), challenge, url.origin().serialize(), retry);
+        },
+        [](Web::HTML::CrossProcessId id, URL::URL const& url, String header, String challenge) {
+            auto* target = WebView::CanonicalTraversable::traversable_containing(id);
+            if (target && target->view().has_value() && s_the) {
+                auto& view = *target->view();
+                if (view.session().is_private() == WebView::IsPrivate::No)
+                    s_the->async_view_http_authentication_succeeded(view.view_id(), url.origin().serialize(), header);
+                view.session().set_http_basic_authorization(url, move(header), move(challenge));
+            }
+        });
     m_derpbird = make<DerpBird>(*this);
 
     // NB: The UI reads the gamepads.
@@ -67,6 +97,7 @@ ConnectionFromUI::~ConnectionFromUI()
     browser_process.on_new_tab = nullptr;
     browser_process.on_new_window = nullptr;
     browser_process.on_named_window = nullptr;
+    Web::Fetch::Fetching::set_basic_authentication_callbacks(nullptr, nullptr);
     s_the = nullptr;
 }
 
@@ -1540,6 +1571,12 @@ void ConnectionFromUI::view_confirm_closed(u64 view_id, bool accepted)
         view->confirm_closed(accepted);
         view->push_state_to_ui();
     }
+}
+
+void ConnectionFromUI::view_http_authentication_closed(u64 challenge_id, Optional<String> authorization)
+{
+    if (auto callback = m_http_challenges.take(challenge_id); callback.has_value())
+        (*callback)(move(authorization));
 }
 
 void ConnectionFromUI::view_prompt_closed(u64 view_id, Optional<Utf16String> response)

@@ -93,8 +93,8 @@ public:
     };
     sk_sp<SkImage> image_for_image_frame(Gfx::DecodedImageFrame const&, Compositing::ImageFrameResourceId, RefPtr<Gfx::SkiaBackendContext> const&, ImageRendition = ImageRendition::Primary);
     // The image of the frame that the video sink shows. The image can be larger than the frame, whose visible size is
-    // the part of it to draw.
-    sk_sp<SkImage> image_for_video_sink(Media::VideoSinkHandle, Media::VideoFrame const&, RefPtr<Gfx::SkiaBackendContext> const&, Gfx::IntSize& visible_size);
+    // the part of it to draw. When target_physical_size is provided and VSR is enabled, may return a super-resolved image.
+    sk_sp<SkImage> image_for_video_sink(Media::VideoSinkHandle, Media::VideoFrame const&, RefPtr<Gfx::SkiaBackendContext> const&, Gfx::IntSize& visible_size, Gfx::IntSize target_physical_size = {});
     sk_sp<SkImage> repeated_tile_raster(u64 tile_key, Gfx::IntSize, RefPtr<Gfx::SkiaBackendContext> const&);
     void add_repeated_tile_raster(u64 tile_key, Gfx::IntSize, RefPtr<Gfx::SkiaBackendContext> const&, sk_sp<SkImage>);
     // The rasters of an SVG image are made at a raster scale, a power of two of the size its records were recorded at.

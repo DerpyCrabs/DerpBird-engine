@@ -18,6 +18,7 @@
 #include <AK/Vector.h>
 #include <AK/Weakable.h>
 #include <LibRequests/CertificateError.h>
+#include <LibURL/Forward.h>
 #include <LibWebView/Export.h>
 #include <LibWebView/Forward.h>
 
@@ -54,6 +55,13 @@ public:
 
     // NB: Null for the ordinary session until Application fills these in during startup.
     OwnPtr<CookieJar> cookie_jar;
+    struct BasicCredentials {
+        String authorization;
+        String challenge;
+    };
+    HashMap<String, BasicCredentials> http_basic_credentials;
+    BasicCredentials http_basic_authorization(URL::URL const&, bool allow_challenge = false) const;
+    void set_http_basic_authorization(URL::URL const&, String, String challenge = {});
     OwnPtr<StorageJar> storage_jar;
     OwnPtr<IndexedDBStore> indexed_db_store;
     OwnPtr<BlobURLStore> blob_url_store;

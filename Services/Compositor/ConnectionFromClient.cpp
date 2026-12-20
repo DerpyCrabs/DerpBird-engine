@@ -6,6 +6,7 @@
 
 #include <AK/IDAllocator.h>
 #include <Compositor/ConnectionFromClient.h>
+#include <Compositor/VideoSuperResolution.h>
 #include <Compositor/ConnectionFromPresentation.h>
 #include <Compositor/ConnectionFromWebContent.h>
 #include <LibCompositing/FontServiceClient.h>
@@ -24,6 +25,17 @@ ConnectionFromClient::ConnectionFromClient(NonnullOwnPtr<IPC::Transport> transpo
     m_compositor_state->on_screenshot_taken = [this](Compositing::ScreenshotRequestId request_id, Optional<Gfx::ShareableBitmap> screenshot) {
         async_did_take_screenshot(request_id, move(screenshot));
     };
+    VideoSuperResolutionProcessor::the().set_status_callback([this](VideoSuperResolutionStatus const& status) {
+        async_video_super_resolution_status_changed(
+            status.available,
+            status.active,
+            status.effective_quality,
+            status.input_width,
+            status.input_height,
+            status.output_width,
+            status.output_height,
+            status.cost_ms);
+    });
 }
 
 void ConnectionFromClient::die()
@@ -107,6 +119,14 @@ void ConnectionFromClient::create_context(Web::CompositorContextId context_id, O
 void ConnectionFromClient::set_context_visibility(Web::CompositorContextId context_id, Compositing::ContextVisibility visibility)
 {
     m_compositor_state->set_context_visibility(context_id, visibility);
+}
+
+void ConnectionFromClient::set_video_super_resolution_mode(u8 mode)
+{
+    auto clamped = mode <= to_underlying(VideoSuperResolutionMode::Ultra)
+        ? static_cast<VideoSuperResolutionMode>(mode)
+        : VideoSuperResolutionMode::Adaptive;
+    Compositor::set_video_super_resolution_mode(clamped);
 }
 
 void ConnectionFromClient::take_screenshot(i32 web_content_connection_id, Compositing::ScreenshotRequestId request_id)

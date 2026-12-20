@@ -46,6 +46,11 @@ public:
     Function<void(Vector<NetworkUsage>, u64 interval_microseconds)> on_network_usage;
     Function<void(ByteString const& host, u16 port, ByteString const& fingerprint, CertificateError, ByteString const& details)> on_rejected_certificate;
     Function<void(int client_id)> on_client_disconnected;
+    struct HTTPAuthorization {
+        String authorization;
+        String required_challenge;
+    };
+    Function<HTTPAuthorization(int, URL::URL const&, Optional<HTTP::Cookie::PartitionContext> const&)> on_retrieve_http_authorization;
     Function<String(int client_id, URL::URL const&, Optional<HTTP::Cookie::PartitionContext> const&, HTTP::Cookie::SameSiteContext)> on_retrieve_http_cookie;
     Function<bool(int client_id, String const& host)> on_look_up_known_hsts_host;
     Function<void(int client_id, URL::URL const&, Optional<HTTP::Cookie::PartitionContext> const&, HTTP::Cookie::SameSiteContext, Vector<HTTP::Cookie::ParsedCookie> const&, Optional<HTTP::HSTS::ParsedHSTSPolicy> const&)> on_store_response_cookies_and_hsts_policy;

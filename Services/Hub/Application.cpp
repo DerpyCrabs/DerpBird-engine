@@ -153,6 +153,23 @@ void Application::ui_did_start()
     if (m_openssl_mismatch_awaiting_ui.has_value())
         display_openssl_mismatch(m_openssl_mismatch_awaiting_ui.release_value());
     send_extension_actions_to_ui();
+    on_video_super_resolution_status_changed(video_super_resolution_status());
+}
+
+void Application::on_video_super_resolution_status_changed(WebView::Application::VideoSuperResolutionStatus const& status)
+{
+    auto* ui = ConnectionFromUI::the();
+    if (!ui || !m_ui_did_start)
+        return;
+    ui->async_video_super_resolution_status_changed(
+        status.available,
+        status.active,
+        status.effective_quality,
+        status.input_width,
+        status.input_height,
+        status.output_width,
+        status.output_height,
+        status.cost_ms);
 }
 
 void Application::extensions_did_change()

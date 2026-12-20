@@ -4,6 +4,7 @@ ffmpeg
 gettext-libintl
 libdwarf
 libidn2
+libproxy
 libunistring
 qtbase
 qtpositioning

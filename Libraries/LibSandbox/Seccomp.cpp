@@ -2869,6 +2869,7 @@ void SeccompPolicy::allow_gpu_device_operations()
     // device and terminal controls out of the GPU policy. Individual driver commands
     // remain the driver's responsibility; ioctl type numbers are not unique device IDs.
     static constexpr Array types {
+        '\0', // NVIDIA UVM (/dev/nvidia-uvm) ioctls (e.g. UVM_INITIALIZE = 0x30000001)
         'd',
         'b',
         '>',
@@ -2898,6 +2899,11 @@ void SeccompPolicy::allow_gpu_device_operations()
     SECCOMP_APPEND_ALLOW_SYSCALL_IF_DEFINED(*this, epoll_ctl);
     SECCOMP_APPEND_ALLOW_SYSCALL_IF_DEFINED(*this, epoll_wait);
     SECCOMP_APPEND_ALLOW_SYSCALL_IF_DEFINED(*this, epoll_pwait);
+    // CUDA / TensorRT query NUMA memory policy during GPU context initialization.
+#ifdef __NR_get_mempolicy
+    append(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_get_mempolicy, 0, 1));
+    append(SECCOMP_ALLOW);
+#endif
 
 #ifdef __NR_kcmp
     append(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_kcmp, 0, 1));

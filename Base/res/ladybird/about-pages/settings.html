@@ -974,6 +974,7 @@
                 <button id="tab-button-browsing" class="tab-button" data-tab="browsing" role="tab">
                     Startup and browsing
                 </button>
+                <button id="tab-button-video" class="tab-button" data-tab="video" role="tab">Video</button>
                 <button id="tab-button-memory" class="tab-button" data-tab="memory" role="tab">Memory</button>
                 <button id="tab-button-privacy" class="tab-button" data-tab="privacy" role="tab">
                     Privacy and security
@@ -1272,6 +1273,30 @@
                                 Paste with the middle mouse button
                             </label>
                             <input id="enable-primary-paste" type="checkbox" switch />
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="tab-panel" id="tab-video" data-title="Video">
+                <h3 class="card-title">Super Resolution</h3>
+                <div class="card">
+                    <div class="card-body">
+                        <div class="card-group inline-container control-row">
+                            <label for="video-super-resolution">
+                                NVIDIA RTX Video Super Resolution
+                                <p class="description">
+                                    Upscale lower-resolution videos with NVIDIA AI super resolution on RTX GPUs. Adaptive automatically balances quality against GPU frame time.
+                                </p>
+                            </label>
+                            <select id="video-super-resolution">
+                                <option value="off">Off</option>
+                                <option value="adaptive" selected>Adaptive (Auto)</option>
+                                <option value="low">Low (1)</option>
+                                <option value="medium">Medium (2)</option>
+                                <option value="high">High (3)</option>
+                                <option value="ultra">Ultra (4)</option>
+                            </select>
                         </div>
                     </div>
                 </div>

@@ -111,6 +111,7 @@ private:
     virtual void pip_set_video_size(u64 view_id, Gfx::IntSize video_size) override;
     virtual void pip_close(u64 view_id) override;
     virtual void extension_actions_changed(Vector<Hub::ExtensionAction> actions) override;
+    virtual void video_super_resolution_status_changed(bool available, bool active, u8 effective_quality, u32 input_width, u32 input_height, u32 output_width, u32 output_height, double cost_ms) override;
     virtual void extension_popup_open(u64 view_id, u64 owner_view_id, String extension_id, Gfx::IntSize size) override;
     virtual void extension_popup_resize(u64 view_id, Gfx::IntSize size) override;
     virtual void extension_popup_close(u64 view_id) override;
@@ -235,6 +236,8 @@ private:
     virtual void view_content_blocking_change(u64 view_id, WebView::ContentBlockingSnapshot snapshot) override;
     virtual void view_request_alert(u64 view_id, Utf16String message) override;
     virtual void view_request_confirm(u64 view_id, Utf16String message) override;
+    virtual void view_http_authentication_succeeded(u64, String, String) override;
+    virtual void view_http_authentication(u64, u64, String, bool) override;
     virtual void view_request_prompt(u64 view_id, Utf16String message, Utf16String default_value) override;
     virtual void view_request_set_prompt_text(u64 view_id, Utf16String message) override;
     virtual void view_before_browser_initiated_navigation(u64 view_id) override;
@@ -258,6 +261,7 @@ private:
     virtual void view_cancel_permission_prompt(u64 view_id, WebView::PermissionPromptRequest request) override;
     virtual void view_request_paste_confirmation(u64 view_id, u64 answer_id) override;
     virtual void view_cancel_paste_confirmation(u64 view_id) override;
+    virtual void view_display_capture(u64 view_id, IPC::File channel) override;
     virtual void view_tab_indicator_change(u64 view_id, WebView::TabIndicator indicator, bool visible) override;
     virtual void view_request_file_picker(u64 view_id, Web::HTML::FileFilter accepted_file_types, Web::HTML::AllowMultipleFiles allow_multiple_files) override;
     virtual void view_show_validation_message(u64 view_id, Gfx::IntPoint position, Utf16String message) override;

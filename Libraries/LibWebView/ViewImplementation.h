@@ -863,6 +863,7 @@ public:
     // keeps. The answer is nothing when the user gives none.
     Function<void(PinPromptReason, String const& rp_id, Function<void(Optional<String>)> on_pin)> on_request_pin;
     Function<void(PasskeyMessage, String const& rp_id)> on_show_passkey_message;
+    Function<void(IPC::File)> on_display_capture;
     Function<void(TabIndicator, bool visible)> on_tab_indicator_change;
     Function<void(Web::HTML::FileFilter const& accepted_file_types, Web::HTML::AllowMultipleFiles)> on_request_file_picker;
     Function<void(Gfx::IntPoint position, Utf16String const& message)> on_show_validation_message;

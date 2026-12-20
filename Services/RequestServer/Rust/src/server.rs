@@ -584,7 +584,12 @@ impl Server {
                 if let Some(request) = request
                     && !request
                         .borrow_mut()
-                        .notify_retrieved_http_cookie(retrieved.cookie_request_id, retrieved.cookie.as_bytes())
+                        .notify_retrieved_http_cookie(
+                            retrieved.cookie_request_id,
+                            retrieved.cookie.as_bytes(),
+                            retrieved.authorization.as_bytes(),
+                            retrieved.required_challenge.as_bytes(),
+                        )
                 {
                     self.control_did_misbehave("Duplicate or unexpected HTTP cookie response");
                 }

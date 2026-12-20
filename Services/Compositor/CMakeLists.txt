@@ -23,6 +23,7 @@ set(SOURCES
     SkiaUtils.cpp
     VideoFrameHolds.cpp
     VideoFrameSkia.cpp
+    VideoSuperResolution.cpp
     VSyncScheduler.cpp
 )
 

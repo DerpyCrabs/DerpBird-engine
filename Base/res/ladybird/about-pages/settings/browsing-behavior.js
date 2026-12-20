@@ -1,6 +1,7 @@
 const enableAutoscroll = document.querySelector("#enable-autoscroll");
 const enablePrimaryPaste = document.querySelector("#enable-primary-paste");
 const enablePrimaryPasteGroup = document.querySelector("#enable-primary-paste-group");
+const videoSuperResolution = document.querySelector("#video-super-resolution");
 
 let BROWSING_BEHAVIOR = {};
 
@@ -9,6 +10,13 @@ const loadFeatures = features => {
 };
 
 const loadSettings = settings => {
+    if (videoSuperResolution && Array.isArray(settings.configVariableDefinitions)) {
+        const entry = settings.configVariableDefinitions.find(v => v.name === "media.video_super_resolution");
+        if (entry && typeof entry.value === "string" && videoSuperResolution.value !== entry.value) {
+            videoSuperResolution.value = entry.value;
+        }
+    }
+
     if (!Object.hasOwn(settings, "browsingBehavior")) {
         return;
     }

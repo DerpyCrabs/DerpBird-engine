@@ -95,6 +95,7 @@ public:
     Tab(BrowserWindow* window, DeferredTab);
     virtual ~Tab() override;
     DerpBirdDialog* shell_dialog() const;
+    DerpBirdDialog* page_dialog() const { return m_javascript_dialog.ptr(); }
     bool has_file_picker() const { return !m_file_picker_dialog.isNull(); }
     ErrorOr<void> complete_file_picker(QStringList const& paths);
 

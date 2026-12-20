@@ -673,6 +673,11 @@ void View::forward_callbacks_to_ui(bool is_tab)
             ui->async_view_cancel_paste_confirmation(view_id());
     };
 
+    on_display_capture = [this](IPC::File channel) {
+        if (auto* ui = ConnectionFromUI::the())
+            ui->async_view_display_capture(view_id(), move(channel));
+    };
+
     on_tab_indicator_change = [this](auto const&... arguments) {
         if (auto* ui = ConnectionFromUI::the()) {
             flush_state_to_ui();

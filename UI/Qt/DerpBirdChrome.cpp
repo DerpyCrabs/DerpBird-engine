@@ -24,6 +24,7 @@
 #include <LibWebView/URL.h>
 #include <QResizeEvent>
 #include <QTimer>
+#include <QWindow>
 #include <QShortcut>
 #include <QKeyEvent>
 #include <QUuid>
@@ -113,6 +114,21 @@ static void record_address_engagement(WebView::Autocomplete& autocomplete, JsonO
 
 static bool is_shell_new_tab_page(Tab const* tab);
 
+static String normalize_video_super_resolution_mode(StringView mode)
+{
+    if (mode == "off"sv)
+        return "off"_string;
+    if (mode == "low"sv)
+        return "low"_string;
+    if (mode == "medium"sv)
+        return "medium"_string;
+    if (mode == "high"sv)
+        return "high"_string;
+    if (mode == "ultra"sv)
+        return "ultra"_string;
+    return "adaptive"_string;
+}
+
 DerpBirdChrome::DerpBirdChrome(BrowserWindow& window)
     : QWidget(&window)
     , WebView::SettingsObserver(Application::settings())
@@ -150,6 +166,7 @@ DerpBirdChrome::DerpBirdChrome(BrowserWindow& window)
         m_shell_preferences->remove("theme");
     }
     connect(&SystemAppearance::the(), &SystemAppearance::interface_appearance_changed, this, [this] { queue_snapshot(); });
+    Application::the().add_video_super_resolution_status_listener(this, [this] { queue_snapshot(); });
     m_window_dialog.changed = [this] { queue_snapshot(); };
     load_workspaces();
     // Browser commands must also work while focus belongs to a web page.
@@ -176,6 +193,10 @@ DerpBirdChrome::DerpBirdChrome(BrowserWindow& window)
     initial.maximum_frames_per_second = window.refresh_rate();
     initial.display_id = window.display_id();
     m_shell = new WebContentView(this, {}, initial);
+    // Loading profile stores can dispatch a resize before the shell exists.
+    // Apply the current size even if Qt does not send another resize.
+    m_shell->set_device_pixel_ratio(devicePixelRatioF());
+    m_shell->setGeometry(rect());
     m_shell->set_transparent_background(true);
     setAcceptDrops(true);
     m_shell->setAcceptDrops(true);
@@ -794,6 +815,7 @@ DerpBirdChrome::DerpBirdChrome(BrowserWindow& window)
 
 DerpBirdChrome::~DerpBirdChrome()
 {
+    Application::the().remove_video_super_resolution_status_listener(this);
     if (m_preferences_timer.isActive()) m_shell_preferences->sync();
     for (auto* process : findChildren<QProcess*>()) {
         process->disconnect(this);
@@ -839,7 +861,60 @@ ErrorOr<void> DerpBirdChrome::inspect_tab(Tab& tab, Optional<Web::UniqueNodeID> 
     return {};
 }
 
-void DerpBirdChrome::observe_tab(Tab& tab)
+void DerpBirdChrome::offer_credentials(Tab& tab, String origin, String username, String password)
+{
+    auto self = QPointer(this);
+    auto target = QPointer(&tab);
+    auto view = QPointer(&tab.view());
+    if (!self || !target || !view || self->m_credential_fill
+        || self->m_window.is_private() == WebView::IsPrivate::Yes
+        || self->m_window.current_tab() != target || !target->is_loaded()) return;
+    auto shell_document = self->m_shell->derpbird_document();
+    auto channel = self->m_shell->derpbird_shell_channel();
+    auto authority = [self, target, view, shell_document, channel] {
+        // The source was validated by WebContentPage at receipt. Login
+        // navigation may replace it; keep its captured origin immutable.
+        return self && target && view && self->m_window.current_tab() == target
+            && self->m_window.is_private() == WebView::IsPrivate::No
+            && target->is_loaded() && &target->view() == view
+            && view->derpbird_page_open() && !view->crash_overlay_active()
+            && self->m_shell->derpbird_page_open() && !self->m_shell->crash_overlay_active()
+            && self->m_shell->derpbird_shell_channel() == channel
+            && self->m_shell->derpbird_document() == shell_document
+            && self->m_shell->url().serialize() == "about:derpbird"sv;
+    };
+    auto proposal = self->m_credential_proposal.propose(AK::move(origin), AK::move(username), password, AK::move(authority));
+    if (proposal.is_error()) return;
+    auto token = proposal.value().as_object().get_string("token"sv).value();
+    self->m_submitted_credential_token = {};
+    JsonObject comparison;
+    comparison.set("type"sv, "credentials.matches"sv);
+    comparison.set("id"sv, ""sv);
+    comparison.set("revision"sv, "0"sv);
+    comparison.set("origin"sv, proposal.value().as_object().get_string("origin"sv).value());
+    comparison.set("username"sv, proposal.value().as_object().get_string("username"sv).value());
+    comparison.set("password"sv, AK::move(password));
+    Application::the().derpbird_credentials_request(JsonValue { AK::move(comparison) }, false,
+        [self, token](ErrorOr<JsonValue> result) {
+            if (!self) return;
+            auto current = self->m_credential_proposal.metadata();
+            // A tab change, newer submission, manual capture or expiry
+            // can revoke this proposal while the keyring is responding.
+            if (!current.is_object() || current.as_object().get_string("token"sv) != token) return;
+            if (!result.is_error() && result.value().is_object()
+                && (result.value().as_object().get_bool("matches"sv).value_or(false)
+                    || result.value().as_object().get_bool("blocked"sv).value_or(false))) {
+                self->m_credential_proposal.cancel(token);
+                return;
+            }
+            // Provider failure is not proof that a credential matches.
+            // Preserve explicit save choice; never write automatically.
+            self->m_submitted_credential_token = token;
+            self->queue_snapshot();
+        });
+}
+
+void DerpBirdChrome::observe_tab(Tab& tab, bool restore_workspace)
 {
     if (m_observed_tabs.contains(&tab))
         return;
@@ -851,7 +926,7 @@ void DerpBirdChrome::observe_tab(Tab& tab)
     m_restore_pending = true;
     m_tree_restore_timer.start(0);
     auto workspace = m_workspace;
-    if (m_window.is_private() == WebView::IsPrivate::No && tab.session_tab_id().has_value())
+    if (restore_workspace && m_window.is_private() == WebView::IsPrivate::No && tab.session_tab_id().has_value())
         workspace = m_shell_preferences->value(QString("workspaceTabs/%1").arg(*tab.session_tab_id()), workspace).toString();
     if (std::none_of(m_workspaces.begin(), m_workspaces.end(), [&](auto const& w) { return w.id == workspace; })) workspace = "default";
     assign_workspace(tab, workspace);
@@ -889,7 +964,7 @@ void DerpBirdChrome::observe_tab(Tab& tab)
             auto request = payload.as_object().get_object("settings"sv);
             auto type = request.has_value() ? request->get_string("type"sv).value_or(String {}) : String {};
             if (type != "read"sv) {
-                if (!type.is_one_of("shell.set-always-close"sv, "shell.set-wrap-tabs"sv, "shell.set-sidebar-width"sv, "workspace.switch"sv, "workspace.update"sv)) {
+                if (!type.is_one_of("window.client-frame"sv, "shell.set-always-close"sv, "shell.set-wrap-tabs"sv, "shell.set-sidebar-width"sv, "shell.set-video-super-resolution"sv, "workspace.switch"sv, "workspace.update"sv)) {
                     complete(Error::from_string_literal("Unknown settings operation"));
                     return;
                 }
@@ -899,7 +974,12 @@ void DerpBirdChrome::observe_tab(Tab& tab)
                 auto result = command(JsonValue { AK::move(forwarded) });
                 if (result.is_error()) { complete(result.release_error()); return; }
             }
-            complete(JsonValue { settings_snapshot() });
+            auto settings = settings_snapshot();
+            if (auto name = m_window.window_name(); name.has_value()) {
+                settings.set("windowName"sv, *name);
+                settings.set("clientFrame"sv, m_window.windowFlags().testFlag(Qt::FramelessWindowHint));
+            }
+            complete(JsonValue { AK::move(settings) });
         };
         tab.view().on_blocking_log_change = [this] { if (m_blocking_log_visible) queue_snapshot(); };
         tab.view().installEventFilter(this);
@@ -933,52 +1013,8 @@ void DerpBirdChrome::observe_tab(Tab& tab)
                 });
         };
         tab.view().on_derpbird_credential_submission = [self = QPointer(this), target = QPointer(&tab), view = QPointer(&tab.view())](auto& document, String username, String password) {
-            if (!self || !target || !view || self->m_credential_fill
-                || self->m_window.is_private() == WebView::IsPrivate::Yes
-                || self->m_window.current_tab() != target || !target->is_loaded()) return;
-            auto shell_document = self->m_shell->derpbird_document();
-            auto channel = self->m_shell->derpbird_shell_channel();
-            auto authority = [self, target, view, shell_document, channel] {
-                // The source was validated by WebContentPage at receipt. Login
-                // navigation may replace it; keep its captured origin immutable.
-                return self && target && view && self->m_window.current_tab() == target
-                    && self->m_window.is_private() == WebView::IsPrivate::No
-                    && target->is_loaded() && &target->view() == view
-                    && view->derpbird_page_open() && !view->crash_overlay_active()
-                    && self->m_shell->derpbird_page_open() && !self->m_shell->crash_overlay_active()
-                    && self->m_shell->derpbird_shell_channel() == channel
-                    && self->m_shell->derpbird_document() == shell_document
-                    && self->m_shell->url().serialize() == "about:derpbird"sv;
-            };
-            auto proposal = self->m_credential_proposal.propose(document.origin().serialize(), AK::move(username), password, AK::move(authority));
-            if (proposal.is_error()) return;
-            auto token = proposal.value().as_object().get_string("token"sv).value();
-            self->m_submitted_credential_token = {};
-            JsonObject comparison;
-            comparison.set("type"sv, "credentials.matches"sv);
-            comparison.set("id"sv, ""sv);
-            comparison.set("revision"sv, "0"sv);
-            comparison.set("origin"sv, proposal.value().as_object().get_string("origin"sv).value());
-            comparison.set("username"sv, proposal.value().as_object().get_string("username"sv).value());
-            comparison.set("password"sv, AK::move(password));
-            Application::the().derpbird_credentials_request(JsonValue { AK::move(comparison) }, false,
-                [self, token](ErrorOr<JsonValue> result) {
-                    if (!self) return;
-                    auto current = self->m_credential_proposal.metadata();
-                    // A tab change, newer submission, manual capture or expiry
-                    // can revoke this proposal while the keyring is responding.
-                    if (!current.is_object() || current.as_object().get_string("token"sv) != token) return;
-                    if (!result.is_error() && result.value().is_object()
-                        && (result.value().as_object().get_bool("matches"sv).value_or(false)
-                            || result.value().as_object().get_bool("blocked"sv).value_or(false))) {
-                        self->m_credential_proposal.cancel(token);
-                        return;
-                    }
-                    // Provider failure is not proof that a credential matches.
-                    // Preserve explicit save choice; never write automatically.
-                    self->m_submitted_credential_token = token;
-                    self->queue_snapshot();
-                });
+            if (self && target && view && target->is_loaded() && &target->view() == view)
+                self->offer_credentials(*target, document.origin().serialize(), AK::move(username), AK::move(password));
         };
         connect(&tab.location_edit(), &QLineEdit::textChanged, scope, [this] {
             if (m_content->isHidden()) place_content();
@@ -1627,6 +1663,7 @@ void DerpBirdChrome::download_removed(u64 id, WebView::IsPrivate session)
 
 void DerpBirdChrome::show_downloads()
 {
+    m_shell->setFocus(Qt::ShortcutFocusReason);
     m_shell->run_javascript("window.dispatchEvent(new Event('derpbird-open-downloads'))"_string);
 }
 
@@ -1739,6 +1776,12 @@ void DerpBirdChrome::tab_settings_changed()
     queue_snapshot();
 }
 
+void DerpBirdChrome::config_variable_changed(WebView::ConfigVariableID id)
+{
+    if (id == WebView::ConfigVariableID::VideoSuperResolution)
+        queue_snapshot();
+}
+
 Optional<JsonObject> DerpBirdChrome::raw_window_layout_overrides() const
 {
     if (m_window.is_private() == WebView::IsPrivate::Yes)
@@ -1802,6 +1845,29 @@ ErrorOr<void> DerpBirdChrome::save_window_layout_overrides(Optional<JsonObject> 
     return {};
 }
 
+static QString frame_key(String const& name)
+{
+    return QStringLiteral("windowFrames/") + QString::fromLatin1(QByteArray(name.bytes_as_string_view().characters_without_null_termination(), name.bytes().size()).toHex());
+}
+
+bool DerpBirdChrome::wants_client_frame() const
+{
+    auto name = m_window.window_name();
+    return name.has_value() && m_shell_preferences->value(frame_key(*name), false).toBool();
+}
+
+void DerpBirdChrome::apply_client_frame()
+{
+    auto enabled = wants_client_frame();
+    if (m_window.windowFlags().testFlag(Qt::FramelessWindowHint) == enabled)
+        return;
+    bool visible = m_window.isVisible();
+    m_window.setWindowFlag(Qt::FramelessWindowHint, enabled);
+    if (visible)
+        m_window.show();
+    queue_snapshot();
+}
+
 JsonObject DerpBirdChrome::window_info_snapshot() const
 {
     JsonObject info;
@@ -1815,6 +1881,8 @@ JsonObject DerpBirdChrome::window_info_snapshot() const
     info.set("isPrimary"sv, is_primary);
     info.set("hasLayoutOverrides"sv, effective_layout().has_overrides);
     info.set("canName"sv, can_name);
+    info.set("sharingDisplay"sv, findChild<QProcess*>("displayCapture") != nullptr);
+    info.set("clientFrame"sv, m_window.windowFlags().testFlag(Qt::FramelessWindowHint));
 
     struct OpenEntry {
         String id;
@@ -1932,8 +2000,7 @@ JsonObject DerpBirdChrome::window_info_snapshot() const
 
 ErrorOr<void> DerpBirdChrome::transfer_tab_to_window(Tab& tab, BrowserWindow* target)
 {
-    auto source_index = m_window.tab_index(&tab);
-    if (source_index < 0)
+    if (m_window.tab_index(&tab) < 0)
         return Error::from_string_literal("Tab not found");
     if (target == &m_window)
         return {};
@@ -1941,6 +2008,7 @@ ErrorOr<void> DerpBirdChrome::transfer_tab_to_window(Tab& tab, BrowserWindow* ta
         return Error::from_string_literal("Cannot move tab between regular and private windows");
 
     normalize_tree_order();
+    auto source_index = m_window.tab_index(&tab);
     QVector<QPointer<Tab>> bundle;
     bundle.append(&tab);
     if (!tree_parent(tab)) {
@@ -1950,6 +2018,8 @@ ErrorOr<void> DerpBirdChrome::transfer_tab_to_window(Tab& tab, BrowserWindow* ta
                 bundle.append(candidate);
         }
     }
+    if (!target && m_window.tab_count() <= bundle.size())
+        return Error::from_string_literal("Cannot detach all tabs from a window");
     for (auto member : bundle) {
         if (member) {
             remove_split(member);
@@ -1963,8 +2033,6 @@ ErrorOr<void> DerpBirdChrome::transfer_tab_to_window(Tab& tab, BrowserWindow* ta
     QPointer<Tab> primary_tab(&tab);
 
     if (!target_window) {
-        if (m_window.tab_count() <= bundle.size())
-            return Error::from_string_literal("Cannot detach all tabs from a window");
         auto pos = QCursor::pos();
         QPointer<BrowserWindow> created(&m_window.detach_tab_to_new_window(source_index, pos, BrowserWindow::DetachedWindowFollowsPointer::No));
         for (int i = 1; i < bundle.size(); ++i) {
@@ -2004,9 +2072,13 @@ ErrorOr<void> DerpBirdChrome::transfer_tab_to_window(Tab& tab, BrowserWindow* ta
         if (!member || !source_window || !target_window) continue;
         auto idx = source_window->tab_index(member);
         if (idx < 0) continue;
+        // adopt_tab activates the tab synchronously. Its workspace must already
+        // match the destination when observe_tab reads the saved assignment.
+        if (target_chrome)
+            target_chrome->assign_workspace(*member, target_workspace);
         source_window->move_tab_to_window(idx, *target_window, target_index++);
-        if (target_window && target_window->derpbird_chrome())
-            target_window->derpbird_chrome()->assign_workspace(*member, target_workspace);
+        if (target_window && target_chrome && member && primary_tab && member != primary_tab && target_window->tab_index(member) >= 0)
+            TRY(target_chrome->set_tree_parent(*member, primary_tab));
     }
     if (target_window) {
         if (primary_tab) {
@@ -2029,13 +2101,20 @@ ErrorOr<void> DerpBirdChrome::transfer_tab_to_window(Tab& tab, BrowserWindow* ta
     return {};
 }
 
-void DerpBirdChrome::notify_external_tab_drag(bool active)
+void DerpBirdChrome::notify_external_tab_drag(Tab* tab, QPoint position, bool dropped)
 {
     if (!m_shell || !m_shell->derpbird_page_open())
         return;
-    m_shell->run_javascript(active
-            ? "window.dispatchEvent(new CustomEvent('derpbird-external-tab-drag',{detail:{active:true}}))"_string
-            : "window.dispatchEvent(new CustomEvent('derpbird-external-tab-drag',{detail:{active:false}}))"_string);
+    JsonObject detail;
+    detail.set("active"sv, tab && !dropped);
+    if (tab) {
+        detail.set("tabId"sv, tab_id(*tab));
+        detail.set("pinned"sv, tab->is_pinned());
+        detail.set("x"sv, position.x());
+        detail.set("y"sv, position.y());
+        detail.set("dropped"sv, dropped);
+    }
+    m_shell->run_javascript(MUST(String::formatted("window.dispatchEvent(new CustomEvent('derpbird-external-tab-drag',{{detail:{}}}))", detail.serialized())));
 }
 
 void DerpBirdChrome::start_external_tab_drag(Tab& tab)
@@ -2083,57 +2162,56 @@ void DerpBirdChrome::start_external_tab_drag(Tab& tab)
     }
 }
 
+bool DerpBirdChrome::handle_tab_drag(QDropEvent& event, QWidget& receiver)
+{
+    auto source = s_active_tab_drag.source_window;
+    auto tab = s_active_tab_drag.tab;
+    if (!source || !tab || source->is_private() != m_window.is_private()
+        || !event.mimeData()->hasFormat(QString::fromLatin1(DERPBIRD_TAB_DRAG_MIME)))
+        return false;
+
+    event.setDropAction(Qt::MoveAction);
+    event.accept();
+    // The content view and the tab strip have different local origins.
+    auto position = receiver.mapTo(this, event.position().toPoint());
+    if (event.type() != QEvent::Drop) {
+        notify_external_tab_drag(tab, position);
+        return true;
+    }
+
+    s_active_tab_drag.dropped_in_browser = true;
+    // Let QDrag unwind first. Resolve the final position against the preview
+    // rows before the queued snapshot changes them.
+    QTimer::singleShot(0, this, [this, source, tab, position] {
+        if (source && tab && source != &m_window && source->derpbird_chrome())
+            (void)source->derpbird_chrome()->transfer_tab_to_window(*tab, &m_window);
+        notify_external_tab_drag(tab && m_window.tab_index(tab) >= 0 ? tab.data() : nullptr, position, true);
+    });
+    return true;
+}
+
 void DerpBirdChrome::dragEnterEvent(QDragEnterEvent* event)
 {
-    if (event->mimeData()->hasFormat(QString::fromLatin1(DERPBIRD_TAB_DRAG_MIME))
-        && s_active_tab_drag.source_window && s_active_tab_drag.tab
-        && s_active_tab_drag.source_window->is_private() == m_window.is_private()) {
-        event->setDropAction(Qt::MoveAction);
-        event->accept();
-        notify_external_tab_drag(true);
-        return;
-    }
-    QWidget::dragEnterEvent(event);
+    if (!handle_tab_drag(*event, *this))
+        QWidget::dragEnterEvent(event);
 }
 
 void DerpBirdChrome::dragMoveEvent(QDragMoveEvent* event)
 {
-    if (event->mimeData()->hasFormat(QString::fromLatin1(DERPBIRD_TAB_DRAG_MIME))
-        && s_active_tab_drag.source_window && s_active_tab_drag.tab
-        && s_active_tab_drag.source_window->is_private() == m_window.is_private()) {
-        event->setDropAction(Qt::MoveAction);
-        event->accept();
-        return;
-    }
-    QWidget::dragMoveEvent(event);
+    if (!handle_tab_drag(*event, *this))
+        QWidget::dragMoveEvent(event);
 }
 
 void DerpBirdChrome::dragLeaveEvent(QDragLeaveEvent* event)
 {
-    notify_external_tab_drag(false);
+    notify_external_tab_drag(nullptr);
     QWidget::dragLeaveEvent(event);
 }
 
 void DerpBirdChrome::dropEvent(QDropEvent* event)
 {
-    notify_external_tab_drag(false);
-    if (event->mimeData()->hasFormat(QString::fromLatin1(DERPBIRD_TAB_DRAG_MIME))
-        && s_active_tab_drag.source_window && s_active_tab_drag.tab
-        && s_active_tab_drag.source_window->is_private() == m_window.is_private()) {
-        s_active_tab_drag.dropped_in_browser = true;
-        auto source_window = s_active_tab_drag.source_window;
-        auto dragged_tab = s_active_tab_drag.tab;
-        event->setDropAction(Qt::MoveAction);
-        event->accept();
-        if (source_window != &m_window && source_window->derpbird_chrome()) {
-            QTimer::singleShot(0, &m_window, [source = source_window, target = QPointer(&m_window), tab = dragged_tab] {
-                if (source && target && tab && source->derpbird_chrome())
-                    (void)source->derpbird_chrome()->transfer_tab_to_window(*tab, target.data());
-            });
-        }
-        return;
-    }
-    QWidget::dropEvent(event);
+    if (!handle_tab_drag(*event, *this))
+        QWidget::dropEvent(event);
 }
 
 JsonObject DerpBirdChrome::settings_snapshot(bool use_window_overrides) const
@@ -2177,6 +2255,8 @@ JsonObject DerpBirdChrome::settings_snapshot(bool use_window_overrides) const
     preferences.set("theme"sv, Theme::is_dark() ? "dark"sv : "light"sv);
     preferences.set("alwaysClose"sv, m_always_close);
     preferences.set("wrapTabs"sv, m_wrap_tabs);
+    auto const& vsr_value = Application::settings().config_variable(WebView::ConfigVariableID::VideoSuperResolution);
+    preferences.set("videoSuperResolution"sv, normalize_video_super_resolution_mode(vsr_value.is_string() ? vsr_value.as_string().bytes_as_string_view() : "adaptive"sv));
     state.set("preferences"sv, AK::move(preferences));
     return state;
 }
@@ -2248,6 +2328,19 @@ JsonValue DerpBirdChrome::snapshot(bool delta)
         m_dynamic_rules = MUST(rules.to_string());
     }
     state.set("dynamicRules"sv, m_dynamic_rules);
+    {
+        auto const& vsr = Application::the().video_super_resolution_status();
+        JsonObject vsr_status;
+        vsr_status.set("available"sv, vsr.available);
+        vsr_status.set("active"sv, vsr.active);
+        vsr_status.set("effectiveQuality"sv, vsr.effective_quality);
+        vsr_status.set("inputWidth"sv, vsr.input_width);
+        vsr_status.set("inputHeight"sv, vsr.input_height);
+        vsr_status.set("outputWidth"sv, vsr.output_width);
+        vsr_status.set("outputHeight"sv, vsr.output_height);
+        vsr_status.set("costMs"sv, vsr.cost_ms);
+        state.set("videoSuperResolution"sv, AK::move(vsr_status));
+    }
     // Snapshots also occur while the picker is waiting for a click/selector.
     // Only invalidate an existing proposal, not the pending picker authority.
     if (m_filter_proposal.is_object()) {
@@ -2462,18 +2555,12 @@ void DerpBirdChrome::activate_workspace_tab_shortcut(int slot)
 
 bool DerpBirdChrome::eventFilter(QObject* watched, QEvent* event)
 {
-    if (watched == m_shell || s_active_tab_drag.tab != nullptr) {
-        if (event->type() == QEvent::DragEnter) {
-            dragEnterEvent(static_cast<QDragEnterEvent*>(event));
-            if (event->isAccepted()) return true;
-        } else if (event->type() == QEvent::DragMove) {
-            dragMoveEvent(static_cast<QDragMoveEvent*>(event));
-            if (event->isAccepted()) return true;
+    if (s_active_tab_drag.tab) {
+        if (event->type() == QEvent::DragEnter || event->type() == QEvent::DragMove || event->type() == QEvent::Drop) {
+            if (auto* receiver = qobject_cast<QWidget*>(watched); receiver && handle_tab_drag(*static_cast<QDropEvent*>(event), *receiver))
+                return true;
         } else if (event->type() == QEvent::DragLeave) {
-            dragLeaveEvent(static_cast<QDragLeaveEvent*>(event));
-        } else if (event->type() == QEvent::Drop) {
-            dropEvent(static_cast<QDropEvent*>(event));
-            if (event->isAccepted()) return true;
+            notify_external_tab_drag(nullptr);
         }
     }
 
@@ -2657,13 +2744,50 @@ ErrorOr<void> DerpBirdChrome::command(JsonValue const& value)
         return Error::from_string_literal("Invalid command");
     auto const& data = value.as_object();
     auto type = data.get_string("type"sv).value_or(String {});
-    if (type.is_one_of("dialog.answer"sv, "dialog.edit"sv)) {
+    if (type.is_one_of("dialog.answer"sv, "dialog.edit"sv, "dialog.auth-fill"sv)) {
         auto* tab = m_window.current_tab();
         auto* dialog = m_window_dialog.is_open() ? &m_window_dialog : (tab ? tab->shell_dialog() : nullptr);
         auto id = data.get_string("id"sv);
         auto accepted = data.get_bool("accepted"sv);
         if (!dialog || !id.has_value() || !dialog->matches(*id))
             return Error::from_string_literal("Dialog has closed");
+        if (type == "dialog.auth-fill"sv) {
+            if (!tab || !dialog->is_kind("http-auth"sv) || m_window.is_private() == WebView::IsPrivate::Yes)
+                return Error::from_string_literal("Sign-in dialog unavailable");
+            auto accounts = dialog->state().get_array("accounts"sv);
+            auto account = data.get_string("account"sv);
+            if (!accounts.has_value() || !account.has_value())
+                return Error::from_string_literal("Missing saved login");
+            for (auto const& item : accounts->values()) {
+                auto entry = item.as_object();
+                if (entry.get_string("id"sv) != *account || entry.get_string("origin"sv) != dialog->state().get_string("title"sv))
+                    continue;
+                entry.set("type"sv, "credentials.for-fill"sv);
+                Application::the().derpbird_credentials_request(entry, false,
+                    [self = QPointer(this), target = QPointer(tab), id = *id, entry](ErrorOr<JsonValue> result) {
+                        if (!self || !target || self->m_window.current_tab() != target || !target->is_loaded())
+                            return;
+                        auto* current = target->page_dialog();
+                        if (!current || !current->matches(id)) return;
+                        if (!result.is_error() && result.value().is_object()) {
+                            auto const& login = result.value().as_object();
+                            auto username = login.get_string("username"sv);
+                            auto password = login.get_string("password"sv);
+                            if (username.has_value() && !username->contains(':') && password.has_value()
+                                && login.get_string("origin"sv) == entry.get_string("origin"sv)
+                                && login.get_string("id"sv) == entry.get_string("id"sv)
+                                && login.get_string("revision"sv) == entry.get_string("revision"sv)) {
+                                current->respond(true, qstring_from_ak_string(*username) + ':' + qstring_from_ak_string(*password), false);
+                                return;
+                            }
+                        }
+                        current->configure("message"sv, "Saved login unavailable. Enter your password."sv);
+                        self->queue_snapshot();
+                    });
+                return {};
+            }
+            return Error::from_string_literal("Saved login unavailable");
+        }
         if (type == "dialog.edit"sv) {
             auto text = data.get_string("value"sv);
             if (text.has_value()) dialog->edit(qstring_from_ak_string(*text));
@@ -2795,6 +2919,13 @@ ErrorOr<void> DerpBirdChrome::command(JsonValue const& value)
         Application::settings().set_tab_settings(Application::settings().tab_settings());
         return {};
     }
+    if (type == "shell.set-video-super-resolution"sv) {
+        auto mode = data.get_string("mode"sv);
+        if (!mode.has_value() || !mode->is_one_of("off"sv, "adaptive"sv, "low"sv, "medium"sv, "high"sv, "ultra"sv))
+            return Error::from_string_literal("Invalid video super resolution mode");
+        Application::settings().set_config_variable(WebView::ConfigVariableID::VideoSuperResolution, JsonValue { *mode });
+        return {};
+    }
     if (type.bytes_as_string_view().starts_with("workspace."sv)) return workspace_command(data, type);
     if (type == "shell.viewport"sv) {
         auto rect = data.get("rect"sv);
@@ -2921,12 +3052,34 @@ ErrorOr<void> DerpBirdChrome::command(JsonValue const& value)
         Application::the().reopen_recently_closed_tab(&m_window);
         return {};
     }
+    if (type == "window.client-frame"sv) {
+        auto name = m_window.window_name();
+        auto value = data.get_bool("value"sv);
+        if (!name.has_value() || !value.has_value())
+            return Error::from_string_literal("A named window and frame preference are required");
+        m_shell_preferences->setValue(frame_key(*name), *value);
+        m_shell_preferences->sync();
+        if (m_shell_preferences->status() != QSettings::NoError)
+            return Error::from_string_literal("Cannot save window frame preference");
+        apply_client_frame();
+        return {};
+    }
+    if (type == "window.move"sv) {
+        if (auto* handle = m_window.windowHandle(); handle && wants_client_frame())
+            handle->startSystemMove();
+        return {};
+    }
     if (type == "window.minimize"sv) {
         m_window.showMinimized();
         return {};
     }
     if (type == "window.maximize"sv) {
         m_window.isMaximized() ? m_window.showNormal() : m_window.showMaximized();
+        return {};
+    }
+    if (type == "window.stop-sharing"sv) {
+        for (auto* capture : findChildren<QProcess*>("displayCapture"))
+            capture->closeWriteChannel();
         return {};
     }
     if (type == "window.close"sv) {
@@ -3391,6 +3544,8 @@ void DerpBirdChrome::update_display_metadata(double device_pixel_ratio, Optional
 void DerpBirdChrome::resizeEvent(QResizeEvent* event)
 {
     QWidget::resizeEvent(event);
+    if (!m_shell)
+        return;
     m_shell->set_device_pixel_ratio(devicePixelRatioF());
     m_shell->setGeometry(rect());
     place_content();
@@ -3799,8 +3954,10 @@ QString DerpBirdChrome::tab_workspace(Tab const& tab) const
 void DerpBirdChrome::assign_workspace(Tab& tab, QString const& id)
 {
     tab.setProperty("derpbirdWorkspace", id);
-    if (m_window.is_private() == WebView::IsPrivate::No && tab.session_tab_id().has_value())
+    if (m_window.is_private() == WebView::IsPrivate::No && tab.session_tab_id().has_value()) {
         m_shell_preferences->setValue(QString("workspaceTabs/%1").arg(*tab.session_tab_id()), id);
+        m_preferences_timer.start(500);
+    }
 }
 void DerpBirdChrome::workspace_tab_changed(bool from_tab_open)
 {
