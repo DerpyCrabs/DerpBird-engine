@@ -16,7 +16,6 @@
 #include <LibWebView/WebCompatReport.h>
 #include <UI/Qt/Application.h>
 #include <UI/Qt/BrowserWindow.h>
-#include <UI/Qt/DerpBirdChrome.h>
 #include <UI/Qt/ChromeLayout.h>
 #include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/ContextMenus.h>
@@ -2627,7 +2626,6 @@ void WindowToolbar::show_feedback_popover()
 // The downloads hang from the downloads button. Without any, the downloads page opens instead.
 void WindowToolbar::show_downloads_popover(TakesKeyboard takes_keyboard)
 {
-    if (auto* chrome = browser_window().derpbird_chrome()) { chrome->show_downloads(); return; }
     auto downloads = RemoteDownloads::the().downloads_of_session(m_is_private);
     if (!downloads_button_state(downloads).has_downloads) {
         Application::the().open_downloads_action()->trigger();
@@ -2796,14 +2794,14 @@ int WindowToolbar::room_for_popover_at_button(Popover const& popover, QWidget co
 
 void WindowToolbar::download_added(WebView::FileDownloader::Download const& download)
 {
-    // Standalone windows present their own download notification.
-    if (browser_window().is_app_window() || download.is_private != m_is_private)
+    // NB: A window lists the downloads of its own browsing session only.
+    if (download.is_private != m_is_private)
         return;
     update_downloads_button();
 
     if (m_downloads_popover)
         m_downloads_popover->cancel_deferred_close();
-    if (!browser_window().derpbird_chrome() && browser_window().isActiveWindow())
+    if (browser_window().isActiveWindow())
         show_downloads_popover();
     else
         update_downloads_popover();

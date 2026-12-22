@@ -47,9 +47,6 @@ RefPtr<Gfx::Bitmap const> WebContentView::cpu_bitmap_to_paint(Paintable const& p
 
 RefPtr<Gfx::Bitmap const> WebContentView::cpu_bitmap_of(Paintable const& paintable) const
 {
-    // Remote frame metadata can arrive without an image owned by this process.
-    if (!paintable.shared_image_buffer)
-        return {};
     if (auto bitmap = paintable.shared_image_buffer->bitmap_if_present())
         return bitmap;
 
@@ -89,30 +86,15 @@ void WebContentView::let_go_of_backing_stores()
         m_page_host->view_let_go_of_backing_stores();
 }
 
-bool WebContentView::can_composite_floating_surfaces() const
-{
-    return !m_floating_surface_overlay_failed && is_shown_by_page_host() && m_page_host->can_composite_floating_surfaces();
-}
-
-bool WebContentView::update_floating_surface_overlay()
-{
-    return can_composite_floating_surfaces() && m_page_host->update_floating_surface_overlay();
-}
-
 bool WebContentView::show_image_over_page(QImage const& image, QPoint position)
 {
-    if (!can_composite_floating_surfaces())
-        return false;
-    m_hover_overlay_image = image;
-    m_hover_overlay_position = position;
-    return update_floating_surface_overlay();
+    return is_shown_by_page_host() && m_page_host->show_image_over_page(image, position);
 }
 
 void WebContentView::hide_image_over_page()
 {
-    m_hover_overlay_image = {};
-    if (can_composite_floating_surfaces())
-        schedule_floating_surface_update();
+    if (is_shown_by_page_host())
+        m_page_host->hide_image_over_page();
 }
 #endif
 

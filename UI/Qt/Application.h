@@ -18,7 +18,6 @@
 #include <LibWebCommon/Loader/NavigatorCompatibilityMode.h>
 #include <LibWebCommon/Page/PageId.h>
 #include <LibWebView/Application.h>
-#include <LibWebView/Profile.h>
 #include <LibWebView/Autocomplete.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/CrashReportOutbox.h>
@@ -49,8 +48,6 @@ class Bookmarks;
 class CompositorLayersWindow;
 class ExtensionWindow;
 class ProcessManagerWindow;
-class DerpBirdStyleStore;
-class DerpBirdCredentialManager;
 class SoftwareUpdater;
 class WebContentView;
 
@@ -60,10 +57,7 @@ struct WindowConfiguration {
     Optional<Web::DevicePixels> width {};
     Optional<Web::DevicePixels> height {};
     Optional<bool> maximized {};
-    QString app_id {};
 };
-
-class DerpBirdScriptStore;
 
 enum class ShowWindow {
     No,
@@ -89,21 +83,6 @@ public:
     using BookmarkPromise = Core::Promise<BookmarkDialogResult>;
     using ClipboardType = WebView::Application::ClipboardType;
 
-    struct VideoSuperResolutionStatus {
-        bool available { false };
-        bool active { false };
-        u8 effective_quality { 0 };
-        u32 input_width { 0 };
-        u32 input_height { 0 };
-        u32 output_width { 0 };
-        u32 output_height { 0 };
-        double cost_ms { 0.0 };
-    };
-    VideoSuperResolutionStatus const& video_super_resolution_status() const { return m_video_super_resolution_status; }
-    void update_video_super_resolution_status(VideoSuperResolutionStatus);
-    void add_video_super_resolution_status_listener(void const* owner, Function<void()>);
-    void remove_video_super_resolution_status_listener(void const* owner);
-
     static ErrorOr<NonnullOwnPtr<Application>> create(Main::Arguments const&, Optional<ByteString> ladybird_binary_path = {});
     static Application& the() { return *s_the; }
     static ErrorOr<ByteString> hub_executable_path();
@@ -121,8 +100,7 @@ public:
     ErrorOr<int> execute();
 
     Function<void(Vector<URL::URL> const&)> on_new_tab;
-    Function<void(Vector<URL::URL> const&, WebView::IsPrivate, bool app_window)> on_new_window;
-    Function<void(String const&, Vector<URL::URL> const&, ByteString const&)> on_named_window;
+    Function<void(Vector<URL::URL> const&, WebView::IsPrivate)> on_new_window;
     static WebView::Settings& settings() { return *s_the->m_settings; }
     // Windows can be shown before the settings are known, as the one that asks about an unresponsive browser.
     static bool has_settings() { return s_the && s_the->m_settings; }
@@ -148,24 +126,11 @@ public:
     String const& command_line() const { return m_command_line; }
 
     virtual ~Application() override;
-    ErrorOr<DerpBirdStyleStore*> derpbird_style_store();
-    WebView::ProfilePaths const& derpbird_profile_paths();
-    bool derpbird_profile_is_temporary();
-    ErrorOr<void> set_derpbird_user_style_sections(JsonValue const&);
-    ErrorOr<void> set_derpbird_user_scripts(JsonValue const&);
 
-    void derpbird_credentials_request(JsonValue const&, bool is_private, Function<void(ErrorOr<JsonValue>)>);
-
-    JsonArray derpbird_script_commands(RemoteView const&, Optional<Web::HTML::CrossProcessId> = {});
-    ErrorOr<void> invoke_derpbird_script_command(RemoteView const&, String const&, JsonObject const&, Optional<Web::HTML::CrossProcessId> = {});
     Function<void(URL::URL)> on_open_file;
 
     // A page's initial navigation, when there is one, starts in place of the first initial URL.
-    BrowserWindow& new_window(Vector<URL::URL> const& initial_urls, WindowConfiguration const& = {}, BrowserWindow::IsPopupWindow is_popup_window = BrowserWindow::IsPopupWindow::No, WebView::IsPrivate = WebView::IsPrivate::No, Optional<u64> hub_view_id = {}, ShowWindow = ShowWindow::Yes, Optional<Web::HTML::PreparedNavigationDescriptor> initial_navigation = {}, Function<void(BrowserWindow&)> const& arrange = {}, QString agent_id = {});
-    BrowserWindow& new_window(Vector<URL::URL> const& initial_urls, WindowConfiguration const& configuration, BrowserWindow::IsPopupWindow is_popup_window, WebView::IsPrivate is_private, Optional<u64> hub_view_id, ShowWindow show_window, Optional<Web::HTML::PreparedNavigationDescriptor> initial_navigation, QString agent_id)
-    {
-        return new_window(initial_urls, configuration, is_popup_window, is_private, hub_view_id, show_window, move(initial_navigation), {}, move(agent_id));
-    }
+    BrowserWindow& new_window(Vector<URL::URL> const& initial_urls, WindowConfiguration const& = {}, BrowserWindow::IsPopupWindow is_popup_window = BrowserWindow::IsPopupWindow::No, WebView::IsPrivate = WebView::IsPrivate::No, Optional<u64> hub_view_id = {}, ShowWindow = ShowWindow::Yes, Optional<Web::HTML::PreparedNavigationDescriptor> initial_navigation = {}, Function<void(BrowserWindow&)> const& arrange = {});
     WindowConfiguration configuration_for_new_window() const;
     void open_view_in_new_tab(u64 view_id, Optional<u64> source_view_id, WebView::IsPrivate, Web::HTML::ActivateTab);
     static HubWindow* window_with_hub_key(u64 key);
@@ -175,18 +140,10 @@ public:
 
     // Opens the windows startup recovery kept open, and returns the frontmost one, if any.
     BrowserWindow* restore_previous_session(WindowConfiguration const& frontmost_window_configuration);
-    BrowserWindow* open_named_window(StringView name, Vector<URL::URL> const& urls = {}, ByteString const& activation_token = {});
-    BrowserWindow* reopen_closed_window_by_id(SessionWindowId);
-    BrowserWindow* find_open_window_by_id(SessionWindowId) const;
-    BrowserWindow* find_open_window_by_name(StringView name) const;
-    BrowserWindow* external_link_window_if_any() const;
-    void broadcast_windows_changed();
     // After the last run ended unexpectedly, offers to restore the tabs it left open that didn't come back by themselves.
     void offer_to_restore_unexpectedly_closed_tabs();
     void open_startup_tabs(BrowserWindow&, Vector<URL::URL> const&);
     SessionLaunchPolicy launch_restore_policy() const;
-
-    ErrorOr<DerpBirdScriptStore*> derpbird_script_store();
 
     void open_new_tab();
     BrowserWindow& open_new_window(WebView::IsPrivate);
@@ -197,15 +154,11 @@ public:
     // Reopens the given closed tab or window, or else the one closed most recently, and gives the tab that it activated.
     Tab* reopen_recently_closed_tab(BrowserWindow* target_window, Optional<SessionWindowId> = {}, ReopenClosedWindow = ReopenClosedWindow::InNewWindow);
     void open_file();
-    QString file_picker_directory(WebView::IsPrivate);
-    void set_file_picker_directory(WebView::IsPrivate, QString const&);
 
     void restart_private_browsing_session();
-    void reset_private_browsing_session();
     void focus_location_editor();
     void show_process_manager();
     void set_shows_compositor_layers(bool);
-    static BrowserWindow* shell_dialog_window();
     // Asks every window's pages if they may unload, one window at a time. Once all of them agree, it confirms stopping
     // the downloads and quits; if a page refuses or the downloads are kept, the quit is canceled and no window closes.
     void quit();
@@ -374,7 +327,7 @@ private:
     void launch_external_url(u64 handler_id, u64 request_id, URL::URL const&);
     void release_external_url_handler(u64 handler_id);
 
-    void ask_user_for_download_path(u64 request_id, ByteString const& file, Optional<ByteString> const& initial_directory = {}) const;
+    void ask_user_for_download_path(u64 request_id, ByteString const& file) const;
     void display_download_confirmation_dialog(StringView download_name, ByteString const& path) const;
     void display_error_dialog(StringView error_message) const;
     void display_openssl_mismatch(String const& curl_openssl_version, String const& linked_openssl_version);
@@ -464,10 +417,8 @@ private:
 #if defined(LADYBIRD_HAS_SPARKLE)
     OwnPtr<SoftwareUpdater> m_software_updater;
 #endif
-    Optional<ByteString> m_deferred_session_directory;
     OwnPtr<SessionStore> m_session_store;
     OwnPtr<SessionStore> m_private_session_store;
-    QString m_private_file_picker_directory;
     OwnPtr<WebView::FaviconStore> m_favicon_store;
     OwnPtr<WebView::FaviconStore> m_private_favicon_store;
     OwnPtr<BookmarkStore> m_bookmark_store;
@@ -481,10 +432,6 @@ private:
     OwnPtr<WebUIPages> m_web_ui_pages;
     RefPtr<HubConnection> m_hub_connection;
     OwnPtr<QApplication> m_application;
-    Optional<WebView::ProfilePaths> m_derpbird_profile_paths;
-    bool m_derpbird_profile_temporary { true };
-    OwnPtr<DerpBirdCredentialManager> m_derpbird_credentials;
-    OwnPtr<DerpBirdStyleStore> m_derpbird_style_store;
 
     // A widget owns the application menus and actions, including while no browser window is open.
     OwnPtr<QWidget> m_application_menu_owner;
@@ -558,6 +505,7 @@ private:
     QActionGroup* m_color_scheme_actions { nullptr };
     QActionGroup* m_contrast_actions { nullptr };
     QActionGroup* m_motion_actions { nullptr };
+
     HashMap<u64, NonnullOwnPtr<WebView::PictureInPictureWindow>> m_picture_in_picture_windows;
     OwnPtr<WebView::NotificationBackend> m_notification_backend;
     OwnPtr<WebView::MediaSessionPlatformBackend> m_media_session_platform_backend;
@@ -573,7 +521,6 @@ private:
     bool m_quit_in_progress { false };
     bool m_quit_is_finishing { false };
     Vector<QPointer<QWidget>> m_windows_awaiting_quit_preflight;
-    OwnPtr<DerpBirdScriptStore> m_derpbird_script_store;
 
 #if defined(AK_OS_LINUX)
     void watch_for_replaced_installation();
@@ -610,8 +557,6 @@ private:
     };
     // Kept until a window shows it: on macOS, the last window can close while the system probe is still running.
     Optional<OpenSSLMismatch> m_openssl_mismatch_awaiting_window;
-    VideoSuperResolutionStatus m_video_super_resolution_status;
-    HashMap<void const*, Function<void()>> m_video_super_resolution_status_listeners;
 };
 
 Web::Clipboard::SystemClipboardItem clipboard_item_from_mime_data(QMimeData const&);

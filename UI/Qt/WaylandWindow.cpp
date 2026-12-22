@@ -8,17 +8,7 @@
 
 #include <QGuiApplication>
 #include <QLibraryInfo>
-#include <QPointer>
-#include <QWidget>
 #include <QWindow>
-#ifdef DERPBIRD_HAS_WAYLAND_APP_ID
-#    include <qpa/qplatformwindow_p.h>
-// Generated listeners cast away const, as in WaylandPageSurface.cpp.
-#    pragma GCC diagnostic push
-#    pragma GCC diagnostic ignored "-Wcast-qual"
-#    include <xdg-shell-client-protocol.h>
-#    pragma GCC diagnostic pop
-#endif
 
 #include <string.h>
 #include <wayland-client.h>
@@ -42,40 +32,6 @@ QNativeInterface::QWaylandApplication* wayland_application()
 #endif
     return qGuiApp->nativeInterface<QNativeInterface::QWaylandApplication>();
 }
-
-void set_wayland_window_identity(QWidget& widget, QByteArray app_id)
-{
-#ifdef DERPBIRD_HAS_WAYLAND_APP_ID
-    if (!wayland_application())
-        return;
-    widget.setProperty("_derpbirdWaylandAppId", app_id);
-    widget.winId(); // Create the platform window before show(), without mapping it.
-    auto* window = widget.windowHandle();
-    auto* native = window->nativeInterface<QNativeInterface::Private::QWaylandWindow>();
-    if (!native)
-        return;
-    auto apply = [widget_ptr = QPointer<QWidget>(&widget), native] {
-        if (!widget_ptr)
-            return;
-        auto current = widget_ptr->property("_derpbirdWaylandAppId").toByteArray();
-        if (current.isEmpty())
-            return;
-        if (auto* toplevel = native->surfaceRole<xdg_toplevel>())
-            xdg_toplevel_set_app_id(toplevel, current.constData());
-    };
-    // Qt emits this after its default app_id, before the initial surface commit.
-    // Keep a single connection for hide/show surface recreation and live renames.
-    if (!widget.property("_derpbirdWaylandAppIdConnected").toBool()) {
-        widget.setProperty("_derpbirdWaylandAppIdConnected", true);
-        QObject::connect(native, &QNativeInterface::Private::QWaylandWindow::surfaceRoleCreated, &widget, apply);
-    }
-    apply();
-#else
-    Q_UNUSED(widget);
-    Q_UNUSED(app_id);
-#endif
-}
-
 
 wl_surface* wayland_surface_for_window(QWindow const& window)
 {

@@ -15,7 +15,6 @@
 #include <LibWebView/URL.h>
 #include <LibWebView/Utilities.h>
 #include <UI/Qt/Application.h>
-#include <QCryptographicHash>
 #include <UI/Qt/BrowserWindow.h>
 #include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/HubConnection.h>
@@ -171,7 +170,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         Ladybird::SystemAppearance::the().apply_color_theme(Ladybird::Application::settings().appearance().color_theme);
 
         app->on_open_file = [&](auto const& file_url) {
-            if (auto* window = app->external_link_window_if_any()) {
+            if (auto* window = app->non_private_window_if_any()) {
                 auto& tab = window->new_tab_from_url(file_url, Web::HTML::ActivateTab::Yes, Ladybird::BrowserWindow::TabLocation::end());
                 tab.set_url_is_hidden(false);
                 auto& view = tab.view();
@@ -183,21 +182,17 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
                 window->bring_to_front();
                 return;
             }
-            app->on_new_tab({ file_url });
+            app->new_window({ file_url });
         };
 
         // NB: A request for a regular tab can arrive while a private window is active.
         app->on_new_tab = [&](auto const& urls) {
-            auto* non_private_window = app->external_link_window_if_any();
+            auto* non_private_window = app->non_private_window_if_any();
             if (!non_private_window) {
-                if (auto* restored = app->restore_previous_session(app->configuration_for_new_window())) {
-                    if (!urls.is_empty() && !(urls.size() == 1 && urls.first() == Ladybird::Application::settings().new_tab_page_url()))
-                        app->open_startup_tabs(*restored, urls);
-                } else if (urls.is_empty()) {
+                if (urls.is_empty())
                     app->open_new_window(WebView::IsPrivate::No);
-                } else {
+                else
                     app->new_window(urls);
-                }
                 return;
             }
 
@@ -211,46 +206,22 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
             window.bring_to_front();
         };
 
-        app->on_named_window = [&](String const& name, auto const& urls, ByteString const& activation_token) {
-            app->open_named_window(name, urls, activation_token);
-        };
-
-        app->on_new_window = [&](auto const& urls, WebView::IsPrivate is_private, bool app_window) {
-            if (app_window && urls.size() == 1) {
-                auto serialized = urls.first().serialize();
-                auto digest = QCryptographicHash::hash(QByteArray(serialized.bytes_as_string_view().characters_without_null_termination(), serialized.bytes_as_string_view().length()), QCryptographicHash::Sha256);
-                auto config = app->configuration_for_new_window();
-                config.app_id = "org.derpbird.App." + digest.toHex().left(32);
-                app->new_window(urls, config);
-                return;
-            }
-            if (is_private == WebView::IsPrivate::No && !app->non_private_window_if_any())
-                app->on_new_tab(urls);
-            else if (urls.is_empty())
+        app->on_new_window = [&](auto const& urls, WebView::IsPrivate is_private) {
+            if (urls.is_empty())
                 app->open_new_window(is_private);
             else
                 app->new_window(urls, app->configuration_for_new_window(), Ladybird::BrowserWindow::IsPopupWindow::No, is_private);
         };
 
         auto configuration = app->configuration_for_new_window();
-        auto agent_id = qEnvironmentVariable("DERPBIRD_AGENT_WINDOW");
-        if (browser_options.new_window == WebView::NewWindow::App) {
-            app->on_new_window(browser_options.urls, WebView::IsPrivate::No, true);
-        } else if (browser_options.window_name.has_value()) {
-            // Cold launch with --window <name> opens only that named window without disturbing
-            // any other windows queued for normal session restore.
-            auto startup_urls = browser_options.raw_urls.is_empty() ? Vector<URL::URL> {} : browser_options.urls;
-            if (!app->open_named_window(*browser_options.window_name, startup_urls)) {
-                auto& window = app->new_window(browser_options.urls, configuration);
-                window.setWindowTitle("DerpBird");
-            }
-        } else if (!agent_id.isEmpty()) {
-            app->new_window(browser_options.urls, configuration, Ladybird::BrowserWindow::IsPopupWindow::No, WebView::IsPrivate::No, {}, Ladybird::ShowWindow::Yes, {}, agent_id);
-        } else if (browser_options.new_window == WebView::NewWindow::Private) {
-            app->restore_previous_session(configuration);
+
+        // FIXME: On private launch, defer regular session recovery until the user opens a regular window.
+        auto* restored_window = app->restore_previous_session(configuration);
+
+        if (browser_options.new_window == WebView::NewWindow::Private) {
             app->offer_to_restore_unexpectedly_closed_tabs();
-            app->on_new_window(browser_options.urls, WebView::IsPrivate::Yes, false);
-        } else if (auto* restored_window = app->restore_previous_session(configuration)) {
+            app->on_new_window(browser_options.urls, WebView::IsPrivate::Yes);
+        } else if (restored_window) {
             // A whole restored session replaces the usual startup tab, so only the URLs the user passed open with it.
             // With only pinned tabs restored, the usual startup tabs open after them. A restart passes on the URLs
             // that the browser was started with, which are among the restored tabs already.
@@ -261,7 +232,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
             app->offer_to_restore_unexpectedly_closed_tabs();
         } else {
             auto& window = app->new_window(browser_options.urls, configuration);
-            window.setWindowTitle("DerpBird");
+            window.setWindowTitle(BROWSER_PRODUCT_NAME);
             app->offer_to_restore_unexpectedly_closed_tabs();
         }
     }

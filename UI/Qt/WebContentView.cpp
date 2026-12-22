@@ -60,11 +60,7 @@
 #include <UI/Qt/SystemAppearance.h>
 #include <UI/Qt/Theme.h>
 #include <UI/Qt/WaylandPointerLock.h>
-#ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
-#    include <UI/Qt/DerpBirdWaylandPointerLock.h>
-#endif
 #include <UI/Qt/WebContentView.h>
-#include <UI/Qt/SurfacePixelCoverage.h>
 #include <UI/Qt/WheelInput.h>
 
 #if defined(Q_OS_MACOS)
@@ -168,44 +164,8 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
               .page_host_id = initial_state.id_of_page_host_in_hub,
               .websites_prefer_dark = websites_prefer_dark(),
               .is_tab = initial_state.is_tab,
-              .app_scope = initial_state.app_scope,
           })
 {
-#ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
-    on_set_pointer_lock = [this](bool enabled, bool raw) {
-        if (!enabled) {
-            m_pointer_lock.reset();
-            unsetCursor();
-            return true;
-        }
-        if (!hasFocus() || !isVisible() || !isActiveWindow() || m_pointer_lock)
-            return false;
-        auto* window = this->window()->windowHandle();
-        auto lock = std::make_unique<DerpBirdWaylandPointerLock>();
-        if (!window || !lock->acquire(*window))
-            return false;
-        lock->raw = raw;
-        auto anchor = m_last_click_position;
-        lock->on_motion = [this, anchor, position = QPointF(mapToGlobal(anchor.toPoint()))](QPointF delta) mutable {
-            position += delta;
-            QMouseEvent event { QEvent::MouseMove, anchor, position, Qt::NoButton, QGuiApplication::mouseButtons(), QGuiApplication::keyboardModifiers() };
-            enqueue_native_event(Web::MouseEvent::Type::MouseMove, event);
-        };
-        lock->on_unlock = [this] {
-            // The listener is executing on the lock object. Dispose of it after dispatch returns.
-            QTimer::singleShot(0, this, [this] {
-                if (m_pointer_lock && !m_pointer_lock->active()) {
-                    m_pointer_lock.reset();
-                    unsetCursor();
-                    pointer_lock_lost();
-                }
-            });
-        };
-        m_pointer_lock = std::move(lock);
-        setCursor(Qt::BlankCursor);
-        return true;
-    };
-#endif
 #if defined(LADYBIRD_QT_USE_IOSURFACE_LAYER)
     // The page is shown by a layer that the view's page host puts under this widget's own native view, and Qt paints the
     // widget only while that layer does not show the page (see update_whether_qt_paints_view()).
@@ -235,8 +195,6 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
         if (is_shown_by_page_host())
             m_page_host->update_page_layer_background_color();
     };
-#else
-    on_page_background_color_change = [this](Gfx::Color) { update(); };
 #endif
 
     QObject::connect(qGuiApp, &QGuiApplication::screenRemoved, this, [this](QScreen*) {
@@ -422,7 +380,6 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
         if (!is_page_covered_by_overlay()) {
             schedule_repaint();
         }
-        emit ready_to_paint();
     };
 
     on_cursor_change = [this](auto cursor) {
@@ -434,20 +391,14 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
         update_cursor(cursor);
     };
 
-    on_pointer_lock_change = [this](bool locked, String const& host, bool unadjusted_movement) {
+    on_pointer_lock_change = [this](bool locked, String const& host) {
         if (locked)
-            lock_pointer(qstring_from_ak_string(host), unadjusted_movement);
+            lock_pointer(qstring_from_ak_string(host));
         else
             unlock_pointer();
     };
 
     on_crash_overlay_state_change = [this](bool active) {
-#ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
-        if (active && m_pointer_lock) {
-            m_pointer_lock.reset();
-            unsetCursor();
-        }
-#endif
         if (active)
             close_select_dropdown_after_crash();
         set_crash_overlay_visible(active);
@@ -485,7 +436,6 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
 
     on_enter_tooltip_area = [this](auto const& tooltip) {
         m_tooltip_text = tooltip;
-        m_tooltip_hover_timer.start(600);
     };
 
     on_leave_tooltip_area = [this]() {
@@ -588,25 +538,11 @@ WebContentView::~WebContentView()
 #endif
 }
 
-void WebContentView::prepare_for_window_move()
-{
-    m_compositing_below = nullptr;
-    m_compositing_below_generation = 0;
-#ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
-    if (m_page_host_of_its_own)
-        m_page_host_of_its_own->prepare_for_window_move();
-#endif
-}
-
 void WebContentView::finish_window_move()
 {
     // NB: The dropdown moves to the new top-level window too, because the old one can close and delete it.
     if (m_select_dropdown->parentWidget() != window())
         m_select_dropdown->setParent(window(), m_select_dropdown->windowFlags());
-#ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
-    if (m_page_host_of_its_own && isVisible())
-        m_page_host_of_its_own->finish_window_move();
-#endif
 }
 
 static Web::UIEvents::MouseButton get_button_from_qt_mouse_button(Qt::MouseButton button)
@@ -908,24 +844,6 @@ static bool is_browser_reserved_shortcut(QKeyEvent const& event, QWidget const& 
     auto const modifiers = event.modifiers() & (Qt::ControlModifier | Qt::ShiftModifier | Qt::AltModifier | Qt::MetaModifier);
     auto const key = event.key();
 
-    // Reload belongs to the browser even while a content input has focus.
-    // Re-dispatching a renderer key event to the parent does not re-run Qt's
-    // shortcut matching, so reserve every chord registered by Menu.cpp.
-    if ((modifiers == Qt::ControlModifier && key == Qt::Key_R)
-        || (modifiers == Qt::NoModifier && key == Qt::Key_F5)
-        || (modifiers == (Qt::ControlModifier | Qt::ShiftModifier) && key == Qt::Key_R))
-        return true;
-#if defined(AK_OS_MACOS)
-    if (modifiers == (Qt::ControlModifier | Qt::AltModifier) && key == Qt::Key_R)
-        return true;
-#else
-    if (modifiers == Qt::ControlModifier && key == Qt::Key_F5)
-        return true;
-#endif
-
-    if (modifiers == Qt::ControlModifier && (key == Qt::Key_H || key == Qt::Key_D))
-        return true;
-
     if (modifiers == Qt::ControlModifier && key == Qt::Key_T)
         return true;
     if (modifiers == (Qt::ControlModifier | Qt::ShiftModifier) && key == Qt::Key_T)
@@ -1086,7 +1004,6 @@ void WebContentView::leaveEvent(QEvent* event)
 
 void WebContentView::handle_pointer_leave()
 {
-    flush_pending_mouse_move();
     if (m_compositor_layer_picker.has_value()) {
         m_compositor_layer_picker->on_leave();
         return;
@@ -1103,15 +1020,8 @@ void WebContentView::handle_pointer_leave()
 
 void WebContentView::cancel_mouse_press()
 {
-    flush_pending_mouse_move();
     static QMouseEvent mouse_event { QEvent::Type::MouseButtonRelease, {}, {}, Qt::MouseButton::NoButton, Qt::MouseButton::NoButton, Qt::KeyboardModifier::NoModifier };
     enqueue_native_event(Web::MouseEvent::Type::MouseCancel, mouse_event);
-}
-
-void WebContentView::flush_pending_mouse_move()
-{
-    if (m_pending_mouse_move.has_value())
-        enqueue_input_event(m_pending_mouse_move.release_value());
 }
 
 static bool cursor_can_be_moved()
@@ -1121,7 +1031,7 @@ static bool cursor_can_be_moved()
     return !is_wayland;
 }
 
-void WebContentView::lock_pointer(QString host, bool unadjusted_movement)
+void WebContentView::lock_pointer(QString host)
 {
     if (pointer_is_locked())
         return;
@@ -1146,7 +1056,7 @@ void WebContentView::lock_pointer(QString host, bool unadjusted_movement)
 
     if (auto* window = this->window()->windowHandle()) {
         m_wayland_pointer_lock = WaylandPointerLock::create(
-            *window, unadjusted_movement,
+            *window,
             [this] { did_capture_pointer(); },
             [this](double dx, double dy) { send_locked_pointer_move({ dx, dy }); },
             [this] {
@@ -1159,7 +1069,7 @@ void WebContentView::lock_pointer(QString host, bool unadjusted_movement)
             });
     }
     // NB: A Wayland compositor that cannot lock the pointer leaves nothing to keep it in the view.
-    if (!m_wayland_pointer_lock && (unadjusted_movement || !cursor_can_be_moved())) {
+    if (!m_wayland_pointer_lock && !cursor_can_be_moved()) {
         give_up_pointer_lock();
         return;
     }
@@ -1322,8 +1232,7 @@ void WebContentView::mouseMoveEvent(QMouseEvent* event)
     }
 
     hide_tooltip();
-    if (m_tooltip_text.has_value())
-        m_tooltip_hover_timer.start(600);
+    m_tooltip_hover_timer.start(600);
 
     enqueue_native_event(Web::MouseEvent::Type::MouseMove, *event);
     WebContentViewBase::mouseMoveEvent(event);
@@ -1331,7 +1240,6 @@ void WebContentView::mouseMoveEvent(QMouseEvent* event)
 
 void WebContentView::mousePressEvent(QMouseEvent* event)
 {
-    flush_pending_mouse_move();
     if (m_compositor_layer_picker.has_value()) {
         if (event->button() == Qt::MouseButton::LeftButton) {
             auto position = node_picker_position_for(*event);
@@ -1376,7 +1284,6 @@ void WebContentView::mousePressEvent(QMouseEvent* event)
 
 void WebContentView::mouseReleaseEvent(QMouseEvent* event)
 {
-    flush_pending_mouse_move();
     if (m_swallows_mouse_release_after_compositor_layer_pick) {
         m_swallows_mouse_release_after_compositor_layer_pick = false;
         event->accept();
@@ -1393,7 +1300,6 @@ void WebContentView::mouseReleaseEvent(QMouseEvent* event)
 
 void WebContentView::wheelEvent(QWheelEvent* event)
 {
-    flush_pending_mouse_move();
     if (is_node_picker_active()) {
         event->accept();
         return;
@@ -1479,7 +1385,6 @@ void WebContentView::dragLeaveEvent(QDragLeaveEvent*)
     Web::DragEvent event {};
     event.type = Web::DragEvent::Type::DragEnd;
 
-    flush_pending_mouse_move();
     enqueue_input_event(AK::move(event));
 }
 
@@ -1596,10 +1501,6 @@ bool WebContentView::is_shown_by_page_host() const
 
 void WebContentView::show_in_page_host_of_its_own()
 {
-    if (m_page_host_of_its_own && m_page_host == m_page_host_of_its_own.ptr()) {
-        m_page_host_of_its_own->show_view(this);
-        return;
-    }
     m_page_host_of_its_own = make<PageHost>(*this);
     m_page_host_of_its_own->add_view(*this);
     m_page_host_of_its_own->show_view(this);
@@ -1617,10 +1518,6 @@ void WebContentView::did_change_whether_page_host_shows_view()
 
 void WebContentView::did_accept_presented_backing_store(i32, Gfx::IntRect damage_rect)
 {
-#ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
-    QRect damage(damage_rect.x(), damage_rect.y(), damage_rect.width(), damage_rect.height());
-    m_pending_wayland_damage = m_pending_wayland_damage.value_or(QRect()).united(damage);
-#endif
     (void)damage_rect;
 }
 
@@ -1651,11 +1548,11 @@ void WebContentView::paintEvent(QPaintEvent*)
     }
 
     if (bitmap) {
-        QImage q_image(bitmap->scanline_u8(0), bitmap->width(), bitmap->height(), bitmap->pitch(), QImage::Format_ARGB32_Premultiplied);
+        QImage q_image(bitmap->scanline_u8(0), bitmap->width(), bitmap->height(), bitmap->pitch(), QImage::Format_RGB32);
         QRect source_rect(0, 0, bitmap_size.width(), bitmap_size.height());
 
         auto background_color = page_background_color();
-        auto fallback_color = QColor(background_color.red(), background_color.green(), background_color.blue(), background_color.alpha());
+        auto fallback_color = QColor(background_color.red(), background_color.green(), background_color.blue());
 
         if (scales_frames_to_fit() && !bitmap_size.is_empty()) {
             auto destination = rect_fitting_frame(bitmap_size, m_viewport_size);
@@ -1682,11 +1579,10 @@ void WebContentView::paintEvent(QPaintEvent*)
 #    ifdef LADYBIRD_QT_USE_VULKAN_WINDOW
     // NB: Filling the part of the widget under the page's window would only touch memory that nobody sees. During a
     //     resize, that is most of a window-sized buffer at every step.
-    auto device_origin = QPointF(mapTo(window(), QPoint { 0, 0 })) * device_pixel_ratio();
-    background -= fully_covered_surface_pixels(rect_covered_by_page_window(), device_origin);
+    background -= rect_covered_by_page_window();
 #    endif
     for (auto const& rect : background)
-        painter.fillRect(rect, QColor(background_color.red(), background_color.green(), background_color.blue(), background_color.alpha()));
+        painter.fillRect(rect, QColor(background_color.red(), background_color.green(), background_color.blue()));
 }
 #endif
 
@@ -1743,7 +1639,7 @@ QImage WebContentView::visible_snapshot() const
             return {};
         ScopeGuard unlock_surface = [&] { surface.unlock_read_only(); };
 #endif
-        QImage image(bitmap->scanline_u8(0), bitmap->width(), bitmap->height(), bitmap->pitch(), QImage::Format_ARGB32_Premultiplied);
+        QImage image(bitmap->scanline_u8(0), bitmap->width(), bitmap->height(), bitmap->pitch(), QImage::Format_RGB32);
         return image.copy(0, 0, width, height);
     }
 
@@ -2251,7 +2147,7 @@ class FloatingSurfaceWatcher final : public QObject {
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    FloatingSurfaceWatcher(QWidget& surface, Function<void(bool)> on_shown_or_hidden)
+    FloatingSurfaceWatcher(QWidget& surface, Function<void()> on_shown_or_hidden)
         : QObject(&surface)
         , m_on_shown_or_hidden(AK::move(on_shown_or_hidden))
     {
@@ -2262,13 +2158,11 @@ private:
     virtual bool eventFilter(QObject*, QEvent* event) override
     {
         if (event->type() == QEvent::Show || event->type() == QEvent::Hide)
-            m_on_shown_or_hidden(true);
-        else if (event->type() == QEvent::Paint || event->type() == QEvent::Move || event->type() == QEvent::Resize || event->type() == QEvent::DynamicPropertyChange)
-            m_on_shown_or_hidden(false);
+            m_on_shown_or_hidden();
         return false;
     }
 
-    Function<void(bool)> m_on_shown_or_hidden;
+    Function<void()> m_on_shown_or_hidden;
 };
 
 }
@@ -2277,16 +2171,15 @@ void WebContentView::add_floating_surface(QWidget& surface, FloatingSurfaceStay 
 {
     if (any_of(m_floating_surfaces, [&](auto const& floating) { return floating.surface == &surface; }))
         return;
-    auto* watcher = new FloatingSurfaceWatcher(surface, [self = QPointer(this)](bool visibility_changed) {
-        if (!self || self->m_rendering_floating_surfaces) return;
-        if (self->can_composite_floating_surfaces()) self->schedule_floating_surface_update();
-        else if (visibility_changed) self->schedule_repaint();
+    auto* watcher = new FloatingSurfaceWatcher(surface, [view = QPointer { this }] {
+        if (view)
+            view->schedule_repaint();
     });
     m_floating_surfaces.append({ .surface = &surface, .watcher = watcher, .stay = stay });
 
     // A surface that already shows gets no event of being shown over this view.
     if (surface.isVisible())
-        can_composite_floating_surfaces() ? schedule_floating_surface_update() : schedule_repaint();
+        schedule_repaint();
 }
 
 void WebContentView::remove_floating_surface(QWidget& surface)
@@ -2298,22 +2191,7 @@ void WebContentView::remove_floating_surface(QWidget& surface)
         return true;
     });
     if (removed)
-        can_composite_floating_surfaces() ? schedule_floating_surface_update() : schedule_repaint();
-}
-
-void WebContentView::schedule_floating_surface_update()
-{
-    if (m_floating_surface_update_queued || m_rendering_floating_surfaces) return;
-    m_floating_surface_update_queued = true;
-    QTimer::singleShot(0, this, [this] {
-        m_floating_surface_update_queued = false;
-        if (!can_composite_floating_surfaces()) return;
-        if (!update_floating_surface_overlay()) {
-            warnln("Unable to composite floating UI above the page; falling back to Qt painting");
-            m_floating_surface_overlay_failed = true;
-            schedule_repaint();
-        }
-    });
+        schedule_repaint();
 }
 
 void WebContentView::set_suggestions_over_page(bool suggestions_over_page)
@@ -2326,7 +2204,7 @@ void WebContentView::set_suggestions_over_page(bool suggestions_over_page)
 
 bool WebContentView::has_floating_surface_over_page() const
 {
-    return m_suggestions_over_page || (!can_composite_floating_surfaces() && any_of(m_floating_surfaces, [](auto const& floating) { return floating.surface && floating.surface->isVisible(); }));
+    return m_suggestions_over_page || any_of(m_floating_surfaces, [](auto const& floating) { return floating.surface && floating.surface->isVisible(); });
 }
 
 // Qt paints the page itself while something covers it, which is fastest from CPU memory. Switching costs the page all
@@ -2334,9 +2212,9 @@ bool WebContentView::has_floating_surface_over_page() const
 // frames back from GPU memory meanwhile.
 bool WebContentView::presents_from_cpu_memory_while_covered() const
 {
-    return is_page_covered_by_overlay() || (!can_composite_floating_surfaces() && any_of(m_floating_surfaces, [](auto const& floating) {
+    return is_page_covered_by_overlay() || any_of(m_floating_surfaces, [](auto const& floating) {
         return floating.stay == FloatingSurfaceStay::UntilDismissed && floating.surface && floating.surface->isVisible();
-    }));
+    });
 }
 
 // Overlays are painted by Qt, underneath whatever presents the page on some platforms, which has to step aside for them.
@@ -2484,9 +2362,6 @@ void WebContentView::set_page_cover_color(Optional<QColor> cover_color)
 }
 
 #ifndef LADYBIRD_HAS_WAYLAND_GPU_QUERY
-bool WebContentView::can_composite_floating_surfaces() const { return false; }
-bool WebContentView::update_floating_surface_overlay() { return false; }
-
 bool WebContentView::show_image_over_page(QImage const&, QPoint)
 {
     return false;
@@ -2495,55 +2370,7 @@ bool WebContentView::show_image_over_page(QImage const&, QPoint)
 void WebContentView::hide_image_over_page()
 {
 }
-
 #endif
-
-void WebContentView::set_transparent_background(bool transparent)
-{
-    RemoteView::set_transparent_background(transparent);
-    setAttribute(Qt::WA_OpaquePaintEvent, !transparent);
-    schedule_repaint();
-}
-
-void WebContentView::set_compositing_above(WebContentView* view)
-{
-    u64 generation = 0;
-#ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
-    if (view && view->is_shown_by_page_host() && view->page_host()->is_wayland_surface_showing())
-        generation = view->page_host()->wayland_subsurface_generation();
-#endif
-    if (m_compositing_below == view && m_compositing_below_generation == generation)
-        return;
-    m_compositing_below = view;
-    m_compositing_below_generation = generation;
-#ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
-    if (is_shown_by_page_host()) {
-        m_page_host->update_compositing_order();
-        return;
-    }
-#endif
-    update();
-}
-
-Optional<Gfx::IntSize> WebContentView::rendered_frame_size() const
-{
-    auto paintable = current_paintable();
-    if (!paintable.has_value() || paintable->bitmap_size.is_empty())
-        return {};
-    return paintable->bitmap_size;
-}
-
-bool WebContentView::has_ready_frame_for_presentation() const
-{
-    auto paintable = current_paintable();
-    if (!paintable.has_value() || !paintable->shared_image_buffer || paintable->bitmap_size.is_empty())
-        return false;
-#ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
-    if (is_shown_by_page_host())
-        return m_page_host->has_ready_frame_for_presentation(*this, *paintable->shared_image_buffer);
-#endif
-    return true;
-}
 
 void WebContentView::set_bookmarks_bar_overlay_height([[maybe_unused]] int height)
 {
@@ -2581,8 +2408,8 @@ void WebContentView::did_open_view()
 
 void WebContentView::update_viewport_size()
 {
-    auto scaled_width = static_cast<int>(ceil(width() * device_pixel_ratio()));
-    auto scaled_height = static_cast<int>(ceil(height() * device_pixel_ratio()));
+    auto scaled_width = int(width() * device_pixel_ratio());
+    auto scaled_height = int(height() * device_pixel_ratio());
     Gfx::IntRect rect(0, 0, scaled_width, scaled_height);
 
     set_viewport_rect(rect);
@@ -2591,31 +2418,12 @@ void WebContentView::update_viewport_size()
 void WebContentView::update_zoom()
 {
     update_viewport_size();
-    emit zoom_level_changed();
-}
-
-void WebContentView::set_system_visibility_state(Web::HTML::VisibilityState state)
-{
-    m_requested_visibility = state;
-    update_window_visibility();
-}
-
-void WebContentView::update_window_visibility()
-{
-    auto* top = window();
-    auto* handle = top->windowHandle();
-    static bool const wayland = QGuiApplication::platformName().startsWith("wayland");
-    auto hidden = top->isMinimized() || (wayland && (!handle || !handle->isExposed()));
-    RemoteView::set_system_visibility_state(hidden ? Web::HTML::VisibilityState::Hidden : m_requested_visibility);
 }
 
 void WebContentView::showEvent(QShowEvent* event)
 {
     WebContentViewBase::showEvent(event);
-    if (event->spontaneous())
-        update_window_visibility();
-    else
-        set_system_visibility_state(Web::HTML::VisibilityState::Visible);
+    set_system_visibility_state(Web::HTML::VisibilityState::Visible);
 #if defined(AK_OS_WINDOWS)
     take_touchpad_gestures_in_window_of(*this);
 #endif
@@ -2650,10 +2458,7 @@ void WebContentView::hideEvent(QHideEvent* event)
     if (m_data_list_popup)
         m_data_list_popup->dismiss();
     WebContentViewBase::hideEvent(event);
-    if (event->spontaneous())
-        update_window_visibility();
-    else
-        set_system_visibility_state(Web::HTML::VisibilityState::Hidden);
+    set_system_visibility_state(Web::HTML::VisibilityState::Hidden);
 
     // NB: A hidden view lets go of the pointer it has locked first, so the leave below goes to the page as one of a
     //     pointer that is no longer locked, which the page does not drop.
@@ -2678,50 +2483,14 @@ void WebContentView::hideEvent(QHideEvent* event)
 #endif
 }
 
-static Core::AnonymousBuffer load_cached_system_theme(bool dark_theme)
-{
-    static Optional<Gfx::SystemTheme> cached_dark;
-    static Optional<Gfx::SystemTheme> cached_default;
-
-    auto load_one = [](StringView name, Optional<Gfx::SystemTheme>& slot) {
-        if (slot.has_value())
-            return;
-        auto uri = String::formatted("resource://themes/{}.ini", name);
-        if (uri.is_error())
-            return;
-        auto resource = Core::Resource::load_from_uri(uri.release_value());
-        if (resource.is_error())
-            return;
-        auto buffer = Gfx::load_system_theme(resource.value()->filesystem_path().to_byte_string());
-        if (buffer.is_error())
-            return;
-        slot = *buffer.value().data<Gfx::SystemTheme>();
-    };
-
-    // Warm both themes once at startup so opening a tab never hits disk (e.g. during a live package upgrade).
-    load_one("Dark"sv, cached_dark);
-    load_one("Default"sv, cached_default);
-
-    auto& selected = dark_theme ? cached_dark : cached_default;
-    auto buffer_or_error = Core::AnonymousBuffer::create_with_size(sizeof(Gfx::SystemTheme));
-    if (buffer_or_error.is_error()) {
-        warnln("WebContentView: Failed to allocate system theme buffer: {}", buffer_or_error.error());
-        return {};
-    }
-    auto buffer = buffer_or_error.release_value();
-    if (selected.has_value())
-        *buffer.data<Gfx::SystemTheme>() = *selected;
-    return buffer;
-}
-
 static Core::AnonymousBuffer make_system_theme_from_qt_palette(QWidget& widget, WebContentView::PaletteMode mode)
 {
     auto qt_palette = widget.palette();
     auto dark = websites_prefer_dark();
 
-    auto theme = load_cached_system_theme(mode == WebContentView::PaletteMode::Dark || dark);
-    if (!theme.is_valid())
-        return theme;
+    auto theme_file = mode == WebContentView::PaletteMode::Dark || dark ? "Dark"sv : "Default"sv;
+    auto theme_ini = MUST(Core::Resource::load_from_uri(MUST(String::formatted("resource://themes/{}.ini", theme_file))));
+    auto theme = Gfx::load_system_theme(theme_ini->filesystem_path().to_byte_string()).release_value_but_fixme_should_propagate_errors();
 
     auto palette_impl = Gfx::PaletteImpl::create_with_anonymous_buffer(theme);
     auto palette = Gfx::Palette(move(palette_impl));
@@ -2798,8 +2567,7 @@ void WebContentView::update_palette(PaletteMode mode)
 
     // NB: Every page hosting documents of this tab takes the palette, including the pages of out-of-process iframes.
     //     Their prefers-color-scheme and system colors resolve against it.
-    if (auto theme = make_system_theme_from_qt_palette(*this, mode); theme.is_valid())
-        update_system_theme(AK::move(theme));
+    update_system_theme(make_system_theme_from_qt_palette(*this, mode));
     update_interface_color_scheme();
 }
 
@@ -3334,10 +3102,6 @@ static QCursor make_zoom_cursor(bool zoom_in, qreal device_pixel_ratio)
 
 void WebContentView::update_cursor(Gfx::Cursor cursor)
 {
-#ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
-    if (m_pointer_lock)
-        return;
-#endif
     cursor.visit([this](Gfx::StandardCursor standard_cursor) {
         switch (standard_cursor) {
         case Gfx::StandardCursor::Hidden:
@@ -3473,29 +3237,7 @@ QPoint WebContentView::map_point_to_global_position(Gfx::IntPoint position) cons
 
 void WebContentView::did_request_context_menu(WebView::ContextMenuRequest const& request)
 {
-    auto const& document_url = url();
-    if (document_url.scheme() == "about"sv && document_url != URL::about_blank() && document_url != URL::about_srcdoc())
-        return;
-
     auto& menu = create_context_menu(*this, request);
-    auto clicked_document = derpbird_context_document();
-    auto commands = Application::the().derpbird_script_commands(*this, clicked_document);
-    if (!commands.is_empty()) {
-        menu.addSeparator();
-        auto* scripts = menu.addMenu(QString::fromUtf8("Пользовательские скрипты"));
-        for (auto const& value : commands.values()) {
-            auto const& command = value.as_object();
-            auto id = command.get_string("id"sv).value();
-            auto label = MUST(String::formatted("{} — {}", command.get_string("script"sv).value(), command.get_string("label"sv).value()));
-            auto* action = scripts->addAction(qstring_from_ak_string(label));
-            action->setToolTip(qstring_from_ak_string(command.get_string("title"sv).value_or(String {})));
-            QObject::connect(action, &QAction::triggered, this, [this, id = AK::move(id), clicked_document] {
-                JsonObject event; event.set("button"sv, 0); event.set("keyboard"sv, false);
-                auto result = Application::the().invoke_derpbird_script_command(*this, id, event, clicked_document);
-                if (result.is_error()) warnln("Userscript menu command: {}", result.error());
-            });
-        }
-    }
     execute_context_menu_later(m_context_menu, menu, map_point_to_global_position(request.widget_position));
 }
 
@@ -3616,7 +3358,6 @@ bool WebContentView::handle_native_gesture_event(QNativeGestureEvent const& even
         pinch_event.continues_gesture = m_native_gesture_state == NativeGestureState::Zooming;
         if (m_native_gesture_state == NativeGestureState::Began)
             m_native_gesture_state = NativeGestureState::Zooming;
-        flush_pending_mouse_move();
         enqueue_input_event(AK::move(pinch_event));
         return true;
     }
@@ -3669,26 +3410,10 @@ void WebContentView::enqueue_native_event(Web::MouseEvent::Type type, QSinglePoi
     }
 
     Web::MouseEvent mouse_event { type, position, screen_position.to_type<Web::DevicePixels>(), button, buttons, modifiers, wheel_delta_x, wheel_delta_y, wheel_tick_120ths_x, wheel_tick_120ths_y, wheel_delta_precision, scroll_gesture_phase, m_click_count, AK::move(browser_data) };
-    if (pointer_is_locked()) {
-        flush_pending_mouse_move();
+    if (pointer_is_locked())
         enqueue_locked_pointer_event(AK::move(mouse_event), {});
-        return;
-    }
-    if (type != Web::MouseEvent::Type::MouseMove) {
-        flush_pending_mouse_move();
+    else
         enqueue_input_event(AK::move(mouse_event));
-        return;
-    }
-    if (m_pending_mouse_move.has_value() && (m_pending_mouse_move->buttons != buttons || m_pending_mouse_move->modifiers != modifiers))
-        flush_pending_mouse_move();
-    m_pending_mouse_move = AK::move(mouse_event);
-    if (!m_mouse_move_flush_scheduled) {
-        m_mouse_move_flush_scheduled = true;
-        QTimer::singleShot(0, this, [this] {
-            m_mouse_move_flush_scheduled = false;
-            flush_pending_mouse_move();
-        });
-    }
 }
 
 struct DragData : Web::BrowserInputData {
@@ -3702,7 +3427,6 @@ struct DragData : Web::BrowserInputData {
 
 void WebContentView::enqueue_native_event(Web::DragEvent::Type type, QDropEvent const& event)
 {
-    flush_pending_mouse_move();
     Web::DevicePixelPoint position = { event.position().x() * device_pixel_ratio(), event.position().y() * device_pixel_ratio() };
 
     auto global_position = mapToGlobal(event.position());
@@ -3803,7 +3527,6 @@ String extension_digit_shortcut(QKeyEvent const& event)
 
 void WebContentView::enqueue_native_event(Web::KeyEvent::Type type, QKeyEvent const& event)
 {
-    flush_pending_mouse_move();
     auto keycode = get_keycode_from_qt_key_event(event);
     auto modifiers = get_modifiers_from_qt_key_event(event);
 

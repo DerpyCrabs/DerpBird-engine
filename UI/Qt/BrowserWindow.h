@@ -50,7 +50,6 @@ class TabBarButton;
 class WebContentView;
 class BrowserWindow;
 class DevToolsBanner;
-class DerpBirdChrome;
 
 // Whether a press of the left button at the position, on the widget itself, moves the widget's window.
 bool left_press_moves_window(QWidget const&, QPoint);
@@ -182,12 +181,8 @@ public:
         int m_index { 0 };
     };
 
-    BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow is_popup_window = IsPopupWindow::No, WebView::IsPrivate = WebView::IsPrivate::No, Optional<u64> hub_view_id = {}, Optional<SessionWindowId> restored_session_window_id = {}, QString agent_id = {}, QString app_id = {});
-    Optional<URL::URL> const& app_scope() const { return m_app_scope; }
-    bool is_app_window() const { return !m_app_id.isEmpty(); }
+    BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow is_popup_window = IsPopupWindow::No, WebView::IsPrivate = WebView::IsPrivate::No, Optional<u64> hub_view_id = {}, Optional<SessionWindowId> restored_session_window_id = {});
     virtual ~BrowserWindow() override;
-
-    DerpBirdChrome* derpbird_chrome() const { return m_derpbird_chrome; }
 
     WebContentView& view() const { return m_current_tab->view(); }
     WebView::IsPrivate is_private() const { return m_is_private; }
@@ -195,9 +190,6 @@ public:
     Optional<WebView::HistoryEntry> history_entry_for_url(URL::URL const&) const;
     QIcon favicon_for_unloaded_tab(URL::URL const&, Optional<WebView::HistoryEntry> const&) const;
     Optional<SessionWindowId> session_window_id() const { return m_session_window_id; }
-    Optional<String> window_name() const;
-    ErrorOr<void> set_window_name(Optional<String> name);
-    void apply_window_identity();
 
     int tab_count() { return m_tabs_container->count(); }
     int tab_index(Tab*);
@@ -228,7 +220,7 @@ public:
     void unpin_tab(Tab&);
     void activate_first_unpinned_tab();
 
-    Tab& create_new_tab(Web::HTML::ActivateTab activate_tab, TabLocation, bool empty_start_page = false, Optional<SessionStore::ReopenedTab> = {});
+    Tab& create_new_tab(Web::HTML::ActivateTab activate_tab, TabLocation, Optional<SessionStore::ReopenedTab> = {});
     // A tab opened in the background waits to load until it's selected, or until the background tab loader gets to it.
     Tab& create_deferred_tab(Variant<URL::URL, Web::HTML::PreparedNavigationDescriptor> first_load, TabLocation);
     void duplicate_tab(Tab&, Web::HTML::ActivateTab = Web::HTML::ActivateTab::Yes, Optional<i32> history_step = {});
@@ -236,7 +228,6 @@ public:
     void update_tab_audio_button(Tab&);
     // Opens a window's restored tabs, keeping the session rows the store re-adopted for them.
     void restore_tabs(Vector<RestoredSessionTab> const&, i64 active_tab_index);
-    void did_commit_navigation(Tab&);
     Tab* current_tab() const { return m_current_tab; }
 
     enum class PageCardSlot : u8 {
@@ -249,7 +240,7 @@ public:
     Tab* activate_tab_with_url(URL::URL const&, URL::ExcludeFragment);
     virtual void request_close_preflight(Function<void(bool approved)> on_complete) override;
     // Brings the window forward for a page's beforeunload prompt during an application-wide close check.
-    bool raise_for_close_prompt(Tab&);
+    void raise_for_close_prompt();
     // The tab showing this view, if it's one of this window's.
     Tab* tab_for_view(RemoteView const&) const;
     Tab& create_new_tab(Web::HTML::ActivateTab, Optional<u64> hub_view_id);
@@ -264,7 +255,7 @@ public:
     Optional<QString> pointer_lock_host() const;
 
     LadybirdButton& ladybird_button() const { return m_tabs_container->ladybird_button(); }
-    bool has_chrome_in_titlebar() const;
+    static bool has_chrome_in_titlebar();
     void window_control_buttons_changed();
 
     void show_window_context_menu(QPoint global_position);
@@ -345,7 +336,6 @@ public:
     }
 
 private:
-    DerpBirdChrome* m_derpbird_chrome { nullptr };
     void update_pointer_lock_toast();
     bool close_tab(int index, SessionStore::KeepForReopening);
     virtual bool event(QEvent*) override;
@@ -362,14 +352,13 @@ private:
     virtual void config_variable_changed(WebView::ConfigVariableID) override;
 
     Tab& create_restored_tab(RestoredSessionTab const&, int index, bool defer);
-    Tab& insert_new_tab(Tab&, Web::HTML::ActivateTab, TabLocation, Optional<SessionStore::ReopenedTab>, bool empty_start_page = false);
+    Tab& insert_new_tab(Tab&, Web::HTML::ActivateTab, TabLocation, Optional<SessionStore::ReopenedTab>);
     void initialize_tab(Tab*, Optional<SessionStore::ReopenedTab> = {});
     void initialize_tab_view(Tab*);
     void uninitialize_tab(Tab*);
     void update_window_title(QString const&);
     void register_window_with_session_store();
     void sync_session_tab_order();
-    WindowCloseCoordinator::Preflight close_check_for_tab(QPointer<Tab>);
     // Sends the Hub a complete report of the window, as each change of its tabs, its state or its focus does, with the
     // view of the tab that the user moved, if a move made the report.
     void report_window_to_hub(Optional<u64> moved_view_id = {});
@@ -415,7 +404,7 @@ private:
     void update_menu_bar_window_control_icons();
 
     void update_window_decoration_state();
-    bool uses_client_side_decorations() const;
+    static bool uses_client_side_decorations();
     void toggle_window_maximized();
     bool start_window_move();
     void set_always_on_top(bool);
@@ -432,7 +421,6 @@ private:
     Vector<QShortcut*> m_extension_shortcuts;
     HashTable<String> m_extension_digit_shortcuts;
     Tab* m_current_tab { nullptr };
-    QPointer<Tab> m_tab_to_activate_on_commit;
 
     struct SidebarLayout {
         bool vertical_tabs_enabled { false };
@@ -463,8 +451,6 @@ private:
     QAction* m_always_on_top_action { nullptr };
     QActionGroup* m_tab_layout_actions { nullptr };
 
-    QString m_app_id;
-    Optional<URL::URL> m_app_scope;
     IsPopupWindow m_is_popup_window { IsPopupWindow::No };
 
     Optional<SessionWindowId> m_session_window_id;
@@ -484,10 +470,7 @@ private:
     Vector<QPointer<Tab>> m_window_close_approved_tabs;
     WindowCloseCoordinator m_window_close_coordinator;
     Function<void(bool approved)> m_window_close_preflight_on_complete;
-    u64 m_window_close_check_id { 0 };
-    bool m_window_close_current_document_changed { false };
     bool m_window_close_approved { false };
-    bool m_window_close_accepted { false };
 
     ExclusiveAccessToast* m_toast { nullptr };
     FullscreenMode* m_fullscreen_mode { nullptr };

@@ -25,7 +25,6 @@
 #include <LibWebView/TabPerformanceStats.h>
 #include <UI/Qt/FindInPageWidget.h>
 #include <UI/Qt/LocationEdit.h>
-#include <UI/Qt/PermissionPromptPopover.h>
 #include <UI/Qt/SessionStore.h>
 #include <UI/Qt/WebContentView.h>
 
@@ -39,7 +38,6 @@
 #include <QWidget>
 
 class QAction;
-class QFileDialog;
 class QTimer;
 class QVariantAnimation;
 
@@ -48,7 +46,6 @@ namespace Ladybird {
 class BookmarkPopover;
 class BrowserWindow;
 enum class ChromeIcon;
-class DerpBirdDialog;
 class MessagePopover;
 class NotificationBar;
 class PageDialogs;
@@ -94,10 +91,6 @@ public:
     Tab(BrowserWindow* window, Optional<u64> hub_view_id = {});
     Tab(BrowserWindow* window, DeferredTab);
     virtual ~Tab() override;
-    DerpBirdDialog* shell_dialog() const;
-    DerpBirdDialog* page_dialog() const { return m_javascript_dialog.ptr(); }
-    bool has_file_picker() const { return !m_file_picker_dialog.isNull(); }
-    ErrorOr<void> complete_file_picker(QStringList const& paths);
 
     WebContentView& view()
     {
@@ -110,8 +103,6 @@ public:
         return *m_view;
     }
 
-    void set_derpbird_script_parent(Tab* tab) { m_derpbird_script_parent = tab; }
-    Tab* derpbird_script_parent() const { return m_derpbird_script_parent; }
     bool is_loaded() const { return m_view != nullptr; }
     bool is_pointer_over_link() const { return !m_hover_text.isEmpty(); }
     // Builds the tab's view and toolbar, and restores its history, if it hasn't loaded yet.
@@ -129,7 +120,6 @@ public:
     void did_get_real_size() { m_has_had_real_size = true; }
 
     void navigate(URL::URL const&);
-    void restore_navigation(URL::URL const&, Optional<WebView::SessionHistorySnapshot>);
     void load_html(StringView);
 
     void open_file();
@@ -157,7 +147,6 @@ public:
     // A tab in the background whose title changes after it has loaded has news, until it is selected.
     bool needs_attention() const { return m_needs_attention; }
     void clear_attention() { m_needs_attention = false; }
-    void request_attention() { m_needs_attention = true; update_tab_title(); }
     void set_needs_attention(bool needs_attention) { m_needs_attention = needs_attention; }
     QString title() const;
 
@@ -186,7 +175,6 @@ public:
     void set_url_is_hidden(bool url_is_hidden) { m_location_edit->set_url_is_hidden(url_is_hidden); }
 
 public:
-    void show_site_settings_popover();
     void show_private_session_popover();
     void show_bookmark_popover();
     void close_popovers();
@@ -229,6 +217,7 @@ private:
     virtual void tab_settings_changed() override;
     virtual void config_variable_changed(WebView::ConfigVariableID) override;
 
+    void show_site_settings_popover();
     void refresh_site_settings_popover();
     void show_zoom_popover(QAction& zoom_level);
     void show_translation_menu();
@@ -243,7 +232,6 @@ private:
     QImage render_hover_text(QString const&) const;
     void set_loading(bool);
     void update_tab_icon();
-    void update_permission_prompts();
     int tab_index();
     void set_screen_wake_lock_state(Web::ScreenWakeLockState);
 
@@ -256,7 +244,6 @@ private:
     QPointer<QMenu> m_translation_menu;
     QPointer<BookmarkPopover> m_bookmark_popover;
     QPointer<Tab> m_tab_to_activate_on_close;
-    QPointer<Tab> m_derpbird_script_parent;
     QPointer<LocationEdit> m_location_edit;
     WebContentView* m_view { nullptr };
     struct SingleWordSearch {
@@ -300,16 +287,6 @@ private:
 
     PageDialogs* m_page_dialogs { nullptr };
     OwnPtr<PagePrompts> m_page_prompts;
-    OwnPtr<DerpBirdDialog> m_javascript_dialog;
-    OwnPtr<DerpBirdDialog> m_permission_dialog;
-    Function<void(bool)> m_before_unload_completion;
-    QPointer<QFileDialog> m_file_picker_dialog;
-    PermissionPromptQueue m_permission_prompts;
-    bool m_suppress_javascript_dialogs_until_navigation { false };
-    u64 m_javascript_dialogs_shown_by_document { 0 };
-    bool m_javascript_dialogs_blocked_for_document { false };
-    bool m_already_requested_close { false };
-    bool m_preserve_close_retry_state_on_dialog_dismissal { false };
 
     bool m_window_is_closing { false };
     bool m_is_pinned { false };

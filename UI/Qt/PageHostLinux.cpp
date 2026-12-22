@@ -31,16 +31,12 @@
 #include <QByteArrayList>
 #include <QEvent>
 #include <QGuiApplication>
-#include <QPainter>
 #include <QRegion>
 #include <QTimer>
-#include <QVariant>
-#include <QVector>
 #include <QVersionNumber>
 #include <QVulkanInstance>
 #include <QVulkanWindow>
 #include <QWidget>
-#include <QtMath>
 #include <fcntl.h>
 #include <libdrm/drm_fourcc.h>
 #include <sys/stat.h>
@@ -892,7 +888,6 @@ struct PageHost::VulkanWindowRenderer final : public QVulkanWindowRenderer {
         auto* view = m_host.m_shown_view;
         auto paintable = view ? view->current_paintable() : Optional<WebContentView::Paintable> {};
         bool can_render = paintable.has_value()
-            && paintable->shared_image_buffer
             && !paintable->bitmap_size.is_empty()
             && m_renderer.prepare(m_window);
         if (can_render && !m_renderer.can_render(*paintable->shared_image_buffer)) {
@@ -919,7 +914,7 @@ struct PageHost::VulkanWindowRenderer final : public QVulkanWindowRenderer {
                 static_cast<float>(background_color.red()) / 255.0f,
                 static_cast<float>(background_color.green()) / 255.0f,
                 static_cast<float>(background_color.blue()) / 255.0f,
-                static_cast<float>(background_color.alpha()) / 255.0f,
+                1.0f,
             },
         };
         VkClearDepthStencilValue clear_depth_stencil { 1.0f, 0 };
@@ -1092,16 +1087,9 @@ void PageHost::shown_view_changed()
     // An image over the page belongs to the page of the view that was shown.
     if (m_page_surface)
         m_page_surface->hide_overlay();
-    m_last_floating_overlay_image = {};
-    if (m_shown_view)
-        m_shown_view->m_pending_wayland_damage.clear();
 #endif
     update_vulkan_window_mask();
     present_frame_of_shown_view();
-#ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
-    if (m_shown_view && can_composite_floating_surfaces())
-        m_shown_view->schedule_floating_surface_update();
-#endif
 }
 
 // A host that is given another view to show keeps the frame it has on screen until that view has one, for a short
@@ -1133,18 +1121,6 @@ void PageHost::create_vulkan_window()
     m_vulkan_window->setVulkanInstance(instance);
     if (auto const& gpu = presentation_gpu(); gpu.has_value())
         m_vulkan_window->setPhysicalDeviceIndex(gpu->physical_device_index);
-    // A software Vulkan WSI can block Qt's UI thread indefinitely in present
-    // when a Wayland tab surface is unmapped (observed with lavapipe). Use the
-    // existing bitmap presentation path for CPU devices; hardware keeps Vulkan.
-    auto devices = m_vulkan_window->availablePhysicalDevices();
-    auto device_index = presentation_gpu().has_value() ? presentation_gpu()->physical_device_index : 0;
-    if (QGuiApplication::platformName() == "wayland" && device_index >= 0 && device_index < devices.size()
-        && devices[device_index].deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) {
-        warnln("DerpBird: using bitmap presentation for software Vulkan on Wayland");
-        delete m_vulkan_window;
-        m_vulkan_window = nullptr;
-        return;
-    }
     m_vulkan_window->setDeviceExtensions(vulkan_dmabuf_device_extensions());
     // NB: Without this, QVulkanWindow destroys its device every time the window is unexposed, which on Wayland happens
     //     whenever the compositor is late with a frame callback, as it often is during a resize.
@@ -1303,7 +1279,7 @@ void PageHost::destroy_vulkan_window()
 bool PageHost::vulkan_window_can_show_frame_of_shown_view() const
 {
     auto paintable = m_shown_view ? m_shown_view->current_paintable() : Optional<WebContentView::Paintable> {};
-    if (!paintable.has_value() || !paintable->shared_image_buffer)
+    if (!paintable.has_value())
         return false;
 
     return paintable->shared_image_buffer->linux_dmabuf_handle();
@@ -1332,35 +1308,9 @@ void PageHost::present_frame_of_shown_view()
 #ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
     if (m_page_surface) {
         // A hidden view keeps its backing stores, as switching costs the page all of them.
-        if (m_covered_widget->isVisible()) {
+        if (m_covered_widget->isVisible())
             m_shown_view->set_presents_from_cpu_memory(m_shown_view->presents_from_cpu_memory_while_covered());
-            update_page_surface(PageSurfaceContent::MayHaveChanged);
-        } else {
-            if (m_page_surface->is_showing())
-                hide_page_surface();
-            if (!m_page_surface_failed) {
-                auto paintable = m_shown_view->current_paintable();
-                auto const* dmabuf = paintable.has_value() && paintable->shared_image_buffer ? paintable->shared_image_buffer->linux_dmabuf_handle() : nullptr;
-                auto const& gpu = presentation_gpu();
-                if (dmabuf && !paintable->bitmap_size.is_empty()) {
-                    if (auto modifier = wayland_modifier_for_layout(dmabuf->modifier, gpu.has_value() ? gpu->drm_format_modifiers.span() : ReadonlySpan<u64> {}); modifier.has_value()) {
-                        m_page_surface->forget_buffers_except(backing_stores_of_views());
-                        WaylandPageSurface::Frame frame {
-                            .shared_image_buffer = *paintable->shared_image_buffer,
-                            .dmabuf = *dmabuf,
-                            .modifier = *modifier,
-                            .page_id = paintable->page_id,
-                            .bitmap_id = paintable->bitmap_id,
-                            .source = {},
-                            .position = {},
-                            .destination = {},
-                            .is_opaque = !m_shown_view->has_transparent_background(),
-                        };
-                        m_page_surface->prepare_buffer(frame);
-                    }
-                }
-            }
-        }
+        update_page_surface(PageSurfaceContent::MayHaveChanged);
         return;
     }
 #endif
@@ -1557,23 +1507,14 @@ bool PageHost::keeps_backing_store_until_desktop_compositor_releases_it(u64 page
 bool PageHost::create_page_surface()
 {
     m_page_surface = WaylandPageSurface::create();
-    m_last_floating_overlay_image = {};
     if (!m_page_surface)
         return false;
 
     m_page_surface->on_backing_store_released = [](u64, i32) {
         hand_back_backing_stores_that_no_page_surface_holds();
     };
-    m_page_surface->on_deferred_overlay_commit = [this] {
-        if (m_shown_view)
-            m_shown_view->update(QRect(rect_shown_in_window().topLeft(), QSize(1, 1)));
-    };
     m_page_surface->on_ready_to_present = [this] {
-        if (m_covered_widget && m_covered_widget->isVisible()) {
-            present_frame_of_shown_view();
-            if (m_shown_view)
-                emit m_shown_view->ready_to_paint();
-        }
+        present_frame_of_shown_view();
     };
     m_page_surface->on_display_refreshed = [this](auto refresh_time, auto refresh_interval) {
         if (m_shown_view)
@@ -1620,7 +1561,7 @@ void PageHost::browser_window_commits_after_painting_page()
     //     the meantime, which only the browser window's next commit may show.
     if (m_page_surface && m_page_surface->is_synchronized()) {
         QTimer::singleShot(0, this, [this, commit_count = m_page_surface->commit_count()] {
-            if (m_page_surface && commit_count >= m_page_surface->sync_required_commit_count())
+            if (m_page_surface && m_page_surface->commit_count() == commit_count)
                 m_page_surface->set_synchronized(false);
         });
     }
@@ -1633,8 +1574,6 @@ void PageHost::hide_page_surface()
     if (m_page_surface->is_showing())
         m_page_surface->set_synchronized(true);
     m_page_surface->hide();
-    m_page_surface->hide_overlay();
-    m_last_floating_overlay_image = {};
     if (!m_page_surface_rect.isEmpty()) {
         m_page_surface_rect = {};
         have_qt_paint_page();
@@ -1646,7 +1585,7 @@ void PageHost::update_page_surface(PageSurfaceContent content)
     if (keeps_frame_of_view_shown_before())
         return;
     auto paintable = m_shown_view ? m_shown_view->current_paintable() : Optional<WebContentView::Paintable> {};
-    auto const* dmabuf = paintable.has_value() && paintable->shared_image_buffer ? paintable->shared_image_buffer->linux_dmabuf_handle() : nullptr;
+    auto const* dmabuf = paintable.has_value() ? paintable->shared_image_buffer->linux_dmabuf_handle() : nullptr;
     auto* parent = m_covered_widget->window()->windowHandle();
     if (!page_surface_can_show_frames() || !dmabuf || !parent || paintable->bitmap_size.is_empty() || m_shown_view->m_viewport_size.is_empty()) {
         hide_page_surface();
@@ -1670,52 +1609,37 @@ void PageHost::update_page_surface(PageSurfaceContent content)
     // scaled to fit. A frame can be smaller than the widget while it catches up with a resize, and the view paints the
     // rest. Where the frame goes in the widget, in device pixels, and the part of the frame that the page surface shows.
     auto bitmap_size = paintable->bitmap_size;
-    // Wayland subsurface coordinates include the parent window decorations.
-    auto widget_position = position_in_surface_of(*parent, QPoint { 0, 0 });
-    // Round both edges in the parent pixel grid, then make them local to this
-    // buffer. Rounding the width alone loses the phase of a fractional origin
-    // (e.g. a 196-DIP sidebar at 160%) and filters the whole frame.
-    auto device_rect = [&](QRectF logical) {
-        auto origin = QPointF(widget_position) * device_pixel_ratio;
-        auto left = qRound(origin.x() + logical.x() * device_pixel_ratio) - qRound(origin.x());
-        auto top = qRound(origin.y() + logical.y() * device_pixel_ratio) - qRound(origin.y());
-        auto right = qRound(origin.x() + (logical.x() + logical.width()) * device_pixel_ratio) - qRound(origin.x());
-        auto bottom = qRound(origin.y() + (logical.y() + logical.height()) * device_pixel_ratio) - qRound(origin.y());
-        return QRectF(left, top, right - left, bottom - top);
-    };
     QRect frame_rect;
-    QRectF source;
-    QRectF target;
+    QRect source;
+    QRect target;
     if (view.scales_frames_to_fit()) {
         auto fitted = WebContentView::rect_fitting_frame(bitmap_size, viewport_size);
         frame_rect = { fitted.x(), fitted.y(), fitted.width(), fitted.height() };
-        source = QRectF(0, 0, bitmap_size.width(), bitmap_size.height());
+        source = { 0, 0, bitmap_size.width(), bitmap_size.height() };
         target = frame_rect;
     } else {
         // NB: The widget can already be smaller than the viewport the page has, and the compositor doesn't clip the
         //     page surface to the browser window.
         auto widget_size = m_covered_widget->size() * device_pixel_ratio;
         frame_rect = { 0, 0, min(min(bitmap_size.width(), viewport_size.width()), widget_size.width()), min(min(bitmap_size.height(), viewport_size.height()), widget_size.height()) };
+        // NB: Hover-expanded chrome paints in the view over strips of the page, which the page surface would cover.
+        auto left = qRound(view.m_vertical_tab_overlay_left * device_pixel_ratio);
+        auto right = qRound(view.m_vertical_tab_overlay_right * device_pixel_ratio);
+        auto top = qRound(view.m_bookmarks_bar_overlay_height * device_pixel_ratio);
+        source = frame_rect.intersected({ left, top, widget_size.width() - left - right, widget_size.height() - top });
+        // NB: Qt clips the widget to the widgets it is in, such as while the page slides along with a toggling sidebar,
+        //     but the compositor clips the page surface to nothing.
         auto shown = rect_shown_in_window();
-        auto exact_source = device_rect(shown);
-        source = exact_source.intersected(QRectF(0, 0, bitmap_size.width(), bitmap_size.height()));
-        auto logical_insets = QRectF(view.m_vertical_tab_overlay_left, view.m_bookmarks_bar_overlay_height,
-            m_covered_widget->width() - view.m_vertical_tab_overlay_left - view.m_vertical_tab_overlay_right,
-            m_covered_widget->height() - view.m_bookmarks_bar_overlay_height);
-        source &= device_rect(logical_insets);
+        source &= QRect { qRound(shown.x() * device_pixel_ratio), qRound(shown.y() * device_pixel_ratio), qRound(shown.width() * device_pixel_ratio), qRound(shown.height() * device_pixel_ratio) };
         target = source;
     }
 
-    auto rect = m_page_surface->surface_rect(*parent, widget_position, target.toRect());
+    auto widget_position = position_in_surface_of(*parent, QPoint { 0, 0 });
+    auto rect = m_page_surface->surface_rect(*parent, widget_position, target);
     if (!rect.has_value()) {
         give_up_on_page_surface();
         return;
     }
-    auto* below = view.m_compositing_below.data();
-    auto* below_host = (below && below->is_shown_by_page_host()) ? below->page_host() : nullptr;
-    bool below_is_sibling = below_host && below_host != this && below_host->m_page_surface
-        && below_host->m_page_surface->is_showing()
-        && below_host->m_page_surface->is_attached_to_window(*parent);
     WaylandPageSurface::Frame frame {
         .shared_image_buffer = *paintable->shared_image_buffer,
         .dmabuf = *dmabuf,
@@ -1725,11 +1649,7 @@ void PageHost::update_page_surface(PageSurfaceContent content)
         .source = source,
         .position = rect->topLeft(),
         .destination = rect->size(),
-        .has_new_content = content == PageSurfaceContent::MayHaveChanged || view.m_pending_wayland_damage.has_value(),
-        .damage_rect = view.m_pending_wayland_damage,
-        .is_opaque = !view.has_transparent_background(),
-        .above = below_is_sibling ? below_host->m_page_surface->top_surface() : nullptr,
-        .above_generation = below_is_sibling ? below_host->m_page_surface->subsurface_generation() : 0,
+        .has_new_content = content == PageSurfaceContent::MayHaveChanged,
     };
 
     // NB: The layout of the browser window changes on screen when it commits next, and so does the position of the page
@@ -1737,16 +1657,10 @@ void PageHost::update_page_surface(PageSurfaceContent content)
     //     shrinking window, which would otherwise show before the window has shrunk.
     // NB: A page surface that comes back covers what Qt painted over the page, such as the address field's suggestions,
     //     which also come off the rest of the browser window with its next commit.
-    if (!m_page_surface->is_showing() || m_page_surface->would_change_placement(frame)) {
+    if (!m_page_surface->is_showing() || m_page_surface->would_change_placement(frame))
         m_page_surface->set_synchronized(true);
-        m_last_floating_overlay_image = {};
-        view.schedule_floating_surface_update();
-    }
 
-    bool was_showing = m_page_surface->is_showing();
     auto result = m_page_surface->present(*parent, frame);
-    if (result == WaylandPageSurface::PresentResult::Presented)
-        view.m_pending_wayland_damage.clear();
     if (result == WaylandPageSurface::PresentResult::Failed) {
         give_up_on_page_surface();
         return;
@@ -1766,10 +1680,6 @@ void PageHost::update_page_surface(PageSurfaceContent content)
     m_page_surface_rect = covered_rect;
     if (result == WaylandPageSurface::PresentResult::Presented)
         m_page_surface_position = frame.position;
-    if (was_showing != m_page_surface->is_showing()) {
-        view.schedule_floating_surface_update();
-        emit view.native_surface_changed();
-    }
 }
 
 // The part of the covered widget that the widgets it is in do not clip away, in its coordinates.
@@ -1787,141 +1697,6 @@ QPoint PageHost::position_in_surface_of(QWindow const& parent, QPoint position) 
     return m_covered_widget->mapTo(m_covered_widget->window(), position) + QPoint { frame_margins.left(), frame_margins.top() };
 }
 
-bool PageHost::has_ready_frame_for_presentation(WebContentView const& view, Gfx::SharedImageBuffer const& shared_image_buffer) const
-{
-    if (m_page_surface && !m_page_surface_failed) {
-        if (auto const* dmabuf = shared_image_buffer.linux_dmabuf_handle())
-            return m_page_surface->is_buffer_ready(shared_image_buffer, *dmabuf, !view.has_transparent_background());
-    }
-    return true;
-}
-
-bool PageHost::can_composite_floating_surfaces() const
-{
-    return m_page_surface && !m_page_surface_failed;
-}
-
-bool PageHost::update_floating_surface_overlay()
-{
-    if (!can_composite_floating_surfaces() || !m_covered_widget || !m_shown_view)
-        return false;
-    auto* parent = m_covered_widget->window()->windowHandle();
-    // The native parent may not exist yet during initial layout. Retry when the
-    // page surface appears instead of disabling overlays for this view forever.
-    if (!parent)
-        return true;
-    auto& view = *m_shown_view;
-    if (!m_covered_widget->isVisible() || !view.isVisible() || view.is_page_covered_by_overlay() || !m_page_surface->is_showing()) {
-        m_page_surface->hide_overlay();
-        m_last_floating_overlay_image = {};
-        return true;
-    }
-    auto shown_in_window = rect_shown_in_window();
-    auto view_origin = view.mapTo(m_covered_widget, QPoint());
-    auto hover_position = view.m_hover_overlay_position + view_origin;
-    QRect bounds;
-    if (!view.m_hover_overlay_image.isNull())
-        bounds = QRect(hover_position, view.m_hover_overlay_image.deviceIndependentSize().toSize());
-    struct Surface {
-        QPointer<QWidget> widget;
-        QPoint origin;
-        QRect clip;
-    };
-    QVector<Surface> surfaces;
-    for (auto const& floating : view.m_floating_surfaces) {
-        auto const& widget = floating.surface;
-        if (!widget || !widget->isVisible())
-            continue;
-        auto origin = widget->mapTo(m_covered_widget, QPoint());
-        auto clip = widget->rect();
-        // Animated transparent widgets can expose their painted bounds, avoiding
-        // a full-window allocation/copy for a small pointer or badge.
-        auto painted = widget->property("derpbirdOverlayBounds");
-        if (painted.isValid())
-            clip &= painted.toRect();
-        clip &= shown_in_window.translated(-origin);
-        if (clip.isEmpty())
-            continue;
-        surfaces.append({ widget, origin, clip });
-        bounds |= clip.translated(origin);
-    }
-    bounds &= shown_in_window;
-    if (bounds.isEmpty()) {
-        if (!m_last_floating_overlay_image.isNull()) {
-            m_page_surface->hide_overlay();
-            m_last_floating_overlay_image = {};
-            view.update(0, 0, 1, 1);
-        }
-        return true;
-    }
-    auto ratio = m_covered_widget->devicePixelRatioF();
-    QImage image(QSize(qCeil(bounds.width() * ratio), qCeil(bounds.height() * ratio)), QImage::Format_ARGB32_Premultiplied);
-    image.setDevicePixelRatio(ratio);
-    image.fill(Qt::transparent);
-    QPainter painter(&image);
-    if (!view.m_hover_overlay_image.isNull())
-        painter.drawImage(hover_position - bounds.topLeft(), view.m_hover_overlay_image);
-    view.m_rendering_floating_surfaces = true;
-    for (auto const& surface : surfaces) {
-        if (surface.widget)
-            surface.widget->render(&painter, surface.origin + surface.clip.topLeft() - bounds.topLeft(), QRegion(surface.clip), QWidget::DrawWindowBackground | QWidget::DrawChildren);
-    }
-    view.m_rendering_floating_surfaces = false;
-    painter.end();
-    auto position = position_in_surface_of(*parent, bounds.topLeft());
-    if (image == m_last_floating_overlay_image && position == m_last_floating_overlay_position)
-        return true;
-    if (!m_page_surface->show_overlay(*parent, image, position))
-        return false;
-    m_last_floating_overlay_image = image;
-    m_last_floating_overlay_position = position;
-    view.update(0, 0, 1, 1);
-    return true;
-}
-
-wl_surface* PageHost::wayland_surface() const
-{
-    return m_page_surface ? m_page_surface->top_surface() : nullptr;
-}
-
-u64 PageHost::wayland_subsurface_generation() const
-{
-    return m_page_surface ? m_page_surface->subsurface_generation() : 0;
-}
-
-bool PageHost::is_wayland_surface_showing() const
-{
-    return m_page_surface && m_page_surface->is_showing();
-}
-
-void PageHost::update_compositing_order()
-{
-    if (m_page_surface && m_page_surface->is_showing()) {
-        update_page_surface(PageSurfaceContent::Unchanged);
-        return;
-    }
-    if (m_page_surface) {
-        present_frame_of_shown_view();
-        return;
-    }
-    have_qt_paint_page();
-}
-
-void PageHost::prepare_for_window_move()
-{
-    if (m_page_surface) {
-        m_page_surface->release_subsurface_for_move();
-        m_page_surface_rect = {};
-        m_last_floating_overlay_image = {};
-    }
-}
-
-void PageHost::finish_window_move()
-{
-    if (m_page_surface && m_covered_widget && m_covered_widget->isVisible())
-        present_frame_of_shown_view();
-}
-
 bool PageHost::show_image_over_page(QImage const& image, QPoint position)
 {
     auto* parent = m_covered_widget->window()->windowHandle();
@@ -1937,7 +1712,6 @@ void PageHost::hide_image_over_page()
     if (!m_page_surface)
         return;
     m_page_surface->hide_overlay();
-    m_last_floating_overlay_image = {};
     if (m_shown_view)
         m_shown_view->update(0, 0, 1, 1);
 }
@@ -1967,7 +1741,6 @@ void PageHost::destroy_page_surface()
         return [release = AK::move(release)] { release->compositor_released_buffer(); };
     });
     m_page_surface = nullptr;
-    m_last_floating_overlay_image = {};
     m_page_surface_rect = {};
     // NB: Unheld stores do not need to wait for a Wayland release. Held stores moved their acknowledgements above.
     hand_back_backing_stores_that_no_page_surface_holds();
@@ -2001,7 +1774,7 @@ void PageHost::release_retired_backing_stores_no_longer_painted()
     for_each([&](PageHost& host) {
         for (auto* view : host.m_views) {
             auto paintable = view->current_paintable();
-            auto const* dmabuf = paintable.has_value() && paintable->shared_image_buffer ? paintable->shared_image_buffer->linux_dmabuf_handle() : nullptr;
+            auto const* dmabuf = paintable.has_value() ? paintable->shared_image_buffer->linux_dmabuf_handle() : nullptr;
             if (!dmabuf)
                 continue;
             struct stat object_stat {};

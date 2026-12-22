@@ -12,6 +12,8 @@
 
 #include <sys/types.h>
 
+struct wl_display;
+
 namespace Ladybird {
 
 struct WaylandCompositorDevice {
@@ -22,7 +24,7 @@ struct WaylandCompositorDevice {
 
 // The DRM device the Wayland compositor presents on, as it names it in its default dma-buf feedback. It is unknown off
 // Wayland, and when the compositor does not send dma-buf feedback.
-Optional<WaylandCompositorDevice> wayland_compositor_main_device();
+Optional<WaylandCompositorDevice> wayland_compositor_main_device(wl_display*);
 
 // The modifier to give the compositor a dma-buf of the given layout with, or none if it cannot import that layout.
 Optional<u64> wayland_modifier_for_layout(u64 modifier, ReadonlySpan<u64> importable_modifiers);

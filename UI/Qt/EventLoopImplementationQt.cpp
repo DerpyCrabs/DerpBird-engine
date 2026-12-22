@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/Atomic.h>
 #include <AK/HashMap.h>
 #include <AK/IDAllocator.h>
 #include <AK/Math.h>
@@ -38,10 +37,6 @@
 #    include <LibCore/Process.h>
 #    include <QPointer>
 #    include <QWinEventNotifier>
-#else
-#    include <csignal>
-#    include <fcntl.h>
-#    include <unistd.h>
 #endif
 
 template<>
@@ -500,38 +495,17 @@ void EventLoopManagerQt::unregister_notifier(Core::Notifier& notifier)
     }
 }
 
-#if !defined(AK_OS_WINDOWS)
-static Atomic<unsigned> s_pending_signal_counts[NSIG] {};
-static Atomic<int> s_signal_socket_write_fd { -1 };
-static Atomic<pid_t> s_signal_socket_pid { 0 };
-static Atomic<bool> s_signal_wake_pending { false };
-#endif
-
 void EventLoopManagerQt::handle_signal(int signal_number)
 {
-#if !defined(AK_OS_WINDOWS)
-    if (signal_number <= 0 || signal_number >= NSIG)
-        return;
-    auto saved_errno = errno;
-    if (getpid() != s_signal_socket_pid.load(AK::MemoryOrder::memory_order_acquire)) {
-        errno = saved_errno;
-        return;
-    }
-    s_pending_signal_counts[signal_number].fetch_add(1, AK::MemoryOrder::memory_order_acq_rel);
-    if (!s_signal_wake_pending.exchange(true, AK::MemoryOrder::memory_order_acq_rel)) {
-        auto write_fd = s_signal_socket_write_fd.load(AK::MemoryOrder::memory_order_acquire);
-        if (write_fd >= 0) {
-            u8 wake = 1;
-            while (::write(write_fd, &wake, sizeof(wake)) < 0 && errno == EINTR) {
-            }
-        }
-    }
-    errno = saved_errno;
-#else
     auto& that = static_cast<EventLoopManagerQt&>(Core::EventLoopManager::the());
+#if defined(AK_OS_WINDOWS)
     (void)signal(signal_number, handle_signal);
     s_pending_signal_counts[signal_number].fetch_add(1, AK::MemoryOrder::memory_order_release);
     SetEvent(that.m_signal_event.native());
+#else
+    // https://gcc.gnu.org/bugzilla/show_bug.cgi?id=66425
+    // Apparently warn_unused_result ignoring (void) casts is a feature
+    [[maybe_unused]] auto _ = ::send(that.m_signal_sockets[1].native(), reinterpret_cast<char const*>(&signal_number), sizeof(signal_number), 0);
 #endif
 }
 
@@ -666,47 +640,23 @@ void EventLoopManagerQt::set_main_loop_signal_notifiers(Badge<EventLoopImplement
     QObject::connect(m_signal_event_notifier, &QWinEventNotifier::activated, &dispatch_pending_signals);
 #else
 #    if defined(AK_OS_LINUX)
-    constexpr auto socket_type = SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK;
+    constexpr auto socket_type = SOCK_STREAM | SOCK_CLOEXEC;
 #    else
     constexpr auto socket_type = SOCK_STREAM;
 #    endif
     m_signal_sockets = MUST(Core::System::socketpair(AF_LOCAL, socket_type, 0));
-#    if !defined(AK_OS_LINUX)
-    for (auto const& socket : m_signal_sockets) {
-        if (int flags = ::fcntl(socket.native(), F_GETFL, 0); flags >= 0)
-            (void)::fcntl(socket.native(), F_SETFL, flags | O_NONBLOCK);
-    }
-#    endif
-    for (auto& count : s_pending_signal_counts)
-        count.store(0, AK::MemoryOrder::memory_order_relaxed);
-    s_signal_wake_pending.store(false, AK::MemoryOrder::memory_order_relaxed);
-    s_signal_socket_write_fd.store(m_signal_sockets[1].native(), AK::MemoryOrder::memory_order_release);
-    s_signal_socket_pid.store(getpid(), AK::MemoryOrder::memory_order_release);
     m_signal_socket_notifier = new QSocketNotifier(static_cast<qintptr>(m_signal_sockets[0].native()), QSocketNotifier::Read);
     QObject::connect(m_signal_socket_notifier, &QSocketNotifier::activated, [this] {
-        for (;;) {
-            u8 drain_buffer[64];
-            for (;;) {
-                auto nread = ::read(this->m_signal_sockets[0].native(), drain_buffer, sizeof(drain_buffer));
-                if (nread > 0)
-                    continue;
-                if (nread < 0 && errno == EINTR)
-                    continue;
+        int signal_number = {};
+        ssize_t nread;
+        do {
+            errno = 0;
+            nread = ::recv(this->m_signal_sockets[0].native(), reinterpret_cast<char*>(&signal_number), sizeof(signal_number), 0);
+            if (nread >= 0)
                 break;
-            }
-            s_signal_wake_pending.store(false, AK::MemoryOrder::memory_order_release);
-
-            bool dispatched_any = false;
-            for (int signal_number = 1; signal_number < NSIG; ++signal_number) {
-                auto pending_count = s_pending_signal_counts[signal_number].exchange(0, AK::MemoryOrder::memory_order_acq_rel);
-                for (unsigned i = 0; i < pending_count; ++i) {
-                    dispatched_any = true;
-                    dispatch_signal(signal_number);
-                }
-            }
-            if (!dispatched_any)
-                break;
-        }
+        } while (errno == EINTR);
+        VERIFY(nread == sizeof(signal_number));
+        dispatch_signal(signal_number);
     });
     m_signal_socket_notifier->setEnabled(true);
 #endif
@@ -717,8 +667,6 @@ EventLoopManagerQt::~EventLoopManagerQt()
 #if defined(AK_OS_WINDOWS)
     delete m_signal_event_notifier;
 #else
-    s_signal_socket_pid.store(0, AK::MemoryOrder::memory_order_release);
-    s_signal_socket_write_fd.store(-1, AK::MemoryOrder::memory_order_release);
     delete m_signal_socket_notifier;
 #endif
 }

@@ -1318,7 +1318,7 @@ bool BookmarksBar::handle_middle_mouse_click(QMouseEvent* event, QObject* item)
     if (!view)
         return true;
 
-    auto activate_tab = event->modifiers().testFlag(Qt::ShiftModifier) ? Web::HTML::ActivateTab::Yes : Web::HTML::ActivateTab::No;
+    auto activate_tab = event->modifiers().testFlag(Qt::ShiftModifier) ? Web::HTML::ActivateTab::No : Web::HTML::ActivateTab::Yes;
 
     if (auto* button = as_if<QToolButton>(item)) {
         auto* action = button->defaultAction();

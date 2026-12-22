@@ -6,18 +6,13 @@
 
 #include <AK/AllOf.h>
 #include <UI/Qt/WaylandRegistry.h>
-#include <UI/Qt/WaylandWindow.h>
-
-#include <QGuiApplication>
 
 #include <wayland-client.h>
 
 namespace Ladybird {
 
-OwnPtr<WaylandRegistry> WaylandRegistry::create()
+OwnPtr<WaylandRegistry> WaylandRegistry::create(wl_display* display)
 {
-    auto* application = wayland_application();
-    auto* display = application ? application->display() : nullptr;
     if (!display)
         return nullptr;
     return adopt_own(*new WaylandRegistry(display));
@@ -55,11 +50,11 @@ void* WaylandRegistry::bind_proxy(wl_interface const& interface, u32 version)
     return nullptr;
 }
 
-Optional<int> WaylandRegistry::output_scale(QString const& screen_name)
+Optional<int> WaylandRegistry::output_scale(StringView screen_name)
 {
     struct Output {
         wl_output* proxy;
-        QString name;
+        ByteString name;
         int scale { 1 };
     };
     static wl_output_listener const listener {
@@ -67,7 +62,7 @@ Optional<int> WaylandRegistry::output_scale(QString const& screen_name)
         .mode = [](void*, wl_output*, u32, i32, i32, i32) { },
         .done = [](void*, wl_output*) { },
         .scale = [](void* data, wl_output*, i32 scale) { static_cast<Output*>(data)->scale = scale; },
-        .name = [](void* data, wl_output*, char const* name) { static_cast<Output*>(data)->name = QString::fromUtf8(name); },
+        .name = [](void* data, wl_output*, char const* name) { static_cast<Output*>(data)->name = name; },
         .description = [](void*, wl_output*, char const*) { },
     };
 
@@ -89,7 +84,7 @@ Optional<int> WaylandRegistry::output_scale(QString const& screen_name)
     }
 
     for (auto const& output : outputs) {
-        if (!output.name.isEmpty() && output.name == screen_name)
+        if (!output.name.is_empty() && output.name == screen_name)
             return output.scale;
     }
     if (!outputs.is_empty() && all_of(outputs, [&](auto const& output) { return output.scale == outputs.first().scale; }))
@@ -102,7 +97,7 @@ void WaylandRegistry::roundtrip()
     wl_display_roundtrip_queue(m_display, m_queue);
 }
 
-void WaylandRegistry::move_to_qt_queue(void* proxy)
+void WaylandRegistry::move_to_default_queue(void* proxy)
 {
     wl_proxy_set_queue(static_cast<wl_proxy*>(proxy), nullptr);
 }

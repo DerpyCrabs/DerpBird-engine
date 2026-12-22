@@ -3890,10 +3890,7 @@ void TabWidget::set_current_tab(Tab* widget)
 void TabWidget::did_get_view_of(Tab& tab)
 {
     tab.view().installEventFilter(this);
-    if (m_page_stack_detached)
-        tab.view().show_in_page_host_of_its_own();
-    else if (m_page_host)
-        m_page_host->add_view(tab.view());
+    m_page_host->add_view(tab.view());
 }
 
 // NB: The view of a tab that leaves stays in the page host, which may still show its page, until it joins the page
@@ -3907,8 +3904,6 @@ void TabWidget::forget_view_of(Tab& tab)
 
 void TabWidget::show_page_of(Tab* tab)
 {
-    if (m_page_stack_detached || !m_page_host)
-        return;
     if (!tab || !tab->is_loaded()) {
         m_page_host->show_view(nullptr);
         return;
@@ -5579,27 +5574,10 @@ void TabWidget::rebuild_page_column()
     add_page_to_page_column();
 }
 
-QWidget* TabWidget::detach_page_stack(QWidget* parent)
-{
-    m_page_stack_detached = true;
-    if (m_page_row)
-        m_page_row->removeWidget(m_stacked_widget);
-    m_page_column_layout->removeWidget(m_stacked_widget);
-    m_stacked_widget->setParent(parent);
-    for (int i = 0; i < m_stacked_widget->count(); ++i) {
-        if (auto* tab = as_if<Tab>(m_stacked_widget->widget(i)); tab && tab->is_loaded())
-            tab->view().show_in_page_host_of_its_own();
-    }
-    m_page_host = nullptr;
-    return m_stacked_widget;
-}
-
 // The notification bars and then the bookmarks bar head the page, unless the bookmarks bar only shows over the page
 // while the pointer is near the toolbar. The tab performance monitor's row ends the column.
 void TabWidget::add_page_to_page_column()
 {
-    if (m_page_stack_detached)
-        return;
     m_page_column_layout->addWidget(m_notification_bar_column);
     if (!m_bookmarks_bar->shows_over_page())
         m_page_column_layout->addWidget(m_bookmarks_bar);
@@ -5617,16 +5595,14 @@ void TabWidget::set_extension_side_panel(ExtensionSidePanel* panel)
     if (m_extension_side_panel == panel)
         return;
     if (m_extension_side_panel) {
-        if (m_page_row)
-            m_page_row->removeWidget(m_extension_side_panel);
+        m_page_row->removeWidget(m_extension_side_panel);
         m_extension_side_panel->hide();
     }
     m_extension_side_panel = panel;
 #ifdef LADYBIRD_QT_USE_WIN32_PAGE_WINDOW
-    if (m_page_host)
-        m_page_host->set_clip_page_window_to_widget(panel != nullptr);
+    m_page_host->set_clip_page_window_to_widget(panel != nullptr);
 #endif
-    if (panel && m_page_row) {
+    if (panel) {
         m_page_row->addWidget(panel);
         panel->show();
     }

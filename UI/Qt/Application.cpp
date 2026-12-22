@@ -5,14 +5,6 @@
  */
 
 #include <AK/AllOf.h>
-#include <AK/GenericShorthands.h>
-#include <LibWebView/Profile.h>
-#include <QEventLoop>
-#include <UI/Qt/DerpBirdBookmarkDialog.h>
-#include <UI/Qt/DerpBirdChrome.h>
-#include <UI/Qt/DerpBirdCredentialManager.h>
-#include <UI/Qt/DerpBirdStyleStore.h>
-#include <UI/Qt/ExternalURLActivationToken.h>
 #include <AK/Hex.h>
 #include <AK/Utf8View.h>
 #include <Hub/LaunchArguments.h>
@@ -85,7 +77,6 @@
 #include <UI/Qt/PageCard.h>
 #include <UI/Qt/PictureInPictureWindow.h>
 #include <UI/Qt/PlainText.h>
-#include <UI/Qt/DerpBirdScriptStore.h>
 #include <UI/Qt/Popover.h>
 #include <UI/Qt/ProcessManagerWindow.h>
 #include <UI/Qt/RemoteDownloads.h>
@@ -120,9 +111,6 @@
 #    include <UI/Qt/X11Window.h>
 #endif
 
-#ifdef LADYBIRD_HAS_WAYLAND_CLIENT
-#    include <UI/Qt/WaylandWindow.h>
-#endif
 #if defined(AK_OS_WINDOWS)
 #    include <LibFileSystem/FileSystem.h>
 #    include <LibIPC/HandleBroker.h>
@@ -158,7 +146,6 @@
 #include <QSaveFile>
 #include <QScreen>
 #include <QShortcut>
-#include <QSettings>
 #include <QStandardPaths>
 #include <QStringDecoder>
 #include <QTimer>
@@ -532,18 +519,6 @@ public:
 };
 #endif
 
-ErrorOr<DerpBirdStyleStore*> Application::derpbird_style_store()
-{
-    if (!m_derpbird_style_store) {
-        auto path = QString::fromUtf8(derpbird_profile_paths().data.characters()) + "/DerpBirdStyles.json";
-        auto store = make<DerpBirdStyleStore>(move(path));
-        TRY(store->load());
-        TRY(set_derpbird_user_style_sections(store->enabled_sections()));
-        m_derpbird_style_store = move(store);
-    }
-    return m_derpbird_style_store.ptr();
-}
-
 Application* Application::s_the = nullptr;
 
 ErrorOr<NonnullOwnPtr<Application>> Application::create(Main::Arguments const& arguments, Optional<ByteString> ladybird_binary_path)
@@ -826,7 +801,6 @@ ErrorOr<void> Application::connect_to_hub(Main::Arguments const& arguments)
     m_browser_options.urls = move(state.urls);
     m_browser_options.raw_urls = move(state.raw_urls);
     m_browser_options.new_window = state.new_window;
-    m_browser_options.window_name = move(state.window_name);
     m_browser_options.devtools_port = state.devtools_port;
     if (state.devtools_enabled)
         m_devtools_port = state.devtools_port;
@@ -1010,7 +984,6 @@ BackgroundTabLoader& Application::background_tab_loader()
 
 Application::~Application()
 {
-    m_derpbird_credentials = nullptr;
     // NB: The application tears down its processes as it goes, which must happen after the QApplication is gone, and
     //     with nothing left here to call back into.
     ScopeGuard tear_down_hub = [this] {
@@ -1133,70 +1106,8 @@ void Application::set_shows_compositor_layers(bool shows)
     m_compositor_layers_window->raise();
 }
 
-// Menu actions and download completions can arrive while no browser window has focus.
-BrowserWindow* Application::shell_dialog_window()
-{
-    if (!qEnvironmentVariableIsSet("DERPBIRD_UI"))
-        return nullptr;
-    auto& app = Application::the();
-    if (auto* active = app.active_window_if_any(); active && active->derpbird_chrome())
-        return active;
-    for (auto* widget : QApplication::topLevelWidgets()) {
-        if (auto* window = as_if<BrowserWindow>(widget); window && window->isVisible() && window->derpbird_chrome())
-            return window;
-    }
-    return &app.new_window({ Application::settings().new_tab_page_url() }, app.configuration_for_new_window());
-}
-
 void Application::show_process_manager()
 {
-    if (auto* active = shell_dialog_window()) {
-        auto* chrome = active->derpbird_chrome();
-        auto& dialog = chrome->window_dialog();
-        if (dialog.is_open()) return;
-        auto* timer = new QTimer(chrome);
-        dialog.show("processes", "Task manager", {}, {}, "Done", [timer](bool, auto const&) { timer->stop(); timer->deleteLater(); });
-        auto snapshots = [this] {
-            return process_snapshots();
-        };
-        auto terminable = [](auto type) { return !first_is_one_of(type, WebView::ProcessType::Browser, WebView::ProcessType::UI, WebView::ProcessType::Hub); };
-        auto refresh = [chrome, snapshots, terminable] {
-            JsonArray rows;
-            for (auto const& process : snapshots()) {
-                JsonObject row;
-                row.set("id"sv, process.child_id);
-                row.set("pid"sv, process.pid);
-                row.set("name"sv, WebView::process_name_from_type(process.type));
-                row.set("cpu"sv, static_cast<double>(process.cpu_percent));
-                row.set("bytes"sv, process.memory_usage_bytes);
-                row.set("canEnd"sv, terminable(process.type));
-                JsonArray pages;
-                if (process.site_url.has_value()) pages.must_append(process.site_url->serialize());
-                for (auto const& tab : process.tabs) pages.must_append(tab.title.is_empty() ? tab.page.url.serialize() : tab.title.to_utf8());
-                for (auto const& frame : process.frames) pages.must_append(frame.url.serialize());
-                row.set("pages"sv, move(pages));
-                rows.must_append(move(row));
-            }
-            chrome->window_dialog().configure("processes"sv, move(rows));
-            chrome->queue_snapshot();
-        };
-        dialog.on_edit = [chrome, snapshots, terminable, refresh](QString const& text) {
-            bool ok = false;
-            auto id = text.toULongLong(&ok);
-            if (!ok) return;
-            for (auto const& process : snapshots()) {
-                if (process.child_id != id || !terminable(process.type)) continue;
-                bool ended = HubConnection::the().terminate_process(id);
-                if (!ended) chrome->window_dialog().configure("message"sv, "Could not end the selected process."sv);
-                break;
-            }
-            refresh();
-        };
-        QObject::connect(timer, &QTimer::timeout, chrome, refresh);
-        timer->start(1000);
-        refresh();
-        return;
-    }
     if (!m_process_manager_window) {
         m_process_manager_window = make<ProcessManagerWindow>(ProcessManagerWindow::Source {
             .take_snapshots = [this] { return process_snapshots(); },
@@ -1252,8 +1163,8 @@ void Application::initialize_platform_actions(PageOptions const& options)
     m_bookmarks = make<Bookmarks>(*m_bookmark_store);
 
     m_web_ui_pages = make<WebUIPages>();
-    m_web_ui_pages->register_page("bookmarks"_string, "Bookmarks"_string, [](u64 web_ui_id, WebView::IsPrivate is_private) -> NonnullOwnPtr<WebUIPage> {
-        return make<BookmarksPage>(web_ui_id, is_private);
+    m_web_ui_pages->register_page("bookmarks"_string, "Bookmarks"_string, [](u64 web_ui_id, WebView::IsPrivate) -> NonnullOwnPtr<WebUIPage> {
+        return make<BookmarksPage>(web_ui_id);
     });
     m_web_ui_pages->register_page("history"_string, "History"_string, [](u64 web_ui_id, WebView::IsPrivate is_private) -> NonnullOwnPtr<WebUIPage> {
         return make<HistoryPage>(web_ui_id, is_private);
@@ -1306,9 +1217,7 @@ void Application::will_create_event_loop(Main::Arguments& arguments)
     new PNGMimeConverter;
 #endif
 #if defined(AK_OS_LINUX)
-    QGuiApplication::setDesktopFileName(qEnvironmentVariable("DERPBIRD_AGENT") == "1"
-            ? QStringLiteral("org.derpbird.Agent")
-            : QStringLiteral("derpbird"));
+    QGuiApplication::setDesktopFileName(QStringLiteral("org.ladybird.Ladybird"));
     Ladybird::clip_translucent_windows_that_cannot_blend();
 #endif
 #if !defined(Q_OS_MACOS) && !defined(Q_OS_WIN)
@@ -1446,32 +1355,13 @@ Optional<String> Application::system_font_family() const
 #endif
 }
 
-BrowserWindow& Application::new_window(Vector<URL::URL> const& initial_urls, WindowConfiguration const& configuration, BrowserWindow::IsPopupWindow is_popup_window, WebView::IsPrivate is_private, Optional<u64> hub_view_id, ShowWindow show_window, Optional<Web::HTML::PreparedNavigationDescriptor> initial_navigation, Function<void(BrowserWindow&)> const& arrange, QString agent_id)
+BrowserWindow& Application::new_window(Vector<URL::URL> const& initial_urls, WindowConfiguration const& configuration, BrowserWindow::IsPopupWindow is_popup_window, WebView::IsPrivate is_private, Optional<u64> hub_view_id, ShowWindow show_window, Optional<Web::HTML::PreparedNavigationDescriptor> initial_navigation, Function<void(BrowserWindow&)> const& arrange)
 {
-    auto* window = new BrowserWindow(initial_urls, is_popup_window, is_private, hub_view_id, {}, agent_id, configuration.app_id);
+    auto* window = new BrowserWindow(initial_urls, is_popup_window, is_private, hub_view_id);
     // NB: The Hub hears of the window once, as it shows, with its tabs and its frame as arrange() left them.
     auto batch = window->batch_reports_to_hub();
 
-    if (!agent_id.isEmpty()) {
-        // Qt 6.12+ maps windowRole() to the Wayland xdg_session_v1 toplevel restore ID.
-        // Ephemeral agent windows must not share a session restore ID, or a second agent
-        // window triggers XDG_SESSION_V1_ERROR_NAME_IN_USE and terminates the browser.
-        if (!QGuiApplication::platformName().startsWith("wayland"))
-            window->setWindowRole("derpbird-agent");
-        window->setAttribute(Qt::WA_ShowWithoutActivating);
-        window->setWindowTitle("DerpBird");
-#ifdef LADYBIRD_HAS_WAYLAND_CLIENT
-        set_wayland_window_identity(*window, "org.derpbird.Agent");
-#endif
-#if defined(AK_OS_LINUX)
-        set_x11_agent_window_identity(*window);
-#endif
-    }
-#ifdef LADYBIRD_HAS_WAYLAND_CLIENT
-    if (!configuration.app_id.isEmpty())
-        set_wayland_window_identity(*window, configuration.app_id.toUtf8());
-#endif
-    auto should_focus_location_editor = agent_id.isEmpty() && initial_urls.size() == 1 && initial_urls.first() == Application::settings().new_tab_page_url();
+    auto should_focus_location_editor = initial_urls.size() == 1 && initial_urls.first() == Application::settings().new_tab_page_url();
     if (should_focus_location_editor) {
         if (auto* tab = window->current_tab())
             tab->set_url_is_hidden(true);
@@ -1516,8 +1406,7 @@ static void show_in_front(HubWindow& window, WindowConfiguration const& configur
 
 void Application::present_window(BrowserWindow& window, WindowConfiguration const& configuration, ShowWindow show_window)
 {
-    if (window.property("derpbirdAgentId").toString().isEmpty())
-        set_active_window(window);
+    set_active_window(window);
     QObject::connect(&window, &QObject::destroyed, m_application.ptr(), [this, window = &window] {
         if (m_active_window == window)
             m_active_window = nullptr;
@@ -1525,18 +1414,11 @@ void Application::present_window(BrowserWindow& window, WindowConfiguration cons
 
     window.set_window_rect(configuration.x, configuration.y, configuration.width, configuration.height);
     if (show_window == ShowWindow::Yes) {
-        if (window.property("derpbirdAgentId").toString().isEmpty()) {
-            show_in_front(window, configuration);
-        } else {
-            if (configuration.maximized == true)
-                window.showMaximized();
-            else
-                window.show();
-        }
+        show_in_front(window, configuration);
+
         if (m_openssl_mismatch_awaiting_window.has_value())
             show_openssl_mismatch_card(window);
     }
-    broadcast_windows_changed();
 }
 
 ExtensionWindow& Application::open_extension_window(URL::URL const& url, String const& extension_name, WindowConfiguration const& configuration)
@@ -1558,10 +1440,6 @@ SessionLaunchPolicy Application::launch_restore_policy() const
 
 void Application::create_session_store(ByteString const& data_directory, bool persists_sessions)
 {
-    if (persists_sessions && !m_session_store && !qEnvironmentVariableIsEmpty("DERPBIRD_AGENT_WINDOW")) {
-        m_deferred_session_directory = data_directory;
-        persists_sessions = false;
-    }
     auto session_store = [&]() -> ErrorOr<NonnullOwnPtr<SessionStore>> {
         if (!persists_sessions)
             return SessionStore::create();
@@ -1751,17 +1629,7 @@ static WindowConfiguration window_configuration_for(SessionWindowGeometry const&
 
 BrowserWindow* Application::restore_previous_session(WindowConfiguration const& frontmost_window_configuration)
 {
-    if (m_deferred_session_directory.has_value())
-        create_session_store(m_deferred_session_directory.release_value(), true);
-    auto& store = session_store(WebView::IsPrivate::No);
-    auto plan = store.take_launch_plan();
-    if (plan.is_empty() && settings().restore_previous_session()) {
-        auto resumed = store.resume_last_window();
-        if (resumed.is_error())
-            dbgln("Unable to resume the last browser window: {}", resumed.error());
-        else if (resumed.value().has_value())
-            plan.append(resumed.value().release_value());
-    }
+    auto plan = session_store(WebView::IsPrivate::No).take_launch_plan();
 
     BrowserWindow* frontmost_window = nullptr;
     for (size_t i = 0; i < plan.size(); ++i) {
@@ -1772,185 +1640,11 @@ BrowserWindow* Application::restore_previous_session(WindowConfiguration const& 
             : (i == plan.size() - 1 ? frontmost_window_configuration : configuration_for_new_window());
 
         auto* window = new BrowserWindow({}, BrowserWindow::IsPopupWindow::No, WebView::IsPrivate::No, {}, restored.window_id);
-        window->apply_window_identity();
-        if (restored.tabs.is_empty())
-            window->new_tab_from_url(settings().new_tab_page_url(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::end());
-        else
-            window->restore_tabs(restored.tabs, restored.active_tab_index);
+        window->restore_tabs(restored.tabs, restored.active_tab_index);
         present_window(*window, configuration, ShowWindow::Yes);
         frontmost_window = window;
     }
     return frontmost_window;
-}
-
-BrowserWindow* Application::find_open_window_by_id(SessionWindowId id) const
-{
-    for (auto* widget : QApplication::topLevelWidgets()) {
-        auto* window = as_if<BrowserWindow>(widget);
-        if (!window || window->is_private() == WebView::IsPrivate::Yes || window->is_app_window() || !window->property("derpbirdAgentId").toString().isEmpty())
-            continue;
-        if (window->session_window_id() == id)
-            return window;
-    }
-    return nullptr;
-}
-
-BrowserWindow* Application::find_open_window_by_name(StringView name) const
-{
-    auto normalized = SessionStore::normalize_window_name(name);
-    if (!normalized.has_value())
-        return nullptr;
-    for (auto* widget : QApplication::topLevelWidgets()) {
-        auto* window = as_if<BrowserWindow>(widget);
-        if (!window || window->is_private() == WebView::IsPrivate::Yes || window->is_app_window() || !window->property("derpbirdAgentId").toString().isEmpty())
-            continue;
-        if (window->window_name() == *normalized)
-            return window;
-    }
-    return nullptr;
-}
-
-BrowserWindow* Application::external_link_window_if_any() const
-{
-    auto& store = session_store(WebView::IsPrivate::No);
-    if (auto primary = store.primary_window_id(); primary.has_value()) {
-        if (auto* window = find_open_window_by_id(*primary))
-            return window;
-    }
-    return non_private_window_if_any();
-}
-
-void Application::broadcast_windows_changed()
-{
-    for (auto* widget : QApplication::topLevelWidgets()) {
-        if (auto* window = as_if<BrowserWindow>(widget); window && window->derpbird_chrome())
-            window->derpbird_chrome()->queue_snapshot();
-    }
-}
-
-BrowserWindow* Application::reopen_closed_window_by_id(SessionWindowId id)
-{
-    if (auto* open = find_open_window_by_id(id)) {
-        open->show();
-        open->raise();
-        open->activateWindow();
-        return open;
-    }
-    if (m_deferred_session_directory.has_value())
-        create_session_store(m_deferred_session_directory.release_value(), true);
-    auto& store = session_store(WebView::IsPrivate::No);
-    auto reopened = store.reopen_closed_window(id);
-    if (reopened.is_error()) {
-        dbgln("Unable to reopen closed window {}: {}", id, reopened.error());
-        return nullptr;
-    }
-    if (!reopened.value().has_value())
-        return nullptr;
-
-    auto restored = reopened.value().release_value();
-    auto configuration = restored.geometry.has_value()
-        ? window_configuration_for(*restored.geometry)
-        : configuration_for_new_window();
-    auto* window = new BrowserWindow({}, BrowserWindow::IsPopupWindow::No, WebView::IsPrivate::No, {}, restored.window_id);
-    window->apply_window_identity();
-    if (restored.tabs.is_empty())
-        window->new_tab_from_url(settings().new_tab_page_url(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::end());
-    else
-        window->restore_tabs(restored.tabs, restored.active_tab_index);
-    present_window(*window, configuration, ShowWindow::Yes);
-    update_reopen_recently_closed_actions();
-    broadcast_windows_changed();
-    return window;
-}
-
-BrowserWindow* Application::open_named_window(StringView name, Vector<URL::URL> const& urls, ByteString const& activation_token)
-{
-    auto normalized = SessionStore::normalize_window_name(name);
-    if (!normalized.has_value())
-        return nullptr;
-    if (m_deferred_session_directory.has_value())
-        create_session_store(m_deferred_session_directory.release_value(), true);
-
-    auto open_urls = [&](BrowserWindow& window, bool had_existing_tabs) {
-        if (urls.is_empty())
-            return;
-        if (had_existing_tabs && urls.size() == 1 && urls.first() == settings().new_tab_page_url())
-            return;
-        open_startup_tabs(window, urls);
-    };
-
-    auto focus_window = [&](BrowserWindow& window) {
-        window.show();
-        window.raise();
-        window.activateWindow();
-#if defined(LADYBIRD_HAS_WAYLAND_ACTIVATION)
-        if (window.windowHandle() && !activation_token.is_empty())
-            activate_external_url_window(*window.windowHandle(), activation_token);
-#else
-        (void)activation_token;
-#endif
-    };
-
-    if (auto* existing = find_open_window_by_name(*normalized)) {
-        open_urls(*existing, existing->tab_count() > 0);
-        focus_window(*existing);
-        return existing;
-    }
-
-    auto& store = session_store(WebView::IsPrivate::No);
-    if (auto from_plan = store.take_named_window_from_launch_plan(*normalized); from_plan.has_value()) {
-        auto restored = from_plan.release_value();
-        auto configuration = restored.geometry.has_value()
-            ? window_configuration_for(*restored.geometry)
-            : configuration_for_new_window();
-        auto* window = new BrowserWindow({}, BrowserWindow::IsPopupWindow::No, WebView::IsPrivate::No, {}, restored.window_id);
-        window->apply_window_identity();
-        bool has_tabs = !restored.tabs.is_empty();
-        if (has_tabs)
-            window->restore_tabs(restored.tabs, restored.active_tab_index);
-        else if (urls.is_empty())
-            window->new_tab_from_url(settings().new_tab_page_url(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::end());
-        open_urls(*window, has_tabs);
-        present_window(*window, configuration, ShowWindow::Yes);
-        focus_window(*window);
-        update_reopen_recently_closed_actions();
-        broadcast_windows_changed();
-        return window;
-    }
-
-    if (auto closed_id = store.find_window_by_name(*normalized); closed_id.has_value()) {
-        if (auto* reopened = reopen_closed_window_by_id(*closed_id)) {
-            open_urls(*reopened, reopened->tab_count() > 0);
-            focus_window(*reopened);
-            return reopened;
-        }
-    }
-
-    auto initial_urls = urls.is_empty() ? Vector<URL::URL> { settings().new_tab_page_url() } : urls;
-    auto configuration = configuration_for_new_window();
-    auto* window = new BrowserWindow(initial_urls, BrowserWindow::IsPopupWindow::No, WebView::IsPrivate::No);
-    if (auto result = window->set_window_name(*normalized); result.is_error())
-        dbgln("Unable to name new window '{}': {}", *normalized, result.error());
-    auto should_focus_location_editor = initial_urls.size() == 1 && initial_urls.first() == settings().new_tab_page_url();
-    if (should_focus_location_editor) {
-        if (auto* tab = window->current_tab())
-            tab->set_url_is_hidden(true);
-    }
-    present_window(*window, configuration, ShowWindow::Yes);
-    size_t initial_url_index = 0;
-    window->for_each_tab([&](Tab& tab) {
-        if (initial_url_index < initial_urls.size())
-            tab.navigate(initial_urls[initial_url_index++]);
-    });
-    if (should_focus_location_editor) {
-        QTimer::singleShot(0, window, [window] {
-            if (auto* tab = window->current_tab())
-                tab->focus_location_editor();
-        });
-    }
-    focus_window(*window);
-    broadcast_windows_changed();
-    return window;
 }
 
 // After Ladybird quit unexpectedly, a card over the top of the page offers to restore the tabs that were open.
@@ -2024,11 +1718,11 @@ void Application::open_startup_tabs(BrowserWindow& window, Vector<URL::URL> cons
 
 BrowserWindow* Application::non_private_window_if_any() const
 {
-    if (m_active_window && m_active_window->is_private() == WebView::IsPrivate::No && m_active_window->property("derpbirdAgentId").toString().isEmpty() && !m_active_window->is_app_window())
+    if (m_active_window && m_active_window->is_private() == WebView::IsPrivate::No)
         return m_active_window;
 
     for (auto* widget : QApplication::topLevelWidgets()) {
-        if (auto* window = as_if<BrowserWindow>(widget); window && window->is_private() == WebView::IsPrivate::No && window->property("derpbirdAgentId").toString().isEmpty() && !window->is_app_window())
+        if (auto* window = as_if<BrowserWindow>(widget); window && window->is_private() == WebView::IsPrivate::No)
             return window;
     }
 
@@ -2116,43 +1810,6 @@ void Application::ask_next_window_to_close_for_private_session_restart()
     });
 }
 
-static QSettings file_picker_settings(Application& app)
-{
-    return QSettings(QString::fromUtf8(app.derpbird_profile_paths().config.characters()) + "/DerpBirdChrome.ini", QSettings::IniFormat);
-}
-
-QString Application::file_picker_directory(WebView::IsPrivate is_private)
-{
-    auto directory = is_private == WebView::IsPrivate::Yes ? m_private_file_picker_directory : QString {};
-    if (directory.isEmpty())
-        directory = file_picker_settings(*this).value("filePicker/lastDirectory").toString();
-    return QFileInfo(directory).isDir() ? directory : QDir::homePath();
-}
-
-void Application::set_file_picker_directory(WebView::IsPrivate is_private, QString const& directory)
-{
-    if (is_private == WebView::IsPrivate::Yes)
-        m_private_file_picker_directory = directory;
-    else
-        file_picker_settings(*this).setValue("filePicker/lastDirectory", directory);
-}
-
-void Application::reset_private_browsing_session()
-{
-    HubConnection::the().async_reset_private_browsing_session();
-
-    // Views pending deferred deletion may still report their history, and the replacement store reuses their ids.
-    RemoteView::for_each([](RemoteView& view) {
-        if (view.is_private() == WebView::IsPrivate::Yes)
-            view.clear_session_tab_id();
-    });
-    m_private_file_picker_directory.clear();
-    m_private_session_store = nullptr;
-    m_private_favicon_store = nullptr;
-    // The Hub forgets the private overrides as it resets the session, but tells this process only later.
-    settings().forget_private_host_settings();
-}
-
 void Application::finish_private_session_restart()
 {
     if (!m_private_session_restart_in_progress)
@@ -2172,7 +1829,17 @@ void Application::finish_private_session_restart()
         windows.append(window);
     }
 
-    reset_private_browsing_session();
+    HubConnection::the().async_reset_private_browsing_session();
+
+    // Views pending deferred deletion may still report their history, and the replacement store reuses their ids.
+    RemoteView::for_each([](RemoteView& view) {
+        if (view.is_private() == WebView::IsPrivate::Yes)
+            view.clear_session_tab_id();
+    });
+    m_private_session_store = nullptr;
+    m_private_favicon_store = nullptr;
+    // The Hub forgets the private overrides as it resets the session, but tells this process only later.
+    settings().forget_private_host_settings();
     open_new_window(WebView::IsPrivate::Yes);
 
     for (auto const& window : windows) {
@@ -2209,25 +1876,8 @@ void Application::focus_location_editor()
 
 Tab* Application::reopen_recently_closed_tab(BrowserWindow* target_window, Optional<SessionWindowId> unit_id, ReopenClosedWindow reopen_closed_window)
 {
-    if (target_window && (target_window->is_app_window() || !target_window->property("derpbirdAgentId").toString().isEmpty()))
-        return nullptr;
     auto is_private = target_window ? target_window->is_private() : WebView::IsPrivate::No;
     auto& session = target_window ? target_window->session() : session_store(WebView::IsPrivate::No);
-    if (is_private == WebView::IsPrivate::No && reopen_closed_window == ReopenClosedWindow::InNewWindow) {
-        Optional<SessionWindowId> closed_window_id;
-        if (unit_id.has_value()) {
-            for (auto const& candidate : session.closed_windows()) {
-                if (candidate.window_id == *unit_id) {
-                    closed_window_id = *unit_id;
-                    break;
-                }
-            }
-        } else {
-            closed_window_id = session.most_recently_closed_window_id();
-        }
-        if (closed_window_id.has_value() && reopen_closed_window_by_id(*closed_window_id))
-            return nullptr;
-    }
     auto closed_unit = unit_id.has_value() ? session.take_closed_unit(*unit_id) : session.take_most_recently_closed();
     if (closed_unit.is_error()) {
         dbgln("Unable to reopen the most recently closed session unit: {}", closed_unit.error());
@@ -2266,14 +1916,15 @@ Tab* Application::reopen_recently_closed_tab(BrowserWindow* target_window, Optio
         Optional<SessionStore::ReopenedTab> reopened;
         if (closed_tab.tab_id.has_value())
             reopened = SessionStore::ReopenedTab { .unit_id = unit.id, .tab_id = *closed_tab.tab_id, .active_url = closed_tab.active_url, .current_used_step_index = closed_tab.current_used_step_index };
-        auto& tab = window->create_new_tab(Web::HTML::ActivateTab::No, location, false, move(reopened));
+        auto& tab = window->create_new_tab(Web::HTML::ActivateTab::No, location, move(reopened));
         if (next_insertion_index.has_value())
             ++*next_insertion_index;
 
         if (restored_tab_index == unit.active_tab_index)
             tab_to_activate = &tab;
 
-        tab.restore_navigation(closed_tab.active_url, move(closed_tab.history));
+        if (!closed_tab.history.has_value() || tab.view().restore_session_history_from_snapshot(closed_tab.history.release_value()).is_error())
+            tab.navigate(closed_tab.active_url);
 
         if (closed_tab.pinned) {
             // Back in its own window, a pinned tab goes back to its place in the pinned group.
@@ -2282,8 +1933,6 @@ Tab* Application::reopen_recently_closed_tab(BrowserWindow* target_window, Optio
                 pinned_index = static_cast<int>(*unit.source_tab_index);
             window->pin_tab(tab, pinned_index);
         }
-        if (restoring_to_source_window && window->derpbird_chrome())
-            window->derpbird_chrome()->restore_closed_tab(tab, closed_tab.previous_id);
         ++restored_tab_index;
     }
 
@@ -2316,7 +1965,6 @@ void Application::update_feedback_buttons()
 void Application::open_file()
 {
     if (!m_active_window) {
-        if (auto* window = shell_dialog_window()) { window->open_file(); return; }
         auto filename = QFileDialog::getOpenFileUrl(nullptr, "Open file", QDir::homePath(), "All Files (*.*)");
         if (auto url = ak_url_from_qurl(filename); url.has_value())
             new_window({ url.release_value() });
@@ -2419,12 +2067,7 @@ void Application::finish_quit()
     for (auto* window : windows.in_reverse())
         window->widget().close();
 
-    auto shutdown = HubConnection::the().request_derpbird_sync(0, "app.shutdown"_string);
-    if (shutdown.is_error()) warnln("Userscript shutdown: {}", shutdown.error());
-    if (m_derpbird_credentials)
-        MUST(m_derpbird_credentials->close([] { QApplication::quit(); }));
-    else
-        QApplication::quit();
+    QApplication::quit();
 }
 
 void Application::cancel_quit()
@@ -2453,23 +2096,6 @@ bool Application::confirm_stop_active_downloads(QWidget* parent)
     auto& downloader = RemoteDownloads::the();
 
     if (downloader.has_unresumable_downloads()) {
-        auto* window = parent ? as_if<BrowserWindow>(parent) : shell_dialog_window();
-        if (window && window->derpbird_chrome()) {
-            auto& prompt = window->derpbird_chrome()->window_dialog();
-            if (prompt.is_open()) return false;
-            QEventLoop wait;
-            bool confirmed = false;
-            QObject::connect(window, &QObject::destroyed, &wait, &QEventLoop::quit);
-            prompt.show("downloads", "Cancel active downloads?", "Closing will cancel downloads that cannot be resumed.", {}, "Cancel downloads", [&](bool accepted, auto const&) {
-                confirmed = accepted;
-                wait.quit();
-            });
-            wait.exec();
-            if (!confirmed) return false;
-            downloader.cancel_unresumable_downloads();
-            downloader.pause_active_downloads();
-            return true;
-        }
         QPointer<QMessageBox> dialog = new QMessageBox(parent ? parent : active_window_if_any());
         dialog->setWindowTitle(BROWSER_NAME);
         dialog->setIcon(QMessageBox::Warning);
@@ -2890,7 +2516,7 @@ Tab* Application::activate_tab_with_url(URL::URL const& url, URL::ExcludeFragmen
 {
     auto is_private = m_active_window ? m_active_window->is_private() : WebView::IsPrivate::No;
     for (auto* window : visible_browser_windows_active_first(m_active_window)) {
-        if (window->is_private() != is_private || window->is_app_window() || !window->property("derpbirdAgentId").toString().isEmpty())
+        if (window->is_private() != is_private)
             continue;
 
         auto* tab = window->activate_tab_with_url(url, exclude_fragment);
@@ -2940,11 +2566,11 @@ BrowserWindow* Application::window_of_view(u64 view_id) const
 BrowserWindow* Application::window_for_new_tab(Optional<u64> source_view_id, WebView::IsPrivate is_private) const
 {
     if (source_view_id.has_value()) {
-        if (auto* window = window_of_view(*source_view_id); window && window->is_private() == is_private && !window->is_app_window())
+        if (auto* window = window_of_view(*source_view_id); window && window->is_private() == is_private)
             return window;
     }
     for (auto* window : visible_browser_windows_active_first(m_active_window)) {
-        if (window->is_private() == is_private && !window->is_app_window() && window->property("derpbirdAgentId").toString().isEmpty())
+        if (window->is_private() == is_private)
             return window;
     }
     return nullptr;
@@ -2952,10 +2578,9 @@ BrowserWindow* Application::window_for_new_tab(Optional<u64> source_view_id, Web
 
 void Application::open_view_in_new_tab(u64 view_id, Optional<u64> source_view_id, WebView::IsPrivate is_private, Web::HTML::ActivateTab activate_tab)
 {
-    if (auto* window = window_for_new_tab(source_view_id, is_private)) {
-        auto& tab = window->create_new_tab(activate_tab, view_id);
-        if (auto* chrome = window->derpbird_chrome()) chrome->group_tab_from_view(tab, source_view_id, activate_tab == Web::HTML::ActivateTab::Yes);
-    } else
+    if (auto* window = window_for_new_tab(source_view_id, is_private))
+        window->create_new_tab(activate_tab, view_id);
+    else
         new_window({}, configuration_for_new_window(), BrowserWindow::IsPopupWindow::No, is_private, view_id);
 }
 
@@ -2967,12 +2592,7 @@ void Application::open_url_in_new_tab(URL::URL const& url, Web::HTML::ActivateTa
         return;
     }
 
-    auto* chrome = window->derpbird_chrome();
-    auto location = chrome && !source_view_id.has_value()
-        ? BrowserWindow::TabLocation::at_index(chrome->end_of_workspace_index())
-        : BrowserWindow::TabLocation::after_current_tab();
-    auto& tab = window->new_tab_from_url(url, activate_tab, location);
-    if (chrome) chrome->group_tab_from_view(tab, source_view_id, activate_tab == Web::HTML::ActivateTab::Yes);
+    window->new_tab_from_url(url, activate_tab, BrowserWindow::TabLocation::after_current_tab());
 }
 
 void Application::open_urls_in_new_tabs(ReadonlySpan<URL::URL> urls) const
@@ -2980,20 +2600,18 @@ void Application::open_urls_in_new_tabs(ReadonlySpan<URL::URL> urls) const
     if (urls.is_empty())
         return;
 
-    auto is_private = m_active_window ? m_active_window->is_private() : WebView::IsPrivate::No;
-    auto* target = window_for_new_tab({}, is_private);
-    if (!target) {
-        target = &const_cast<Application&>(*this).new_window({ urls.first() }, {}, BrowserWindow::IsPopupWindow::No, is_private);
+    // NB: A new window loads its first tab at once, and the others wait their turn like those of an open window.
+    auto* active = active_window_if_any();
+    if (!active) {
+        active = &const_cast<Application&>(*this).new_window({ urls.first() });
         urls = urls.slice(1);
     }
 
-    auto& window = *target;
+    auto& window = *active;
     auto deferred_tab_updates = window.tab_widget().defer_tab_updates();
     auto* previous_tab = window.current_tab();
     for (auto const& url : urls) {
-        auto location = window.derpbird_chrome()
-            ? BrowserWindow::TabLocation::at_index(window.derpbird_chrome()->end_of_workspace_index())
-            : previous_tab
+        auto location = previous_tab
             ? BrowserWindow::TabLocation::after_tab(*previous_tab)
             : BrowserWindow::TabLocation::end();
         auto& tab = window.create_deferred_tab(url, location);
@@ -3020,14 +2638,11 @@ void Application::open_navigation_in_new_tab(Web::HTML::PreparedNavigationDescri
     //     document, and a session restore or a duplicated tab could not repeat a POST.
     auto can_wait_to_load = navigation.url.scheme().is_one_of("http"sv, "https"sv) && navigation.document_resource.has<Empty>();
     if (activate_tab == Web::HTML::ActivateTab::No && can_wait_to_load) {
-        auto& tab = window->create_deferred_tab(move(navigation), BrowserWindow::TabLocation::after_current_tab());
-        if (auto* chrome = window->derpbird_chrome()) chrome->group_tab_from_view(tab, source_view_id, false);
-        background_tab_loader().enqueue(tab);
+        background_tab_loader().enqueue(window->create_deferred_tab(move(navigation), BrowserWindow::TabLocation::after_current_tab()));
         return;
     }
 
     auto& tab = window->create_new_tab(activate_tab, BrowserWindow::TabLocation::after_current_tab());
-    if (auto* chrome = window->derpbird_chrome()) chrome->group_tab_from_view(tab, source_view_id, activate_tab == Web::HTML::ActivateTab::Yes);
     tab.view().load(move(navigation));
 }
 
@@ -3037,35 +2652,23 @@ void Application::open_navigation_in_new_window(Web::HTML::PreparedNavigationDes
     new_window({ move(url) }, configuration_for_new_window(), BrowserWindow::IsPopupWindow::No, is_private, {}, ShowWindow::Yes, move(navigation));
 }
 
-void Application::ask_user_for_download_path(u64 request_id, ByteString const& file, Optional<ByteString> const& initial_directory) const
+void Application::ask_user_for_download_path(u64 request_id, ByteString const& file) const
 {
+    // NB: The suggestion is either an absolute path in the downloads directory or a bare file name.
     auto suggested_path = LexicalPath { file };
-    auto settings_path = QString::fromUtf8(Application::the().derpbird_profile_paths().config.characters()) + "/DerpBirdChrome.ini";
-    QSettings settings(settings_path, QSettings::IniFormat);
-    QString directory;
-    if (initial_directory.has_value() && !initial_directory->is_empty()) {
-        auto candidate = qstring_from_ak_string(initial_directory->view());
-        if (QFileInfo(candidate).isDir())
-            directory = candidate;
-    }
-    if (directory.isEmpty() && suggested_path.is_absolute())
-        directory = qstring_from_ak_string(suggested_path.dirname());
-    if (directory.isEmpty())
-        directory = settings.value("downloads/lastDirectory").toString();
-    if (directory.isEmpty() || !QFileInfo(directory).isDir())
-        directory = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
+    auto directory = suggested_path.is_absolute()
+        ? qstring_from_ak_string(suggested_path.dirname())
+        : QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
+
     auto* dialog = new QFileDialog(nullptr, "Select save location", directory);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
     dialog->setAcceptMode(QFileDialog::AcceptSave);
     dialog->selectFile(qstring_from_ak_string(suggested_path.basename()));
 
-    QObject::connect(dialog, &QDialog::finished, [request_id, settings_path, dialog = QPointer { dialog }](auto result) {
+    QObject::connect(dialog, &QDialog::finished, [request_id, dialog = QPointer { dialog }](auto result) {
         Optional<ByteString> path;
-        if (result == QDialog::Accepted && dialog && !dialog->selectedFiles().isEmpty()) {
-            auto selected = dialog->selectedFiles().first();
-            path = ak_byte_string_from_qstring(selected);
-            QSettings(settings_path, QSettings::IniFormat).setValue("downloads/lastDirectory", QFileInfo(selected).absolutePath());
-        }
+        if (result == QDialog::Accepted && dialog && !dialog->selectedFiles().isEmpty())
+            path = ak_byte_string_from_qstring(dialog->selectedFiles().first());
         if (auto* hub = HubConnection::the_if_connected())
             hub->async_answer_download_path(request_id, move(path));
     });
@@ -3089,12 +2692,6 @@ void Application::display_download_confirmation_dialog(StringView download_name,
 {
     auto message = MUST(String::formatted("{} saved to: {}", download_name, path));
 
-    if (auto* window = shell_dialog_window()) {
-        window->derpbird_chrome()->window_dialog().show("download", "Download complete", qstring_from_ak_string(message), {}, "Open folder", [path](bool open, auto const&) {
-            if (open) QDesktopServices::openUrl(QUrl::fromLocalFile(qstring_from_ak_string(LexicalPath { path }.dirname())));
-        });
-        return;
-    }
     auto* dialog = create_message_box(QMessageBox::Information, message, active_window_if_any());
 
     auto* open_folder_button = dialog->addButton(QMessageBox::Open);
@@ -3108,10 +2705,6 @@ void Application::display_download_confirmation_dialog(StringView download_name,
 
 void Application::display_error_dialog(StringView error_message) const
 {
-    if (auto* window = shell_dialog_window()) {
-        window->derpbird_chrome()->window_dialog().show("alert", "DerpBird", qstring_from_ak_string(error_message), {}, {}, [](bool, auto const&) {});
-        return;
-    }
     create_message_box(QMessageBox::Warning, error_message, active_window_if_any())->open();
 }
 
@@ -3141,13 +2734,6 @@ void Application::display_update_check_result(WebView::UpdateCheckResult::Kind k
 {
     static constexpr auto current_version = BROWSER_VERSION ""sv;
 
-    if (qEnvironmentVariableIsSet("DERPBIRD_UI") && (kind == WebView::UpdateCheckResult::Kind::UpToDate || kind == WebView::UpdateCheckResult::Kind::DevelopmentBuild)) {
-        auto* window = shell_dialog_window();
-        auto message = kind == WebView::UpdateCheckResult::Kind::UpToDate
-            ? QStringLiteral("You are running the latest version.") : QStringLiteral("Development builds do not check for updates.");
-        window->derpbird_chrome()->window_dialog().show("alert", "DerpBird updates", message, {}, {}, [](bool, auto const&) {});
-        return;
-    }
     // A check that the user asked for shows its result in a new window if no window is open. On macOS, the menu bar
     // outlives the last window.
     auto window_for_result = [this]() -> BrowserWindow& {
@@ -3636,36 +3222,6 @@ void Application::show_bookmark_context_menu(Gfx::IntPoint content_position, Opt
     }
 }
 
-static NonnullRefPtr<Application::BookmarkPromise> web_bookmark_dialog(DerpBirdChrome& chrome, BookmarkDialog::Type type, Optional<String const&> name, Optional<URL::URL const&> url, Optional<String> favicon, Optional<String const&> folder, Optional<String const&> excluded = {})
-{
-    auto promise = Application::BookmarkPromise::construct();
-    bool is_folder = type == BookmarkDialog::Type::AddFolder || type == BookmarkDialog::Type::EditFolder;
-    QString title;
-    switch (type) {
-    case BookmarkDialog::Type::AddBookmark: title = "Add bookmark"; break;
-    case BookmarkDialog::Type::EditBookmark: title = "Edit bookmark"; break;
-    case BookmarkDialog::Type::AddFolder: title = "Add folder"; break;
-    case BookmarkDialog::Type::EditFolder: title = "Edit folder"; break;
-    }
-    show_web_bookmark_dialog(chrome.window_dialog(), title, is_folder, qstring_from_ak_string(name.value_or(String {})), url.has_value() ? qstring_from_ak_string(url->serialize()) : QString {}, Application::bookmark_store().root_items(), folder, excluded, {},
-        [promise, is_folder, favicon = move(favicon)](bool accepted, QString const& text) mutable {
-            if (!accepted) { promise->reject(Error::from_errno(ECANCELED)); return; }
-            auto fields = QJsonDocument::fromJson(text.toUtf8()).object();
-            Optional<String> name;
-            Optional<String> folder;
-            if (auto value = fields.value("name").toString(); !value.isEmpty()) name = ak_string_from_qstring(value);
-            if (auto value = fields.value("folder").toString(); !value.isEmpty()) folder = ak_string_from_qstring(value);
-            if (is_folder) {
-                promise->resolve(Application::BookmarkDialogResult { .data = BookmarkItem::Folder { move(name), {} }, .target_folder_id = move(folder) });
-            } else if (auto url = WebView::sanitize_url(ak_string_from_qstring(fields.value("url").toString())); url.has_value()) {
-                promise->resolve(Application::BookmarkDialogResult { .data = BookmarkItem::Bookmark { url.release_value(), move(name), move(favicon) }, .target_folder_id = move(folder) });
-            } else {
-                promise->reject(Error::from_errno(EINVAL));
-            }
-        });
-    return promise;
-}
-
 static NonnullRefPtr<Application::BookmarkPromise> display_add_or_edit_bookmark_dialog(
     QWidget* parent,
     BookmarkDialog::Type dialog_type,
@@ -3673,8 +3229,6 @@ static NonnullRefPtr<Application::BookmarkPromise> display_add_or_edit_bookmark_
     Optional<String const&> current_title,
     Optional<String const&> selected_folder_id = {})
 {
-    if (auto* window = Application::shell_dialog_window())
-        return web_bookmark_dialog(*window->derpbird_chrome(), dialog_type, current_title, current_url, {}, selected_folder_id);
     auto const& folders = Application::bookmark_store().root_items();
 
     auto* dialog = new BookmarkDialog(parent, dialog_type, current_url, current_title, selected_folder_id, folders);
@@ -3740,8 +3294,6 @@ static NonnullRefPtr<Application::BookmarkPromise> display_add_or_edit_bookmark_
     Optional<String const&> selected_folder_id,
     Optional<String const&> excluded_folder_id = {})
 {
-    if (auto* window = Application::shell_dialog_window())
-        return web_bookmark_dialog(*window->derpbird_chrome(), dialog_type, current_title, {}, {}, selected_folder_id, excluded_folder_id);
     auto* dialog = new BookmarkDialog(parent, dialog_type, {}, current_title, selected_folder_id, Application::bookmark_store().root_items(), excluded_folder_id);
     auto promise = Application::BookmarkPromise::construct();
 
@@ -3917,96 +3469,4 @@ void Application::on_recently_closed_entries_changed() const
         hub->async_closed_tabs_changed();
 }
 
-ErrorOr<DerpBirdScriptStore*> Application::derpbird_script_store()
-{
-    if (!m_derpbird_script_store) {
-        auto path = QString::fromUtf8(derpbird_profile_paths().data.characters()) + "/DerpBirdScripts.json";
-        auto store = make<DerpBirdScriptStore>(move(path));
-        TRY(store->load());
-        TRY(set_derpbird_user_scripts(JsonValue { store->items() }));
-        m_derpbird_script_store = move(store);
-    }
-    return m_derpbird_script_store.ptr();
-}
-
-void Application::derpbird_credentials_request(JsonValue const& request, bool is_private, Function<void(ErrorOr<JsonValue>)> completion)
-{
-    if (is_private || derpbird_profile_is_temporary() || m_quit_is_finishing) {
-        completion(Error::from_string_literal("Password management requires a regular persistent profile"));
-        return;
-    }
-    if (!m_derpbird_credentials) {
-        auto identity = WebView::Profile::routing_identifier(derpbird_profile_paths().identity);
-        auto directory = QString::fromUtf8(derpbird_profile_paths().data.characters()) + "/Credentials";
-        m_derpbird_credentials = make<DerpBirdCredentialManager>(move(directory), MUST(String::from_utf8(identity.view())));
-    }
-    auto result = m_derpbird_credentials->dispatch(request, is_private, completion);
-    if (result.is_error()) completion(result.release_error());
-}
-
-WebView::ProfilePaths const& Application::derpbird_profile_paths()
-{
-    if (!m_derpbird_profile_paths.has_value()) {
-        auto result = MUST(HubConnection::the().request_derpbird_sync(0, "profile"_string));
-        VERIFY(result.is_object());
-        auto const& profile = result.as_object();
-        m_derpbird_profile_paths = WebView::ProfilePaths {
-            .config = profile.get_string("config"sv).value().to_byte_string(),
-            .data = profile.get_string("data"sv).value().to_byte_string(),
-            .cache = {}, .runtime = {},
-            .identity = profile.get_string("identity"sv).value().to_byte_string(),
-        };
-        m_derpbird_profile_temporary = profile.get_bool("temporary"sv).value_or(true);
-    }
-    return *m_derpbird_profile_paths;
-}
-
-bool Application::derpbird_profile_is_temporary() { (void)derpbird_profile_paths(); return m_derpbird_profile_temporary; }
-
-ErrorOr<void> Application::set_derpbird_user_style_sections(JsonValue const& sections)
-{
-    TRY(HubConnection::the().request_derpbird_sync(0, "styles.set"_string, sections));
-    return {};
-}
-
-ErrorOr<void> Application::set_derpbird_user_scripts(JsonValue const& scripts)
-{
-    TRY(HubConnection::the().request_derpbird_sync(0, "scripts.set"_string, scripts));
-    return {};
-}
-
-JsonArray Application::derpbird_script_commands(RemoteView const& view, Optional<Web::HTML::CrossProcessId> document)
-{
-    JsonObject payload;
-    if (document.has_value()) payload.set("document"sv, MUST(String::formatted("{}:{}", document->namespace_id, document->local_id)));
-    auto result = HubConnection::the().request_derpbird_sync(view.view_id(), "scripts.list"_string, move(payload));
-    return !result.is_error() && result.value().is_array() ? result.value().as_array() : JsonArray {};
-}
-
-ErrorOr<void> Application::invoke_derpbird_script_command(RemoteView const& view, String const& id, JsonObject const& event, Optional<Web::HTML::CrossProcessId> document)
-{
-    JsonObject payload; payload.set("id"sv, id); payload.set("event"sv, event);
-    if (document.has_value()) payload.set("document"sv, MUST(String::formatted("{}:{}", document->namespace_id, document->local_id)));
-    TRY(HubConnection::the().request_derpbird_sync(view.view_id(), "scripts.invoke"_string, move(payload)));
-    return {};
-}
-
-void Application::update_video_super_resolution_status(VideoSuperResolutionStatus status)
-{
-    m_video_super_resolution_status = status;
-    for (auto& [owner, listener] : m_video_super_resolution_status_listeners) {
-        if (listener)
-            listener();
-    }
-}
-
-void Application::add_video_super_resolution_status_listener(void const* owner, Function<void()> listener)
-{
-    m_video_super_resolution_status_listeners.set(owner, move(listener));
-}
-
-void Application::remove_video_super_resolution_status_listener(void const* owner)
-{
-    m_video_super_resolution_status_listeners.remove(owner);
-}
 }

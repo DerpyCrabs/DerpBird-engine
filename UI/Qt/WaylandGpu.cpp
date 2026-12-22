@@ -42,9 +42,9 @@ Optional<dev_t> device_from_array(wl_array const& array)
 
 }
 
-Optional<WaylandCompositorDevice> wayland_compositor_main_device()
+Optional<WaylandCompositorDevice> wayland_compositor_main_device(wl_display* display)
 {
-    auto registry = WaylandRegistry::create();
+    auto registry = WaylandRegistry::create(display);
     if (!registry)
         return {};
 

@@ -18,7 +18,6 @@
 #include <LibGfx/Forward.h>
 #include <LibGfx/GpuDeviceIdentity.h>
 
-#include <QImage>
 #include <QObject>
 #include <QPoint>
 #include <QPointer>
@@ -27,8 +26,8 @@
 #include <QTimer>
 #include <QWidget>
 
+class QImage;
 class QWindow;
-struct wl_surface;
 
 #ifdef AK_OS_MACOS
 #    define LADYBIRD_QT_USE_IOSURFACE_LAYER 1
@@ -127,15 +126,6 @@ public:
     // Shows an image over the page, at a position in the covered widget, and returns false where it cannot.
     bool show_image_over_page(QImage const&, QPoint position);
     void hide_image_over_page();
-    bool has_ready_frame_for_presentation(WebContentView const&, Gfx::SharedImageBuffer const&) const;
-    bool can_composite_floating_surfaces() const;
-    bool update_floating_surface_overlay();
-    wl_surface* wayland_surface() const;
-    u64 wayland_subsurface_generation() const;
-    bool is_wayland_surface_showing() const;
-    void update_compositing_order();
-    void prepare_for_window_move();
-    void finish_window_move();
 #    endif
 #endif
 
@@ -271,8 +261,6 @@ private:
     QRect m_page_surface_rect;
     // Where the page surface last showed a frame, in Wayland surface coordinates.
     QPoint m_page_surface_position;
-    QImage m_last_floating_overlay_image;
-    QPoint m_last_floating_overlay_position;
 #    endif
 
     VulkanWindow* m_vulkan_window { nullptr };

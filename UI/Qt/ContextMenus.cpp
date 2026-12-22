@@ -202,7 +202,7 @@ static void add_inspect_element_action(QMenu& menu, u64 view_id, ContextMenuRequ
     if (!request.can_inspect_element)
         return;
     menu.addSeparator();
-    add_menu_action(menu, "Inspect"sv, [view_id]() {
+    add_menu_action(menu, "Inspect Element"sv, [view_id]() {
         HubConnection::the().async_view_inspect_context_menu_element(view_id);
     });
 }
@@ -299,9 +299,6 @@ static QMenu& create_image_context_menu(WebContentView& view, ContextMenuRequest
     menu->addSeparator();
     menu->addAction(copy_image_action);
     add_copy_url_action(*menu, "Copy Image Address"sv, url);
-    add_menu_action(*menu, "Download Image"sv, on_view(view_id, [url, image_mime_type = request.image_mime_type](RemoteView& view) {
-        view.download_url(url, RemoteView::PromptForPath::No, image_mime_type);
-    }));
     add_menu_action(*menu, "Save Image As…"sv, on_view(view_id, [url, image_mime_type = request.image_mime_type](RemoteView& view) {
         view.download_url(url, RemoteView::PromptForPath::Yes, image_mime_type);
     }));

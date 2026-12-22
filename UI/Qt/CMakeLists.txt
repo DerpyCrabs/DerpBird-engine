@@ -27,13 +27,14 @@ add_library(ladybird_impl STATIC
     DownloadPresentation.cpp
     DownloadsPage.cpp
     BrowserWindow.cpp
-    DerpBirdChrome.cpp
     ChromeStyle.cpp
     CompositorLayersWindow.cpp
     ContextMenus.cpp
     CrashReportReviewWidget.cpp
     DevToolsBanner.cpp
     ElidedLabel.cpp
+    EventLoopImplementationQt.cpp
+    EventLoopImplementationQtEventTarget.cpp
     ExtensionInstall.cpp
     ExtensionPopover.cpp
     ExtensionSidePanel.cpp
@@ -98,8 +99,8 @@ if (NOT APPLE AND NOT ANDROID)
     )
 endif()
 
-target_link_libraries(ladybird_impl PUBLIC derpbird_qt_event_loop Qt::Core Qt::Gui Qt::Widgets Qt::Network)
-target_link_libraries(ladybird_impl PRIVATE LibRegex LibRequests LibHTTP LibImageDecoderClient LibDatabase LibFileSystem LibUnicode)
+target_link_libraries(ladybird_impl PUBLIC Qt::Core Qt::Gui Qt::Widgets)
+target_link_libraries(ladybird_impl PRIVATE LibDatabase LibFileSystem LibUnicode)
 
 if (TARGET Qt6::Positioning)
     target_sources(ladybird_impl PRIVATE GeolocationProviderQt.cpp GeolocationProviderQt.h)
@@ -114,20 +115,6 @@ if (LINUX AND NOT ANDROID)
         target_sources(ladybird_impl PRIVATE WaylandWindow.cpp WaylandWindow.h)
         target_link_libraries(ladybird_impl PRIVATE PkgConfig::WAYLAND_CLIENT)
         target_compile_definitions(ladybird_impl PUBLIC LADYBIRD_HAS_WAYLAND_CLIENT)
-    endif()
-    if (WAYLAND_CLIENT_FOUND AND WAYLAND_SCANNER_FOUND)
-        pkg_get_variable(WAYLAND_SCANNER_EXECUTABLE wayland-scanner wayland_scanner)
-        set(agent_protocol_header "${CMAKE_CURRENT_BINARY_DIR}/xdg-shell-client-protocol.h")
-        add_custom_command(
-            OUTPUT "${agent_protocol_header}"
-            COMMAND "${WAYLAND_SCANNER_EXECUTABLE}" client-header "${CMAKE_CURRENT_SOURCE_DIR}/Protocols/xdg-shell.xml" "${agent_protocol_header}"
-            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/Protocols/xdg-shell.xml"
-            VERBATIM
-        )
-        target_sources(ladybird_impl PRIVATE "${agent_protocol_header}")
-        target_include_directories(ladybird_impl PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-        target_compile_definitions(ladybird_impl PUBLIC DERPBIRD_HAS_WAYLAND_APP_ID)
-        target_link_libraries(ladybird_impl PRIVATE Qt::GuiPrivate)
     endif()
 
     if (WAYLAND_CLIENT_FOUND AND WAYLAND_SCANNER_FOUND)
@@ -326,11 +313,6 @@ endif()
 
 qt_add_executable(ladybird main.cpp ladybird.qrc)
 target_link_libraries(ladybird PRIVATE ladybird_impl)
-if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    find_package(PkgConfig REQUIRED)
-    pkg_check_modules(DERPBIRD_SECRET REQUIRED IMPORTED_TARGET libsecret-1>=0.19)
-    target_link_libraries(ladybird_impl PRIVATE PkgConfig::DERPBIRD_SECRET)
-endif()
 
 if (LINUX AND TARGET TestUIQt)
     # TestUIQt also launches the browser offscreen. Static Qt needs the plugin in both executables.
@@ -361,10 +343,4 @@ qt_deploy_runtime_dependencies(
             -P ${ladybird_deploy_script}
         COMMAND_EXPAND_LISTS
     )
-endif()
-
-if (TARGET SQLite3::SQLite3)
-    target_link_libraries(ladybird_impl PRIVATE SQLite3::SQLite3)
-else()
-    target_link_libraries(ladybird_impl PRIVATE SQLite::SQLite3)
 endif()

@@ -9,16 +9,6 @@
 #include <LibGfx/SharedImageBuffer.h>
 #include <UI/Qt/WaylandPageSurface.h>
 #include <UI/Qt/WaylandRegistry.h>
-#include <UI/Qt/WaylandSurfaceGeometry.h>
-#include <UI/Qt/WaylandWindow.h>
-
-#include <QGuiApplication>
-#include <QImage>
-#include <QPlatformSurfaceEvent>
-#include <QScreen>
-#include <QTimer>
-#include <QWindow>
-
 #include <libdrm/drm_fourcc.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -66,38 +56,30 @@ static wp_presentation* bind_presentation_with_monotonic_clock(WaylandRegistry& 
     return nullptr;
 }
 
-OwnPtr<WaylandPageSurface> WaylandPageSurface::create()
+Optional<WaylandPageSurface::Globals> WaylandPageSurface::bind_globals(wl_display* display, wl_compositor* compositor)
 {
-    static Optional<Globals> const globals = []() -> Optional<Globals> {
-        auto* application = wayland_application();
-        auto* compositor = application ? application->compositor() : nullptr;
-        if (!compositor)
-            return {};
+    if (!compositor)
+        return {};
 
-        auto registry = WaylandRegistry::create();
-        if (!registry)
-            return {};
+    auto registry = WaylandRegistry::create(display);
+    if (!registry)
+        return {};
 
-        Globals globals {
-            .compositor = compositor,
-            .subcompositor = registry->bind<wl_subcompositor>(wl_subcompositor_interface, 1),
-            .viewporter = registry->bind<wp_viewporter>(wp_viewporter_interface, 1),
-            .dmabuf = registry->bind<zwp_linux_dmabuf_v1>(zwp_linux_dmabuf_v1_interface, 3),
-            .shm = registry->bind<wl_shm>(wl_shm_interface, 1),
-            .presentation = bind_presentation_with_monotonic_clock(*registry),
-        };
-        for (void* proxy : { static_cast<void*>(globals.subcompositor), static_cast<void*>(globals.viewporter), static_cast<void*>(globals.dmabuf), static_cast<void*>(globals.shm), static_cast<void*>(globals.presentation) }) {
-            if (proxy)
-                WaylandRegistry::move_to_qt_queue(proxy);
-        }
-        if (!globals.subcompositor || !globals.viewporter || !globals.dmabuf || !globals.shm)
-            return {};
-        return globals;
-    }();
-
-    if (!globals.has_value())
-        return nullptr;
-    return adopt_own(*new WaylandPageSurface(*globals));
+    Globals globals {
+        .compositor = compositor,
+        .subcompositor = registry->bind<wl_subcompositor>(wl_subcompositor_interface, 1),
+        .viewporter = registry->bind<wp_viewporter>(wp_viewporter_interface, 1),
+        .dmabuf = registry->bind<zwp_linux_dmabuf_v1>(zwp_linux_dmabuf_v1_interface, 3),
+        .shm = registry->bind<wl_shm>(wl_shm_interface, 1),
+        .presentation = bind_presentation_with_monotonic_clock(*registry),
+    };
+    for (void* proxy : { static_cast<void*>(globals.subcompositor), static_cast<void*>(globals.viewporter), static_cast<void*>(globals.dmabuf), static_cast<void*>(globals.shm), static_cast<void*>(globals.presentation) }) {
+        if (proxy)
+            WaylandRegistry::move_to_default_queue(proxy);
+    }
+    if (!globals.subcompositor || !globals.viewporter || !globals.dmabuf || !globals.shm)
+        return {};
+    return globals;
 }
 
 WaylandPageSurface::WaylandPageSurface(Globals globals)
@@ -108,7 +90,7 @@ WaylandPageSurface::WaylandPageSurface(Globals globals)
     m_overlay_surface = wl_compositor_create_surface(m_globals.compositor);
     m_overlay_viewport = wp_viewporter_get_viewport(m_globals.viewporter, m_overlay_surface);
 
-    // NB: Input goes to the browser window underneath, where Qt delivers it to the view.
+    // NB: Input goes to the browser window underneath, which dispatches it to the view.
     auto* empty_region = wl_compositor_create_region(m_globals.compositor);
     wl_surface_set_input_region(m_surface, empty_region);
     wl_surface_set_input_region(m_overlay_surface, empty_region);
@@ -140,55 +122,11 @@ WaylandPageSurface::~WaylandPageSurface()
     wl_surface_destroy(m_surface);
 }
 
-bool WaylandPageSurface::eventFilter(QObject* watched, QEvent* event)
+bool WaylandPageSurface::ensure_subsurface(wl_surface* parent_surface)
 {
-    if (watched != m_parent)
-        return false;
-
-    if (event->type() == QEvent::PlatformSurface) {
-        if (static_cast<QPlatformSurfaceEvent*>(event)->surfaceEventType() == QPlatformSurfaceEvent::SurfaceAboutToBeDestroyed) {
-            destroy_subsurface();
-            return false;
-        }
-    } else if (event->type() != QEvent::Show && event->type() != QEvent::Expose) {
-        return false;
-    }
-
-    // Qt can replace the wl_surface without recreating the platform window. Recheck after the native window has
-    // processed the event, so a page can attach its last frame again even if it has nothing new to present.
-    QTimer::singleShot(0, this, [this] {
-        if (!m_parent || !m_parent->isVisible())
-            return;
-
-        auto* parent_surface = wayland_surface_for_window(*m_parent);
-        if (is_attached_to(parent_surface))
-            return;
-
-        destroy_subsurface();
-
-        if (parent_surface && on_ready_to_present)
-            on_ready_to_present();
-    });
-
-    return false;
-}
-
-bool WaylandPageSurface::ensure_subsurface(QWindow& parent)
-{
-    auto* parent_surface = wayland_surface_for_window(parent);
-    if (m_parent == &parent && is_attached_to(parent_surface))
+    if (is_attached_to(parent_surface))
         return true;
-
     destroy_subsurface();
-
-    if (m_parent != &parent) {
-        if (m_parent)
-            m_parent->removeEventFilter(this);
-
-        m_parent = &parent;
-        parent.installEventFilter(this);
-    }
-
     if (!parent_surface)
         return false;
 
@@ -208,25 +146,20 @@ bool WaylandPageSurface::ensure_subsurface(QWindow& parent)
     return true;
 }
 
-bool WaylandPageSurface::is_attached_to_window(QWindow& parent) const
-{
-    return m_subsurface && m_parent == &parent && is_attached_to(wayland_surface_for_window(parent));
-}
-
-void WaylandPageSurface::release_subsurface_for_move()
-{
-    destroy_subsurface();
-    if (m_parent) {
-        m_parent->removeEventFilter(this);
-        m_parent = nullptr;
-    }
-}
-
 bool WaylandPageSurface::is_attached_to(wl_surface* parent_surface) const
 {
     // A replacement proxy can reuse the address of the old one.
     return parent_surface && parent_surface == m_parent_surface
         && wl_proxy_get_id(reinterpret_cast<wl_proxy*>(parent_surface)) == m_parent_surface_id;
+}
+
+void WaylandPageSurface::place_below(wl_surface* sibling)
+{
+    if (!m_subsurface || !sibling)
+        return;
+    wl_subsurface_place_below(m_subsurface, sibling);
+    if (m_overlay_subsurface)
+        wl_subsurface_place_above(m_overlay_subsurface, m_surface);
 }
 
 void WaylandPageSurface::destroy_subsurface()
@@ -250,20 +183,33 @@ void WaylandPageSurface::destroy_subsurface()
 
 WaylandPageSurface::Buffer* WaylandPageSurface::buffer_for(Frame const& frame)
 {
-    if (frame.dmabuf.objects.is_empty() || frame.dmabuf.planes.is_empty())
-        return nullptr;
-    for (auto const& plane : frame.dmabuf.planes) {
-        if (plane.object_index >= frame.dmabuf.objects.size())
+    int fd;
+    u32 drm_format;
+    if (frame.dmabuf) {
+        if (frame.dmabuf->objects.is_empty() || frame.dmabuf->planes.is_empty())
             return nullptr;
+        for (auto const& plane : frame.dmabuf->planes) {
+            if (plane.object_index >= frame.dmabuf->objects.size())
+                return nullptr;
+        }
+        fd = frame.dmabuf->objects[0].fd();
+        drm_format = frame.is_opaque ? opaque_drm_format(frame.dmabuf->drm_format) : frame.dmabuf->drm_format;
+    } else {
+        auto bitmap = frame.shared_image_buffer.bitmap_if_present();
+        if (!bitmap || bitmap->format() != Gfx::BitmapFormat::BGRA8888)
+            return nullptr;
+        auto& memory = bitmap->anonymous_buffer();
+        if (!memory.is_valid() || memory.size() > INT32_MAX || bitmap->pitch() > memory.size() / bitmap->height())
+            return nullptr;
+        fd = memory.fd();
+        drm_format = frame.is_opaque ? WL_SHM_FORMAT_XRGB8888 : WL_SHM_FORMAT_ARGB8888;
     }
 
-    // NB: A backing store can be freed and another one allocated at the same address, so the dma-buf itself is what
-    //     identifies the buffer.
+    // Backing store addresses can be reused. Identify the underlying file too.
     struct stat object_stat {};
-    if (fstat(frame.dmabuf.objects[0].fd(), &object_stat) < 0)
+    if (fstat(fd, &object_stat) < 0)
         return nullptr;
 
-    auto drm_format = frame.is_opaque ? opaque_drm_format(frame.dmabuf.drm_format) : frame.dmabuf.drm_format;
     for (size_t i = 0; i < m_buffers.size(); ++i) {
         auto& buffer = *m_buffers[i];
         if (buffer.shared_image_buffer != &frame.shared_image_buffer)
@@ -291,10 +237,28 @@ WaylandPageSurface::Buffer* WaylandPageSurface::buffer_for(Frame const& frame)
     buffer->drm_format = drm_format;
     buffer->modifier = frame.modifier;
 
+    // The engine can already have painted into shared memory after a GPU
+    // failure. Attach that same storage and keep the normal release protocol.
+    if (!frame.dmabuf) {
+        auto bitmap = frame.shared_image_buffer.bitmap();
+        auto* pool = wl_shm_create_pool(m_globals.shm, fd, bitmap->anonymous_buffer().size());
+        if (!pool)
+            return nullptr;
+        buffer->buffer = wl_shm_pool_create_buffer(pool, 0, bitmap->width(), bitmap->height(), bitmap->pitch(), drm_format);
+        wl_shm_pool_destroy(pool);
+        if (!buffer->buffer)
+            return nullptr;
+        buffer->state = BufferState::Ready;
+        static wl_buffer_listener const listener { .release = buffer_released };
+        wl_buffer_add_listener(buffer->buffer, &listener, buffer.ptr());
+        m_buffers.append(move(buffer));
+        return m_buffers.last().ptr();
+    }
+
     buffer->params = zwp_linux_dmabuf_v1_create_params(m_globals.dmabuf);
-    for (size_t plane_index = 0; plane_index < frame.dmabuf.planes.size(); ++plane_index) {
-        auto const& plane = frame.dmabuf.planes[plane_index];
-        zwp_linux_buffer_params_v1_add(buffer->params, frame.dmabuf.objects[plane.object_index].fd(), plane_index, plane.offset, plane.pitch,
+    for (size_t plane_index = 0; plane_index < frame.dmabuf->planes.size(); ++plane_index) {
+        auto const& plane = frame.dmabuf->planes[plane_index];
+        zwp_linux_buffer_params_v1_add(buffer->params, frame.dmabuf->objects[plane.object_index].fd(), plane_index, plane.offset, plane.pitch,
             static_cast<u32>(frame.modifier >> 32), static_cast<u32>(frame.modifier & 0xffffffff));
     }
     static zwp_linux_buffer_params_v1_listener const params_listener {
@@ -302,7 +266,7 @@ WaylandPageSurface::Buffer* WaylandPageSurface::buffer_for(Frame const& frame)
         .failed = buffer_failed,
     };
     zwp_linux_buffer_params_v1_add_listener(buffer->params, &params_listener, buffer.ptr());
-    zwp_linux_buffer_params_v1_create(buffer->params, frame.dmabuf.size.width(), frame.dmabuf.size.height(), buffer->drm_format, 0);
+    zwp_linux_buffer_params_v1_create(buffer->params, frame.dmabuf->size.width(), frame.dmabuf->size.height(), buffer->drm_format, 0);
 
     m_buffers.append(move(buffer));
     return m_buffers.last().ptr();
@@ -439,26 +403,6 @@ void WaylandPageSurface::buffer_released(void* data, wl_buffer*)
         callback(page_id, bitmap_id);
 }
 
-Optional<QRect> WaylandPageSurface::surface_rect(QWindow const& parent, QPoint logical_position, QRect device_pixel_target)
-{
-    auto* screen = parent.screen();
-    if (!screen)
-        return {};
-    auto screen_ratio = screen->devicePixelRatio();
-    if (screen != m_screen || screen_ratio != m_screen_device_pixel_ratio) {
-        auto registry = WaylandRegistry::create();
-        if (!registry)
-            return {};
-        auto output_scale = registry->output_scale(screen->name());
-        if (!output_scale.has_value())
-            return {};
-        m_screen = screen;
-        m_screen_device_pixel_ratio = screen_ratio;
-        m_output_scale = *output_scale;
-    }
-    return wayland_surface_rect(logical_position, device_pixel_target, parent.devicePixelRatio(), screen_ratio, m_output_scale);
-}
-
 bool WaylandPageSurface::would_change_placement(Frame const& frame) const
 {
     return m_position != frame.position || m_presented_source != frame.source || m_presented_destination != frame.destination || m_above != frame.above || m_above_generation != frame.above_generation || m_presented_opaque != frame.is_opaque;
@@ -488,11 +432,12 @@ bool WaylandPageSurface::is_buffer_ready(Gfx::SharedImageBuffer const& shared_im
     return false;
 }
 
-WaylandPageSurface::PresentResult WaylandPageSurface::present(QWindow& parent, Frame const& frame)
+WaylandPageSurface::PresentResult WaylandPageSurface::present(wl_surface* parent, Frame const& frame)
 {
     // NB: The source has to lie within the buffer, or the compositor disconnects us.
-    auto source = frame.source.intersected(QRectF { 0, 0, static_cast<qreal>(frame.dmabuf.size.width()), static_cast<qreal>(frame.dmabuf.size.height()) });
-    if (source.isEmpty() || frame.destination.isEmpty()) {
+    auto buffer_size = frame.dmabuf ? frame.dmabuf->size : frame.shared_image_buffer.bitmap()->size();
+    auto source = frame.source.intersected(Gfx::DoubleRect { 0, 0, static_cast<double>(buffer_size.width()), static_cast<double>(buffer_size.height()) });
+    if (source.is_empty() || frame.destination.is_empty()) {
         hide();
         return PresentResult::Presented;
     }
@@ -515,11 +460,12 @@ WaylandPageSurface::PresentResult WaylandPageSurface::present(QWindow& parent, F
     }
 
     // NB: The position belongs to the browser window's state, and takes effect when it commits next.
-    QSize buffer_size(frame.dmabuf.size.width(), frame.dmabuf.size.height());
     bool damage_entire_buffer = !m_is_attached || buffer_size != m_presented_buffer_size || m_position != frame.position
         || source != m_presented_source || frame.destination != m_presented_destination
         || (!frame.damage_rect.has_value() && (frame.has_new_content || buffer != m_presented_buffer));
-    bool above_changed = m_above != frame.above || m_above_generation != frame.above_generation;
+    // A new subsurface starts on top of all siblings, including the browser
+    // chrome. Explicitly stack the first page just above its parent too.
+    bool above_changed = !m_position.has_value() || m_above != frame.above || m_above_generation != frame.above_generation;
     m_position_needs_parent_commit = m_position != frame.position || above_changed;
     if (above_changed) {
         wl_subsurface_place_above(m_subsurface, frame.above ? frame.above : m_parent_surface);
@@ -549,8 +495,8 @@ WaylandPageSurface::PresentResult WaylandPageSurface::present(QWindow& parent, F
     if (damage_entire_buffer)
         wl_surface_damage_buffer(m_surface, 0, 0, buffer_size.width(), buffer_size.height());
     else if (frame.damage_rect.has_value()) {
-        auto damage = frame.damage_rect->intersected(QRect(QPoint(), buffer_size));
-        if (!damage.isEmpty())
+        auto damage = frame.damage_rect->intersected(Gfx::IntRect(Gfx::IntPoint(), buffer_size));
+        if (!damage.is_empty())
             wl_surface_damage_buffer(m_surface, damage.x(), damage.y(), damage.width(), damage.height());
     }
     m_presented_buffer_size = buffer_size;
@@ -624,20 +570,15 @@ void WaylandPageSurface::set_synchronized(bool synchronized)
         wl_subsurface_set_desync(m_subsurface);
 }
 
-bool WaylandPageSurface::show_overlay(QWindow& parent, QImage const& image, QPoint logical_position)
+bool WaylandPageSurface::show_overlay(wl_surface* parent, ReadonlyBytes pixels, Gfx::IntSize dimensions, int stride, Gfx::IntRect rect, Function<void()> retry)
 {
-    if (image.isNull() || !ensure_subsurface(parent))
+    if (dimensions.is_empty() || stride <= 0 || dimensions.width() > stride / 4
+        || pixels.size() != static_cast<size_t>(stride) * dimensions.height() || rect.is_empty() || !ensure_subsurface(parent))
         return false;
-    auto rect = surface_rect(parent, logical_position, image.rect());
-    if (!rect.has_value())
-        return false;
-
-    // NB: Wayland's ARGB8888 is Qt's premultiplied ARGB32 on a little-endian machine.
-    auto pixels = image.convertToFormat(QImage::Format_ARGB32_Premultiplied);
-    auto size = static_cast<size_t>(pixels.sizeInBytes());
+    auto size = pixels.size();
     if (!size || size > INT32_MAX / 2)
         return false;
-    if (pixels.size() != m_overlay_size || size != m_overlay_slot_bytes) {
+    if (dimensions != m_overlay_size || size != m_overlay_slot_bytes) {
         reset_overlay_buffers();
         auto fd = memfd_create("ladybird-overlay", MFD_CLOEXEC);
         if (fd < 0)
@@ -649,7 +590,7 @@ bool WaylandPageSurface::show_overlay(QWindow& parent, QImage const& image, QPoi
             return false;
         }
         m_overlay_memory = memory;
-        m_overlay_size = pixels.size();
+        m_overlay_size = dimensions;
         m_overlay_slot_bytes = size;
         auto* pool = wl_shm_create_pool(m_globals.shm, fd, static_cast<i32>(pool_bytes));
         ::close(fd);
@@ -659,7 +600,7 @@ bool WaylandPageSurface::show_overlay(QWindow& parent, QImage const& image, QPoi
         }
         static wl_buffer_listener const listener { .release = overlay_buffer_released };
         for (size_t i = 0; i < 2; ++i) {
-            auto* buffer = wl_shm_pool_create_buffer(pool, static_cast<i32>(i * size), pixels.width(), pixels.height(), static_cast<i32>(pixels.bytesPerLine()), WL_SHM_FORMAT_ARGB8888);
+            auto* buffer = wl_shm_pool_create_buffer(pool, static_cast<i32>(i * size), dimensions.width(), dimensions.height(), stride, WL_SHM_FORMAT_ARGB8888);
             if (!buffer) {
                 wl_shm_pool_destroy(pool);
                 reset_overlay_buffers();
@@ -673,17 +614,16 @@ bool WaylandPageSurface::show_overlay(QWindow& parent, QImage const& image, QPoi
     auto slot_index = m_overlay_slots[0].busy ? 1 : 0;
     auto& slot = m_overlay_slots[slot_index];
     if (slot.busy) {
-        m_pending_overlay = image;
-        m_pending_overlay_position = logical_position;
+        m_pending_overlay = move(retry);
         return true;
     }
     m_pending_overlay = {};
-    memcpy(static_cast<char*>(m_overlay_memory) + size * slot_index, pixels.constBits(), size);
+    memcpy(static_cast<char*>(m_overlay_memory) + size * slot_index, pixels.data(), size);
     slot.busy = true;
     auto* buffer = slot.buffer;
 
-    wl_subsurface_set_position(m_overlay_subsurface, rect->x(), rect->y());
-    wp_viewport_set_destination(m_overlay_viewport, rect->width(), rect->height());
+    wl_subsurface_set_position(m_overlay_subsurface, rect.x(), rect.y());
+    wp_viewport_set_destination(m_overlay_viewport, rect.width(), rect.height());
     wl_surface_attach(m_overlay_surface, buffer, 0, 0);
     wl_surface_damage_buffer(m_overlay_surface, 0, 0, INT32_MAX, INT32_MAX);
     wl_surface_commit(m_overlay_surface);
@@ -708,11 +648,8 @@ void WaylandPageSurface::overlay_buffer_released(void* data, wl_buffer* buffer)
         if (slot.buffer == buffer)
             slot.busy = false;
     }
-    if (surface.m_parent && !surface.m_pending_overlay.isNull()) {
-        auto image = std::move(surface.m_pending_overlay);
-        if (surface.show_overlay(*surface.m_parent, image, surface.m_pending_overlay_position) && surface.on_deferred_overlay_commit)
-            surface.on_deferred_overlay_commit();
-    }
+    if (auto retry = move(surface.m_pending_overlay))
+        retry();
 }
 
 void WaylandPageSurface::reset_overlay_buffers()

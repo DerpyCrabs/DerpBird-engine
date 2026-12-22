@@ -10,8 +10,6 @@
 
 #include <AK/NonnullOwnPtr.h>
 #include <AK/Queue.h>
-#include <LibDevTools/DevToolsDelegate.h>
-#include <LibURL/Parser.h>
 #include <Hub/View.h>
 #include <LibWebView/ContextMenuRequest.h>
 #include <LibWebView/HistoryStore.h>
@@ -33,44 +31,6 @@ namespace Ladybird {
 class RemoteView : public BookmarkStoreObserver
     , public Weakable<RemoteView> {
 public:
-    using DerpBirdCompletion = HubConnection::DerpBirdCompletion;
-    struct DerpBirdDocument {
-        String token;
-        URL::Origin document_origin;
-        URL::URL url;
-        String const& id() const { return token; }
-        URL::Origin const& origin() const { return document_origin; }
-    };
-    String derpbird_document() const;
-    String derpbird_shell_channel() const;
-    Optional<Web::HTML::CrossProcessId> derpbird_context_document() const;
-    bool derpbird_page_open() const;
-    JsonArray derpbird_blocking_log() const;
-    Function<void()> on_blocking_log_change;
-    JsonArray derpbird_script_commands() const;
-    void send_derpbird_shell_message(String name, JsonValue data);
-    u64 derpbird_command(String command, JsonValue payload, DerpBirdCompletion completion);
-    void did_receive_derpbird_event(String const&, JsonValue const&);
-    void set_transparent_background(bool enabled);
-    bool has_transparent_background() const { return m_derpbird_transparent; }
-    void set_request_logging(bool enabled);
-    void clear_blocking_log();
-    bool is_playing_audio() const { return m_state.plays_audio_indicator_visible; }
-    NonnullRefPtr<Core::Promise<String>> request_internal_page_info(WebView::PageInfoType);
-    void run_javascript(String source);
-    void start_node_picker(DevTools::DevToolsDelegate::OnNodePickerEvent);
-    void stop_node_picker();
-    void highlight_dom_node(Web::UniqueNodeID, Optional<Web::CSS::PseudoElement>);
-    void remove_dom_node(Web::UniqueNodeID);
-    void request_derpbird_filter_selector(Web::UniqueNodeID);
-    bool derpbird_document_is_current(String const& document, String const& origin) const;
-    Function<void(JsonValue const&, DerpBirdCompletion)> on_derpbird_request;
-    Function<void(DerpBirdDocument const&, bool, Gfx::IntRect)> on_derpbird_credential_focus;
-    Function<void(DerpBirdDocument const&, String, String)> on_derpbird_credential_submission;
-    Function<void(String, String)> on_derpbird_filter_selector;
-    Function<void(JsonValue const&)> on_derpbird_devtools;
-    Function<void(Web::UniqueNodeID)> on_derpbird_inspect;
-
     using InputMethodState = WebView::ViewImplementation::InputMethodState;
     using NavigationListener = WebView::ViewImplementation::NavigationListener;
     using ScreenRects = WebView::ViewImplementation::ScreenRects;
@@ -84,7 +44,6 @@ public:
 
     // Shows the view that the Hub has made, if any, or else makes a new one.
     RemoteView(QWidget&, Optional<u64> view_id, Hub::View::InitialState);
-    QWidget& widget() { return m_widget; }
     virtual ~RemoteView();
 
     static RemoteView* find(u64 view_id);
@@ -125,7 +84,6 @@ public:
     pid_t web_content_pid() const { return m_state.web_content_pid; }
     URL::URL url() const { return m_state.url; }
     URL::URL const& displayed_url() const { return m_state.displayed_url; }
-    void set_initial_displayed_url(URL::URL url) { m_state.displayed_url = move(url); }
     Utf16String const& title() const { return m_state.title; }
     Optional<String> const& favicon_hash() const { return m_favicon_hash; }
     bool favicon_is_root() const { return m_favicon_is_root; }
@@ -136,23 +94,10 @@ public:
     String const& handle() const { return m_state.handle; }
     void set_window_position(Gfx::IntPoint position) { HubConnection::the().async_view_set_window_position(view_id(), position); }
     void set_window_size(Gfx::IntSize size) { HubConnection::the().async_view_set_window_size(view_id(), size); }
-    void set_system_visibility_state(Web::HTML::VisibilityState visibility_state)
-    {
-        if (m_system_visibility_state == visibility_state)
-            return;
-        m_system_visibility_state = visibility_state;
-        HubConnection::the().async_view_set_system_visibility_state(view_id(), move(visibility_state));
-    }
-    void prewarm_frame() { HubConnection::the().async_view_prewarm_frame(view_id()); }
-    void set_presents_from_cpu_memory(bool presents_from_cpu_memory)
-    {
-        if (m_presents_from_cpu_memory == presents_from_cpu_memory)
-            return;
-        m_presents_from_cpu_memory = presents_from_cpu_memory;
-        HubConnection::the().async_view_set_presents_from_cpu_memory(view_id(), presents_from_cpu_memory);
-    }
+    void set_system_visibility_state(Web::HTML::VisibilityState visibility_state) { HubConnection::the().async_view_set_system_visibility_state(view_id(), move(visibility_state)); }
     void set_pinned(bool pinned);
     void set_current_tab_of_window(bool current_tab_of_window) { HubConnection::the().async_view_set_current_tab_of_window(view_id(), current_tab_of_window); }
+    void set_presents_from_cpu_memory(bool presents_from_cpu_memory) { HubConnection::the().async_view_set_presents_from_cpu_memory(view_id(), presents_from_cpu_memory); }
     void set_wants_frame_notifications(bool wants_frame_notifications) { HubConnection::the().async_view_set_wants_frame_notifications(view_id(), wants_frame_notifications); }
     // What the view shows, from the Compositor, scaled down to fit within the size given.
     void take_frame_snapshot(Function<void(Optional<Gfx::ShareableBitmap>)>);
@@ -327,7 +272,6 @@ public:
             hub->async_release_held_source_of_navigation(navigation_id);
     }
     void exit_fullscreen() { HubConnection::the().async_view_exit_fullscreen(view_id()); }
-    void pointer_lock_lost() { HubConnection::the().async_view_pointer_lock_lost(view_id()); }
     void deny_fullscreen_window() { HubConnection::the().async_view_deny_fullscreen_window(view_id()); }
     void exit_pointer_lock() { HubConnection::the().async_view_exit_pointer_lock(view_id()); }
     void did_capture_pointer() { HubConnection::the().async_view_did_capture_pointer(view_id()); }
@@ -449,12 +393,6 @@ private:
     bool m_external_url_pending { false };
     bool m_scales_frames_to_fit { false };
     Hub::ViewState m_state;
-    JsonArray m_blocking_log;
-    // Unknown initially: an attached Hub view may already have a presentation mode.
-    Optional<Web::HTML::VisibilityState> m_system_visibility_state;
-    Optional<bool> m_presents_from_cpu_memory;
-    bool m_derpbird_transparent { false };
-    DevTools::DevToolsDelegate::OnNodePickerEvent m_derpbird_node_picker;
     HashMap<u64, NavigationListener> m_navigation_listeners;
     HashMap<u64, NonnullRefPtr<Core::Promise<ByteString>>> m_pending_selected_text;
     HashMap<u64, Function<void(bool)>> m_pending_close_preflights;
@@ -519,7 +457,6 @@ public:
     decltype(Hub::View::on_resize_window) on_resize_window;
     decltype(Hub::View::on_maximize_window) on_maximize_window;
     decltype(Hub::View::on_minimize_window) on_minimize_window;
-    decltype(Hub::View::on_set_pointer_lock) on_set_pointer_lock;
     decltype(Hub::View::on_fullscreen_window) on_fullscreen_window;
     decltype(Hub::View::on_exit_fullscreen_window) on_exit_fullscreen_window;
     decltype(Hub::View::on_pointer_lock_change) on_pointer_lock_change;

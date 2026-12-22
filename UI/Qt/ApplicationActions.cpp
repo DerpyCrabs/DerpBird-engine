@@ -14,9 +14,7 @@
 #include <LibWebView/UserAgent.h>
 #include <UI/Qt/Application.h>
 #include <UI/Qt/Bookmarks.h>
-#include <UI/Qt/BrowserWindow.h>
 #include <UI/Qt/ChromeLayout.h>
-#include <UI/Qt/DerpBirdChrome.h>
 #include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/ExtensionShortcut.h>
 #include <UI/Qt/ExtensionWindow.h>
@@ -447,13 +445,7 @@ void Application::create_application_actions(PageOptions const& options)
 
     m_open_settings_action = make_action("Settings"sv, [this]() { activate_or_open_tab_with_url(URL::about_settings()); });
 
-    m_open_downloads_action = make_action("Downloads"sv, [this]() {
-        if (auto* window = active_window_if_any(); window && window->derpbird_chrome()) {
-            window->derpbird_chrome()->show_downloads();
-            return;
-        }
-        activate_or_open_tab_with_url(URL::about_downloads());
-    });
+    m_open_downloads_action = make_action("Downloads"sv, [this]() { activate_or_open_tab_with_url(URL::about_downloads()); });
 
     m_open_extensions_action = make_action("Extensions"sv, [this]() { activate_or_open_tab_with_url(URL::about_extensions()); });
 

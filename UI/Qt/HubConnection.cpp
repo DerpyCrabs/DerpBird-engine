@@ -7,20 +7,6 @@
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
 #include <AK/JsonValue.h>
-#include <LibCore/Promise.h>
-#include <QProcess>
-#include <UI/Qt/BrowserWindow.h>
-#include <UI/Qt/DerpBirdChrome.h>
-#include <fcntl.h>
-#include <unistd.h>
-#include <QTimer>
-#include <QApplication>
-#include <QClipboard>
-#include <QMimeData>
-#include <QUuid>
-#include <UI/Qt/WebContentView.h>
-#include <UI/Qt/StringUtils.h>
-#include <UI/Qt/DerpBirdAutomation.h>
 #include <LibCore/Process.h>
 #include <LibGamepad/SDLGamepadSource.h>
 #include <LibWebView/AutocompleteService.h>
@@ -33,7 +19,6 @@
 #include <UI/Qt/ExtensionPopover.h>
 #include <UI/Qt/ExtensionSidePanel.h>
 #include <UI/Qt/HubConnection.h>
-#include <UI/Qt/ExternalURLActivationToken.h>
 #include <UI/Qt/RemoteDownloads.h>
 #include <UI/Qt/RemoteView.h>
 #include <UI/Qt/SessionStore.h>
@@ -41,10 +26,7 @@
 #include <UI/Qt/Tab.h>
 #include <UI/Qt/WebContentView.h>
 #include <UI/Qt/WebUIPage.h>
-#include <AK/ScopeGuard.h>
-#include <UI/Qt/DerpBirdDialog.h>
 #include <UI/Qt/WindowToolbar.h>
-#include <memory>
 
 namespace Ladybird {
 
@@ -71,82 +53,6 @@ HubConnection& HubConnection::the()
 HubConnection* HubConnection::the_if_connected()
 {
     return s_the;
-}
-
-u64 HubConnection::request_derpbird(u64 view_id, String command, JsonValue payload, DerpBirdCompletion completion)
-{
-    auto id = m_next_request_id++;
-    m_derpbird_requests.set(id, move(completion));
-    async_derpbird_command(id, view_id, move(command), move(payload));
-    QTimer::singleShot(30000, [id] {
-        auto* connection = the_if_connected();
-        if (!connection) return;
-        if (auto callback = connection->m_derpbird_requests.take(id); callback.has_value())
-            (*callback)(Error::from_string_literal("Browser operation timed out"));
-    });
-    return id;
-}
-
-void HubConnection::notify_derpbird(u64 view_id, String command, JsonValue payload)
-{
-    async_derpbird_command(m_next_request_id++, view_id, move(command), move(payload));
-}
-
-void HubConnection::cancel_derpbird_request(u64 id)
-{
-    m_derpbird_requests.remove(id);
-    JsonObject payload; payload.set("requestId"sv, id);
-    async_derpbird_command(m_next_request_id++, 0, "request.cancel"_string, move(payload));
-}
-
-ErrorOr<JsonValue> HubConnection::request_derpbird_sync(u64 view_id, String command, JsonValue payload)
-{
-    auto promise = Core::Promise<JsonValue>::construct();
-    request_derpbird(view_id, move(command), move(payload), [promise](ErrorOr<JsonValue> result) {
-        if (result.is_error()) promise->reject(result.release_error());
-        else promise->resolve(result.release_value());
-    });
-    return promise->await();
-}
-
-void HubConnection::derpbird_result(u64 request_id, JsonValue result, Optional<String> error)
-{
-    if (auto completion = m_derpbird_requests.take(request_id); completion.has_value()) {
-        if (error.has_value()) (*completion)(Error::from_string_view(error->bytes_as_string_view()));
-        else (*completion)(move(result));
-    }
-}
-
-void HubConnection::derpbird_ui_event(u64 view_id, String event, JsonValue data)
-{
-    if (event == "automation"sv) { DerpBirdAutomation::the().publish_event(AK::move(data)); return; }
-    if (event == "tab.highlight"sv) {
-        for (auto* widget : QApplication::topLevelWidgets()) {
-            auto* window = as_if<BrowserWindow>(widget);
-            if (!window) continue;
-            for (int i = 0; i < window->tab_count(); ++i) {
-                auto* tab = window->tab_at(i);
-                if (tab->is_loaded() && tab->view().view_id() == view_id) {
-                    tab->request_attention();
-                    return;
-                }
-            }
-        }
-    }
-    if (auto* view = RemoteView::find(view_id)) view->did_receive_derpbird_event(event, data);
-}
-
-void HubConnection::derpbird_shell_request(u64 view_id, u64 request_id, JsonValue data)
-{
-    auto* view = RemoteView::find(view_id);
-    auto complete = [request_id](ErrorOr<JsonValue> result) {
-        auto* connection = the_if_connected();
-        if (!connection) return;
-        if (result.is_error()) connection->async_derpbird_shell_response(request_id, {}, MUST(String::formatted("{}", result.error())));
-        else connection->async_derpbird_shell_response(request_id, result.release_value(), {});
-    };
-    if (!view || !view->on_derpbird_request) { complete(Error::from_string_literal("Browser page is no longer open")); return; }
-    view->on_derpbird_request(data, move(complete));
 }
 
 void HubConnection::did_initialize()
@@ -610,9 +516,9 @@ void HubConnection::app_read_clipboard_item(u64 request_id)
     async_answer_clipboard_item(request_id, Application::the().clipboard_item());
 }
 
-void HubConnection::app_ask_user_for_download_path(u64 request_id, ByteString file, Optional<ByteString> initial_directory)
+void HubConnection::app_ask_user_for_download_path(u64 request_id, ByteString file)
 {
-    Application::the().ask_user_for_download_path(request_id, file, initial_directory);
+    Application::the().ask_user_for_download_path(request_id, file);
 }
 
 void HubConnection::download_added(Hub::DownloadState download)
@@ -660,20 +566,6 @@ void HubConnection::extension_shortcuts_changed(Vector<String> shortcuts, Vector
         if (auto* window = as_if<BrowserWindow>(widget))
             window->update_extension_shortcuts();
     }
-}
-
-void HubConnection::video_super_resolution_status_changed(bool available, bool active, u8 effective_quality, u32 input_width, u32 input_height, u32 output_width, u32 output_height, double cost_ms)
-{
-    Application::the().update_video_super_resolution_status({
-        .available = available,
-        .active = active,
-        .effective_quality = effective_quality,
-        .input_width = input_width,
-        .input_height = input_height,
-        .output_width = output_width,
-        .output_height = output_height,
-        .cost_ms = cost_ms,
-    });
 }
 
 void HubConnection::extension_actions_changed(Vector<Hub::ExtensionAction> actions, bool has_loaded_extensions)
@@ -1142,31 +1034,16 @@ void HubConnection::platform_features_description(u64 request_id, ByteString des
         (*callback)(move(description));
 }
 
-void HubConnection::app_open_new_tab(Vector<URL::URL> urls, ByteString activation_token)
+void HubConnection::app_open_new_tab(Vector<URL::URL> urls)
 {
-    auto& application = Application::the();
-    if (application.on_new_tab) {
+    if (auto& application = Application::the(); application.on_new_tab)
         application.on_new_tab(urls);
-#if defined(LADYBIRD_HAS_WAYLAND_ACTIVATION)
-        if (auto* window = application.external_link_window_if_any(); window && window->windowHandle() && !activation_token.is_empty())
-            activate_external_url_window(*window->windowHandle(), activation_token);
-#else
-        (void)activation_token;
-#endif
-    }
 }
 
-void HubConnection::app_open_new_window(Vector<URL::URL> urls, WebView::IsPrivate is_private, bool app_window)
+void HubConnection::app_open_new_window(Vector<URL::URL> urls, WebView::IsPrivate is_private)
 {
     if (auto& application = Application::the(); application.on_new_window)
-        application.on_new_window(urls, is_private, app_window);
-}
-
-void HubConnection::app_open_named_window(String name, Vector<URL::URL> urls, ByteString activation_token)
-{
-    auto& application = Application::the();
-    if (application.on_named_window)
-        application.on_named_window(name, urls, activation_token);
+        application.on_new_window(urls, is_private);
 }
 
 void HubConnection::web_ui_opened(u64 web_ui_id, String host, WebView::IsPrivate is_private)
@@ -1417,75 +1294,6 @@ void HubConnection::view_request_confirm(u64 view_id, Utf16String message)
         view->on_request_confirm(move(message));
 }
 
-static Tab* authentication_tab(u64 view_id)
-{
-    for (auto* widget : QApplication::topLevelWidgets()) {
-        auto* window = as_if<BrowserWindow>(widget);
-        if (!window || !window->derpbird_chrome())
-            continue;
-        for (int i = 0; i < window->tab_count(); ++i) {
-            auto* tab = window->tab_at(i);
-            if (!tab->is_loaded() || tab->view().view_id() != view_id)
-                continue;
-            return tab;
-        }
-    }
-    return nullptr;
-}
-
-void HubConnection::view_http_authentication_succeeded(u64 view_id, String origin, String authorization)
-{
-    auto* tab = authentication_tab(view_id);
-    if (!tab || !authorization.bytes_as_string_view().starts_with("Basic "sv)) return;
-    auto decoded = QByteArray::fromBase64(qstring_from_ak_string(authorization).mid(6).toLatin1());
-    auto split = decoded.indexOf(':');
-    if (split < 0) return;
-    auto* window = as_if<BrowserWindow>(tab->window());
-    if (window && window->derpbird_chrome())
-        window->derpbird_chrome()->offer_credentials(*tab, move(origin), ak_string_from_qstring(QString::fromUtf8(decoded.left(split))), ak_string_from_qstring(QString::fromUtf8(decoded.mid(split + 1))));
-}
-
-void HubConnection::view_http_authentication(u64 view_id, u64 challenge_id, String origin, bool retry)
-{
-    // Resetting or destroying a tab without an answer must also release the pending fetch.
-    auto cancel = std::make_unique<ArmedScopeGuard<Function<void()>>>([challenge_id] {
-        if (auto* connection = HubConnection::the_if_connected())
-            connection->async_view_http_authentication_closed(challenge_id, {});
-    });
-    auto* tab = authentication_tab(view_id);
-    if (!tab) return;
-    auto* dialog = tab->page_dialog();
-    if (!dialog || dialog->legacy || dialog->is_open())
-        return;
-    dialog->show("http-auth", qstring_from_ak_string(origin), retry ? "Sign-in failed. Check your username and password." : "", {}, "Sign in",
-        [challenge_id, cancel = move(cancel)](bool accepted, QString const& value) mutable {
-            auto* connection = HubConnection::the_if_connected();
-            if (!accepted || !connection || !value.contains(':'))
-                return;
-            cancel->disarm();
-            auto header = QStringLiteral("Basic ") + QString::fromLatin1(value.toUtf8().toBase64());
-            connection->async_view_http_authentication_closed(challenge_id, ak_string_from_qstring(header));
-        });
-    auto* window = as_if<BrowserWindow>(tab->window());
-    if (!window || window->is_private() == WebView::IsPrivate::Yes) return;
-    auto token = dialog->state().get_string("id"sv).value();
-    JsonObject request;
-    request.set("type"sv, "credentials.for-origin"sv);
-    request.set("origin"sv, origin);
-    request.set("id"sv, ""sv);
-    request.set("revision"sv, "0"sv);
-    Application::the().derpbird_credentials_request(request, false,
-        [target = QPointer(tab), token](ErrorOr<JsonValue> result) {
-            if (!target || !target->is_loaded() || result.is_error() || !result.value().is_object()) return;
-            auto* current = target->page_dialog();
-            if (!current || !current->matches(token)) return;
-            auto items = result.value().as_object().get_array("items"sv);
-            if (!items.has_value() || items->is_empty()) return;
-            current->configure("accounts"sv, *items);
-            if (current->changed) current->changed();
-        });
-}
-
 void HubConnection::view_request_prompt(u64 view_id, Utf16String message, Utf16String default_value)
 {
     if (auto* view = RemoteView::find(view_id); view && view->on_request_prompt)
@@ -1596,12 +1404,6 @@ void HubConnection::view_minimize_window(u64 view_id)
         view->on_minimize_window();
 }
 
-Messages::HubClient::ViewSetPointerLockResponse HubConnection::view_set_pointer_lock(u64 view_id, bool enabled, bool raw)
-{
-    auto* view = RemoteView::find(view_id);
-    return { view && view->on_set_pointer_lock && view->on_set_pointer_lock(enabled, raw) };
-}
-
 void HubConnection::view_fullscreen_window(u64 view_id)
 {
     if (auto* view = RemoteView::find(view_id); view && view->on_fullscreen_window)
@@ -1614,10 +1416,10 @@ void HubConnection::view_exit_fullscreen_window(u64 view_id)
         view->on_exit_fullscreen_window();
 }
 
-void HubConnection::view_pointer_lock_change(u64 view_id, bool locked, String host, bool unadjusted_movement)
+void HubConnection::view_pointer_lock_change(u64 view_id, bool locked, String host)
 {
     if (auto* view = RemoteView::find(view_id); view && view->on_pointer_lock_change)
-        view->on_pointer_lock_change(locked, host, unadjusted_movement);
+        view->on_pointer_lock_change(locked, host);
 }
 
 void HubConnection::view_request_color_picker(u64 view_id, Color current_color)
@@ -1649,40 +1451,6 @@ void HubConnection::view_cancel_paste_confirmation(u64 view_id)
 {
     if (auto* view = RemoteView::find(view_id); view && view->on_cancel_paste_confirmation)
         view->on_cancel_paste_confirmation();
-}
-
-void HubConnection::view_display_capture(u64 view_id, IPC::File channel)
-{
-    auto* view = RemoteView::find(view_id);
-    if (!view || !view->widget().isVisible() || !view->widget().isActiveWindow())
-        return;
-    auto* window = qobject_cast<BrowserWindow*>(view->widget().window());
-    if (!window || !window->derpbird_chrome())
-        return;
-    auto* chrome = window->derpbird_chrome();
-    auto* process = new QProcess(chrome);
-    QObject::connect(&view->widget(), &QObject::destroyed, process, &QProcess::closeWriteChannel);
-    process->setProcessChannelMode(QProcess::ForwardedErrorChannel);
-    process->setChildProcessModifier([fd = channel.fd()] {
-        if (dup2(fd, 3) < 0 || fcntl(3, F_SETFD, 0) < 0)
-            _exit(1);
-    });
-    QObject::connect(process, &QProcess::readyReadStandardOutput, chrome, [chrome, process] {
-        if (process->readAllStandardOutput().contains("ready")) {
-            process->setObjectName("displayCapture");
-            chrome->queue_snapshot();
-        }
-    });
-    QObject::connect(process, &QProcess::finished, chrome, [chrome, process] {
-        process->setObjectName({});
-        chrome->queue_snapshot();
-    });
-    QObject::connect(process, &QProcess::finished, process, &QObject::deleteLater);
-    QObject::connect(process, &QProcess::errorOccurred, process, [process](auto error) {
-        if (error == QProcess::FailedToStart)
-            process->deleteLater();
-    });
-    process->start(QCoreApplication::applicationDirPath() + "/../libexec/DisplayCapture", QStringList {});
 }
 
 void HubConnection::view_tab_indicator_change(u64 view_id, WebView::TabIndicator indicator, bool visible)
@@ -1769,106 +1537,4 @@ void HubConnection::view_compositor_layers_change(u64 view_id, Compositing::Comp
         view->on_compositor_layers_change(layers);
 }
 
-}
-
-namespace Ladybird {
-void HubConnection::derpbird_ui_request(u64 request_id, u64 view_id, String operation, JsonValue payload)
-{
-    auto answer = [this, request_id](ErrorOr<JsonValue> result) {
-        if (result.is_error()) async_derpbird_ui_response(request_id, {}, MUST(String::formatted("{}", result.error())));
-        else async_derpbird_ui_response(request_id, result.release_value(), {});
-    };
-    auto result = [&]() -> ErrorOr<JsonValue> {
-        if (!payload.is_object()) return Error::from_string_literal("Invalid browser operation payload");
-        auto const& options = payload.as_object();
-        if (operation == "tab.close"sv) {
-            auto handle = options.get_string("handle"sv);
-            if (!handle.has_value()) return Error::from_string_literal("Missing userscript tab handle");
-            auto item = m_derpbird_tabs.find(qstring_from_ak_string(*handle));
-            if (item == m_derpbird_tabs.end() || (view_id != 0 && item->source_view_id != view_id)) return Error::from_string_literal("Unknown userscript tab handle");
-            auto tab = item->tab;
-            if (tab) {
-                for (auto* widget : QApplication::topLevelWidgets()) {
-                    auto* window = as_if<BrowserWindow>(widget);
-                    if (!window) continue;
-                    auto index = window->tab_index(tab);
-                    if (index >= 0) { window->request_to_close_tab(index); break; }
-                }
-            }
-            return JsonValue {};
-        }
-        BrowserWindow* source_window = nullptr;
-        Tab* source_tab = nullptr;
-        for (auto* widget : QApplication::topLevelWidgets()) {
-            auto* window = as_if<BrowserWindow>(widget);
-            if (!window) continue;
-            for (int index = 0; index < window->tab_count(); ++index) {
-                auto* tab = window->tab_at(index);
-                if (tab->is_loaded() && tab->view().view_id() == view_id) { source_window = window; source_tab = tab; break; }
-            }
-            if (source_tab) break;
-        }
-        if (!source_tab) return Error::from_string_literal("Userscript source tab is no longer open");
-        auto source_document = options.get_string("sourceDocument"sv);
-        if (!source_document.has_value() || !source_tab->view().derpbird_page_open() || source_tab->view().derpbird_document() != *source_document)
-            return Error::from_string_literal("Userscript source document is no longer current");
-        if (operation == "clipboard.write"sv) {
-            auto type = options.get_string("type"sv), text = options.get_string("text"sv);
-            if (!type.has_value() || !text.has_value() || !type->is_one_of("text/plain"sv, "text/html"sv)) return Error::from_string_literal("Invalid clipboard content");
-            auto* clipboard = QGuiApplication::clipboard();
-            if (!clipboard) return Error::from_string_literal("System clipboard is unavailable");
-            auto* mime = new QMimeData;
-            if (*type == "text/html"sv) mime->setHtml(qstring_from_ak_string(*text)); else mime->setText(qstring_from_ak_string(*text));
-            clipboard->setMimeData(mime);
-            return JsonValue {};
-        }
-        if (operation == "window.focus"sv) {
-            source_window->activate_tab(source_window->tab_index(source_tab)); source_window->show(); source_window->raise(); source_window->activateWindow();
-            return JsonValue {};
-        }
-        if (operation == "window.close"sv) {
-            if (source_window->tab_count() <= 1) return Error::from_string_literal("Userscripts cannot close the last tab of a window");
-            QTimer::singleShot(0, source_window, [window = QPointer(source_window), tab = QPointer(source_tab), document = *source_document] {
-                if (!window || !tab || window->tab_count() <= 1 || !tab->is_loaded() || !tab->view().derpbird_page_open() || tab->view().derpbird_document() != document) return;
-                auto index = window->tab_index(tab); if (index >= 0) window->request_to_close_tab(index);
-            });
-            return JsonValue {};
-        }
-        if (operation != "tab.open"sv) return Error::from_string_literal("Unknown browser operation");
-        m_derpbird_tabs.removeIf([](auto const& entry) { return !entry.value().tab; });
-        if (m_derpbird_tabs.size() >= 256) return Error::from_string_literal("Userscript tab limit reached");
-        size_t count = 0; for (auto const& handle : m_derpbird_tabs) if (handle.source_view_id == view_id) ++count;
-        if (count >= 32) return Error::from_string_literal("Userscript source tab limit reached");
-        auto address = options.get_string("url"sv);
-        auto url = address.has_value() ? URL::Parser::basic_parse(*address) : Optional<URL::URL> {};
-        if (!url.has_value() || !url->scheme().is_one_of("http"sv, "https"sv) || url->includes_credentials()) return Error::from_string_literal("Invalid userscript tab URL");
-        bool active = options.get_bool("active"sv).value_or(false);
-        auto* window = source_window;
-        Tab* created = nullptr;
-        if (options.get_bool("incognito"sv).value_or(false) && window->is_private() == WebView::IsPrivate::No) {
-            window = &Application::the().new_window({ *url }, {}, BrowserWindow::IsPopupWindow::No, WebView::IsPrivate::Yes);
-            created = window->current_tab();
-            if (!active) { source_window->activateWindow(); source_window->raise(); }
-        } else {
-            auto location = BrowserWindow::TabLocation::end();
-            if (options.get_bool("insert"sv).value_or(false)) location = BrowserWindow::TabLocation::after_tab(*source_tab);
-            else if (auto index = options.get_integer<int>("insert"sv); index.has_value()) location = BrowserWindow::TabLocation::at_index(clamp(*index, 0, window->tab_count()));
-            created = &window->new_tab_from_url(*url, active ? Web::HTML::ActivateTab::Yes : Web::HTML::ActivateTab::No, location);
-            if (options.get_bool("setParent"sv).value_or(false)) created->set_derpbird_script_parent(source_tab);
-        }
-        if (!created) return Error::from_string_literal("Unable to open userscript tab");
-        auto handle = QUuid::createUuid().toString(QUuid::WithoutBraces);
-        m_derpbird_tabs.insert(handle, { created, view_id });
-        QObject::connect(created, &QObject::destroyed, [handle, view_id] {
-            if (auto* hub = HubConnection::the_if_connected()) {
-                hub->m_derpbird_tabs.remove(handle);
-                JsonObject payload; payload.set("handle"sv, ak_string_from_qstring(handle));
-                hub->request_derpbird(view_id, "tab.closed"_string, move(payload), [](auto) { });
-            }
-        });
-        JsonObject response; response.set("handle"sv, ak_string_from_qstring(handle));
-        return JsonValue { move(response) };
-    }();
-    answer(move(result));
-}
 }

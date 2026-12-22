@@ -13,7 +13,6 @@
 #include <AK/Vector.h>
 #include <AK/kmalloc.h>
 
-class QString;
 struct wl_display;
 struct wl_event_queue;
 struct wl_interface;
@@ -21,8 +20,7 @@ struct wl_registry;
 
 namespace Ladybird {
 
-// The globals of the Wayland compositor that Qt is connected to. They are listed on an event queue of our own, as are
-// the objects bound from them, so that Qt's queue never sees their events.
+// Discover globals on a private queue so a roundtrip does not dispatch window events.
 class WaylandRegistry {
     AK_MAKE_NONCOPYABLE(WaylandRegistry);
     AK_MAKE_NONMOVABLE(WaylandRegistry);
@@ -31,20 +29,20 @@ public:
     AK_ALLOC_WITH_KMALLOC;
 
     // Off Wayland, there is no registry.
-    static OwnPtr<WaylandRegistry> create();
+    static OwnPtr<WaylandRegistry> create(wl_display*);
     ~WaylandRegistry();
 
     // Null if the compositor lacks the global, or has only an older version of it.
     template<typename T>
     T* bind(wl_interface const& interface, u32 version) { return static_cast<T*>(bind_proxy(interface, version)); }
 
-    Optional<int> output_scale(QString const& screen_name);
+    Optional<int> output_scale(StringView screen_name);
 
     // Waits until the compositor has sent every event for our queue that it sends in response to what we asked so far.
     void roundtrip();
 
-    // An object that outlives the registry has to be dispatched by Qt, on the main thread.
-    static void move_to_qt_queue(void* proxy);
+    // An object that outlives the registry has to be dispatched on the default display queue.
+    static void move_to_default_queue(void* proxy);
 
 private:
     explicit WaylandRegistry(wl_display*);

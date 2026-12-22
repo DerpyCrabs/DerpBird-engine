@@ -143,9 +143,6 @@ public:
 #endif
     {
         setAttribute(Qt::WA_ShowWithoutActivating);
-        // A tooltip may overlap the next tab or its close button. It must never
-        // steal that control's pointer press or interrupt a drag gesture.
-        setAttribute(Qt::WA_TransparentForMouseEvents);
         setFont(QToolTip::font());
         ensurePolished();
         setWindowOpacity(style()->styleHint(QStyle::SH_ToolTipLabel_Opacity, nullptr, this) / 255.0);

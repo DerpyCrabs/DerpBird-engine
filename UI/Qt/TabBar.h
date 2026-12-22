@@ -332,8 +332,6 @@ public:
 
     LadybirdButton& ladybird_button() const { return *m_ladybird_button; }
 
-    QWidget* detach_page_stack(QWidget* parent);
-
     TabBar* tab_bar() const { return m_tab_bar; }
 
     // Whether a tab dragged to a position, in the given widget, lands in the tab strip rather than leaving it.
@@ -358,7 +356,7 @@ public:
     // Has the page area show the page of a tab, or nothing. Until that page has a frame, the page area goes on
     // showing the page it shows now, for a short time.
     void show_page_of(Tab*);
-    PageHost const* page_host() const { return m_page_host.ptr(); }
+    PageHost const& page_host() const { return *m_page_host; }
 
     WindowToolbar& toolbar() const { return *m_toolbar; }
     BookmarksBar& bookmarks_bar() const { return m_bookmarks_bar->bar(); }
@@ -499,7 +497,6 @@ private:
     void size_hidden_pages_like_the_current_one();
 
     QStackedWidget* m_stacked_widget { nullptr };
-    bool m_page_stack_detached { false };
     QHBoxLayout* m_page_row { nullptr };
     ExtensionSidePanel* m_extension_side_panel { nullptr };
     // Covers the page area with the page of one of the tabs.

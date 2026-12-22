@@ -102,7 +102,6 @@ struct WebContentViewInitialState {
     // The page host that the Hub makes the view in, which is the one that the view is added to afterwards.
     Optional<u64> id_of_page_host_in_hub;
     bool is_tab { true };
-    Optional<URL::URL> app_scope {};
 };
 
 class WebContentView final
@@ -114,8 +113,6 @@ public:
     AK_ALLOC_WITH_KMALLOC;
 
     WebContentView(QWidget* window, Optional<u64> hub_view_id = {}, WebContentViewInitialState initial_state = {});
-    void set_system_visibility_state(Web::HTML::VisibilityState);
-    void update_window_visibility();
     virtual ~WebContentView() override;
 
     // Shows an image over the page, at a position in the view, where the window system can stack it above the page
@@ -161,10 +158,6 @@ public:
     void set_device_pixel_ratio(double);
     void set_vertical_tab_overlay_insets(int left, int right);
     void set_bookmarks_bar_overlay_height(int);
-    void set_transparent_background(bool);
-    void set_compositing_above(WebContentView*);
-    bool has_ready_frame_for_presentation() const;
-    Optional<Gfx::IntSize> rendered_frame_size() const;
     // How much the page is dimmed under a page dialog, from 0 to 1, where the page is presented above anything Qt paints
     // over it.
     void set_page_dim(qreal);
@@ -183,7 +176,6 @@ public:
     // The address field's suggestions float over the page as such a card does, but outlive the view, as they belong to
     // the window.
     void set_suggestions_over_page(bool);
-    void prepare_for_window_move();
     void finish_window_move();
     void close_select_dropdown_after_crash();
     void cancel_mouse_press();
@@ -224,10 +216,6 @@ public:
     void set_follows_mouse_while_inactive(bool follows) { m_follows_mouse_while_inactive = follows; }
 
 signals:
-    void native_surface_changed();
-    void zoom_level_changed();
-    void ready_to_paint();
-    void tab_preview_changed();
     void crash_overlay_changed();
     void image_overlay_needs_update();
     void urls_dropped(QList<QUrl> const&);
@@ -278,7 +266,7 @@ private:
     FindInPageWidget* visible_find_bar() const;
 
     // https://w3c.github.io/pointerlock/#dfn-pointer-lock-state
-    void lock_pointer(QString host, bool unadjusted_movement);
+    void lock_pointer(QString host);
     void unlock_pointer();
     void give_up_pointer_lock();
     void enqueue_locked_pointer_event(Web::MouseEvent, QPointF movement);
@@ -342,16 +330,9 @@ private:
     // Set when an assistive technology turns up mid-page: The next tree to arrive reports the focus to it.
     bool m_report_accessibility_focus_with_next_tree { false };
 
-    Web::HTML::VisibilityState m_requested_visibility { Web::HTML::VisibilityState::Hidden };
     bool m_follows_mouse_while_inactive { false };
 
     Optional<ByteString> m_tooltip_text;
-#ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
-    std::unique_ptr<class DerpBirdWaylandPointerLock> m_pointer_lock;
-#endif
-    void flush_pending_mouse_move();
-    Optional<Web::MouseEvent> m_pending_mouse_move;
-    bool m_mouse_move_flush_scheduled { false };
     QTimer m_tooltip_hover_timer;
 
     Gfx::IntSize m_viewport_size;
@@ -389,14 +370,6 @@ private:
         FloatingSurfaceStay stay { FloatingSurfaceStay::Briefly };
     };
     Vector<FloatingSurface> m_floating_surfaces;
-    bool can_composite_floating_surfaces() const;
-    bool update_floating_surface_overlay();
-    void schedule_floating_surface_update();
-    bool m_floating_surface_update_queued { false };
-    bool m_rendering_floating_surfaces { false };
-    bool m_floating_surface_overlay_failed { false };
-    QImage m_hover_overlay_image;
-    QPoint m_hover_overlay_position;
     bool m_suggestions_over_page { false };
     PageOverlay* m_web_compat_report_overlay { nullptr };
 
@@ -469,7 +442,6 @@ private:
 #    ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
     virtual void release_backing_store(u64 page_id, i32 bitmap_id) override;
     virtual void let_go_of_backing_stores() override;
-    Optional<QRect> m_pending_wayland_damage;
 #    endif
 
     // The pixels of the frame on screen, read back from GPU memory once for each frame that Qt paints itself.
@@ -483,8 +455,6 @@ private:
     int m_vertical_tab_overlay_right { 0 };
     int m_bookmarks_bar_overlay_height { 0 };
 #endif
-    QPointer<WebContentView> m_compositing_below;
-    u64 m_compositing_below_generation { 0 };
 };
 
 }

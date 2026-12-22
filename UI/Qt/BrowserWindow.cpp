@@ -23,8 +23,6 @@
 #include <UI/Qt/Application.h>
 #include <UI/Qt/BackgroundTabLoader.h>
 #include <UI/Qt/BrowserWindow.h>
-#include <UI/Qt/DerpBirdAppDownloads.h>
-#include <UI/Qt/DerpBirdChrome.h>
 #include <UI/Qt/ChromeLayout.h>
 #include <UI/Qt/ChromeStyle.h>
 #include <UI/Qt/DevToolsBanner.h>
@@ -43,9 +41,6 @@
 #include <UI/Qt/SystemAppearance.h>
 #if defined(AK_OS_MACOS)
 #    include <UI/Qt/MacWindow.h>
-#endif
-#ifdef LADYBIRD_HAS_WAYLAND_CLIENT
-#    include <UI/Qt/WaylandWindow.h>
 #endif
 #include <UI/Qt/TabBar.h>
 #include <UI/Qt/Theme.h>
@@ -417,34 +412,19 @@ static QIcon const& app_icon(WebView::IsPrivate is_private)
     auto& cached_icon = is_private == WebView::IsPrivate::Yes ? private_icon : icon;
     if (cached_icon.isNull()) {
         QPixmap pixmap;
-        if (qEnvironmentVariableIsSet("DERPBIRD_UI") && is_private == WebView::IsPrivate::No)
-            pixmap.load(":/derpbird.svg");
-        else
-            pixmap.load(is_private == WebView::IsPrivate::Yes ? ":/Icons/ladybird-private.png" : ":/Icons/ladybird.png");
+        pixmap.load(is_private == WebView::IsPrivate::Yes ? ":/Icons/ladybird-private.png" : ":/Icons/ladybird.png");
         cached_icon = QIcon(pixmap);
     }
     return cached_icon;
 }
 
-static bool client_side_decorations_requested()
-{
-    return !qEnvironmentVariableIsSet("DERPBIRD_UI") && !use_native_macos_window_controls()
-        && Application::settings().config_variable_as_bool(WebView::ConfigVariableID::UseClientSideWindowDecorations);
-}
-
-BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow is_popup_window, WebView::IsPrivate is_private, Optional<u64> hub_view_id, Optional<SessionWindowId> restored_session_window_id, QString agent_id, QString app_id)
+BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow is_popup_window, WebView::IsPrivate is_private, Optional<u64> hub_view_id, Optional<SessionWindowId> restored_session_window_id)
     : WebView::SettingsObserver(Application::settings())
     , HubWindow(static_cast<QWidget&>(*this))
     , m_is_private(is_private)
     , m_tabs_container(new TabWidget(is_private, this))
-    , m_app_id(std::move(app_id))
     , m_is_popup_window(is_popup_window)
 {
-    if (is_app_window() && !initial_urls.is_empty())
-        m_app_scope = URL::Parser::basic_parse("."sv, initial_urls.first());
-    if (!agent_id.isEmpty())
-        setProperty("derpbirdAgentId", agent_id);
-
     // NB: The toolbar is made before the rest of the window, so it learns of the session's downloads once it is all here.
     toolbar().update_downloads_button();
 
@@ -459,7 +439,7 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
     setWindowFlag(Qt::NoTitleBarBackgroundHint);
     setAttribute(Qt::WA_ContentsMarginsRespectsSafeArea, false);
 #else
-    set_client_side_decoration_flags(!is_app_window() && client_side_decorations_requested());
+    set_client_side_decoration_flags(uses_client_side_decorations());
 
     // Wayland uses the window mask for input only, so the corners also need a transparent background.
     if (QGuiApplication::platformName().startsWith("wayland"))
@@ -490,8 +470,6 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
 
     m_screen_observer = new WindowScreenObserver(*this);
     m_screen_observer->on_device_pixel_ratio_change = [this] {
-        if (m_derpbird_chrome)
-            m_derpbird_chrome->update_display_metadata(m_screen_observer->device_pixel_ratio(), m_screen_observer->display_id(), m_screen_observer->refresh_rate());
         for (auto const& [_, panel] : m_extension_side_panels)
             panel->view().set_device_pixel_ratio(m_screen_observer->device_pixel_ratio());
         for_each_tab([this](auto& tab) {
@@ -499,8 +477,6 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
         });
     };
     m_screen_observer->on_display_metadata_change = [this] {
-        if (m_derpbird_chrome)
-            m_derpbird_chrome->update_display_metadata(m_screen_observer->device_pixel_ratio(), m_screen_observer->display_id(), m_screen_observer->refresh_rate());
         for (auto const& [_, panel] : m_extension_side_panels)
             panel->view().set_display_metadata(display_id(), refresh_rate(), high_dynamic_range_headroom());
         for_each_tab([this](auto& tab) {
@@ -583,25 +559,6 @@ BrowserWindow::BrowserWindow(Vector<URL::URL> const& initial_urls, IsPopupWindow
     m_devtools_banner->hide();
     main_layout->addWidget(m_devtools_banner);
 
-    if (is_app_window()) {
-        new DerpBirdAppDownloads(*this, *main_widget);
-        m_tabs_container->set_tab_bar_visible(false);
-        setWindowFlag(Qt::FramelessWindowHint, false);
-        update_window_border();
-    } else if (qEnvironmentVariableIsSet("DERPBIRD_UI")) {
-        main_layout->removeWidget(m_tabs_container);
-        m_derpbird_chrome = new DerpBirdChrome(*this);
-        main_layout->insertWidget(0, m_derpbird_chrome, 1);
-        m_tabs_container->hide();
-        // Toolbar actions belong to the hidden native tab container. Register
-        // reload on this visible window when the web chrome replaces it.
-        auto& application = Application::the();
-        addAction(application.reload_action());
-        addAction(application.reload_bypassing_cache_action());
-        setWindowFlag(Qt::FramelessWindowHint, m_derpbird_chrome->wants_client_frame());
-        // Clear any native border inset computed before the web chrome was created.
-        update_window_border();
-    }
     setCentralWidget(main_widget);
     setContextMenuPolicy(Qt::PreventContextMenu);
 
@@ -666,10 +623,6 @@ void BrowserWindow::initialize_application_actions()
 
     for_each_tab_shortcut([this](auto const& key, Optional<int> index) {
         new QShortcut(key, this, [this, index] {
-            if (m_derpbird_chrome) {
-                m_derpbird_chrome->activate_workspace_tab_shortcut(index.value_or(-1));
-                return;
-            }
             int last = m_tabs_container->count() - 1;
             if (last > 0)
                 m_tabs_container->set_current_index(min(index.value_or(last), last));
@@ -910,8 +863,7 @@ void BrowserWindow::on_devtools_disabled()
 
 Tab& BrowserWindow::new_tab_from_url(URL::URL const& url, Web::HTML::ActivateTab activate_tab, TabLocation location)
 {
-    bool empty_start_page = derpbird_chrome() && url == WebView::Settings::default_new_tab_page_url();
-    auto& tab = create_new_tab(activate_tab, location, empty_start_page);
+    auto& tab = create_new_tab(activate_tab, location);
     tab.navigate(url);
     return tab;
 }
@@ -921,12 +873,9 @@ void BrowserWindow::open_new_tab(TabLocation location)
     // NB: With the focus already in the selected tab's address field, its focus ring moves to the new tab's field as it
     //     is, rather than fading in again.
     auto focus_ring_transition = focus_is_in_location_edit_of(*this) ? Tab::FocusRingTransition::Immediate : Tab::FocusRingTransition::FadeIn;
+    auto& tab = create_new_tab(Web::HTML::ActivateTab::Yes, location);
     auto const& configured = Application::settings().new_tab_page_url();
-    bool is_default_new_tab = configured == WebView::Settings::default_new_tab_page_url();
-    if (m_derpbird_chrome && location.m_kind == TabLocation::Kind::End)
-        location = TabLocation::at_index(m_derpbird_chrome->new_tab_index());
-    auto& tab = create_new_tab(Web::HTML::ActivateTab::Yes, location, m_derpbird_chrome && is_default_new_tab);
-    if (is_default_new_tab)
+    if (configured == WebView::Settings::default_new_tab_page_url())
         tab.view().load_new_tab_page();
     else
         tab.navigate(configured);
@@ -955,9 +904,7 @@ void BrowserWindow::duplicate_tab(Tab& source_tab, Web::HTML::ActivateTab activa
             fallback_url = WebView::display_url_for_session_history_entry(*top_level_entry);
     }
 
-    auto& duplicate = create_new_tab(activate_tab, m_derpbird_chrome ? TabLocation::end() : TabLocation::after_tab(source_tab));
-    if (m_derpbird_chrome)
-        m_derpbird_chrome->place_duplicated_tab(duplicate, source_tab, activate_tab == Web::HTML::ActivateTab::Yes);
+    auto& duplicate = create_new_tab(activate_tab, TabLocation::after_tab(source_tab));
     if (!history.has_value() || duplicate.view().restore_session_history_from_snapshot(history.release_value()).is_error())
         duplicate.navigate(fallback_url);
 }
@@ -1041,7 +988,9 @@ Tab& BrowserWindow::create_restored_tab(RestoredSessionTab const& restored, int 
     m_tabs_container->insert_tab(index, tab, "New Tab");
     initialize_tab(tab);
 
-    tab->restore_navigation(restored.url, session().load_tab_history(restored.tab_id));
+    auto history = session().load_tab_history(restored.tab_id);
+    if (!history.has_value() || tab->view().restore_session_history_from_snapshot(history.release_value()).is_error())
+        tab->navigate(restored.url);
     return *tab;
 }
 
@@ -1105,20 +1054,20 @@ void BrowserWindow::update_pointer_lock_toast()
     }
 }
 
-bool BrowserWindow::uses_client_side_decorations() const
+bool BrowserWindow::uses_client_side_decorations()
 {
-    return !m_derpbird_chrome && windowFlags().testFlag(Qt::FramelessWindowHint) && !use_native_macos_window_controls();
+    return !use_native_macos_window_controls() && Application::settings().config_variable_as_bool(WebView::ConfigVariableID::UseClientSideWindowDecorations);
 }
 
-bool BrowserWindow::has_chrome_in_titlebar() const
+bool BrowserWindow::has_chrome_in_titlebar()
 {
-    return !m_derpbird_chrome && (use_native_macos_window_controls() || uses_client_side_decorations());
+    return use_native_macos_window_controls() || uses_client_side_decorations();
 }
 
-Tab& BrowserWindow::create_new_tab(Web::HTML::ActivateTab activate_tab, TabLocation location, bool empty_start_page, Optional<SessionStore::ReopenedTab> reopened)
+Tab& BrowserWindow::create_new_tab(Web::HTML::ActivateTab activate_tab, TabLocation location, Optional<SessionStore::ReopenedTab> reopened)
 {
     cancel_window_close_preflight();
-    return insert_new_tab(*new Tab(this), activate_tab, location, AK::move(reopened), empty_start_page);
+    return insert_new_tab(*new Tab(this), activate_tab, location, AK::move(reopened));
 }
 
 Tab& BrowserWindow::create_deferred_tab(Variant<URL::URL, Web::HTML::PreparedNavigationDescriptor> first_load, TabLocation location)
@@ -1155,13 +1104,10 @@ Tab& BrowserWindow::create_deferred_tab(Variant<URL::URL, Web::HTML::PreparedNav
     return tab;
 }
 
-Tab& BrowserWindow::insert_new_tab(Tab& new_tab, Web::HTML::ActivateTab activate_tab, TabLocation location, Optional<SessionStore::ReopenedTab> reopened, bool empty_start_page)
+Tab& BrowserWindow::insert_new_tab(Tab& new_tab, Web::HTML::ActivateTab activate_tab, TabLocation location, Optional<SessionStore::ReopenedTab> reopened)
 {
     auto batch = batch_reports_to_hub();
     auto* tab = &new_tab;
-    // Mark the browser-owned page before selecting the tab can expose its initial canvas.
-    if (empty_start_page)
-        tab->set_url_is_hidden(true);
 
     if (m_current_tab == nullptr) {
         set_current_tab(tab);
@@ -1204,8 +1150,6 @@ Tab& BrowserWindow::insert_new_tab(Tab& new_tab, Web::HTML::ActivateTab activate
 
 void BrowserWindow::initialize_tab(Tab* tab, Optional<SessionStore::ReopenedTab> reopened)
 {
-    bool is_existing_session_tab = tab->session_tab_id().has_value() || reopened.has_value();
-
     // NB: A tab that had no view, such as a discarded one, has one once it loads.
     QObject::connect(tab, &Tab::loaded, this, [this] {
         report_window_to_hub();
@@ -1243,8 +1187,6 @@ void BrowserWindow::initialize_tab(Tab* tab, Optional<SessionStore::ReopenedTab>
         QObject::connect(tab, &Tab::loaded, this, [this, tab] { initialize_tab_view(tab); }, Qt::SingleShotConnection);
 
     initialize_tab_buttons(tab);
-    if (m_derpbird_chrome)
-        m_derpbird_chrome->observe_tab(*tab, is_existing_session_tab);
 }
 
 void BrowserWindow::initialize_tab_view(Tab* tab)
@@ -1269,18 +1211,11 @@ void BrowserWindow::initialize_tab_view(Tab* tab)
         }
     });
 
-    tab->view().on_open_new_view = [this, tab](auto activate_tab, Web::HTML::WebViewHints hints, u64 hub_view_id) {
-        if (hints.popup) {
+    tab->view().on_open_new_view = [this](auto activate_tab, Web::HTML::WebViewHints hints, u64 hub_view_id) {
+        if (hints.popup)
             open_popup_window(hints, m_is_private, hub_view_id, *screen());
-            return;
-        }
-        if (is_app_window()) {
-            Application::the().open_view_in_new_tab(hub_view_id, tab->view().view_id(), m_is_private, activate_tab);
-            return;
-        }
-        auto& new_tab = create_new_tab(activate_tab, hub_view_id);
-        if (m_derpbird_chrome)
-            m_derpbird_chrome->group_tab_from_view(new_tab, tab->view().view_id(), activate_tab == Web::HTML::ActivateTab::Yes);
+        else
+            create_new_tab(activate_tab, hub_view_id);
     };
 }
 
@@ -1298,8 +1233,6 @@ void BrowserWindow::open_popup_window(Web::HTML::WebViewHints const& hints, WebV
 
 void BrowserWindow::uninitialize_tab(Tab* tab)
 {
-    if (m_derpbird_chrome)
-        m_derpbird_chrome->unobserve_tab(*tab);
     QObject::disconnect(tab, nullptr, this, nullptr);
     if (tab->is_loaded())
         QObject::disconnect(&tab->view(), nullptr, this, nullptr);
@@ -1368,12 +1301,6 @@ void BrowserWindow::move_tab_to_window(int index, BrowserWindow& target_window, 
     cancel_window_close_preflight();
 
     auto* tab = m_tabs_container->tab(index);
-    if (tab->is_loaded())
-        tab->view().prepare_for_window_move();
-    if (m_derpbird_chrome) {
-        auto result = m_derpbird_chrome->detach_tree_tab(*tab);
-        if (result.is_error()) return;
-    }
     uninitialize_tab(tab);
     {
         auto batch = batch_reports_to_hub();
@@ -1429,20 +1356,11 @@ void BrowserWindow::acknowledge_failed_downloads()
     toolbar().update_downloads_button();
 }
 
-void BrowserWindow::did_commit_navigation(Tab& tab)
-{
-    if (m_tab_to_activate_on_commit == &tab) {
-        m_tab_to_activate_on_commit.clear();
-        activate_tab(tab_index(&tab));
-    }
-}
-
 void BrowserWindow::set_current_tab(Tab* tab)
 {
     if (tab == m_current_tab)
         return;
 
-    m_tab_to_activate_on_commit.clear();
     // NB: The Hub hears of a tab that loads as it is selected only once it is the current one.
     auto batch = batch_reports_to_hub();
 
@@ -1568,22 +1486,6 @@ bool BrowserWindow::close_tab(int index, SessionStore::KeepForReopening keep_for
     }
 
     auto* tab = m_tabs_container->tab(index);
-    auto* successor = tab == m_current_tab && m_derpbird_chrome ? m_derpbird_chrome->successor_for_close(*tab) : nullptr;
-    if (!m_derpbird_chrome && tab == m_current_tab && tab->derpbird_script_parent()) {
-        auto parent_index = tab_index(tab->derpbird_script_parent());
-        if (parent_index >= 0) activate_tab(parent_index);
-    }
-    if (m_derpbird_chrome) {
-        if (keep_for_reopening == SessionStore::KeepForReopening::Yes) m_derpbird_chrome->remember_closed_tab(*tab);
-        auto detached = m_derpbird_chrome->detach_tree_tab(*tab);
-        if (detached.is_error()) { dbgln("Cannot update tab tree: {}", detached.error()); return false; }
-    }
-    bool held_for_transition = false;
-    if (successor && tab == m_current_tab) {
-        if (m_derpbird_chrome)
-            held_for_transition = m_derpbird_chrome->hold_closing_tab_for_transition(*tab, successor);
-        activate_tab(tab_index(successor));
-    }
     {
         auto batch = batch_reports_to_hub();
         m_tabs_container->remove_tab(index);
@@ -1602,8 +1504,7 @@ bool BrowserWindow::close_tab(int index, SessionStore::KeepForReopening keep_for
     Application::the().update_reopen_recently_closed_actions();
     if (auto* hub = HubConnection::the_if_connected(); hub && is_private() == WebView::IsPrivate::No)
         hub->async_closed_tabs_changed();
-    if (!held_for_transition)
-        tab->deleteLater();
+    tab->deleteLater();
 
     if (m_tabs_container->count() == 0)
         close();
@@ -1646,7 +1547,6 @@ void BrowserWindow::discard_tab(Tab& tab)
         .first_load = {},
     };
     auto* discarded_tab = new Tab(this, AK::move(deferred_tab));
-    discarded_tab->setProperty("derpbirdOpener", tab.property("derpbirdOpener"));
     discarded_tab->set_needs_attention(tab.needs_attention());
     // NB: The tab that stands in for the discarded one takes its place among the tabs that the window and other tabs
     //     refer to, such as the background tabs opened from the current tab, which new ones open after.
@@ -1659,8 +1559,6 @@ void BrowserWindow::discard_tab(Tab& tab)
             other_tab->did_replace_tab(tab, *discarded_tab);
     }
 
-    if (m_derpbird_chrome)
-        m_derpbird_chrome->did_replace_tab(tab, *discarded_tab);
     uninitialize_tab(&tab);
     {
         auto batch = batch_reports_to_hub();
@@ -1743,14 +1641,6 @@ void BrowserWindow::move_tab(int old_index, int new_index)
     if (!tab)
         return;
 
-    if (m_derpbird_chrome && !m_derpbird_chrome->reordering_tree()) {
-        auto* target = tab_at(new_index);
-        if (target && target != tab) {
-            auto result = m_derpbird_chrome->move_tree_tab(*tab, *target, old_index < new_index ? "after"sv : "before"sv);
-            if (result.is_error()) dbgln("Cannot move tab tree: {}", result.error());
-        }
-        return;
-    }
     auto pinned_count = pinned_tab_count();
     if (tab->is_pinned())
         new_index = clamp(new_index, 0, pinned_count - 1);
@@ -1781,10 +1671,6 @@ void BrowserWindow::pin_tab(Tab& tab, Optional<int> pinned_index)
 
     auto pinned_count = pinned_tab_count();
     auto destination = clamp(pinned_index.value_or(pinned_count), 0, pinned_count);
-    if (m_derpbird_chrome) {
-        auto result = m_derpbird_chrome->detach_tree_tab(tab);
-        if (result.is_error()) return;
-    }
     tab.set_pinned(true);
     if (index != destination)
         m_tabs_container->tab_bar()->moveTab(index, destination);
@@ -1823,56 +1709,10 @@ void BrowserWindow::activate_first_unpinned_tab()
 
 void BrowserWindow::register_window_with_session_store()
 {
-    if (is_app_window() || !property("derpbirdAgentId").toString().isEmpty())
-        return;
     if (auto session_window_id = session().window_opened(); session_window_id.is_error())
         dbgln("Unable to register the new window with the session store: {}", session_window_id.error());
     else
         m_session_window_id = session_window_id.value();
-}
-
-Optional<String> BrowserWindow::window_name() const
-{
-    if (!m_session_window_id.has_value() || m_is_private == WebView::IsPrivate::Yes || is_app_window() || !property("derpbirdAgentId").toString().isEmpty())
-        return {};
-    return session().window_name(*m_session_window_id);
-}
-
-ErrorOr<void> BrowserWindow::set_window_name(Optional<String> name)
-{
-    if (m_is_private == WebView::IsPrivate::Yes || is_app_window() || !property("derpbirdAgentId").toString().isEmpty())
-        return Error::from_string_literal("This window cannot be named");
-    if (!m_session_window_id.has_value())
-        register_window_with_session_store();
-    if (!m_session_window_id.has_value())
-        return Error::from_string_literal("Window has no session identity");
-    TRY(session().set_window_name(*m_session_window_id, AK::move(name)));
-    apply_window_identity();
-    if (m_derpbird_chrome)
-        m_derpbird_chrome->apply_client_frame();
-    Application::the().broadcast_windows_changed();
-    return {};
-}
-
-void BrowserWindow::apply_window_identity()
-{
-    if (is_app_window() || !property("derpbirdAgentId").toString().isEmpty())
-        return;
-    auto name = window_name();
-    if (name.has_value()) {
-        auto app_id = SessionStore::wayland_app_id_for_window_name(*name);
-        setWindowRole(QString::fromUtf8("derpbird-window:") + qstring_from_ak_string(*name));
-#ifdef LADYBIRD_HAS_WAYLAND_CLIENT
-        set_wayland_window_identity(*this, QByteArray(app_id.bytes_as_string_view().characters_without_null_termination(), app_id.bytes_as_string_view().length()));
-#endif
-    } else {
-        setWindowRole({});
-#ifdef LADYBIRD_HAS_WAYLAND_CLIENT
-        auto desktop = QGuiApplication::desktopFileName().toUtf8();
-        if (!desktop.isEmpty())
-            set_wayland_window_identity(*this, desktop);
-#endif
-    }
 }
 
 void BrowserWindow::sync_session_tab_order()
@@ -1949,8 +1789,8 @@ int BrowserWindow::tab_index(Tab* tab)
 void BrowserWindow::update_window_title(QString const& title)
 {
     char const* format = is_private() == WebView::IsPrivate::Yes
-        ? "%1 - DerpBird (Private)"
-        : "%1 - DerpBird";
+        ? "%1 - " BROWSER_PRODUCT_NAME " (Private)"
+        : "%1 - " BROWSER_PRODUCT_NAME;
     setWindowTitle(QString(format).arg(title));
 }
 
@@ -2146,7 +1986,7 @@ void BrowserWindow::hide_temporary_menu_bar()
 
 void BrowserWindow::update_menu_bar_visibility()
 {
-    auto show_menu_bar = !is_app_window() && show_menu_bar_option_available() && !page_is_fullscreen()
+    auto show_menu_bar = show_menu_bar_option_available() && !page_is_fullscreen()
         && (Application::settings().appearance().show_menu_bar || m_menu_bar_temporarily_visible);
 
     // Update the controls first so the menu bar measures its corner widgets with the controls visible when shown.
@@ -2190,7 +2030,7 @@ void BrowserWindow::update_window_decoration_state()
 {
     clear_resize_cursor();
 
-    auto should_be_frameless = !is_app_window() && client_side_decorations_requested();
+    auto should_be_frameless = uses_client_side_decorations();
     auto is_frameless = windowFlags().testFlag(Qt::FramelessWindowHint);
 
     if (is_frameless != should_be_frameless) {
@@ -2328,10 +2168,6 @@ void BrowserWindow::move_focus_between_chrome_and_page()
 
 void BrowserWindow::open_next_tab()
 {
-    if (m_derpbird_chrome) {
-        m_derpbird_chrome->cycle_workspace_tab(1);
-        return;
-    }
     if (m_tabs_container->count() <= 1)
         return;
 
@@ -2343,10 +2179,6 @@ void BrowserWindow::open_next_tab()
 
 void BrowserWindow::open_previous_tab()
 {
-    if (m_derpbird_chrome) {
-        m_derpbird_chrome->cycle_workspace_tab(-1);
-        return;
-    }
     if (m_tabs_container->count() <= 1)
         return;
 
@@ -2426,7 +2258,7 @@ void BrowserWindow::exit_fullscreen()
     if (!current_tab())
         return;
 
-    m_tabs_container->set_tab_bar_visible(!is_app_window());
+    m_tabs_container->set_tab_bar_visible(true);
     update_menu_bar_visibility();
 
     // A full-screen window is no longer maximized, so it has to ask to be maximized again. On macOS, the window is
@@ -2497,31 +2329,6 @@ bool BrowserWindow::event(QEvent* event)
 
 bool BrowserWindow::eventFilter(QObject* object, QEvent* event)
 {
-    switch (event->type()) {
-    case QEvent::Expose:
-    case QEvent::WindowStateChange:
-        if (object == this || object == windowHandle()) {
-            for (auto* view : findChildren<WebContentView*>())
-                view->update_window_visibility();
-        }
-        return QMainWindow::eventFilter(object, event);
-    case QEvent::MouseMove:
-    case QEvent::Enter:
-    case QEvent::Leave:
-    case QEvent::ContextMenu:
-        if (!has_chrome_in_titlebar())
-            return QMainWindow::eventFilter(object, event);
-        break;
-    case QEvent::KeyPress:
-    case QEvent::KeyRelease:
-    case QEvent::ShortcutOverride:
-    case QEvent::FocusOut:
-    case QEvent::MouseButtonPress:
-    case QEvent::MouseButtonDblClick:
-        break;
-    default:
-        return QMainWindow::eventFilter(object, event);
-    }
     auto* widget = as_if<QWidget>(object);
     if (!widget || widget->window() != this)
         return QMainWindow::eventFilter(object, event);
@@ -2928,9 +2735,7 @@ bool BrowserWindow::should_draw_window_border() const
     // Windows draws the border of the window itself.
     return false;
 #else
-    // DerpBird paints its chrome edge to edge. The native Ladybird inset
-    // would expose the Qt window palette around the web surface.
-    return !m_derpbird_chrome && windowFlags().testFlag(Qt::FramelessWindowHint) && !isFullScreen() && !isMaximized();
+    return windowFlags().testFlag(Qt::FramelessWindowHint) && !isFullScreen() && !isMaximized();
 #endif
 }
 
@@ -3061,7 +2866,7 @@ void BrowserWindow::closeEvent(QCloseEvent* event)
     auto active_tab_index = m_window_close_active_tab_index.value_or(static_cast<i64>(max(m_tabs_container->current_index(), 0)));
 
     if (m_is_private == WebView::IsPrivate::No) {
-        if (m_is_popup_window == IsPopupWindow::No && property("derpbirdAgentId").toString().isEmpty()) {
+        if (m_is_popup_window == IsPopupWindow::No) {
             Application::settings().set_window_settings({
                 .position = Gfx::IntPoint { pos().x(), pos().y() },
                 .size = Gfx::IntSize { width(), height() },
@@ -3073,7 +2878,6 @@ void BrowserWindow::closeEvent(QCloseEvent* event)
     QObject::deleteLater();
 
     QMainWindow::closeEvent(event);
-    m_window_close_accepted = event->isAccepted();
 
     if (event->isAccepted() && m_session_window_id.has_value()) {
         SessionStore::WindowClosing closing {
@@ -3089,41 +2893,6 @@ void BrowserWindow::closeEvent(QCloseEvent* event)
         if (auto* hub = HubConnection::the_if_connected(); hub && is_private() == WebView::IsPrivate::No)
             hub->async_closed_tabs_changed();
     }
-
-    if (m_window_close_accepted)
-        Application::the().broadcast_windows_changed();
-
-    if (m_window_close_accepted && property("derpbirdAgentId").toString().isEmpty()) {
-        QVector<BrowserWindow*> agent_windows;
-        bool has_user_window = false;
-        for (auto* widget : QApplication::topLevelWidgets()) {
-            auto* other = as_if<BrowserWindow>(widget);
-            if (!other || other == this || other->m_window_close_accepted)
-                continue;
-            if (other->property("derpbirdAgentId").toString().isEmpty())
-                has_user_window = true;
-            else
-                agent_windows.append(other);
-        }
-        if (!has_user_window) {
-            for (auto* agent : agent_windows)
-                QTimer::singleShot(0, agent, [agent] { agent->close(); });
-        }
-    }
-
-    if (m_window_close_accepted && m_is_private == WebView::IsPrivate::Yes) {
-        bool has_open_window = false;
-        for (auto* widget : QApplication::topLevelWidgets()) {
-            auto* other = as_if<BrowserWindow>(widget);
-            if (other && other != this && !other->m_window_close_accepted && other->is_private() == WebView::IsPrivate::Yes) {
-                has_open_window = true;
-                break;
-            }
-        }
-        if (!has_open_window)
-            Application::the().reset_private_browsing_session();
-    }
-
 }
 
 void BrowserWindow::request_close_preflight(Function<void(bool approved)> on_complete)
@@ -3140,15 +2909,15 @@ void BrowserWindow::request_close_preflight(Function<void(bool approved)> on_com
     begin_window_close_preflight(AK::move(on_complete));
 }
 
-bool BrowserWindow::raise_for_close_prompt(Tab& tab)
+void BrowserWindow::raise_for_close_prompt()
 {
-    if (!m_window_close_coordinator.is_running() || m_window_close_current_preflight_tab != &tab)
-        return false;
-    if (m_current_tab != &tab)
-        activate_tab(tab_index(&tab));
-    if (m_window_close_preflight_on_complete)
-        bring_to_front();
-    return true;
+    // Only an application-wide check carries a completion; a close the user started on this window is already in front.
+    if (!m_window_close_coordinator.is_running() || !m_window_close_preflight_on_complete)
+        return;
+
+    // A page's beforeunload prompt shows inside this window, which may sit behind other windows or in the Dock while a
+    // close check asks it, so the window comes to the front first, where the user can see the prompt.
+    bring_to_front();
 }
 
 Tab* BrowserWindow::tab_for_view(RemoteView const& view) const
@@ -3190,41 +2959,6 @@ void BrowserWindow::report_session_window_geometry()
     session().window_geometry_changed(*m_session_window_id, window_geometry);
 }
 
-WindowCloseCoordinator::Preflight BrowserWindow::close_check_for_tab(QPointer<Tab> tab)
-{
-    return [this, tab](Function<void(bool)> on_complete) mutable {
-        if (!tab) {
-            on_complete(true);
-            return;
-        }
-
-        auto index = tab_index(tab);
-        if (index < 0) {
-            on_complete(true);
-            return;
-        }
-
-        m_window_close_current_document_changed = false;
-        m_window_close_current_preflight_tab = tab;
-        auto weak_this = QPointer<BrowserWindow>(this);
-        auto request = ++m_window_close_check_id;
-        tab->request_window_close_preflight([weak_this, tab, request, on_complete = AK::move(on_complete)](bool approved) mutable {
-            // NB: The coordinator that would take this answer went away with the window.
-            if (!weak_this || weak_this->m_window_close_check_id != request || !weak_this->m_window_close_coordinator.is_running())
-                return;
-            if (weak_this->m_window_close_current_preflight_tab == tab)
-                weak_this->m_window_close_current_preflight_tab = nullptr;
-            if (weak_this->m_window_close_current_document_changed) {
-                on_complete(true); // The replacement document has its own check in the queue.
-                return;
-            }
-            if (approved && tab && !weak_this->m_window_close_approved_tabs.contains([&](auto const& approved_tab) { return approved_tab == tab; }))
-                weak_this->m_window_close_approved_tabs.append(tab);
-            on_complete(approved);
-        });
-    };
-}
-
 void BrowserWindow::begin_window_close_preflight(Function<void(bool approved)> on_complete)
 {
     m_window_close_active_tab_index = static_cast<i64>(max(m_tabs_container->current_index(), 0));
@@ -3242,8 +2976,36 @@ void BrowserWindow::begin_window_close_preflight(Function<void(bool approved)> o
 
     Vector<WindowCloseCoordinator::Preflight> preflights;
     preflights.ensure_capacity(tabs.size());
-    for (auto tab : tabs)
-        preflights.append(close_check_for_tab(tab));
+    for (auto tab : tabs) {
+        preflights.append([this, tab](Function<void(bool)> on_complete) mutable {
+            if (!tab) {
+                on_complete(true);
+                return;
+            }
+
+            auto index = tab_index(tab);
+            if (index < 0) {
+                on_complete(true);
+                return;
+            }
+
+            // A page only prompts while it's shown, so only tabs whose pages listen for beforeunload are switched to.
+            if (tab->is_loaded() && tab->view().needs_beforeunload_check())
+                activate_tab(index);
+            m_window_close_current_preflight_tab = tab;
+            auto weak_this = QPointer<BrowserWindow>(this);
+            tab->request_window_close_preflight([weak_this, tab, on_complete = AK::move(on_complete)](bool approved) mutable {
+                // NB: The coordinator that would take this answer went away with the window.
+                if (!weak_this)
+                    return;
+                if (weak_this->m_window_close_current_preflight_tab == tab)
+                    weak_this->m_window_close_current_preflight_tab = nullptr;
+                if (approved && tab && !weak_this->m_window_close_approved_tabs.contains([&](auto const& approved_tab) { return approved_tab == tab; }))
+                    weak_this->m_window_close_approved_tabs.append(tab);
+                on_complete(approved);
+            });
+        });
+    }
 
     // With a completion, approval only marks the window as approved (so that a later close() goes straight through),
     // and the caller decides when to close it.
@@ -3275,6 +3037,11 @@ void BrowserWindow::begin_window_close_preflight(Function<void(bool approved)> o
         [weak_this] {
             if (!weak_this)
                 return;
+            if (auto* original_tab = weak_this->m_window_close_original_active_tab.data()) {
+                auto index = weak_this->tab_index(original_tab);
+                if (index >= 0)
+                    weak_this->activate_tab(index);
+            }
             weak_this->m_window_close_active_tab_index.clear();
             weak_this->m_window_close_original_active_tab = nullptr;
             weak_this->m_window_close_current_preflight_tab = nullptr;
@@ -3324,16 +3091,6 @@ void BrowserWindow::on_tab_load_start(Tab& tab)
     if (!m_window_close_coordinator.is_running() && !m_window_close_approved)
         return;
 
-    if (m_window_close_coordinator.is_running()) {
-        if (m_window_close_current_preflight_tab == &tab) {
-            if (m_window_close_current_document_changed) return;
-            m_window_close_current_document_changed = true;
-        } else if (!m_window_close_approved_tabs.remove_first_matching([&](auto const& approved) { return approved == &tab; })) {
-            return;
-        }
-        m_window_close_coordinator.recheck(close_check_for_tab(&tab));
-        return;
-    }
     if (m_window_close_current_preflight_tab == &tab || m_window_close_approved_tabs.contains([&](auto const& approved_tab) { return approved_tab == &tab; }))
         cancel_window_close_preflight();
 }
