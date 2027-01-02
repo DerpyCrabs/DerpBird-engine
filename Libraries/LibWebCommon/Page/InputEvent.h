@@ -17,13 +17,40 @@
 #include <LibWebCommon/PixelUnits.h>
 #include <LibWebCommon/UIEvents/KeyCode.h>
 #include <LibWebCommon/UIEvents/MouseButton.h>
+#include <stdlib.h>
 
 namespace Web {
+
+// CLOCK_MONOTONIC is shared by the UI, Hub and renderer. Zero marks a
+// stage skipped by the route, e.g. for a coalesced or dropped event.
+inline bool input_latency_tracing_enabled()
+{
+    static bool const enabled = [] {
+        auto const* value = getenv("DERPBIRD_INPUT_TRACE");
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    }();
+    return enabled;
+}
+
+struct RendererInputTiming {
+    u64 received_ns { 0 };
+    u64 started_ns { 0 };
+    u64 finished_ns { 0 };
+};
+
+struct MouseInputTiming {
+    u64 hub_received_ns { 0 };
+    u64 hub_dispatched_ns { 0 };
+    RendererInputTiming renderer;
+    u64 hub_finished_ns { 0 };
+};
 
 struct BrowserInputData {
     AK_ALLOC_WITH_KMALLOC;
 
     virtual ~BrowserInputData() = default;
+
+    MouseInputTiming timing;
 };
 
 struct WEBCOMMON_API KeyEvent {

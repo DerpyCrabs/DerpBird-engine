@@ -141,7 +141,8 @@ pub struct Request {
 
 fn hostname_hashes(hostname: &str) -> Option<Vec<utils::Hash>> {
     if hostname.is_empty() { return None; }
-    let mut hashes = vec![utils::fast_hash(hostname)];
+    let mut hashes = Vec::with_capacity(6);
+    hashes.push(utils::fast_hash(hostname));
     for (index, ch) in hostname.char_indices() {
         if ch == '.' && index + 1 < hostname.len() {
             hashes.push(utils::fast_hash(&hostname[index + 1..]));
@@ -152,9 +153,10 @@ fn hostname_hashes(hostname: &str) -> Option<Vec<utils::Hash>> {
         let (domain_start, domain_end) = url_parser::get_host_domain(hostname);
         if let Some(dot) = hostname[domain_start..domain_end].find('.') {
             let entity = &hostname[..domain_start + dot];
-            hashes.push(utils::fast_hash(&format!("{entity}.*")));
+            let wildcard = format!("{entity}.*");
+            hashes.push(utils::fast_hash(&wildcard));
             for (index, ch) in entity.char_indices() {
-                if ch == '.' { hashes.push(utils::fast_hash(&format!("{}.*", &entity[index+1..]))); }
+                if ch == '.' { hashes.push(utils::fast_hash(&wildcard[index + 1..])); }
             }
         }
     }
@@ -177,6 +179,12 @@ impl Request {
             .filter_map(|value| value.parse::<std::net::IpAddr>().ok())
             .map(|value| value.to_string()).collect();
         self
+    }
+
+    /// A new request already has the initiator as its top document. Only
+    /// parse a separate top URL when the caller supplied a different one.
+    pub fn with_top_context(self, source: &str, top: &str) -> Self {
+        if source == top { self } else { self.with_top_url(top) }
     }
 
     /// Set the actual top document for subframe requests. The source remains the initiator.
@@ -251,9 +259,9 @@ impl Request {
             request_type,
             method,
             url: url.to_owned(),
-            url_lower_cased: url_lower_cased.to_owned(),
-            hostname: hostname.to_owned(),
             request_tokens: calculate_tokens(&url_lower_cased),
+            url_lower_cased,
+            hostname: hostname.to_owned(),
             source_hostname: source_hostname.to_owned(),
             resolved_ip_addresses: Vec::new(),
             top_hostname: source_hostname.to_owned(),

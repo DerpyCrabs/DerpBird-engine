@@ -365,7 +365,7 @@ public:
     virtual Web::CSS::PreferredMotion preferred_motion() const override { return Web::CSS::PreferredMotion::NoPreference; }
     virtual size_t screen_count() const override { return 1; }
     virtual Queue<Web::QueuedInputEvent>& input_event_queue() override { VERIFY_NOT_REACHED(); }
-    virtual void report_finished_handling_input_event(Web::PageId, u64, Web::EventResult) override { VERIFY_NOT_REACHED(); }
+    virtual void report_finished_handling_input_event(Web::PageId, u64, Web::EventResult, Web::RendererInputTiming) override { VERIFY_NOT_REACHED(); }
     virtual void request_frame() override { VERIFY_NOT_REACHED(); }
     virtual void request_file(Web::FileRequest) override { VERIFY_NOT_REACHED(); }
     virtual bool is_headless() const override { return true; }

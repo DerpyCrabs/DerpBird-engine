@@ -24,7 +24,13 @@ serde_json = { version = "1.0", optional = true }
 default = []
 allocator = ["dep:ladybird_allocator"]
 # The extern "C" interface of the crate, the content blocker and the HTTP memory cache, for LibFetch's copy of it alone.
-cpp = ["dep:adblock", "dep:rustc-demangle", "dep:serde", "dep:serde_json", "libhttp_rust/disk-cache-keys"]
+cpp = ["dep:adblock", "dep:libipc_rust", "dep:rustc-demangle", "dep:serde", "dep:serde_json", "libhttp_rust/disk-cache-keys"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libipc_rust = { path = "../../LibIPC/Rust", optional = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libipc_rust = { path = "../../LibIPC/Rust" }
 
 [dev-dependencies]
 adblock = { path = "adblock", version = "=0.13.3", features = ["css-validation"] }

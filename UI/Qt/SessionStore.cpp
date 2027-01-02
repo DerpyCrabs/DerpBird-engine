@@ -35,7 +35,7 @@ static constexpr u32 SESSIONS_SCHEMA_LOCAL_FILE_CONTENT_FROM_ORIGIN_VERSION = 14
 
 // After this many unclean exits in a row, launch restore stops, so a session that crashes the browser doesn't restore
 // into the same crash every time.
-static constexpr u32 UNCLEAN_EXITS_THAT_STOP_LAUNCH_RESTORE = 2;
+static constexpr u32 UNCLEAN_EXITS_THAT_STOP_LAUNCH_RESTORE = 3;
 static constexpr u32 MAX_CLOSED_TABS = 25;
 static constexpr u32 MAX_CLOSED_WINDOWS = 5;
 static constexpr size_t MAX_ACTIVE_URL_BYTES = 8uz * 1024 * 1024;

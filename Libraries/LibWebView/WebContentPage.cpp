@@ -3632,22 +3632,22 @@ void WebContentPage::did_request_file_picker(Web::HTML::FileFilter accepted_file
     view().did_request_file_picker({}, *this, accepted_file_types, allow_multiple_files);
 }
 
-void WebContentPage::did_finish_handling_input_event(u64 event_id, Web::EventResult event_result, Optional<Web::HTML::CrossProcessId> scrolling_navigable_id)
+void WebContentPage::did_finish_handling_input_event(u64 event_id, Web::EventResult event_result, Optional<Web::HTML::CrossProcessId> scrolling_navigable_id, Web::RendererInputTiming timing)
 {
-    relay_finished_input_event(*this, event_id, event_result, scrolling_navigable_id);
+    relay_finished_input_event(*this, event_id, event_result, scrolling_navigable_id, timing);
 }
 
-void WebContentPage::relay_finished_input_event(WebContentPage const& reporting_page, u64 event_id, Web::EventResult event_result, Optional<Web::HTML::CrossProcessId> scrolling_navigable_id)
+void WebContentPage::relay_finished_input_event(WebContentPage const& reporting_page, u64 event_id, Web::EventResult event_result, Optional<Web::HTML::CrossProcessId> scrolling_navigable_id, Web::RendererInputTiming timing)
 {
     if (displays_tab()) {
-        view().did_finish_handling_input_event({}, reporting_page, event_id, event_result, scrolling_navigable_id);
+        view().did_finish_handling_input_event({}, reporting_page, event_id, event_result, scrolling_navigable_id, timing);
         return;
     }
 
     // The view displaying the tab handed the event down; it hears the result.
     if (auto display_page = traversable().display_page(); display_page) {
         if (display_page->is_open() && display_page.ptr() != this)
-            display_page->relay_finished_input_event(reporting_page, event_id, event_result, scrolling_navigable_id);
+            display_page->relay_finished_input_event(reporting_page, event_id, event_result, scrolling_navigable_id, timing);
     }
 }
 
@@ -4844,7 +4844,7 @@ void WebContentPage::did_forward_mouse_event_to_child_frame(Web::HTML::CrossProc
 {
     auto child_frame = traversable().find(frame_id);
     if (!child_frame.has_value() || !holds_container_of(*child_frame, "did_forward_mouse_event_to_child_frame"sv) || !child_frame->has_remote_host()) {
-        did_finish_handling_input_event(event.id, Web::EventResult::Dropped, {});
+        did_finish_handling_input_event(event.id, Web::EventResult::Dropped, {}, {});
         return;
     }
 
@@ -4858,7 +4858,7 @@ void WebContentPage::did_forward_pinch_event_to_child_frame(Web::HTML::CrossProc
 {
     auto child_frame = traversable().find(frame_id);
     if (!child_frame.has_value() || !holds_container_of(*child_frame, "did_forward_pinch_event_to_child_frame"sv) || !child_frame->has_remote_host()) {
-        did_finish_handling_input_event(event.id, Web::EventResult::Dropped, {});
+        did_finish_handling_input_event(event.id, Web::EventResult::Dropped, {}, {});
         return;
     }
 

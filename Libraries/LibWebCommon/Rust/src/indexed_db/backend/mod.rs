@@ -9,6 +9,7 @@
 
 pub mod cursor;
 pub mod inspection;
+pub(crate) mod legacy;
 pub mod persistence;
 mod row_format;
 pub mod store;

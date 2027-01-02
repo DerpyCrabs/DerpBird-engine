@@ -81,6 +81,13 @@ fn get_no_tags() -> &'static HashSet<String> {
     NO_TAGS.get_or_init(&HashSet::new)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Modifiers {
+    All,
+    Applicable,
+    None,
+}
+
 /// Stores network filters for efficient querying.
 pub struct Blocker {
     // Enabled tags are not serialized - when deserializing, tags of the existing
@@ -108,13 +115,15 @@ impl Blocker {
     }
 
     pub(crate) fn get_list(&self, id: NetworkFilterListId) -> NetworkFilterList<'_> {
+        let index = id as usize;
         NetworkFilterList {
             list: self
                 .filter_data_context
                 .memory
                 .root()
                 .network_rules()
-                .get(id as usize),
+                .get(index),
+            tokens: &self.filter_data_context.list_tokens[index],
             filter_data_context: &self.filter_data_context,
         }
     }
@@ -188,6 +197,18 @@ impl Blocker {
         matched_rule: bool,
         force_check_exceptions: bool,
     ) -> BlockerResult {
+        self.check_with_modifiers(request, resources, matched_rule, force_check_exceptions, Modifiers::All)
+    }
+
+    pub(crate) fn check_with_modifiers(
+        &self,
+        request: &Request,
+        resources: &ResourceStorage,
+        matched_rule: bool,
+        force_check_exceptions: bool,
+        modifiers: Modifiers,
+    ) -> BlockerResult {
+
         let mut regex_manager = self.borrow_regex_manager();
         if !request.is_supported {
             return BlockerResult::default();
@@ -230,9 +251,14 @@ impl Blocker {
                 .check(request, &self.tags_enabled, &mut regex_manager),
         };
 
-        let redirect_filters =
-            self.redirects()
-                .check_all(request, get_no_tags(), regex_manager.deref_mut());
+        // The browser can substitute a resource only for a blocked request,
+        // and can remove query parameters only on a request it will send.
+        let blocked = (matched_rule || filter.is_some()) && exception.is_none();
+        let redirect_filters = if modifiers == Modifiers::All || (modifiers == Modifiers::Applicable && blocked) {
+            self.redirects().check_all(request, get_no_tags(), regex_manager.deref_mut())
+        } else {
+            Vec::new()
+        };
 
         // Extract the highest priority redirect directive.
         // 1. Exceptions - can bail immediately if found
@@ -284,7 +310,7 @@ impl Blocker {
                 .unwrap_or_else(|| false);
 
         let mut rewritten_rules = Vec::new();
-        let rewritten_url = if important {
+        let rewritten_url = if important || modifiers == Modifiers::None || (modifiers == Modifiers::Applicable && blocked) {
             None
         } else {
             Self::apply_removeparam(&self.removeparam(), request, regex_manager.deref_mut(), &mut rewritten_rules)

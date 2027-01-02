@@ -633,6 +633,11 @@ ErrorOr<NonnullRefPtr<WebView::CompositorClient>> launch_compositor_process(Byte
     auto const& web_content_options = WebView::Application::web_content_options();
 
     Vector<ByteString> arguments;
+    // The compositor prepares its drivers before accepting the first IPC.
+    // Use the preference on relaunch as well as on the initial launch.
+    auto const& vsr_mode = Application::settings().config_variable(ConfigVariableID::VideoSuperResolution);
+    if (vsr_mode.is_string())
+        arguments.append(ByteString::formatted("--video-super-resolution={}", vsr_mode.as_string()));
 
     if (web_content_options.cache_path.has_value()) {
         arguments.append("--cache-path"sv);
@@ -665,6 +670,12 @@ ErrorOr<NonnullRefPtr<WebView::CompositorClient>> launch_compositor_process(Byte
     }
 
     auto client = TRY(launch_server_process<WebView::CompositorClient>("ladybird-gpu"sv, move(arguments), Compositor::sandbox_policy(s_ladybird_resource_root), IsPrivate::No));
+#if defined(USE_VULKAN) && defined(USE_VULKAN_DMABUF_IMAGES) && defined(AK_OS_LINUX)
+    client->skipped_video_super_resolution_setup = vsr_mode.is_string()
+        && (vsr_mode.as_string().bytes_as_string_view().equals_ignoring_ascii_case("off"sv)
+            || vsr_mode.as_string().bytes_as_string_view() == "0"sv
+            || vsr_mode.as_string().bytes_as_string_view().equals_ignoring_ascii_case("disabled"sv));
+#endif
     TRY(connect_to_font_service(*client));
     return client;
 }

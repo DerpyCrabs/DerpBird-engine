@@ -201,7 +201,8 @@ public:
     void traverse_the_history_by_delta(int delta, Function<void()> on_ready = nullptr);
     void traverse_the_history_to_step(i32 step, Function<void()> on_ready = nullptr);
     void reconstruct_the_history_to_step(i32 step);
-    ErrorOr<URL::URL> restore_session_history_from_ui_snapshot(SessionHistorySnapshot);
+    enum class PreserveInitialEntry { No, Yes };
+    ErrorOr<URL::URL> restore_session_history_from_ui_snapshot(SessionHistorySnapshot, PreserveInitialEntry = PreserveInitialEntry::No);
     void recover_from_web_content_process_crash();
     void reset_session_history_for_testing(Web::HTML::SessionHistoryEntryDescriptor);
     bool initialize_session_history_for_testing(Vector<Web::HTML::SessionHistoryEntryDescriptor>, Vector<i32> used_steps, size_t current_used_step_index);

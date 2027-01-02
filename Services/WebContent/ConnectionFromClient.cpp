@@ -848,8 +848,8 @@ void ConnectionFromClient::discard_embedded_page(Web::PageId page_id)
             continue;
         }
         for (auto coalesced_event_id : event.coalesced_event_ids)
-            async_did_finish_handling_input_event(page_id, coalesced_event_id, Web::EventResult::Dropped, {});
-        async_did_finish_handling_input_event(page_id, Web::input_event_id(event.event), Web::EventResult::Dropped, {});
+            async_did_finish_handling_input_event(page_id, coalesced_event_id, Web::EventResult::Dropped, {}, {});
+        async_did_finish_handling_input_event(page_id, Web::input_event_id(event.event), Web::EventResult::Dropped, {}, {});
     }
     while (!events_for_other_pages.is_empty())
         m_input_event_queue.enqueue(events_for_other_pages.dequeue());
@@ -1172,7 +1172,7 @@ void ConnectionFromClient::enqueue_mouse_event(Web::PageId page_id, Optional<Web
 {
     auto page = m_page_host->page(page_id);
     if (!page.has_value()) {
-        async_did_finish_handling_input_event(page_id, event.id, Web::EventResult::Dropped, {});
+        async_did_finish_handling_input_event(page_id, event.id, Web::EventResult::Dropped, {}, {});
         return;
     }
 
@@ -1222,6 +1222,8 @@ void ConnectionFromClient::enqueue_mouse_event(Web::PageId page_id, Optional<Web
             event.locked_pointer_movement = *event.locked_pointer_movement + *last_mouse_event->locked_pointer_movement;
 
         auto coalesced_event_id = last_mouse_event->id;
+        if (Web::input_latency_tracing_enabled())
+            m_input_event_queue.tail().mouse_received_ns = MonotonicTime::now().nanoseconds();
         m_input_event_queue.tail().event = move(event);
         m_input_event_queue.tail().coalesced_event_ids.append(coalesced_event_id);
 
@@ -1229,7 +1231,7 @@ void ConnectionFromClient::enqueue_mouse_event(Web::PageId page_id, Optional<Web
         return;
     }
 
-    enqueue_input_event({ page_id, move(event), {}, navigable_id });
+    enqueue_input_event({ page_id, move(event), {}, navigable_id, Web::input_latency_tracing_enabled() ? static_cast<u64>(MonotonicTime::now().nanoseconds()) : 0 });
 }
 
 void ConnectionFromClient::drag_event(Web::PageId page_id, Web::DragEvent event)
@@ -1251,7 +1253,7 @@ void ConnectionFromClient::enqueue_pinch_event(Web::PageId page_id, Optional<Web
 {
     auto page = m_page_host->page(page_id);
     if (!page.has_value()) {
-        async_did_finish_handling_input_event(page_id, event.id, Web::EventResult::Dropped, {});
+        async_did_finish_handling_input_event(page_id, event.id, Web::EventResult::Dropped, {}, {});
         return;
     }
 
@@ -1296,7 +1298,7 @@ void ConnectionFromClient::enqueue_input_event(Web::QueuedInputEvent event)
     auto page_id = event.page_id;
     auto page = m_page_host->page(page_id);
     if (!page.has_value()) {
-        async_did_finish_handling_input_event(page_id, Web::input_event_id(event.event), Web::EventResult::Dropped, {});
+        async_did_finish_handling_input_event(page_id, Web::input_event_id(event.event), Web::EventResult::Dropped, {}, {});
         return;
     }
 
@@ -3627,11 +3629,11 @@ void ConnectionFromClient::set_content_blocking_policy(Web::PageId page_id, bool
         page->page().set_content_blocking_policy(enabled, disabled_sites);
 }
 
-void ConnectionFromClient::set_content_blockers(Core::AnonymousBuffer patterns_buffer)
+void ConnectionFromClient::set_content_blockers(Core::AnonymousBuffer patterns_buffer, Optional<IPC::File> compiled, u64 compiled_size)
 {
     auto& blocker = Web::ContentBlocker::the();
     auto had_cosmetic_rules = blocker.has_cosmetic_rules();
-    auto result = blocker.set_rules_from_bytes(patterns_buffer.bytes());
+    auto result = blocker.set_rules_from_bytes(patterns_buffer.bytes(), compiled.has_value() ? compiled->take_handle() : Core::Handle {}, compiled_size);
     if (result.is_error()) {
         dbgln("Failed to set content blockers: {}", result.error());
         return;

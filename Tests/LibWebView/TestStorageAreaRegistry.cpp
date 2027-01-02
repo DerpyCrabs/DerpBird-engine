@@ -8,6 +8,7 @@
 #include <LibCore/System.h>
 #include <LibDatabase/Database.h>
 #include <LibTest/TestCase.h>
+#include <LibTest/TemporaryDirectory.h>
 #include <LibWebView/StorageAreaRegistry.h>
 #include <LibWebView/StorageJar.h>
 
@@ -365,6 +366,40 @@ TEST_CASE(devtools_hears_every_change_whoever_made_it)
     EXPECT_EQ(seen[0], WebView::StorageChange::Type::Set);
     EXPECT_EQ(seen[1], WebView::StorageChange::Type::Removed);
     registry.on_change_for_devtools = nullptr;
+}
+
+TEST_CASE(persisted_quota_follows_overwrites_clears_and_external_commits)
+{
+    Test::TemporaryDirectory temporary { "TestStorageQuota"sv };
+    auto& registry = WebView::StorageAreaRegistry::the();
+    auto database = TRY_OR_FAIL(Database::Database::create(temporary.path().string(), "test"sv));
+    EXPECT_EQ(TRY_OR_FAIL(WebView::StorageJar::migrate_schema(*database)), Database::MigrationOutcome::Success);
+    auto jar = TRY_OR_FAIL(WebView::StorageJar::create(*database));
+    FakeListener listener;
+    auto connection = registry.connect(listener, *jar, StorageEndpointType::LocalStorage, KEY).value();
+    auto big = Utf16String::repeated('x', Web::StorageAPI::StorageEndpoint::LOCAL_STORAGE_QUOTA - 8);
+    registry.set_item(listener, connection.id, "big"_utf16, big, URL);
+    registry.set_item(listener, connection.id, "k"_utf16, "😀"_utf16, URL);
+    EXPECT_EQ(listener.events.last().kind, Event::Kind::Acknowledged);
+    registry.set_item(listener, connection.id, "k"_utf16, "😀x"_utf16, URL);
+    EXPECT_EQ(listener.events.last().kind, Event::Kind::Refused);
+    registry.set_item(listener, connection.id, "big"_utf16, "v"_utf16, URL);
+    registry.set_item(listener, connection.id, "k"_utf16, "😀x"_utf16, URL);
+    EXPECT_EQ(listener.events.last().kind, Event::Kind::Acknowledged);
+    registry.clear(listener, connection.id, URL);
+    auto other_database = TRY_OR_FAIL(Database::Database::create(temporary.path().string(), "test"sv));
+    auto other = TRY_OR_FAIL(WebView::StorageJar::create(*other_database));
+    EXPECT(other->set_item(StorageEndpointType::LocalStorage, KEY, "big"_utf16, big).has<Optional<Utf16String>>());
+    registry.set_item(listener, connection.id, "k"_utf16, "😀x"_utf16, URL);
+    EXPECT_EQ(listener.events.last().kind, Event::Kind::Refused);
+    registry.set_item(listener, connection.id, "k"_utf16, "😀"_utf16, URL);
+    EXPECT_EQ(listener.events.last().kind, Event::Kind::Acknowledged);
+    EXPECT(other->remove_item(StorageEndpointType::LocalStorage, KEY, "big"_utf16));
+    registry.set_item(listener, connection.id, "k"_utf16, "😀x"_utf16, URL);
+    EXPECT_EQ(listener.events.last().kind, Event::Kind::Acknowledged);
+    registry.set_item(listener, connection.id, "big"_utf16, big, URL);
+    EXPECT_EQ(listener.events.last().kind, Event::Kind::Refused);
+    registry.remove_listener(listener);
 }
 
 TEST_CASE(writes_that_the_database_does_not_take_are_refused)

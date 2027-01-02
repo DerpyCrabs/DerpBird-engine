@@ -45,6 +45,11 @@ static FFI::IndexedDbPersistenceCallbacks callbacks_for(BackendPersistence& pers
     };
 }
 
+bool BackendPersistence::import_legacy_snapshot(StringView storage_key, ReadonlyBytes name, ReadonlyBytes snapshot)
+{
+    return FFI::rust_indexed_db_import_legacy(callbacks_for(*this), storage_key.bytes().data(), storage_key.length(), name.data(), name.size(), snapshot.data(), snapshot.size());
+}
+
 Backend::Backend(BackendPersistence& persistence)
     : m_backend(FFI::rust_indexed_db_backend_create_persistent(callbacks_for(persistence)))
 {

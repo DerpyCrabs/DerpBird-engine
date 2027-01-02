@@ -27,6 +27,7 @@ struct OmegaMatchContext {
     mutable Optional<Utf16String> address_utf16;
     mutable Optional<Optional<IPv4Address>> ipv4;
     mutable Optional<Optional<IPv6Address>> ipv6;
+    mutable u64 regex_budget { 200'000 };
 
     explicit OmegaMatchContext(URL::URL const& u)
         : url(u)
@@ -118,9 +119,13 @@ struct CompiledOmegaCondition {
         case Type::Keyword:
             return ctx.url.scheme() == "http"sv && ctx.url_address().contains(pattern.view());
         case Type::HostRegex:
-            return regex.has_value() && regex->test(ctx.host_utf16_value(), 0) == regex::MatchResult::Match;
+            if (!regex.has_value() || ctx.regex_budget == 0)
+                return false;
+            return regex->search_budgeted(ctx.host_utf16_value(), 0, ctx.regex_budget) == regex::MatchResult::Match;
         case Type::UrlRegex:
-            return regex.has_value() && regex->test(ctx.url_address_utf16(), 0) == regex::MatchResult::Match;
+            if (!regex.has_value() || ctx.regex_budget == 0)
+                return false;
+            return regex->search_budgeted(ctx.url_address_utf16(), 0, ctx.regex_budget) == regex::MatchResult::Match;
         case Type::Ip:
             if (auto const& v4 = ctx.host_ipv4(); v4.has_value())
                 return address_matches(*v4, pattern.view());
@@ -128,8 +133,11 @@ struct CompiledOmegaCondition {
                 return address_matches(*v6, pattern.view());
             return false;
         case Type::Bypass: {
-            if (bypass_is_local)
-                return !ctx.host.contains('.') || ctx.host == "127.0.0.1"sv;
+            if (bypass_is_local) {
+                if (auto const& v6 = ctx.host_ipv6(); v6.has_value())
+                    return *v6 == IPv6Address::loopback();
+                return (!ctx.host.contains('.') && !ctx.host.contains(':')) || ctx.host == "127.0.0.1"sv;
+            }
             if (bypass_scheme.has_value() && ctx.url.scheme() != bypass_scheme->view())
                 return false;
             if (bypass_is_cidr) {
@@ -181,8 +189,75 @@ struct CompiledOmegaCondition {
     }
 };
 
-static CompiledOmegaCondition compile_omega_condition(JsonObject const& condition)
+static ErrorOr<size_t> omega_regex_expansion(ReadonlyBytes bytes)
 {
+    constexpr size_t limit = 16384;
+    if (bytes.size() > 4096)
+        return Error::from_string_literal("Proxy regex size limit");
+    size_t groups[64] {};
+    size_t depth = 0;
+    size_t extra = 0;
+    size_t atom_size = 1;
+    for (size_t i = 0; i < bytes.size(); ++i) {
+        auto ch = bytes[i];
+        if (ch == '\\') {
+            ++i;
+            atom_size = 2;
+            continue;
+        }
+        if (ch == '[') {
+            auto start = i;
+            while (++i < bytes.size() && bytes[i] != ']') {
+                if (bytes[i] == '\\')
+                    ++i;
+            }
+            atom_size = i - start + 1;
+            continue;
+        }
+        if (ch == '(') {
+            if (depth == 64)
+                return Error::from_string_literal("Proxy regex nesting limit");
+            groups[depth++] = i + extra;
+        }
+        if (ch == ')' && depth) {
+            atom_size = i + extra + 1 - groups[--depth];
+            continue;
+        }
+        if (ch != '{') {
+            atom_size = 1;
+            continue;
+        }
+
+        size_t largest = 1;
+        size_t count = 0;
+        size_t end = i + 1;
+        for (; end < bytes.size(); ++end) {
+            if (bytes[end] >= '0' && bytes[end] <= '9') {
+                count = count * 10 + bytes[end] - '0';
+                if (count > limit)
+                    return Error::from_string_literal("Proxy regex repetition limit");
+                largest = max(largest, count);
+            } else if (bytes[end] == ',') {
+                count = 0;
+            } else {
+                break;
+            }
+        }
+        if (end == bytes.size() || bytes[end] != '}')
+            continue;
+        if (largest - 1 > (limit - bytes.size() - extra) / atom_size)
+            return Error::from_string_literal("Proxy regex compilation limit");
+        extra += (largest - 1) * atom_size;
+        i = end;
+    }
+    return bytes.size() + extra;
+}
+
+static ErrorOr<CompiledOmegaCondition> compile_omega_condition(JsonValue const& value)
+{
+    if (!value.is_object())
+        return Error::from_string_literal("Invalid proxy condition");
+    auto const& condition = value.as_object();
     CompiledOmegaCondition compiled;
     auto type = condition.get_string("conditionType"sv).value_or(String {});
     if (type == "TrueCondition"sv) {
@@ -194,40 +269,62 @@ static CompiledOmegaCondition compile_omega_condition(JsonObject const& conditio
         return compiled;
     }
     if (type == "IpCondition"sv) {
+        auto ip = condition.get_string("ip"sv);
+        auto prefix = condition.get_u32("prefixLength"sv);
+        if (!ip.has_value() || !prefix.has_value())
+            return Error::from_string_literal("Invalid IP condition");
+        bool valid = (IPv4Address::from_string(*ip).has_value() && *prefix <= 32)
+            || (IPv6Address::from_string(*ip).has_value() && *prefix <= 128);
+        if (!valid)
+            return Error::from_string_literal("Invalid IP condition");
         compiled.type = CompiledOmegaCondition::Type::Ip;
-        auto ip = condition.get_string("ip"sv).value_or(String {});
-        auto prefix = condition.get_u32("prefixLength"sv).value_or(0);
-        compiled.pattern = ByteString::formatted("{}/{}", ip, prefix);
+        compiled.pattern = ByteString::formatted("{}/{}", *ip, *prefix);
         return compiled;
     }
-    auto pattern_string = condition.get_string("pattern"sv).value_or(String {});
-    auto pattern = pattern_string.bytes_as_string_view();
+    if (!type.is_one_of("HostWildcardCondition"sv, "UrlWildcardCondition"sv, "HostRegexCondition"sv, "UrlRegexCondition"sv, "KeywordCondition"sv, "BypassCondition"sv))
+        return Error::from_string_literal("Unsupported ZeroOmega condition type");
+    auto pattern_string = condition.get_string("pattern"sv);
+    if (!pattern_string.has_value() || pattern_string->is_empty() || pattern_string->bytes().size() > 4096)
+        return Error::from_string_literal("Invalid proxy condition pattern");
+    auto pattern = pattern_string->bytes_as_string_view();
     if (type == "KeywordCondition"sv) {
         compiled.type = CompiledOmegaCondition::Type::Keyword;
         compiled.pattern = pattern;
         return compiled;
     }
     if (type == "HostRegexCondition"sv || type == "UrlRegexCondition"sv) {
+        (void)TRY(omega_regex_expansion(pattern.bytes()));
         compiled.type = type == "HostRegexCondition"sv ? CompiledOmegaCondition::Type::HostRegex : CompiledOmegaCondition::Type::UrlRegex;
         auto maybe_regex = regex::ECMAScriptRegex::compile(Utf16String::from_utf8(pattern), {});
-        if (!maybe_regex.is_error())
-            compiled.regex = maybe_regex.release_value();
+        if (maybe_regex.is_error())
+            return Error::from_string_literal("Invalid proxy regular expression");
+        compiled.regex = maybe_regex.release_value();
         return compiled;
     }
     if (type == "BypassCondition"sv) {
         compiled.type = CompiledOmegaCondition::Type::Bypass;
-        if (pattern == "<local>"sv) {
+        if (pattern.equals_ignoring_ascii_case("<local>"sv)) {
             compiled.bypass_is_local = true;
             return compiled;
         }
         if (auto scheme = pattern.find("://"sv); scheme.has_value()) {
-            compiled.bypass_scheme = ByteString { pattern.substring_view(0, *scheme) };
+            compiled.bypass_scheme = pattern.substring_view(0, *scheme).to_byte_string().to_lowercase();
             pattern = pattern.substring_view(*scheme + 3);
         }
-        if (pattern.contains('/')) {
-            compiled.bypass_is_cidr = true;
-            compiled.pattern = pattern;
-            return compiled;
+        if (auto slash = pattern.find('/'); slash.has_value()) {
+            auto network = pattern.substring_view(0, *slash);
+            auto prefix = pattern.substring_view(*slash + 1).to_number<u32>();
+            auto network_unbracketed = network;
+            if (network_unbracketed.starts_with('[') && network_unbracketed.ends_with(']'))
+                network_unbracketed = network_unbracketed.substring_view(1, network_unbracketed.length() - 2);
+            bool valid_cidr = prefix.has_value()
+                && ((IPv4Address::from_string(network).has_value() && *prefix <= 32)
+                    || (IPv6Address::from_string(network_unbracketed).has_value() && *prefix <= 128));
+            if (valid_cidr) {
+                compiled.bypass_is_cidr = true;
+                compiled.pattern = pattern.to_byte_string().to_lowercase();
+                return compiled;
+            }
         }
         if (!IPv6Address::from_string(pattern).has_value()) {
             auto colon = pattern.find_last(':');
@@ -244,13 +341,14 @@ static CompiledOmegaCondition compile_omega_condition(JsonObject const& conditio
         }
         if (pattern.starts_with('[') && pattern.ends_with(']'))
             pattern = pattern.substring_view(1, pattern.length() - 2);
-        compiled.bypass_leading_dot = pattern.starts_with('.');
-        compiled.pattern = pattern;
+        compiled.bypass_leading_dot = pattern.starts_with('.') && !pattern.contains('*') && !pattern.contains('?');
+        compiled.pattern = pattern.to_byte_string().to_lowercase();
         return compiled;
     }
-    compiled.type = type == "UrlWildcardCondition"sv ? CompiledOmegaCondition::Type::UrlWildcard : CompiledOmegaCondition::Type::HostWildcard;
+    bool is_url_wildcard = type == "UrlWildcardCondition"sv;
+    compiled.type = is_url_wildcard ? CompiledOmegaCondition::Type::UrlWildcard : CompiledOmegaCondition::Type::HostWildcard;
     for (auto alternative : pattern.split_view('|'))
-        compiled.alternatives.append(ByteString { alternative });
+        compiled.alternatives.append(is_url_wildcard ? ByteString { alternative } : alternative.to_byte_string().to_lowercase());
     return compiled;
 }
 
@@ -305,32 +403,6 @@ ProxyConfiguration& ProxyConfiguration::operator=(ProxyConfiguration const&) = d
 ProxyConfiguration& ProxyConfiguration::operator=(ProxyConfiguration&&) = default;
 ProxyConfiguration::~ProxyConfiguration() = default;
 
-static ErrorOr<void> validate_omega_condition(JsonValue const& value)
-{
-    if (!value.is_object()) return Error::from_string_literal("Invalid proxy condition");
-    auto const& condition = value.as_object();
-    auto type = condition.get_string("conditionType"sv).value_or(String {});
-    if (type.is_one_of("TrueCondition"sv, "FalseCondition"sv)) return {};
-    if (type == "IpCondition"sv) {
-        auto ip = condition.get_string("ip"sv);
-        auto prefix = condition.get_u32("prefixLength"sv);
-        if (!ip.has_value() || !prefix.has_value()) return Error::from_string_literal("Invalid IP condition");
-        if (IPv4Address::from_string(*ip).has_value() && *prefix <= 32) return {};
-        if (IPv6Address::from_string(*ip).has_value() && *prefix <= 128) return {};
-        return Error::from_string_literal("Invalid IP condition");
-    }
-    if (!type.is_one_of("HostWildcardCondition"sv, "UrlWildcardCondition"sv, "HostRegexCondition"sv, "UrlRegexCondition"sv, "KeywordCondition"sv, "BypassCondition"sv))
-        return Error::from_string_literal("Unsupported ZeroOmega condition type");
-    auto pattern = condition.get_string("pattern"sv);
-    if (!pattern.has_value() || pattern->is_empty() || pattern->bytes().size() > 4096)
-        return Error::from_string_literal("Invalid proxy condition pattern");
-    if (type.is_one_of("HostRegexCondition"sv, "UrlRegexCondition"sv)) {
-        auto compiled = regex::ECMAScriptRegex::compile(Utf16String::from_utf8(*pattern), {});
-        if (compiled.is_error()) return Error::from_string_literal("Invalid proxy regular expression");
-    }
-    return {};
-}
-
 ErrorOr<void> ProxyConfiguration::set_omega(JsonObject options, String active)
 {
     if (options.get_u32("schemaVersion"sv) != 2u) return Error::from_string_literal("Expected a ZeroOmega schema 2 backup");
@@ -357,7 +429,6 @@ ErrorOr<void> ProxyConfiguration::set_omega(JsonObject options, String active)
                     if (rules->size() > 20000) return Error::from_string_literal("Too many proxy rules");
                     for (auto const& rule : rules->values()) {
                         if (!rule.is_object() || !rule.as_object().has("condition"sv)) return Error::from_string_literal("Invalid proxy rule");
-                        TRY(validate_omega_condition(rule.as_object().get("condition"sv).value()));
                     }
                 }
             }
@@ -365,7 +436,6 @@ ErrorOr<void> ProxyConfiguration::set_omega(JsonObject options, String active)
             if (profile.has("bypassList"sv)) {
                 auto bypass = profile.get_array("bypassList"sv);
                 if (!bypass.has_value() || bypass->size() > 20000) return Error::from_string_literal("Invalid proxy bypass list");
-                for (auto const& condition : bypass->values()) TRY(validate_omega_condition(condition));
             }
             for (auto field : { "fallbackProxy"sv, "proxyForHttp"sv, "proxyForHttps"sv, "proxyForFtp"sv }) {
                 if (!profile.has(field)) continue;
@@ -474,14 +544,17 @@ ErrorOr<void> ProxyConfiguration::set_omega(JsonObject options, String active)
                 for (size_t rule_index = 0; rule_index < rules->size(); ++rule_index) {
                     auto const& rule = rules->at(rule_index).as_object();
                     entry.rule_targets.append(resolve_index(rule.get_string("profileName"sv).value()));
-                    auto const& condition = rule.get_object("condition"sv).value();
-                    auto cond_type = condition.get_string("conditionType"sv).value_or(String {});
-                    if (cond_type == "HostWildcardCondition"sv) {
-                        auto pattern = condition.get_string("pattern"sv).value_or(String {});
+                    auto const& condition_value = rule.get("condition"sv).value();
+                    if (condition_value.is_object() && condition_value.as_object().get_string("conditionType"sv) == "HostWildcardCondition"sv) {
+                        auto pattern = condition_value.as_object().get_string("pattern"sv);
+                        if (!pattern.has_value() || pattern->is_empty() || pattern->bytes().size() > 4096)
+                            return Error::from_string_literal("Invalid proxy condition pattern");
                         Vector<ByteString> fallback_alternatives;
-                        for (auto alt : pattern.bytes_as_string_view().split_view('|')) {
+                        for (auto raw_alt : pattern->bytes_as_string_view().split_view('|')) {
+                            auto lowered_alt = raw_alt.to_byte_string().to_lowercase();
+                            auto alt = lowered_alt.view();
                             if (alt.starts_with("**."sv)) {
-                                fallback_alternatives.append(ByteString { alt });
+                                fallback_alternatives.append(move(lowered_alt));
                             } else if (alt.starts_with("*."sv) || alt.starts_with('.')) {
                                 auto suffix = alt.substring_view(alt.starts_with('.') ? 1 : 2);
                                 if (!suffix.is_empty() && !suffix.contains('*') && !suffix.contains('?')) {
@@ -489,14 +562,13 @@ ErrorOr<void> ProxyConfiguration::set_omega(JsonObject options, String active)
                                     if (!entry.suffix_host_rules.contains(key))
                                         entry.suffix_host_rules.set(move(key), rule_index);
                                 } else {
-                                    fallback_alternatives.append(ByteString { alt });
+                                    fallback_alternatives.append(move(lowered_alt));
                                 }
                             } else if (!alt.is_empty() && !alt.contains('*') && !alt.contains('?')) {
-                                ByteString key { alt };
-                                if (!entry.exact_host_rules.contains(key))
-                                    entry.exact_host_rules.set(move(key), rule_index);
+                                if (!entry.exact_host_rules.contains(lowered_alt))
+                                    entry.exact_host_rules.set(move(lowered_alt), rule_index);
                             } else {
-                                fallback_alternatives.append(ByteString { alt });
+                                fallback_alternatives.append(move(lowered_alt));
                             }
                         }
                         if (!fallback_alternatives.is_empty()) {
@@ -506,7 +578,7 @@ ErrorOr<void> ProxyConfiguration::set_omega(JsonObject options, String active)
                             entry.linear_rules.append({ rule_index, move(cond) });
                         }
                     } else {
-                        entry.linear_rules.append({ rule_index, compile_omega_condition(condition) });
+                        entry.linear_rules.append({ rule_index, TRY(compile_omega_condition(condition_value)) });
                     }
                 }
             }
@@ -515,7 +587,7 @@ ErrorOr<void> ProxyConfiguration::set_omega(JsonObject options, String active)
             if (auto bypass = profile.get_array("bypassList"sv); bypass.has_value()) {
                 entry.bypass_list.ensure_capacity(bypass->size());
                 for (auto const& condition : bypass->values())
-                    entry.bypass_list.append(compile_omega_condition(condition.as_object()));
+                    entry.bypass_list.append(TRY(compile_omega_condition(condition)));
             }
             entry.has_proxy_for_http = profile.has("proxyForHttp"sv);
             entry.has_proxy_for_https = profile.has("proxyForHttps"sv);

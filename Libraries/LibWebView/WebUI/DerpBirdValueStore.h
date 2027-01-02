@@ -29,6 +29,7 @@ public:
     static ErrorOr<NonnullOwnPtr<DerpBirdValueStore>> create(NonnullRefPtr<Database::Database> database)
     {
         TRY(database->set_busy_timeout(250));
+        TRY(database->execute_raw("PRAGMA foreign_keys = ON;"));
         Array migrations { Database::Migration { .version = 1, .sql = R"SQL(
             CREATE TABLE GMScopes (
                 id TEXT PRIMARY KEY NOT NULL,
@@ -55,6 +56,7 @@ public:
         store->m_set = TRY(db.prepare_statement("INSERT INTO GMValues(scope,key,payload,size) VALUES(:id,:key,COALESCE(:payload,zeroblob(0)),:size) ON CONFLICT(scope,key) DO UPDATE SET payload=excluded.payload,size=excluded.size"sv));
         store->m_delete = TRY(db.prepare_statement("DELETE FROM GMValues WHERE scope=:id AND key=:key"sv));
         store->m_commit = TRY(db.prepare_statement("UPDATE GMScopes SET revision=:revision,bytes=:bytes,key_count=:count WHERE id=:id"sv));
+        store->m_delete_scope = TRY(db.prepare_statement("DELETE FROM GMScopes WHERE id=:id"sv));
         store->m_total = TRY(db.prepare_statement("SELECT COUNT(*) AS count,COALESCE(SUM(bytes),0) AS bytes FROM GMScopes"sv));
         return store;
     }
@@ -221,12 +223,16 @@ private:
             if (scope.bytes < 0 || scope.bytes > static_cast<i64>(max_scope_bytes) || scope.count < 0 || scope.count > static_cast<i64>(max_keys))
                 return Error::from_string_literal("Userscript value storage quota exceeded");
             ++revision;
-            TRY(m_database->try_execute_bound_statement(m_commit, [&](auto& bind) -> ErrorOr<void> {
-                TRY(bind("id"sv, id));
-                TRY(bind("revision"sv, revision));
-                TRY(bind("bytes"sv, scope.bytes));
-                return bind("count"sv, scope.count);
-            }));
+            if (scope.count == 0) {
+                TRY(m_database->try_execute_bound_statement(m_delete_scope, [&](auto& bind) { return bind("id"sv, id); }));
+            } else {
+                TRY(m_database->try_execute_bound_statement(m_commit, [&](auto& bind) -> ErrorOr<void> {
+                    TRY(bind("id"sv, id));
+                    TRY(bind("revision"sv, revision));
+                    TRY(bind("bytes"sv, scope.bytes));
+                    return bind("count"sv, scope.count);
+                }));
+            }
             TRY(m_database->try_execute_bound_statement(m_total, [](auto&) -> ErrorOr<void> { return {}; }, [&](Database::ResultRow& row) -> ErrorOr<void> {
                 if (TRY(row.read_integer<i64>("count"sv)) > 256 || TRY(row.read_integer<i64>("bytes"sv)) > 512 * 1024 * 1024)
                     return Error::from_string_literal("Profile userscript value quota exceeded");
@@ -279,7 +285,7 @@ private:
         return result;
     }
     NonnullRefPtr<Database::Database> m_database;
-    Database::StatementID m_scope {}, m_list {}, m_get {}, m_keys {}, m_insert_scope {}, m_size {}, m_set {}, m_delete {}, m_commit {}, m_total {};
+    Database::StatementID m_scope {}, m_list {}, m_get {}, m_keys {}, m_insert_scope {}, m_size {}, m_set {}, m_delete {}, m_commit {}, m_delete_scope {}, m_total {};
 };
 
 }

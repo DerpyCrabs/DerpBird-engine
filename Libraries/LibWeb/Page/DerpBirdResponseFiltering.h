@@ -1,5 +1,6 @@
 #pragma once
 #include <AK/RefCounted.h>
+#include <AK/Utf8View.h>
 #include <LibTextCodec/Decoder.h>
 #include <LibFetch/Fetch/Engine/NetworkTransportHandle.h>
 #include <LibWeb/HTML/Parser/HTMLEncodingDetection.h>
@@ -19,13 +20,18 @@ public:
         headers = [state](Fetch::Engine::NetworkTransportHandle* transport, HTTP::HeaderList const& headers, Optional<u32> status, Optional<String> const& reason, Requests::CacheState cache) {
             if (state->m_finished) return;
             if (state->m_select_operations) state->m_operations = state->m_select_operations(transport);
+            if (state->m_operations.is_empty() || status != 200u) {
+                state->m_headers(transport, headers, status, reason, cache);
+                return;
+            }
             auto content_type = headers.get("Content-Type"sv);
             state->m_mime = content_type.has_value() ? MimeSniff::MimeType::parse(*content_type) : Optional<MimeSniff::MimeType> {};
-            state->m_buffering = !state->m_operations.is_empty() && status == 200u && state->m_mime.has_value()
+            state->m_buffering = state->m_mime.has_value()
                 && ((state->m_mime->type() == "text"sv && state->m_mime->subtype() != "event-stream"sv) || state->m_mime->is_javascript() || state->m_mime->is_json() || state->m_mime->essence().is_one_of("application/x-ndjson"sv, "application/jsonl"sv) || state->m_mime->is_xml());
             if (!state->m_buffering) { state->m_headers(transport, headers, status, reason, cache); return; }
             state->m_transport = transport;
             state->m_saved_headers = HTTP::HeaderList::create(headers.headers());
+            state->m_saved_headers->set_canonical_host_names(headers.canonical_host_names());
             state->m_status = status;
             state->m_reason = reason;
             // Fetch cannot grant body credit before receiving headers; this bounded
@@ -69,6 +75,7 @@ public:
             headers.set({ "Content-Type"sv, content_type.bytes_as_string_view() });
             headers.set({ "Content-Length"sv, length });
             headers.set({ "Cache-Control"sv, "no-store"sv });
+            headers.delete_("Transfer-Encoding"sv);
             headers.delete_("Content-Encoding"sv);
             headers.delete_("ETag"sv);
             headers.delete_("Content-MD5"sv);
@@ -101,7 +108,7 @@ private:
         if (m_mime->is_html() && !m_mime->parameters().contains("charset"sv)) {
             auto prescan = HTML::run_prescan_byte_stream_algorithm(m_body.bytes());
             if (prescan.has_value()) encoding = TRY(String::from_utf8(*prescan));
-            else if (String::from_utf8(StringView { m_body.bytes() }).is_error()) encoding = "windows-1252"_string;
+            else if (!Utf8View { StringView { m_body.bytes() } }.validate()) encoding = "windows-1252"_string;
         }
         auto decoder = TextCodec::decoder_for(encoding);
         if (!decoder.has_value()) return Error::from_string_literal("Unknown response encoding");

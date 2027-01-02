@@ -493,6 +493,11 @@ impl Multi {
             .insert(socket, (host.to_owned(), port));
     }
 
+    pub fn is_http2_connection(&self, easy: &Easy) -> bool {
+        easy.active_socket()
+            .is_some_and(|socket| self.callback_state.http2_connections.borrow().contains_key(&socket))
+    }
+
     /// Whether the pool of this multi handle has an HTTP/2 connection open to an origin.
     ///
     /// NB: libcurl does not tell when a connection can no longer take requests, such as after a GOAWAY. Such a

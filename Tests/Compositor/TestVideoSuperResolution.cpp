@@ -20,29 +20,45 @@
 
 TEST_CASE(vsr_output_size_supersamples_sub_4k_up_to_5k)
 {
-    using Compositor::choose_video_super_resolution_output_size;
+    auto fixed_size = [](Gfx::IntSize source, Gfx::IntSize target) {
+        return Compositor::choose_video_super_resolution_output_size(source, target, Compositor::VideoSuperResolutionMode::Ultra);
+    };
 
     // 360p / 480p / 720p always get 4x even when target_physical_size is 1:1 or smaller.
-    EXPECT_EQ(choose_video_super_resolution_output_size({ 640, 360 }, { 640, 360 }), (Gfx::IntSize { 2560, 1440 }));
-    EXPECT_EQ(choose_video_super_resolution_output_size({ 640, 360 }, { 480, 270 }), (Gfx::IntSize { 2560, 1440 }));
-    EXPECT_EQ(choose_video_super_resolution_output_size({ 854, 480 }, { 854, 480 }), (Gfx::IntSize { 3416, 1920 }));
-    EXPECT_EQ(choose_video_super_resolution_output_size({ 1280, 720 }, { 1280, 720 }), (Gfx::IntSize { 5120, 2880 }));
+    EXPECT_EQ(fixed_size({ 640, 360 }, { 640, 360 }), (Gfx::IntSize { 2560, 1440 }));
+    EXPECT_EQ(fixed_size({ 640, 360 }, { 480, 270 }), (Gfx::IntSize { 2560, 1440 }));
+    EXPECT_EQ(fixed_size({ 854, 480 }, { 854, 480 }), (Gfx::IntSize { 3416, 1920 }));
+    EXPECT_EQ(fixed_size({ 1280, 720 }, { 1280, 720 }), (Gfx::IntSize { 5120, 2880 }));
 
     // 1080p -> 2x (4K), 1440p -> 2x (5K), ultrawide 1440p -> 4/3x within 5K ceiling.
-    EXPECT_EQ(choose_video_super_resolution_output_size({ 1920, 1080 }, { 1920, 1080 }), (Gfx::IntSize { 3840, 2160 }));
-    EXPECT_EQ(choose_video_super_resolution_output_size({ 2560, 1440 }, { 2560, 1440 }), (Gfx::IntSize { 5120, 2880 }));
-    EXPECT_EQ(choose_video_super_resolution_output_size({ 3440, 1440 }, { 3440, 1440 }), (Gfx::IntSize { 4588, 1920 }));
+    EXPECT_EQ(fixed_size({ 1920, 1080 }, { 1920, 1080 }), (Gfx::IntSize { 3840, 2160 }));
+    EXPECT_EQ(fixed_size({ 2560, 1440 }, { 2560, 1440 }), (Gfx::IntSize { 5120, 2880 }));
+    EXPECT_EQ(fixed_size({ 3440, 1440 }, { 3440, 1440 }), (Gfx::IntSize { 4588, 1920 }));
 
     // Portrait videos use orientation-agnostic bounds.
-    EXPECT_EQ(choose_video_super_resolution_output_size({ 720, 1280 }, { 720, 1280 }), (Gfx::IntSize { 2880, 5120 }));
-    EXPECT_EQ(choose_video_super_resolution_output_size({ 1080, 1920 }, { 1080, 1920 }), (Gfx::IntSize { 2160, 3840 }));
+    EXPECT_EQ(fixed_size({ 720, 1280 }, { 720, 1280 }), (Gfx::IntSize { 2880, 5120 }));
+    EXPECT_EQ(fixed_size({ 1080, 1920 }, { 1080, 1920 }), (Gfx::IntSize { 2160, 3840 }));
 
     // Tiny thumbnails, already-4K+, and empty display rects are skipped.
-    EXPECT(choose_video_super_resolution_output_size({ 160, 90 }, { 640, 360 }).is_empty());
-    EXPECT(choose_video_super_resolution_output_size({ 3840, 2160 }, { 3840, 2160 }).is_empty());
-    EXPECT(choose_video_super_resolution_output_size({ 2160, 3840 }, { 2160, 3840 }).is_empty());
-    EXPECT(choose_video_super_resolution_output_size({ 1280, 720 }, { 0, 0 }).is_empty());
+    EXPECT(fixed_size({ 160, 90 }, { 640, 360 }).is_empty());
+    EXPECT(fixed_size({ 3840, 2160 }, { 3840, 2160 }).is_empty());
+    EXPECT(fixed_size({ 2160, 3840 }, { 2160, 3840 }).is_empty());
+    EXPECT(fixed_size({ 1280, 720 }, { 0, 0 }).is_empty());
 }
+
+TEST_CASE(vsr_auto_matches_the_physical_target_and_skips_downscales)
+{
+    auto adaptive_size = [](Gfx::IntSize source, Gfx::IntSize target) {
+        return Compositor::choose_video_super_resolution_output_size(source, target, Compositor::VideoSuperResolutionMode::Adaptive);
+    };
+    EXPECT(adaptive_size({ 1280, 720 }, { 240, 135 }).is_empty());
+    EXPECT(adaptive_size({ 1280, 720 }, { 1280, 720 }).is_empty());
+    EXPECT_EQ(adaptive_size({ 1280, 720 }, { 1920, 1080 }), (Gfx::IntSize { 1920, 1080 }));
+    EXPECT_EQ(adaptive_size({ 720, 1280 }, { 1350, 2400 }), (Gfx::IntSize { 1440, 2560 }));
+    EXPECT_EQ(adaptive_size({ 1280, 720 }, { 7680, 4320 }), (Gfx::IntSize { 5120, 2880 }));
+    EXPECT(Compositor::choose_video_super_resolution_output_size({ 1280, 720 }, { 1920, 1080 }, Compositor::VideoSuperResolutionMode::Off).is_empty());
+}
+
 
 #if defined(USE_VULKAN) && defined(USE_VULKAN_DMABUF_IMAGES)
 namespace {
@@ -134,10 +150,12 @@ TEST_CASE(vsr_vulkan_cuda_async_ultra_pipeline)
 
     // 3. Test Adaptive mode on 1440p -> 5K stays at Q4 on fast GPU (e.g. RTX 4090).
     Compositor::set_video_super_resolution_mode(Compositor::VideoSuperResolutionMode::Adaptive);
+    EXPECT(!processor.maybe_upscale(sink, src_1440, { 2560, 1440 }, { 960, 540 }, skia_ctx));
     for (int i = 0; i < 10; ++i) {
-        out_5k = processor.maybe_upscale(sink, src_1440, { 2560, 1440 }, { 2560, 1440 }, skia_ctx);
+        out_5k = processor.maybe_upscale(sink, src_1440, { 2560, 1440 }, { 5120, 2880 }, skia_ctx);
         VERIFY(out_5k != nullptr);
     }
+
     dbgln("TestVSR 1440p->5K (2x) Adaptive: q={} gpu={:.2f}ms", processor.current_status().effective_quality, processor.current_status().cost_ms);
     if (processor.current_status().cost_ms < 9.0)
         EXPECT_EQ(processor.current_status().effective_quality, 4u);

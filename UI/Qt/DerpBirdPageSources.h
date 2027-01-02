@@ -9,22 +9,27 @@ inline ErrorOr<JsonObject> derpbird_page_sources(URL::URL const& url, String tab
 {
     JsonArray style_rows;
     Web::DerpBirdStyleMatchBudget style_budget;
-    for (auto const& raw : styles.items().values()) {
-        auto const& item = raw.as_object();
-        auto sections = TRY(Web::DerpBirdStyleSection::decode(JsonValue { *item.get_array("sections"sv) }));
+    Web::DerpBirdUrlMatchContext match_context(url);
+    auto compiled_styles = TRY(styles.compiled_matchers());
+    for (auto const& style : compiled_styles) {
         bool matches = false;
-        for (auto const& section : sections) matches |= section.matches(url, style_budget);
+        for (auto const& section : style.sections) {
+            if (section.matches(match_context, style_budget)) {
+                matches = true;
+                break;
+            }
+        }
         if (!matches) continue;
         JsonObject row;
-        row.set("id"sv, *item.get_string("id"sv));
-        row.set("name"sv, *item.get_string("name"sv));
-        row.set("enabled"sv, *item.get_bool("enabled"sv));
+        row.set("id"sv, style.id);
+        row.set("name"sv, style.name);
+        row.set("enabled"sv, style.enabled);
         style_rows.must_append(move(row));
     }
     JsonArray script_rows;
     Web::DerpBirdScriptMatchBudget script_budget;
-    for (auto const& raw : scripts.items().values()) {
-        auto definition = TRY(Web::DerpBirdScriptDefinition::decode(raw.as_object()));
+    auto compiled_scripts = TRY(scripts.compiled_matchers());
+    for (auto const& definition : compiled_scripts) {
         if (!definition.runs_in(is_private)) continue;
         auto match = definition.url_policy.evaluate(url, true, definition.file_access_granted, script_budget);
         if (match != Web::DerpBirdScriptEligibility::Allowed) continue;

@@ -584,6 +584,7 @@ pub fn start_request(request_id: u64, url: &str) -> request_server::messages::St
         authentication_entry_id: None,
         suppress_response_cookies: false,
         query_response_policy: 0,
+        streaming_response: false,
     }
 }
 

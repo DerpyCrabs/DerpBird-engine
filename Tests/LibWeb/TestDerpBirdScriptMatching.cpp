@@ -139,6 +139,7 @@ TEST_CASE(script_legacy_includes_preserve_url_component_boundaries)
     EXPECT(test("*://example.com/*"sv, "https://example.com/a#fragment"sv));
     EXPECT(!test("*://example.com/*"sv, "https://evil.test/?http://example.com/a"sv));
     EXPECT(!test("https://*example.com/*"sv, "https://evil.test/path/example.com/a"sv));
+    EXPECT(!test("https://foo*.example.com"sv, "https://foo.evil.test/x.example.com"sv));
     EXPECT(test("https://*"sv, "https://example.com/"sv));
     EXPECT(test("*"sv, "https://example.com/a"sv));
     EXPECT(!test("*"sv, "about:derpbird"sv));
@@ -307,8 +308,23 @@ TEST_CASE(script_contexts_filter_array_snapshots_and_preserve_default_raw)
     EXPECT_EQ(normal.as_array().values()[0].as_object().get_string("id"sv).value(), "normal-tabs"sv);
     EXPECT_EQ(private_scripts.as_array().values()[0].as_object().get_string("id"sv).value(), "incognito-tabs"sv);
     auto decoded = MUST(Web::DerpBirdScriptDefinition::decode(script_record()));
-    EXPECT_EQ(decoded.sandbox, "raw"sv);
-    EXPECT_EQ(decoded.info.get_string("sandboxMode"sv).value(), "raw"sv);
+    EXPECT_EQ(decoded.sandbox, "DOM"sv);
+    EXPECT_EQ(decoded.info.get_string("sandboxMode"sv).value(), "dom"sv);
+    auto explicit_raw = script_record();
+    auto raw_meta = explicit_raw.get_object("metadata"sv).value();
+    raw_meta.set("entries"sv, MUST(JsonValue::from_string(R"([{"key":"sandbox","value":"raw"}])"sv)));
+    explicit_raw.set("metadata"sv, move(raw_meta));
+    auto decoded_raw = MUST(Web::DerpBirdScriptDefinition::decode(explicit_raw));
+    EXPECT_EQ(decoded_raw.sandbox, "raw"sv);
+    EXPECT_EQ(decoded_raw.info.get_string("sandboxMode"sv).value(), "raw"sv);
+    auto grant_none = script_record();
+    auto none_meta = grant_none.get_object("metadata"sv).value();
+    none_meta.set("grantNone"sv, true);
+    none_meta.set("grants"sv, JsonArray {});
+    grant_none.set("metadata"sv, move(none_meta));
+    auto decoded_none = MUST(Web::DerpBirdScriptDefinition::decode(grant_none));
+    EXPECT_EQ(decoded_none.sandbox, "raw"sv);
+    EXPECT_EQ(decoded_none.info.get_string("sandboxMode"sv).value(), "raw"sv);
 }
 
 TEST_CASE(web_request_rules_enforce_redirect_scope_exclusions_and_websocket_types)

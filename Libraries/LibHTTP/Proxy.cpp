@@ -22,6 +22,32 @@
 
 namespace HTTP {
 
+static bool is_valid_proxy_host(StringView host, bool allow_ipv6)
+{
+    if (host.is_empty())
+        return false;
+    if (allow_ipv6 && !host.contains(':'))
+        return false;
+    for (auto byte : host.bytes()) {
+        if (byte <= 0x1f || byte == 0x7f || is_ascii_space(byte)
+            || byte == '/' || byte == '@' || byte == '?' || byte == '#' || byte == '\\'
+            || byte == '[' || byte == ']'
+            || (!allow_ipv6 && byte == ':'))
+            return false;
+    }
+    return true;
+}
+
+static bool is_valid_proxy_userinfo(StringView userinfo)
+{
+    for (auto byte : userinfo.bytes()) {
+        if (byte <= 0x1f || byte == 0x7f || is_ascii_space(byte)
+            || byte == '/' || byte == '@' || byte == '?' || byte == '#' || byte == '\\')
+            return false;
+    }
+    return true;
+}
+
 Optional<Proxy> Proxy::parse(StringView string)
 {
     string = string.trim_whitespace();
@@ -54,15 +80,19 @@ Optional<Proxy> Proxy::parse(StringView string)
 
     if (auto userinfo_end = string.find_last('@'); userinfo_end.has_value()) {
         proxy.userinfo = string.substring_view(0, *userinfo_end);
+        if (!is_valid_proxy_userinfo(proxy.userinfo))
+            return {};
         string = string.substring_view(*userinfo_end + 1);
     }
 
     Optional<StringView> port;
+    bool bracketed_ipv6 = false;
     if (string.starts_with('[')) {
         auto host_end = string.find(']');
         if (!host_end.has_value())
             return {};
         proxy.host = string.substring_view(1, *host_end - 1).to_byte_string().to_lowercase();
+        bracketed_ipv6 = true;
         auto rest = string.substring_view(*host_end + 1);
         if (!rest.is_empty()) {
             if (!rest.starts_with(':'))
@@ -82,9 +112,9 @@ Optional<Proxy> Proxy::parse(StringView string)
 
     // libcurl decodes a percent-encoded host, e.g. %6cocalhost, before it looks the host up. An IPv6 address keeps its
     // zone, e.g. %25eth0, as written.
-    if (!proxy.host.contains(':'))
+    if (!bracketed_ipv6 && !proxy.host.contains(':'))
         proxy.host = URL::percent_decode(proxy.host).to_lowercase();
-    if (proxy.host.is_empty())
+    if (!is_valid_proxy_host(proxy.host, bracketed_ipv6))
         return {};
 
     // Match libcurl's default proxy ports.
@@ -309,6 +339,8 @@ ErrorOr<HTTP::Proxy> decode(Decoder& decoder)
     auto host = TRY(decoder.decode<ByteString>());
     auto port = TRY(decoder.decode<u16>());
     auto userinfo = TRY(decoder.decode<ByteString>());
+    if (!HTTP::is_valid_proxy_host(host, host.contains(':')) || !HTTP::is_valid_proxy_userinfo(userinfo))
+        return Error::from_string_literal("Invalid proxy host or userinfo");
     return HTTP::Proxy { type, move(host), port, move(userinfo) };
 }
 

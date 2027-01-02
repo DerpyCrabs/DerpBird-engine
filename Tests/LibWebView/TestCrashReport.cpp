@@ -717,7 +717,13 @@ TEST_CASE(assertion_text_and_source_location)
     EXPECT_EQ(text.count("(inlined)"sv), terminal.count("(inlined)"sv));
     EXPECT_EQ(text.count("\n#"sv), terminal.count("\n#"sv));
     auto stack = text.substring_view(text.find("Native stack"sv).value());
+#    if defined(TEST_RELEASE_WITHOUT_LINE_TABLES)
+    // Release still identifies the failing frame even without DWARF lines.
+    EXPECT(stack.contains("assertion_report"sv));
+    EXPECT(stack.contains("TestLibWebView"sv));
+#    else
     EXPECT(stack.contains(" at Tests/LibWebView/TestCrashReport.cpp:"sv));
+#    endif
     EXPECT(!stack.contains("ak_trap"sv));
 #endif
 }

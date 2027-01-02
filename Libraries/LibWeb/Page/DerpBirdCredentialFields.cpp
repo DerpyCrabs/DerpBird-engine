@@ -1,6 +1,7 @@
 #include <LibWeb/Page/DerpBirdCredentialFields.h>
 #include <LibWeb/Bindings/CSS.h>
 #include <LibWeb/DOM/Event.h>
+#include <LibWeb/DOM/RustFFI.h>
 
 namespace Web {
 
@@ -55,7 +56,17 @@ bool DerpBirdCredentialFields::visible(HTML::HTMLInputElement& input)
     options.check_opacity = true;
     options.check_visibility_css = true;
     options.content_visibility_auto = true;
-    return input.check_visibility(options);
+    if (!input.check_visibility(options))
+        return false;
+    CSSPixelRect rect;
+    DOM::RustFFI::rust_dom_element_bounding_client_rect(&input, &rect);
+    if (rect.width() < 8 || rect.height() < 8)
+        return false;
+    auto viewport = input.document().viewport_rect();
+    if (viewport.is_empty())
+        return false;
+    CSSPixelRect viewport_client_rect { 0, 0, viewport.width(), viewport.height() };
+    return rect.intersects(viewport_client_rect);
 }
 
 void DerpBirdCredentialFields::notify_input(HTML::HTMLInputElement& input)

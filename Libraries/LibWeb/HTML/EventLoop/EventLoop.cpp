@@ -556,9 +556,9 @@ void EventLoop::process_input_events() const
         auto record_routing = [&](u64 event_id, InputRoutingDecision decision) {
             page.input_trace().record({ .input_event_id = event_id, .stage = InputTraceStage::WebContent, .decision = decision });
         };
-        auto finish_handling_input_event = [&](u64 event_id, EventResult result, InputRoutingDecision decision) {
+        auto finish_handling_input_event = [&](u64 event_id, EventResult result, InputRoutingDecision decision, RendererInputTiming timing = {}) {
             record_routing(event_id, decision);
-            page_client.report_finished_handling_input_event(page_client.id(), event_id, result);
+            page_client.report_finished_handling_input_event(page_client.id(), event_id, result, timing);
         };
         auto finish_handling_coalesced_input_events = [&](QueuedInputEvent const& event) {
             for (auto coalesced_event_id : event.coalesced_event_ids)
@@ -572,6 +572,12 @@ void EventLoop::process_input_events() const
             if (event.page_id != page_client.id()) {
                 events_for_other_pages.enqueue(move(event));
                 continue;
+            }
+
+            RendererInputTiming timing;
+            if (event.mouse_received_ns) {
+                timing.received_ns = event.mouse_received_ns;
+                timing.started_ns = MonotonicTime::now().nanoseconds();
             }
 
             // A key event goes to the tab's focused navigable. Other events go to the local root given by the event's
@@ -694,7 +700,9 @@ void EventLoop::process_input_events() const
             }
 
             page_client.did_handle_input_event(event.page_id, event.event);
-            finish_handling_input_event(input_event_id(event.event), result, input_routing_decision_for_finished_input_event(result));
+            if (timing.received_ns)
+                timing.finished_ns = MonotonicTime::now().nanoseconds();
+            finish_handling_input_event(input_event_id(event.event), result, input_routing_decision_for_finished_input_event(result), timing);
         }
 
         // Re-enqueue events for other pages

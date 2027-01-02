@@ -51,7 +51,8 @@ WebDriverBiDi* WebDriverBiDi::s_the { nullptr };
 
 // NB: The ids of the commands this object sends to processes hosting navigables are apart from those of the commands
 //     WebDriver sends.
-static constexpr u64 FIRST_CONTENT_COMMAND_ID = 1ull << 62;
+// Late replies from a disconnected client must not complete a command of its successor.
+static u64 s_next_content_command_id = 1ull << 62;
 
 // https://w3c.github.io/webdriver-bidi/#default-user-context
 // FIXME: Support user contexts other than the default user context.
@@ -119,7 +120,6 @@ WebDriverBiDi::WebDriverBiDi(WebDriverBrowserConnection& connection)
 
 WebDriverBiDi::WebDriverBiDi(Transport transport)
     : m_transport(move(transport))
-    , m_next_content_command_id(FIRST_CONTENT_COMMAND_ID)
 {
     VERIFY(!s_the);
     VERIFY(m_transport.complete_command && m_transport.emit_event);
@@ -614,7 +614,9 @@ void WebDriverBiDi::top_level_traversable_did_close(String const& window_handle)
     // NB: Closing the focused top-level traversable activates the last other one of its OS window, or the last other
     //     one there is, the way a browser activates another tab or window.
     auto traversables = all_top_level_traversables();
-    if (!traversables.is_empty() && !any_of(traversables, [](auto const& traversable) { return traversable.has_system_focus(); })) {
+    // A native host restores focus on compositor activation. During the gap
+    // between windows, picking an arbitrary traversable can switch workspaces.
+    if (!m_transport.host_manages_tab_focus && !traversables.is_empty() && !any_of(traversables, [](auto const& traversable) { return traversable.has_system_focus(); })) {
         auto const* next_traversable = &traversables.last();
         for (auto const& traversable : traversables) {
             if (os_window_of(navigable_id(traversable)) == os_window)
@@ -1070,7 +1072,7 @@ void WebDriverBiDi::run_content_command(CanonicalNavigable const& navigable, Str
         return;
     }
 
-    auto command_id = m_next_content_command_id++;
+    auto command_id = s_next_content_command_id++;
     m_pending_content_commands.set(command_id, move(on_complete));
     view->run_webdriver_bidi_content_command(command_id, navigable.id(), method, move(params));
 }

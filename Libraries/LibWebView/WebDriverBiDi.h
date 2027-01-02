@@ -47,6 +47,7 @@ public:
     struct Transport {
         Function<void(u64, Web::WebDriver::Response)> complete_command;
         Function<void(String, JsonValue, Vector<String>, Vector<String>)> emit_event;
+        bool host_manages_tab_focus { false };
     };
     explicit WebDriverBiDi(Transport);
     ~WebDriverBiDi();
@@ -207,7 +208,6 @@ private:
     HashMap<String, BlockedNetworkRequest> m_blocked_network_requests;
     void continue_blocked_network_requests_matching(Function<bool(BlockedNetworkRequest const&)> const&);
 
-    u64 m_next_content_command_id;
     HashMap<u64, CommandResult> m_pending_content_commands;
 
     // https://w3c.github.io/webdriver-bidi/#wait-queue

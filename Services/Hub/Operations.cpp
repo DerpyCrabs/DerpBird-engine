@@ -19,6 +19,7 @@
 #include <LibRequests/RequestClient.h>
 #include <LibWebCommon/Loader/UserAgent.h>
 #include <LibWebView/BrowsingSession.h>
+#include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/CrashReportStore.h>
 #include <LibWebView/DefaultBrowser.h>
 #include <LibWebView/ExtensionActions.h>
@@ -399,8 +400,17 @@ void hub_view_session_history_snapshot(View* view, void* reply)
 
 bool hub_view_restore_session_history_from_snapshot(View* view, Arguments::ViewRestoreSessionHistoryFromSnapshot& arguments)
 {
-    auto& snapshot = arguments.snapshot;
-    return view && !view->restore_session_history_from_snapshot(move(snapshot)).is_error();
+    if (!view || !view->has_traversable())
+        return false;
+    // When the user replaces a sleeping tab's address, install the history
+    // before navigation without fetching its old current entry.
+    if (!arguments.load_current_entry) {
+        if (view->traversable().restore_session_history_from_ui_snapshot(move(arguments.snapshot), WebView::CanonicalTraversable::PreserveInitialEntry::Yes).is_error())
+            return false;
+        view->update_navigation_action_state();
+        return true;
+    }
+    return !view->restore_session_history_from_snapshot(move(arguments.snapshot)).is_error();
 }
 
 bool hub_view_keep_state_for_discarding(View* view, u64* id)

@@ -1,4 +1,5 @@
 #include <AK/HashMap.h>
+#include <AK/HashTable.h>
 #include <AK/NeverDestroyed.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/CSS/StyleScope.h>
@@ -9,6 +10,7 @@ namespace Web {
 namespace {
 struct DocumentStyles {
     Vector<Utf16String> sources;
+    HashTable<Utf16String> seen;
     size_t code_units { 0 };
 };
 auto& styles()
@@ -32,11 +34,12 @@ ErrorOr<void> add_derpbird_procedural_style(DOM::Document& document, Utf16String
     if (length > 1024 * 1024)
         return Error::from_string_literal("Procedural stylesheet too large");
     auto& entry = styles().ensure(&document);
-    if (entry.sources.contains_slow(source))
+    if (entry.seen.contains(source))
         return {};
     if (entry.sources.size() >= 4096 || entry.code_units + length > 4 * 1024 * 1024)
         return Error::from_string_literal("Procedural stylesheet budget exceeded");
     entry.code_units += length;
+    entry.seen.set(source);
     entry.sources.append(move(source));
     invalidate(document);
     return {};

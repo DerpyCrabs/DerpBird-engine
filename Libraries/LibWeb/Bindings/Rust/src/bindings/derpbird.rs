@@ -19,7 +19,10 @@ use super::wrapper::wrap_wrappable_in_realm;
 pub unsafe extern "C" fn derpbird_realm_for_window(window: NonNull<c_void>, world: *mut c_void) -> *mut Realm {
     match NonNull::new(world) {
         Some(world) => unsafe {
-            realm_of_world_for_window(Vm::of_this_thread(), WrapperWorld::other_than_main(world), window)
+            let vm = Vm::of_this_thread();
+            let realm = realm_of_world_for_window(vm, WrapperWorld::other_than_main(world), window);
+            crate::html::devtools_console::attach_content_script_console(vm, realm);
+            realm
         },
         None => unsafe { principal_realm_of_window(window) },
     }

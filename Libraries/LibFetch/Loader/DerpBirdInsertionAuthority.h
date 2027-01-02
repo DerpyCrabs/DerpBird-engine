@@ -22,9 +22,11 @@ public:
     void revoke() { m_revoked = true; }
     u64 identity() const { return m_identity; }
 private:
+    struct RevokedTag { };
     explicit DerpBirdInsertionAuthority(Function<bool()>);
+    explicit DerpBirdInsertionAuthority(RevokedTag);
     bool m_revoked { false };
-    u64 m_identity;
+    u64 m_identity { 0 };
     Function<bool()> m_active;
 };
 

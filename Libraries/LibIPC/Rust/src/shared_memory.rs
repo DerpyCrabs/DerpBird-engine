@@ -21,7 +21,7 @@ const SEALS_OF_A_PAYLOAD: libc::c_int = libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK
 
 /// Keeps anything from changing the file from now on, so that a receiver may map it.
 #[cfg(target_os = "linux")]
-pub(crate) fn seal(file: &std::fs::File) -> io::Result<()> {
+pub fn seal(file: &std::fs::File) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     // NB: F_ADD_SEALS only changes the seals of the owned file.
     if unsafe {
@@ -54,7 +54,7 @@ unsafe impl Sync for MappedPayload {}
 #[cfg(target_os = "linux")]
 impl MappedPayload {
     /// Maps the first `size` bytes of a file that its sender sealed, and refuses one that is unsealed or too small.
-    pub(crate) fn map(file: OwnedFd, size: usize) -> io::Result<Self> {
+    pub fn map(file: OwnedFd, size: usize) -> io::Result<Self> {
         use std::os::fd::AsRawFd;
         if size == 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "empty payload file"));

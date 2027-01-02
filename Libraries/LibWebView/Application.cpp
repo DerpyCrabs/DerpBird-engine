@@ -864,7 +864,6 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
     m_web_content_options.cache_path = profile().paths().cache;
 
     m_content_blocker_lists_directory = LexicalPath::join(profile().paths().data, "ContentBlocking/Lists"sv).string();
-    rebuild_content_blocker_list_paths();
 
     if (m_browser_options.new_window != NewWindow::App && m_browser_options.raw_urls.is_empty() && !m_settings->first_run_complete() && !m_browser_options.headless_mode.has_value()
         && !m_browser_options.webdriver_browser_endpoint.has_value() && m_browser_options.new_window != NewWindow::Private) {
@@ -1659,6 +1658,8 @@ void Application::rebuild_content_blocker_list_paths()
 struct ContentBlockerLoadResult {
     String signature;
     Optional<Core::AnonymousBuffer> changed_buffer;
+    Core::Handle compiled {};
+    size_t compiled_size { 0 };
 };
 
 static ErrorOr<ContentBlockerLoadResult> prepare_content_blocker_lists(Vector<ByteString> const& paths, Vector<ContentBlockerList> const& catalog,
@@ -1743,10 +1744,15 @@ static ErrorOr<ContentBlockerLoadResult> prepare_content_blocker_lists(Vector<By
             break;
         }
         JsonObject item;
-        item.set("name"sv, move(label));
+        item.set("name"sv, label);
         item.set("trusted"sv, trusted);
         auto raw_text = TRY(String::from_utf8(StringView { content.bytes() }));
-        item.set("text"sv, TRY(Web::preprocess_derpbird_filter_list(raw_text.bytes_as_string_view())));
+        if (auto preprocessed = Web::preprocess_derpbird_filter_list(raw_text.bytes_as_string_view()); !preprocessed.is_error()) {
+            item.set("text"sv, preprocessed.release_value());
+        } else {
+            warnln("Skipping malformed filter preprocessor directives in '{}': {}", label, preprocessed.error());
+            item.set("text"sv, move(raw_text));
+        }
         TRY(lists.append(move(item)));
     }
     if (!custom_filters.is_empty()) {
@@ -1754,7 +1760,12 @@ static ErrorOr<ContentBlockerLoadResult> prepare_content_blocker_lists(Vector<By
         item.set("name"sv, "My filters"sv);
         item.set("user_owned"sv, true);
         item.set("trusted"sv, true);
-        item.set("text"sv, TRY(Web::preprocess_derpbird_filter_list(custom_filters.bytes_as_string_view())));
+        if (auto preprocessed = Web::preprocess_derpbird_filter_list(custom_filters.bytes_as_string_view()); !preprocessed.is_error()) {
+            item.set("text"sv, preprocessed.release_value());
+        } else {
+            warnln("Skipping malformed filter preprocessor directives in 'My filters': {}", preprocessed.error());
+            item.set("text"sv, custom_filters);
+        }
         TRY(lists.append(move(item)));
     }
     JsonObject bundle;
@@ -1771,23 +1782,41 @@ static ErrorOr<ContentBlockerLoadResult> prepare_content_blocker_lists(Vector<By
     if (previous_buffer.has_value() && previous_buffer->bytes() == blocker_list_buffer.bytes())
         return ContentBlockerLoadResult { move(input_signature), {} };
 
-    return ContentBlockerLoadResult { move(input_signature), move(blocker_list_buffer) };
+    // The main matching tables are immutable. Compile once per generation, on the
+    // filter worker for updates, and keep the source bundle for the custom filters
+    // and as a fallback on systems without sealed shared memory.
+    size_t compiled_size = 0;
+    auto compiled = Web::ContentBlocker::the().compile_rules(blocker_list_buffer.bytes(), compiled_size);
+    return ContentBlockerLoadResult { move(input_signature), move(blocker_list_buffer), move(compiled), compiled_size };
 }
 
 ErrorOr<bool> Application::load_content_blocker_lists()
 {
+    if (!content_blocking_enabled()) {
+        m_content_blocker_input_signature.clear();
+        // Keep a known-empty buffer so repeated settings changes don't build
+        // a new engine or resend an empty configuration to every page.
+        if (has_content_blocking_rules() || !m_content_blocker_list_buffer.has_value())
+            TRY(install_content_blocker_rules(TRY(Core::AnonymousBuffer::create_with_size(0)), {}, 0));
+
+        return false;
+    }
+
+    rebuild_content_blocker_list_paths();
     auto result = TRY(prepare_content_blocker_lists(m_browser_options.content_blocker_list_paths, m_settings->content_blocker_lists(),
         m_content_blocker_lists_directory, m_settings->custom_content_blocker_filters(), m_content_blocker_input_signature, m_content_blocker_list_buffer));
+    auto changed = result.changed_buffer.has_value();
+    if (changed)
+        TRY(install_content_blocker_rules(result.changed_buffer.release_value(), move(result.compiled), result.compiled_size));
     m_content_blocker_input_signature = move(result.signature);
-    if (!result.changed_buffer.has_value()) return false;
-    m_content_blocker_list_buffer = result.changed_buffer.release_value();
-    install_content_blocker_rules_in_ui_process();
-    return true;
+    return changed;
 }
 
 void Application::schedule_content_blocker_reload()
 {
-    if (m_content_blocker_reload_running) return;
+    if (!content_blocking_enabled() || m_content_blocker_reload_running)
+        return;
+
     rebuild_content_blocker_list_paths();
     m_content_blocker_reload_running = true;
     auto generation = m_content_blocker_reload_generation;
@@ -1813,14 +1842,17 @@ void Application::schedule_content_blocker_reload()
                     return;
                 }
                 auto loaded = result.release_value();
+                if (!loaded.changed_buffer.has_value()) {
+                    m_content_blocker_input_signature = move(loaded.signature);
+                    return;
+                }
+                auto installed = install_content_blocker_rules(loaded.changed_buffer.release_value(), move(loaded.compiled), loaded.compiled_size);
+                if (installed.is_error()) {
+                    warnln("Unable to install content blocker rules: {}", installed.error());
+                    return;
+                }
                 m_content_blocker_input_signature = move(loaded.signature);
-                if (!loaded.changed_buffer.has_value()) return;
-                m_content_blocker_list_buffer = loaded.changed_buffer.release_value();
-                install_content_blocker_rules_in_ui_process();
-                WebContentClient::for_each_client([&](WebContentClient& client) {
-                    client.async_set_content_blockers(*m_content_blocker_list_buffer);
-                    return IterationDecision::Continue;
-                });
+
                 ViewImplementation::for_each_view([](ViewImplementation& view) {
                     view.notify_content_blocking_changed();
                     return IterationDecision::Continue;
@@ -1852,11 +1884,40 @@ void Application::record_content_blocker_list_update_error(StringView message)
         m_content_blocker_list_update_errors.set(m_active_content_blocker_list_update->identifier, MUST(String::from_utf8(message)));
 }
 
-void Application::install_content_blocker_rules_in_ui_process()
+ErrorOr<void> Application::install_content_blocker_rules(Core::AnonymousBuffer source, Core::Handle compiled, size_t compiled_size)
 {
-    if (auto result = Web::ContentBlocker::the().set_rules_from_bytes(m_content_blocker_list_buffer->bytes()); result.is_error())
-        warnln("Unable to set the content blocker rules of the UI process: {}", result.error());
+    Core::Handle copy;
+    if (compiled.is_valid()) {
+        // Sharing is an optimization. If a handle can't be duplicated, fall
+        // back to the same validated source used on unsupported platforms.
+        if (auto duplicate = compiled.duplicate(); !duplicate.is_error())
+            copy = duplicate.release_value();
+    }
+    TRY(Web::ContentBlocker::the().set_rules_from_bytes(source.bytes(), move(copy), compiled_size));
+
+    m_content_blocker_list_buffer = move(source);
+    m_compiled_content_blocker = move(compiled);
+    m_compiled_content_blocker_size = compiled_size;
+    WebContentClient::for_each_client([&](WebContentClient& client) {
+        send_content_blocker_rules(client);
+        return IterationDecision::Continue;
+    });
+    return {};
 }
+
+void Application::send_content_blocker_rules(WebContentClient& client)
+{
+    if (!m_content_blocker_list_buffer.has_value())
+        return;
+
+    Optional<IPC::File> compiled;
+    if (m_compiled_content_blocker.is_valid()) {
+        if (auto copy = m_compiled_content_blocker.duplicate(); !copy.is_error())
+            compiled = IPC::File::adopt_handle(copy.release_value());
+    }
+    client.async_set_content_blockers(*m_content_blocker_list_buffer, move(compiled), m_compiled_content_blocker_size);
+}
+
 
 HashTable<String> Application::sites_without_content_blocking() const
 {
@@ -2174,8 +2235,7 @@ ErrorOr<NonnullRefPtr<WebContentClient>> Application::create_web_content_client(
     if (auto* webdriver_bidi = WebDriverBiDi::the(); webdriver_bidi && webdriver_bidi->session_state().is_active)
         webdriver_bidi->push_session_state_for_client(*client);
 
-    if (m_content_blocker_list_buffer.has_value())
-        client->async_set_content_blockers(*m_content_blocker_list_buffer);
+    send_content_blocker_rules(*client);
     if (auto observed_urls = ExtensionWebRequests::urls_that_extensions_observe(client->is_private()); !observed_urls.is_empty())
         client->async_set_urls_that_extensions_observe(Vector<String> { observed_urls });
 
@@ -2627,16 +2687,24 @@ void Application::update_compositor_video_super_resolution()
     auto const& value = settings().config_variable(ConfigVariableID::VideoSuperResolution);
     auto mode_name = value.is_string() ? value.as_string().bytes_as_string_view() : "adaptive"sv;
     u8 mode = 1;
-    if (mode_name == "off"sv)
+    if (mode_name.equals_ignoring_ascii_case("off"sv) || mode_name == "0"sv || mode_name.equals_ignoring_ascii_case("disabled"sv))
         mode = 0;
-    else if (mode_name == "low"sv)
+    else if (mode_name.equals_ignoring_ascii_case("low"sv))
         mode = 2;
-    else if (mode_name == "medium"sv)
+    else if (mode_name.equals_ignoring_ascii_case("medium"sv))
         mode = 3;
-    else if (mode_name == "high"sv)
+    else if (mode_name.equals_ignoring_ascii_case("high"sv))
         mode = 4;
-    else if (mode_name == "ultra"sv)
+    else if (mode_name.equals_ignoring_ascii_case("ultra"sv))
         mode = 5;
+    if (mode != 0 && m_compositor_client->skipped_video_super_resolution_setup && m_compositor_gpu_painting_enabled) {
+        // CUDA driver initialization must happen before the sandbox is fully
+        // installed. Only the first enable after a cold Off launch needs the
+        // normal planned GPU-process restart and page reconnection path.
+        m_compositor_relaunch_is_planned = true;
+        m_compositor_client->shutdown();
+        return;
+    }
     m_compositor_client->async_set_video_super_resolution_mode(mode);
 }
 
@@ -5042,11 +5110,16 @@ void Application::content_blocker_settings_changed(Badge<ApplicationSettingsObse
 
 void Application::apply_content_blocker_settings()
 {
-    rebuild_content_blocker_list_paths();
     ++m_content_blocker_reload_generation;
-    schedule_content_blocker_reload();
-
     auto enabled = content_blocking_enabled();
+    if (!enabled) {
+        // Drop the previous generation synchronously on disable; always compile
+        // filter lists on the background worker when enabling or updating.
+        if (auto result = load_content_blocker_lists(); result.is_error())
+            warnln("Unable to apply content blocker settings: {}", result.error());
+    } else {
+        schedule_content_blocker_reload();
+    }
     auto disabled_sites = m_settings->content_blocker_disabled_sites().values();
 
     WebContentClient::for_each_client([&](WebContentClient& client) {

@@ -17,8 +17,6 @@
 #include <LibWebView/NotificationBackend.h>
 #include <LibWebView/PictureInPictureWindow.h>
 
-class QCoreApplication;
-
 namespace Hub {
 
 namespace FFI {
@@ -58,7 +56,6 @@ public:
 private:
     Application();
     View* create_view(View::InitialState, WebView::CanonicalTraversable*);
-    OwnPtr<QCoreApplication> m_derpbird_core_application;
 
     Optional<Gfx::ShareableBitmap> extension_action_icon(WebView::Extension const&, WebView::ExtensionActionState const&, HashMap<u64, Gfx::ShareableBitmap>& icons_in_use);
 
@@ -94,7 +91,6 @@ private:
     virtual void on_devtools_enabled() const override;
     virtual void on_devtools_disabled() const override;
     virtual void on_compositor_gpu_painting_changed() const override;
-    virtual Core::EventLoop& create_platform_event_loop() override;
     virtual Optional<String> ui_font_family() const override;
     virtual Web::CSS::PreferredColorScheme interface_color_scheme() const override;
     virtual Optional<String> system_font_family() const override;

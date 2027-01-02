@@ -14,8 +14,11 @@ inline void install_derpbird_click_to_load(DOM::Document& document, URL::URL con
     auto callback = WebIDL::create_native_callback(document.relevant_settings_object(), GC::create_function(GC::Heap::the(), GC::captures(document, blocked_url), [](DOM::Document& document, URL::URL& blocked_url, DOM::Event* event) {
         if (!document.is_derpbird_click_to_load() || !document.is_fully_active()) return;
         if (!event || !event->is_trusted()) return;
-        auto* element = as_if<DOM::Element>(event->target().ptr());
-        if (!element || element->id() != "derpbird-click-to-load"_utf16_fly_string) return;
+        auto* target = as_if<DOM::Node>(event->target().ptr());
+        GC::Ptr<DOM::Element> element = is<DOM::Element>(target) ? GC::Ptr<DOM::Element> { as<DOM::Element>(target) } : (target ? target->parent_element() : GC::Ptr<DOM::Element> {});
+        while (element && element->id() != "derpbird-click-to-load"_utf16_fly_string)
+            element = element->parent_element();
+        if (!element) return;
         auto navigable = document.navigable();
         auto window = document.window();
         if (!navigable || navigable->is_top_level_traversable() || !window || !window->has_transient_activation()) return;

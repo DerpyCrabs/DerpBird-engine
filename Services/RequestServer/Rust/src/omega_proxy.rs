@@ -6,7 +6,7 @@
 
 //! ZeroOmega schema 2 proxy routing for RequestServer, matching `Libraries/LibHTTP/OmegaProxy.h`.
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::ptr;
@@ -44,7 +44,100 @@ unsafe extern "C" {
     ) -> *mut RustRegex;
     fn rust_regex_free_error(error: *mut u8, len: usize);
     fn rust_regex_free(regex: *mut RustRegex);
-    fn rust_regex_test(regex: *const RustRegex, input: *const u16, input_len: usize, start_pos: usize) -> i32;
+    fn rust_regex_test_budgeted(
+        regex: *const RustRegex,
+        input: *const u16,
+        input_len: usize,
+        start_pos: usize,
+        anchored: bool,
+        remaining: *mut u64,
+        out: *mut i32,
+        out_len: usize,
+    ) -> i32;
+}
+
+fn omega_regex_expansion(bytes: &[u8]) -> Result<usize, &'static str> {
+    const LIMIT: usize = 16384;
+    if bytes.len() > 4096 {
+        return Err("Proxy regex size limit");
+    }
+    let mut groups = [0usize; 64];
+    let mut depth = 0usize;
+    let mut extra = 0usize;
+    let mut atom_size = 1usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = bytes[i];
+        if ch == b'\\' {
+            i += 2;
+            atom_size = 2;
+            continue;
+        }
+        if ch == b'[' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i] != b']' {
+                if bytes[i] == b'\\' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            atom_size = i - start + 1;
+            i += 1;
+            continue;
+        }
+        if ch == b'(' {
+            if depth == groups.len() {
+                return Err("Proxy regex nesting limit");
+            }
+            groups[depth] = i + extra;
+            depth += 1;
+            atom_size = 1;
+            i += 1;
+            continue;
+        }
+        if ch == b')' && depth > 0 {
+            depth -= 1;
+            atom_size = i + extra + 1 - groups[depth];
+            i += 1;
+            continue;
+        }
+        if ch != b'{' {
+            atom_size = 1;
+            i += 1;
+            continue;
+        }
+
+        let mut largest = 1usize;
+        let mut count = 0usize;
+        let mut end = i + 1;
+        while end < bytes.len() {
+            let b = bytes[end];
+            if b.is_ascii_digit() {
+                count = count * 10 + usize::from(b - b'0');
+                if count > LIMIT {
+                    return Err("Proxy regex repetition limit");
+                }
+                largest = largest.max(count);
+            } else if b == b',' {
+                count = 0;
+            } else {
+                break;
+            }
+            end += 1;
+        }
+        if end == bytes.len() || bytes[end] != b'}' {
+            atom_size = 1;
+            i += 1;
+            continue;
+        }
+        if largest - 1 > (LIMIT - bytes.len() - extra) / atom_size {
+            return Err("Proxy regex compilation limit");
+        }
+        extra += (largest - 1) * atom_size;
+        i = end + 1;
+    }
+    Ok(bytes.len() + extra)
 }
 
 struct CompiledEcmaRegex {
@@ -53,6 +146,7 @@ struct CompiledEcmaRegex {
 
 impl CompiledEcmaRegex {
     fn compile(pattern: &str) -> Result<Self, &'static str> {
+        omega_regex_expansion(pattern.as_bytes())?;
         let utf16: Vec<u16> = pattern.encode_utf16().collect();
         let mut error_ptr: *const u8 = ptr::null();
         let mut error_len: usize = 0;
@@ -76,9 +170,23 @@ impl CompiledEcmaRegex {
         Ok(Self { handle })
     }
 
-    fn test(&self, input_utf16: &[u16]) -> bool {
-        // SAFETY: `self.handle` is a valid compiled regex and `input_utf16` is valid for its length.
-        unsafe { rust_regex_test(self.handle, input_utf16.as_ptr(), input_utf16.len(), 0) == 1 }
+    fn test_budgeted(&self, input_utf16: &[u16], remaining: &mut u64) -> bool {
+        if *remaining == 0 {
+            return false;
+        }
+        // SAFETY: `self.handle` is a valid compiled regex, `input_utf16` is valid for its length, and `remaining` is live.
+        unsafe {
+            rust_regex_test_budgeted(
+                self.handle,
+                input_utf16.as_ptr(),
+                input_utf16.len(),
+                0,
+                false,
+                remaining,
+                ptr::null_mut(),
+                0,
+            ) == 1
+        }
     }
 }
 
@@ -173,6 +281,7 @@ struct OmegaMatchContext<'a> {
     address_utf16: OnceCell<Vec<u16>>,
     ipv4: OnceCell<Option<Ipv4Addr>>,
     ipv6: OnceCell<Option<Ipv6Addr>>,
+    regex_budget: Cell<u64>,
 }
 
 impl<'a> OmegaMatchContext<'a> {
@@ -189,6 +298,7 @@ impl<'a> OmegaMatchContext<'a> {
             address_utf16: OnceCell::new(),
             ipv4: OnceCell::new(),
             ipv6: OnceCell::new(),
+            regex_budget: Cell::new(200_000),
         }
     }
 
@@ -241,8 +351,22 @@ impl CompiledCondition {
             Self::True => true,
             Self::False => false,
             Self::Keyword(pattern) => ctx.url.scheme() == "http" && ctx.url_address().contains(pattern.as_str()),
-            Self::HostRegex(regex) => regex.as_ref().is_some_and(|regex| regex.test(ctx.host_utf16_value())),
-            Self::UrlRegex(regex) => regex.as_ref().is_some_and(|regex| regex.test(ctx.url_address_utf16())),
+            Self::HostRegex(regex) => {
+                let mut remaining = ctx.regex_budget.get();
+                let matched = regex
+                    .as_ref()
+                    .is_some_and(|regex| regex.test_budgeted(ctx.host_utf16_value(), &mut remaining));
+                ctx.regex_budget.set(remaining);
+                matched
+            }
+            Self::UrlRegex(regex) => {
+                let mut remaining = ctx.regex_budget.get();
+                let matched = regex
+                    .as_ref()
+                    .is_some_and(|regex| regex.test_budgeted(ctx.url_address_utf16(), &mut remaining));
+                ctx.regex_budget.set(remaining);
+                matched
+            }
             Self::Ip(pattern) => {
                 if let Some(v4) = ctx.host_ipv4() {
                     return ipv4_address_matches(v4, pattern);
@@ -262,7 +386,10 @@ impl CompiledCondition {
                 leading_dot,
             } => {
                 if *is_local {
-                    return !ctx.host.contains('.') || ctx.host == "127.0.0.1";
+                    if let Some(v6) = ctx.host_ipv6() {
+                        return v6.is_loopback();
+                    }
+                    return (!ctx.host.contains('.') && !ctx.host.contains(':')) || ctx.host == "127.0.0.1";
                 }
                 if let Some(scheme) = scheme
                     && ctx.url.scheme() != scheme
@@ -327,104 +454,7 @@ impl CompiledCondition {
     }
 }
 
-fn compile_condition(condition: &Map<String, Value>) -> CompiledCondition {
-    let condition_type = condition
-        .get("conditionType")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    match condition_type {
-        "TrueCondition" => CompiledCondition::True,
-        "FalseCondition" => CompiledCondition::False,
-        "IpCondition" => {
-            let ip = condition.get("ip").and_then(Value::as_str).unwrap_or_default();
-            let prefix = condition.get("prefixLength").and_then(Value::as_u64).unwrap_or(0) as u32;
-            CompiledCondition::Ip(format!("{ip}/{prefix}"))
-        }
-        "KeywordCondition" => {
-            let pattern = condition.get("pattern").and_then(Value::as_str).unwrap_or_default();
-            CompiledCondition::Keyword(pattern.to_owned())
-        }
-        "HostRegexCondition" => {
-            let pattern = condition.get("pattern").and_then(Value::as_str).unwrap_or_default();
-            CompiledCondition::HostRegex(CompiledEcmaRegex::compile(pattern).ok())
-        }
-        "UrlRegexCondition" => {
-            let pattern = condition.get("pattern").and_then(Value::as_str).unwrap_or_default();
-            CompiledCondition::UrlRegex(CompiledEcmaRegex::compile(pattern).ok())
-        }
-        "BypassCondition" => {
-            let mut pattern = condition.get("pattern").and_then(Value::as_str).unwrap_or_default();
-            if pattern == "<local>" {
-                return CompiledCondition::Bypass {
-                    pattern: String::new(),
-                    scheme: None,
-                    port: None,
-                    is_local: true,
-                    is_cidr: false,
-                    invalid_port: false,
-                    leading_dot: false,
-                };
-            }
-            let mut scheme = None;
-            if let Some((s, rest)) = pattern.split_once("://") {
-                scheme = Some(s.to_owned());
-                pattern = rest;
-            }
-            if pattern.contains('/') {
-                return CompiledCondition::Bypass {
-                    pattern: pattern.to_owned(),
-                    scheme,
-                    port: None,
-                    is_local: false,
-                    is_cidr: true,
-                    invalid_port: false,
-                    leading_dot: false,
-                };
-            }
-            let mut port = None;
-            let mut invalid_port = false;
-            if pattern.parse::<Ipv6Addr>().is_err() {
-                let colon = pattern.rfind(':');
-                let bracket = pattern.find(']');
-                if let Some(colon) = colon
-                    && bracket.is_none_or(|bracket| colon > bracket)
-                {
-                    if let Ok(parsed_port) = pattern[colon + 1..].parse::<u16>() {
-                        port = Some(parsed_port);
-                        pattern = &pattern[..colon];
-                    } else {
-                        invalid_port = true;
-                    }
-                }
-            }
-            if !invalid_port
-                && let Some(inner) = pattern.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
-            {
-                pattern = inner;
-            }
-            let leading_dot = pattern.starts_with('.');
-            CompiledCondition::Bypass {
-                pattern: pattern.to_owned(),
-                scheme,
-                port,
-                is_local: false,
-                is_cidr: false,
-                invalid_port,
-                leading_dot,
-            }
-        }
-        "UrlWildcardCondition" => {
-            let pattern = condition.get("pattern").and_then(Value::as_str).unwrap_or_default();
-            CompiledCondition::UrlWildcard(pattern.split('|').map(str::to_owned).collect())
-        }
-        _ => {
-            let pattern = condition.get("pattern").and_then(Value::as_str).unwrap_or_default();
-            CompiledCondition::HostWildcard(pattern.split('|').map(str::to_owned).collect())
-        }
-    }
-}
-
-fn validate_condition(value: &Value) -> Result<(), &'static str> {
+fn compile_condition(value: &Value) -> Result<CompiledCondition, &'static str> {
     let Some(condition) = value.as_object() else {
         return Err("Invalid proxy condition");
     };
@@ -432,45 +462,120 @@ fn validate_condition(value: &Value) -> Result<(), &'static str> {
         .get("conditionType")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    if matches!(condition_type, "TrueCondition" | "FalseCondition") {
-        return Ok(());
-    }
-    if condition_type == "IpCondition" {
-        let Some(ip) = condition.get("ip").and_then(Value::as_str) else {
-            return Err("Invalid IP condition");
-        };
-        let Some(prefix) = condition.get("prefixLength").and_then(Value::as_u64) else {
-            return Err("Invalid IP condition");
-        };
-        if ip.parse::<Ipv4Addr>().is_ok() && prefix <= 32 {
-            return Ok(());
+    match condition_type {
+        "TrueCondition" => Ok(CompiledCondition::True),
+        "FalseCondition" => Ok(CompiledCondition::False),
+        "IpCondition" => {
+            let Some(ip) = condition.get("ip").and_then(Value::as_str) else {
+                return Err("Invalid IP condition");
+            };
+            let Some(prefix) = condition.get("prefixLength").and_then(Value::as_u64) else {
+                return Err("Invalid IP condition");
+            };
+            let valid = (ip.parse::<Ipv4Addr>().is_ok() && prefix <= 32)
+                || (ip.parse::<Ipv6Addr>().is_ok() && prefix <= 128);
+            if !valid {
+                return Err("Invalid IP condition");
+            }
+            Ok(CompiledCondition::Ip(format!("{ip}/{prefix}")))
         }
-        if ip.parse::<Ipv6Addr>().is_ok() && prefix <= 128 {
-            return Ok(());
+        "KeywordCondition"
+        | "HostRegexCondition"
+        | "UrlRegexCondition"
+        | "BypassCondition"
+        | "HostWildcardCondition"
+        | "UrlWildcardCondition" => {
+            let Some(pattern) = condition.get("pattern").and_then(Value::as_str) else {
+                return Err("Invalid proxy condition pattern");
+            };
+            if pattern.is_empty() || pattern.len() > 4096 {
+                return Err("Invalid proxy condition pattern");
+            }
+            match condition_type {
+                "KeywordCondition" => Ok(CompiledCondition::Keyword(pattern.to_owned())),
+                "HostRegexCondition" => Ok(CompiledCondition::HostRegex(Some(CompiledEcmaRegex::compile(pattern)?))),
+                "UrlRegexCondition" => Ok(CompiledCondition::UrlRegex(Some(CompiledEcmaRegex::compile(pattern)?))),
+                "BypassCondition" => {
+                    let mut pattern = pattern;
+                    if pattern.eq_ignore_ascii_case("<local>") {
+                        return Ok(CompiledCondition::Bypass {
+                            pattern: String::new(),
+                            scheme: None,
+                            port: None,
+                            is_local: true,
+                            is_cidr: false,
+                            invalid_port: false,
+                            leading_dot: false,
+                        });
+                    }
+                    let mut scheme = None;
+                    if let Some((s, rest)) = pattern.split_once("://") {
+                        scheme = Some(s.to_ascii_lowercase());
+                        pattern = rest;
+                    }
+                    if let Some((network, prefix_str)) = pattern.split_once('/') {
+                        let network_unbracketed = network
+                            .strip_prefix('[')
+                            .and_then(|s| s.strip_suffix(']'))
+                            .unwrap_or(network);
+                        let valid_cidr = prefix_str.parse::<u32>().ok().is_some_and(|prefix| {
+                            (network.parse::<Ipv4Addr>().is_ok() && prefix <= 32)
+                                || (network_unbracketed.parse::<Ipv6Addr>().is_ok() && prefix <= 128)
+                        });
+                        if valid_cidr {
+                            return Ok(CompiledCondition::Bypass {
+                                pattern: pattern.to_ascii_lowercase(),
+                                scheme,
+                                port: None,
+                                is_local: false,
+                                is_cidr: true,
+                                invalid_port: false,
+                                leading_dot: false,
+                            });
+                        }
+                    }
+                    let mut port = None;
+                    let mut invalid_port = false;
+                    if pattern.parse::<Ipv6Addr>().is_err() {
+                        let colon = pattern.rfind(':');
+                        let bracket = pattern.find(']');
+                        if let Some(colon) = colon
+                            && bracket.is_none_or(|bracket| colon > bracket)
+                        {
+                            if let Ok(parsed_port) = pattern[colon + 1..].parse::<u16>() {
+                                port = Some(parsed_port);
+                                pattern = &pattern[..colon];
+                            } else {
+                                invalid_port = true;
+                            }
+                        }
+                    }
+                    if !invalid_port
+                        && let Some(inner) = pattern.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+                    {
+                        pattern = inner;
+                    }
+                    let leading_dot = pattern.starts_with('.') && !pattern.contains('*') && !pattern.contains('?');
+                    Ok(CompiledCondition::Bypass {
+                        pattern: pattern.to_ascii_lowercase(),
+                        scheme,
+                        port,
+                        is_local: false,
+                        is_cidr: false,
+                        invalid_port,
+                        leading_dot,
+                    })
+                }
+                "UrlWildcardCondition" => Ok(CompiledCondition::UrlWildcard(
+                    pattern.split('|').map(str::to_owned).collect(),
+                )),
+                _ => Ok(CompiledCondition::HostWildcard(
+                    pattern.split('|').map(str::to_ascii_lowercase).collect(),
+                )),
+            }
         }
-        return Err("Invalid IP condition");
+        _ => Err("Unsupported ZeroOmega condition type"),
     }
-    if !matches!(
-        condition_type,
-        "HostWildcardCondition"
-            | "UrlWildcardCondition"
-            | "HostRegexCondition"
-            | "UrlRegexCondition"
-            | "KeywordCondition"
-            | "BypassCondition"
-    ) {
-        return Err("Unsupported ZeroOmega condition type");
-    }
-    let Some(pattern) = condition.get("pattern").and_then(Value::as_str) else {
-        return Err("Invalid proxy condition pattern");
-    };
-    if pattern.is_empty() || pattern.len() > 4096 {
-        return Err("Invalid proxy condition pattern");
-    }
-    if matches!(condition_type, "HostRegexCondition" | "UrlRegexCondition") {
-        CompiledEcmaRegex::compile(pattern)?;
-    }
-    Ok(())
 }
 
 struct LinearRule {
@@ -570,10 +675,9 @@ impl CompiledOmega {
                         return Err("Too many proxy rules");
                     }
                     for rule in rules {
-                        let Some(condition) = rule.as_object().and_then(|rule| rule.get("condition")) else {
+                        if rule.as_object().and_then(|rule| rule.get("condition")).is_none() {
                             return Err("Invalid proxy rule");
-                        };
-                        validate_condition(condition)?;
+                        }
                     }
                 }
             }
@@ -586,9 +690,6 @@ impl CompiledOmega {
                 };
                 if bypass.len() > 20000 {
                     return Err("Invalid proxy bypass list");
-                }
-                for condition in bypass {
-                    validate_condition(condition)?;
                 }
             }
             for field in ["fallbackProxy", "proxyForHttp", "proxyForHttps", "proxyForFtp"] {
@@ -784,27 +885,33 @@ impl CompiledOmega {
                         for (rule_index, rule) in rules.iter().enumerate() {
                             let rule = rule.as_object().unwrap();
                             rule_targets.push(resolve_index(rule["profileName"].as_str().unwrap()));
-                            let condition = rule["condition"].as_object().unwrap();
-                            let cond_type = condition
-                                .get("conditionType")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default();
-                            if cond_type == "HostWildcardCondition" {
-                                let pattern = condition.get("pattern").and_then(Value::as_str).unwrap_or_default();
+                            let condition_value = &rule["condition"];
+                            if let Some(condition) = condition_value.as_object()
+                                && condition.get("conditionType").and_then(Value::as_str)
+                                    == Some("HostWildcardCondition")
+                            {
+                                let Some(pattern) = condition.get("pattern").and_then(Value::as_str) else {
+                                    return Err("Invalid proxy condition pattern");
+                                };
+                                if pattern.is_empty() || pattern.len() > 4096 {
+                                    return Err("Invalid proxy condition pattern");
+                                }
                                 let mut fallback_alternatives = Vec::new();
-                                for alt in pattern.split('|') {
+                                for raw_alt in pattern.split('|') {
+                                    let alt = raw_alt.to_ascii_lowercase();
                                     if alt.starts_with("**.") {
-                                        fallback_alternatives.push(alt.to_owned());
-                                    } else if let Some(suffix) = alt.strip_prefix("*.").or_else(|| alt.strip_prefix('.')) {
+                                        fallback_alternatives.push(alt);
+                                    } else if let Some(suffix) = alt.strip_prefix("*.").or_else(|| alt.strip_prefix('.'))
+                                    {
                                         if !suffix.is_empty() && !suffix.contains('*') && !suffix.contains('?') {
                                             suffix_host_rules.entry(suffix.to_owned()).or_insert(rule_index);
                                         } else {
-                                            fallback_alternatives.push(alt.to_owned());
+                                            fallback_alternatives.push(alt);
                                         }
                                     } else if !alt.is_empty() && !alt.contains('*') && !alt.contains('?') {
-                                        exact_host_rules.entry(alt.to_owned()).or_insert(rule_index);
+                                        exact_host_rules.entry(alt).or_insert(rule_index);
                                     } else {
-                                        fallback_alternatives.push(alt.to_owned());
+                                        fallback_alternatives.push(alt);
                                     }
                                 }
                                 if !fallback_alternatives.is_empty() {
@@ -816,7 +923,7 @@ impl CompiledOmega {
                             } else {
                                 linear_rules.push(LinearRule {
                                     rule_index,
-                                    condition: compile_condition(condition),
+                                    condition: compile_condition(condition_value)?,
                                 });
                             }
                         }
@@ -830,16 +937,13 @@ impl CompiledOmega {
                     }
                 }
                 _ => {
-                    let bypass_list = profile
-                        .get("bypassList")
-                        .and_then(Value::as_array)
-                        .map(|bypass| {
-                            bypass
-                                .iter()
-                                .map(|condition| compile_condition(condition.as_object().unwrap()))
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                    let mut bypass_list = Vec::new();
+                    if let Some(bypass) = profile.get("bypassList").and_then(Value::as_array) {
+                        bypass_list.reserve(bypass.len());
+                        for condition in bypass {
+                            bypass_list.push(compile_condition(condition)?);
+                        }
+                    }
                     CompiledProfileKind::Fixed {
                         bypass_list,
                         has_proxy_for_http: profile.contains_key("proxyForHttp"),
@@ -985,8 +1089,24 @@ impl RoutingProxyConfiguration {
         Ok(Self { base, omega })
     }
 
+    #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.omega.is_none() && self.base.is_empty()
+    }
+
+    pub fn is_direct_only(&self) -> bool {
+        if let Some(omega) = &self.omega {
+            if !omega.domain_rules.is_empty() {
+                return false;
+            }
+            if omega.active_profile_name == "direct" {
+                return true;
+            }
+            if omega.active_profile_name != "system" {
+                return false;
+            }
+        }
+        self.base.is_empty()
     }
 
     pub fn proxy_for(&self, url: &Url) -> Option<&Proxy> {

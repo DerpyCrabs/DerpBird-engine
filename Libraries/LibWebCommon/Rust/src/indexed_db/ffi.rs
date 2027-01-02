@@ -100,6 +100,37 @@ pub struct IndexedDbPersistenceCallbacks {
 
 struct CallbackPersistence(IndexedDbPersistenceCallbacks);
 
+/// Imports one legacy DerpBird database within the caller's migration transaction.
+///
+/// # Safety
+///
+/// The callbacks and each byte span must stay live for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_indexed_db_import_legacy(
+    callbacks: IndexedDbPersistenceCallbacks,
+    storage_key: *const u8,
+    storage_key_length: usize,
+    name: *const u8,
+    name_length: usize,
+    snapshot: *const u8,
+    snapshot_length: usize,
+) -> bool {
+    abort_on_panic(|| {
+        // SAFETY: All three spans are borrowed from the migration callback.
+        let (storage_key, name, snapshot) = unsafe {
+            (
+                ak::slice_from_raw_parts(storage_key, storage_key_length),
+                ak::slice_from_raw_parts(name, name_length),
+                ak::slice_from_raw_parts(snapshot, snapshot_length),
+            )
+        };
+        let Ok(storage_key) = str::from_utf8(storage_key) else {
+            return false;
+        };
+        super::backend::legacy::import(&mut CallbackPersistence(callbacks), storage_key, name, snapshot)
+    })
+}
+
 struct LoadSink<'a> {
     on_database: &'a mut DatabaseRowSink<'a>,
     on_record: &'a mut RecordRowSink<'a>,

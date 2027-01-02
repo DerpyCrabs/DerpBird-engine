@@ -3,6 +3,7 @@
 #include "DerpBirdCredentialService.h"
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
+#include <memory>
 
 namespace Ladybird {
 
@@ -14,7 +15,7 @@ class DerpBirdCredentialManager {
 public:
     AK_ALLOC_WITH_KMALLOC;
     using Completion = Function<void(ErrorOr<JsonValue>)>;
-    DerpBirdCredentialManager(QString directory, String profile)
+    DerpBirdCredentialManager(String directory, String profile)
         : m_service(move(directory), move(profile)) { }
 
     ErrorOr<void> dispatch(JsonValue const& payload, bool is_private, Completion& completion)
@@ -27,13 +28,7 @@ public:
         Service::Request request { Service::Operation::ListAll, {}, {}, {}, {}, 0 };
         if (type == "credentials.for-origin"sv) request.operation = Service::Operation::List;
         if (type == "credentials.exceptions"sv) request.operation = Service::Operation::ListExceptions;
-        if (type == "credentials.import-csv"sv) {
-            auto path = object.get_string("path"sv);
-            if (!path.has_value()) return Error::from_string_literal("Missing CSV path");
-            request.operation = Service::Operation::ImportCsv;
-            request.import_path = QString::fromUtf8(path->bytes_as_string_view().characters_without_null_termination(), path->bytes().size());
-        }
-        if (type != "credentials.list"sv && type != "credentials.exceptions"sv && type != "credentials.import-csv"sv) {
+        if (type != "credentials.list"sv && type != "credentials.exceptions"sv) {
             auto origin = object.get_string("origin"sv);
             auto id = object.get_string("id"sv);
             auto revision = object.get_string("revision"sv);
@@ -52,7 +47,7 @@ public:
                     return Error::from_string_literal("Invalid credential fields");
                 request.operation = type == "credentials.matches"sv ? Service::Operation::Matches : Service::Operation::Save;
                 request.username = *username;
-                request.secret = DerpBirdSecret { secret_value_new(password->is_empty() ? "" : password->bytes_as_string_view().characters_without_null_termination(), password->bytes().size(), "application/octet-stream") };
+                request.secret = DerpBirdSecret::from_bytes(password->bytes());
             } else if (type == "credentials.for-origin"sv) {
                 request.operation = Service::Operation::List;
             } else if (type == "credentials.block-origin"sv || type == "credentials.allow-origin"sv) {
@@ -69,8 +64,9 @@ public:
         }
         // Preserve completion on admission failure so the caller can return the
         // immediate error. Async failures go through the same exactly-once path.
-        bool cleanup = request.operation != Service::Operation::Matches && request.operation != Service::Operation::ListExceptions
-            && request.operation != Service::Operation::BlockOrigin && request.operation != Service::Operation::AllowOrigin;
+        // Only schedule garbage collection after mutating Save/Remove operations.
+        bool cleanup = request.operation == Service::Operation::Save
+            || request.operation == Service::Operation::Remove;
         auto done = std::make_shared<Completion>(move(completion));
         auto submitted = m_service.submit(move(request), [this, done, cleanup](auto result) {
             if (result.is_error()) { (*done)(result.release_error()); return; }

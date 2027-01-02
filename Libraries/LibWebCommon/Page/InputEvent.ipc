@@ -6,6 +6,21 @@
 #include <LibWebCommon/Page/InputEvent.h>
 
 [ExistingCpp]
+struct Web::RendererInputTiming {
+    u64 received_ns;
+    u64 started_ns;
+    u64 finished_ns;
+}
+
+[ExistingCpp]
+struct Web::MouseInputTiming {
+    u64 hub_received_ns;
+    u64 hub_dispatched_ns;
+    Web::RendererInputTiming renderer;
+    u64 hub_finished_ns;
+}
+
+[ExistingCpp]
 enum Web::KeyEvent::Type : u8 {
     KeyDown,
     KeyUp,

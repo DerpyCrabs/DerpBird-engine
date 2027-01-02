@@ -1243,7 +1243,7 @@ bool Document::content_blocking_enabled() const
 
 Utf16String const& Document::content_blocker_style_sheet()
 {
-    if (is_decoded_svg() || !content_blocking_enabled()) {
+    if (is_decoded_svg() || !ContentBlocker::the().has_cosmetic_rules() || !content_blocking_enabled()) {
         if (!m_content_blocker_style_sheet.has_value())
             m_content_blocker_style_sheet = Utf16String {};
         return m_content_blocker_style_sheet.value();

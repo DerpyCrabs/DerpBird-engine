@@ -692,6 +692,13 @@ TEST_CASE(derpbird_ecmascript_filter_regex)
     MUST(blocker.set_patterns(Vector<String> { R"(/(?<=tracker\.example\/)ad(?=vert)/)"_string }));
     EXPECT(check("https://tracker.example/advert"sv).blocked);
     EXPECT(!check("https://tracker.example/advice"sv).blocked);
+    // Independent repetitions must not multiply each other's compilation cost.
+    MUST(blocker.set_patterns(Vector<String> { R"(/\/[a-z]{5,25}\/(?=[a-z0-9]{0,84}[0-9])[a-z0-9]{3,85}$/)"_string }));
+    EXPECT(check("https://tracker.example/abcde/item7"sv).blocked);
+    EXPECT(!check("https://tracker.example/abcde/item"sv).blocked);
+    MUST(blocker.set_patterns(Vector<String> { R"(/https?:\/\/104\.154\..{2,}/)"_string }));
+    EXPECT(check("https://tracker.example/?next=https://104.154.1.1/"sv).blocked);
+    EXPECT(!check("https://tracker.example/?next=https://104.155.1.1/"sv).blocked);
     MUST(blocker.set_patterns(Vector<String> { R"(/\/(track)\1$/)"_string }));
     EXPECT(check("https://tracker.example/tracktrack"sv).blocked);
     EXPECT(!check("https://tracker.example/trackother"sv).blocked);
@@ -875,6 +882,11 @@ TEST_CASE(derpbird_response_replacement_capture_and_zero_length)
     EXPECT_EQ(MUST(Web::replace_derpbird_response("ab ab"_utf16, operations.as_array())), "ba-$-ab ba-$-ab"_utf16);
     auto empty = MUST(JsonValue::from_string(R"JSON([{"pattern":"(?=a)","replacement":"x","flags":"g"}])JSON"sv));
     EXPECT_EQ(MUST(Web::replace_derpbird_response("aa"_utf16, empty.as_array())), "xaxa"_utf16);
+    EXPECT_EQ(MUST(Web::replace_derpbird_response("zzazaza"_utf16, empty.as_array())), "zzxazxazxa"_utf16);
+    auto unicode = MUST(JsonValue::from_string(R"JSON([{"pattern":"(?=.)","replacement":"x","flags":"gu"}])JSON"sv));
+    EXPECT_EQ(MUST(Web::replace_derpbird_response("🎈a"_utf16, unicode.as_array())), "x🎈xa"_utf16);
+    auto nested = MUST(JsonValue::from_string(R"JSON([{"pattern":"(a{129}){129}","replacement":"x","flags":""}])JSON"sv));
+    EXPECT(Web::replace_derpbird_response("a"_utf16, nested.as_array()).is_error());
 }
 
 TEST_CASE(derpbird_modifier_except_all_preserves_important_rules)
@@ -985,6 +997,15 @@ TEST_CASE(derpbird_json_and_jsonl_response_replacements)
     EXPECT_EQ(MUST(Web::replace_derpbird_response("{\"ads\":1,\"keep\":2}\r\n\n{\"ads\":3}\n"_utf16, lines)), "{\"keep\":2}\r\n\n{}\n"_utf16);
     auto regex = select("||data.example^$replace=json:./^ad/,xhr"sv);
     EXPECT_EQ(MUST(Web::replace_derpbird_response(R"({"adOne":1,"keep":2,"adTwo":3})"_utf16, regex)), R"({"keep":2})"_utf16);
+    auto negated_regex = select("||data.example^$replace=json:.items[?!.tag=/^keep/],xhr"sv);
+    EXPECT_EQ(MUST(Web::replace_derpbird_response(R"({"items":[{"tag":"keep-1"},{"tag":"ad-2"}]})"_utf16, negated_regex)), R"({"items":[{"tag":"keep-1"}]})"_utf16);
+    auto multi_json = select("||data.example^$replace=json:.a,xhr\n||data.example^$replace=json:.b,xhr"sv);
+    EXPECT_EQ(multi_json.size(), 2u);
+    u64 shared_budget = 4'000'000;
+    EXPECT_EQ(MUST(Web::replace_derpbird_response(R"({"a":1,"b":2,"c":3})"_utf16, multi_json, &shared_budget)), R"({"c":3})"_utf16);
+    u64 regex_budget = 4'000'000;
+    EXPECT_EQ(MUST(Web::replace_derpbird_response(R"({"adOne":1,"keep":2,"adTwo":3})"_utf16, regex, &regex_budget)), R"({"keep":2})"_utf16);
+    EXPECT(regex_budget < 4'000'000);
     auto excepted = select("||data.example^$replace=json:.ads,xhr\n@@||data.example^$replace"sv);
     EXPECT(excepted.is_empty());
     EXPECT_EQ(MUST(Web::replace_derpbird_response("not JSON"_utf16, removal)), "not JSON"_utf16);

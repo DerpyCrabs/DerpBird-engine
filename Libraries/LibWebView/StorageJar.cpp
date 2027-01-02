@@ -44,12 +44,20 @@ ErrorOr<Database::MigrationOutcome> StorageJar::migrate_schema(Database::Databas
         },
         {
             .version = 5u,
-            // Drop legacy DerpBird IndexedDB snapshot tables replaced by native IndexedDBStore.
-            .sql = R"#(
-                DROP TRIGGER IF EXISTS indexed_db_clear_stores;
-                DROP TABLE IF EXISTS IndexedDBStores;
-                DROP TABLE IF EXISTS IndexedDBDatabases;
-            )#"sv,
+            // Only versions 3 and 4 used DerpBird's snapshot layout. Move it out of
+            // the way without deleting any data. IndexedDBStore imports it in its
+            // own schema transaction, even if the browser exits between migrations.
+            .backfill = [](Database::Database& db) -> ErrorOr<void> {
+                auto previous = TRY(db.schema_version("WebStorage"sv)).value_or(0);
+                if (previous != 3 && previous != 4)
+                    return {};
+                TRY(db.execute_raw("DROP TRIGGER IF EXISTS indexed_db_clear_stores;"));
+                if (TRY(db.table_exists("IndexedDBDatabases"sv)))
+                    TRY(db.execute_raw("ALTER TABLE IndexedDBDatabases RENAME TO DerpBirdLegacyIndexedDBDatabases;"));
+                if (previous == 4 && TRY(db.table_exists("IndexedDBStores"sv)))
+                    TRY(db.execute_raw("ALTER TABLE IndexedDBStores RENAME TO DerpBirdLegacyIndexedDBStores;"));
+                return {};
+            },
         },
     });
 
@@ -60,6 +68,7 @@ ErrorOr<NonnullOwnPtr<StorageJar>> StorageJar::create(Database::Database& databa
 {
     Statements statements {};
 
+    statements.data_version = TRY(database.prepare_statement("PRAGMA data_version;"sv));
     statements.get_item = TRY(database.prepare_statement("SELECT bottle_value FROM WebStorage WHERE storage_endpoint = ? AND storage_key = ? AND bottle_key = ?;"sv));
     statements.set_item = TRY(database.prepare_statement("INSERT OR REPLACE INTO WebStorage (storage_endpoint, storage_key, bottle_key, bottle_value, last_access_time) VALUES (?, ?, ?, ?, ?);"sv));
     statements.delete_item = TRY(database.prepare_statement("DELETE FROM WebStorage WHERE storage_endpoint = ? AND storage_key = ? AND bottle_key = ?;"sv));
@@ -126,12 +135,27 @@ ErrorOr<Vector<StorageItem>> StorageJar::get_all_items(StorageEndpointType stora
     return items;
 }
 
+Optional<i64> StorageJar::data_version(Badge<StorageAreaRegistry>) const
+{
+    if (!m_persisted_storage.has_value())
+        return {};
+    auto& storage = *m_persisted_storage;
+    Optional<i64> version;
+    auto result = storage.database->try_execute_statement(storage.statements.data_version, [&](auto id) -> ErrorOr<void> {
+        version = storage.database->result_column<i64>(id, 0);
+        return {};
+    });
+    if (result.is_error())
+        return {};
+    return version;
+}
+
 StorageSetResult StorageJar::set_item(StorageEndpointType storage_endpoint, String const& storage_key, Utf16String const& bottle_key, Utf16String const& bottle_value)
 {
     StorageLocation storage_location { storage_endpoint, storage_key, bottle_key };
 
     auto result = m_persisted_storage.has_value()
-        ? m_persisted_storage->set_item(storage_location, bottle_value)
+        ? m_persisted_storage->set_item(storage_location, bottle_value, StorageAreaRegistry::the().usage_excluding_key({}, *this, storage_location))
         : m_transient_storage.set_item(storage_location, bottle_value);
 
     // A refused write and a write of the value already there change nothing, so neither is reported.
@@ -428,21 +452,23 @@ ErrorOr<Vector<StorageItem>> StorageJar::PersistedStorage::get_items(StorageEndp
     return items;
 }
 
-StorageSetResult StorageJar::PersistedStorage::set_item(StorageLocation const& key, Utf16String const& value)
+StorageSetResult StorageJar::PersistedStorage::set_item(StorageLocation const& key, Utf16String const& value, Optional<u64> usage_excluding_key)
 {
     auto result = [&]() -> ErrorOr<StorageSetResult> {
         auto old_value = TRY(get_item(key));
 
-        size_t current_size = 0;
-        TRY(database->try_execute_statement(
-            statements.calculate_size_excluding_bottle_key,
-            [&](auto statement_id) -> ErrorOr<void> {
-                current_size = database->result_column<i64>(statement_id, 0);
-                return {};
-            },
-            to_underlying(key.storage_endpoint),
-            key.storage_key,
-            key.bottle_key));
+        u64 current_size = usage_excluding_key.value_or(0);
+        if (!usage_excluding_key.has_value()) {
+            TRY(database->try_execute_statement(
+                statements.calculate_size_excluding_bottle_key,
+                [&](auto statement_id) -> ErrorOr<void> {
+                    current_size = database->result_column<i64>(statement_id, 0);
+                    return {};
+                },
+                to_underlying(key.storage_endpoint),
+                key.storage_key,
+                key.bottle_key));
+        }
 
         auto new_size = storage_quota_size(key.bottle_key) + storage_quota_size(value);
         if (auto quota = quota_for(key.storage_endpoint); quota.has_value() && current_size + new_size > *quota)

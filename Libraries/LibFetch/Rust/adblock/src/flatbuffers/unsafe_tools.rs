@@ -1,19 +1,45 @@
 //! Unsafe utility functions for working with flatbuffers and other low-level operations.
 
+use crate::data_format::DeserializationError;
+use crate::filters::fb_network_builder::NetworkFilterListId;
 use crate::filters::flatbuffer_generated::fb;
 
 // Minimum alignment for the beginning of the flatbuffer data.
 const MIN_ALIGNMENT: usize = 8;
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for u32 {}
+    impl Sealed for u64 {}
+}
+
+/// Marker trait for plain-old-data little-endian FlatBuffer scalar elements
+/// that may safely be viewed directly as a Rust slice.
+///
+/// # Safety
+/// All bit patterns must be valid for `Self`, `Self` must have no padding or
+/// interior mutability, and its in-memory representation must match the
+/// little-endian FlatBuffer wire format.
+pub(crate) unsafe trait PodFlatbufferElement: sealed::Sealed + Copy + 'static {}
+
+#[cfg(target_endian = "little")]
+unsafe impl PodFlatbufferElement for u32 {}
+#[cfg(target_endian = "little")]
+unsafe impl PodFlatbufferElement for u64 {}
+
+#[cfg(not(target_endian = "little"))]
+compile_error!("fb_vector_to_slice requires a little-endian target");
 
 /// Converts a flatbuffers Vector to a slice.
 /// # Safety
 /// This function uses unsafe code to convert flatbuffer vector bytes to a slice.
 /// It asserts the vector data is properly aligned and sized.
 #[inline(always)]
-pub fn fb_vector_to_slice<T>(vector: flatbuffers::Vector<'_, T>) -> &[T] {
+pub(crate) fn fb_vector_to_slice<T: PodFlatbufferElement>(vector: flatbuffers::Vector<'_, T>) -> &[T] {
     let bytes = vector.bytes();
 
     const fn static_assert_alignment<T>() {
+        assert!(std::mem::size_of::<T>() > 0);
         // We can't use T with the size more than MIN_ALIGNMENT.
         // Since the beginning of flatbuffer data is aligned to that size,
         // the alignment of the data must be a divisor of MIN_ALIGNMENT.
@@ -40,7 +66,7 @@ pub fn fb_vector_to_slice<T>(vector: flatbuffers::Vector<'_, T>) -> &[T] {
 //    This is necessary for fb_vector_to_slice.
 pub(crate) struct VerifiedFlatbufferMemory {
     // The buffer containing the flatbuffer data.
-    raw_data: Vec<u8>,
+    raw_data: bytes::Bytes,
 
     // The offset of the data in the buffer.
     // Must be aligned to MIN_ALIGNMENT bytes.
@@ -48,11 +74,33 @@ pub(crate) struct VerifiedFlatbufferMemory {
 }
 
 impl VerifiedFlatbufferMemory {
-    pub(crate) fn from_raw(data: &[u8]) -> Result<Self, flatbuffers::InvalidFlatbuffer> {
+    fn verify_engine(data: &[u8]) -> Result<(), DeserializationError> {
+        let root = fb::root_as_engine(data)
+            .map_err(DeserializationError::FlatBufferParsingError)?;
+        if root.network_rules().len() != NetworkFilterListId::Size as usize {
+            return Err(DeserializationError::InvalidFlatbuffer);
+        }
+        Ok(())
+    }
+
+    /// Keep a read-only mapping alive with the verified bytes. Bytes::from_owner
+    /// fixes the slice at construction so verification and lookup use the same data.
+    pub(crate) fn from_owner(
+        owner: impl AsRef<[u8]> + Send + 'static,
+    ) -> Result<Self, DeserializationError> {
+        let raw_data = bytes::Bytes::from_owner(owner);
+        if !(raw_data.as_ptr() as usize).is_multiple_of(MIN_ALIGNMENT) {
+            return Self::from_raw(&raw_data);
+        }
+        Self::verify_engine(&raw_data)?;
+        Ok(Self { raw_data, start: 0 })
+    }
+
+    pub(crate) fn from_raw(data: &[u8]) -> Result<Self, DeserializationError> {
         let memory = Self::from_slice(data);
 
-        // Verify that the data is a valid flatbuffer.
-        let _ = fb::root_as_engine(memory.data())?;
+        // Verify that the data is a valid flatbuffer matching engine invariants.
+        Self::verify_engine(memory.data())?;
 
         Ok(memory)
     }
@@ -82,7 +130,7 @@ impl VerifiedFlatbufferMemory {
         assert!((vec.as_ptr() as usize + start).is_multiple_of(MIN_ALIGNMENT));
 
         let memory = Self {
-            raw_data: vec,
+            raw_data: vec.into(),
             start,
         };
         assert!((memory.data().as_ptr() as usize).is_multiple_of(MIN_ALIGNMENT));

@@ -6,24 +6,23 @@
 #include <LibRequests/RequestClient.h>
 #include <LibURL/Parser.h>
 #include <LibWebView/Application.h>
-#include <QPointer>
-#include <QTimer>
+#include <LibCore/EventLoop.h>
+#include <LibCore/Timer.h>
 
 namespace Ladybird {
 
 // Browser-owned downloads use no site cookies and revalidate every redirect.
-class DerpBirdSourceTask final : public QObject {
+class DerpBirdSourceTask final : public Core::EventReceiver {
+    C_OBJECT(DerpBirdSourceTask)
 public:
-    DerpBirdSourceTask(QObject* parent, URL::URL url, size_t limit, bool binary,
+    DerpBirdSourceTask(URL::URL url, size_t limit, bool binary,
         Function<void(ErrorOr<JsonValue>)> completion)
-        : QObject(parent)
-        , m_url(move(url))
+        : m_url(move(url))
         , m_limit(limit)
         , m_binary(binary)
         , m_completion(move(completion))
     {
-        m_timer.setSingleShot(true);
-        connect(&m_timer, &QTimer::timeout, this, [this] {
+        m_timer = Core::Timer::create_single_shot(AK::Duration::from_seconds(25), [this] {
             finish(Error::from_string_literal("Source download timed out"));
         });
     }
@@ -41,7 +40,7 @@ public:
     }
     void start()
     {
-        m_timer.start(25000);
+        m_timer->start();
         fetch();
     }
 
@@ -65,7 +64,7 @@ private:
             return;
         }
         auto serial = ++m_serial;
-        auto active = [self = QPointer(this), serial] {
+        auto active = [self = make_weak_ptr<DerpBirdSourceTask>(), serial] {
             return self && self->m_completion && self->m_serial == serial;
         };
         m_request->set_unbuffered_request_callbacks(
@@ -86,7 +85,10 @@ private:
                     m_url.set_fragment({});
                     ++m_serial;
                     m_request->stop();
-                    QTimer::singleShot(0, this, [this] { fetch(); });
+                    Core::deferred_invoke([self = make_weak_ptr<DerpBirdSourceTask>()] {
+                        if (self && self->m_completion)
+                            self->fetch();
+                    });
                     return;
                 }
                 auto content_type = headers->get("Content-Type"sv)
@@ -145,11 +147,11 @@ private:
         if (!m_completion)
             return;
         auto completion = move(m_completion);
-        m_timer.stop();
+        m_timer->stop();
         auto request = move(m_request);
         if (request)
             request->stop();
-        deleteLater();
+        RefPtr protector = this;
         completion(move(result));
     }
     String m_content_type;
@@ -157,7 +159,7 @@ private:
     size_t m_limit;
     bool m_binary;
     Function<void(ErrorOr<JsonValue>)> m_completion;
-    QTimer m_timer;
+    RefPtr<Core::Timer> m_timer;
     RefPtr<Requests::Request> m_request;
     ByteBuffer m_body;
     u64 m_serial { 0 };

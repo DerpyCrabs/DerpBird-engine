@@ -62,17 +62,22 @@ public:
     void close() {
         if (m_closed) return;
         m_closed = true;
-        if (auto document = local_index().find(m_document->id()); document != local_index().end()) {
-            auto item = document->value.find(m_script);
-            if (item != document->value.end() && item->value.ptr() == this) document->value.remove(item);
-            if (document->value.is_empty()) local_index().remove(document);
+        if (m_document) {
+            if (auto document = local_index().find(m_document->id()); document != local_index().end()) {
+                auto item = document->value.find(m_script);
+                if (item != document->value.end() && item->value.ptr() == this) document->value.remove(item);
+                if (document->value.is_empty()) local_index().remove(document);
+            }
+            mirrors().remove_all_matching([&](auto const& item) { return item.document == m_document->id() && item.script == m_script; });
         }
-        mirrors().remove_all_matching([&](auto const& item) { return item.document == m_document->id() && item.script == m_script; });
         on_event = nullptr;
         m_publications.clear();
-        publish(true);
+        if (m_document)
+            publish(true);
+        m_document = {};
+        registrations().remove_all_matching([this](auto const& item) { return !item || item.ptr() == this || !item->active(); });
     }
-    bool active() const { return !m_closed && m_document->is_fully_active(); }
+    bool active() const { return !m_closed && m_document && m_document->is_fully_active(); }
     u64 revision { 0 };
     size_t pending_events { 0 };
     Function<void(JsonObject)> on_event;

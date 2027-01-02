@@ -34,10 +34,44 @@ ErrorOr<Database::MigrationOutcome> IndexedDBStore::migrate_schema(Database::Dat
                     PRIMARY KEY(storage_key, database_name, store, key)
                 );
             )#"sv,
+            .backfill = import_legacy_snapshots,
         },
     });
 
     return database.migrate("IndexedDB"sv, migrations, mode);
+}
+
+ErrorOr<void> IndexedDBStore::import_legacy_snapshots(Database::Database& database)
+{
+    if (!TRY(database.table_exists("DerpBirdLegacyIndexedDBDatabases"sv)))
+        return {};
+
+    auto storage = TRY(create(database));
+    auto databases = TRY(database.prepare_statement("SELECT storage_key, database_name, snapshot, last_access_time FROM DerpBirdLegacyIndexedDBDatabases WHERE length(snapshot) > 0;"sv));
+    Optional<Database::StatementID> stores;
+    if (TRY(database.table_exists("DerpBirdLegacyIndexedDBStores"sv)))
+        stores = TRY(database.prepare_statement("SELECT data FROM DerpBirdLegacyIndexedDBStores WHERE storage_key = ? AND database_name = ? ORDER BY name;"sv));
+
+    // A zero-length snapshot is a deletion tombstone. In the framed format the
+    // database row is the header and the individual store rows follow it.
+    TRY(database.try_execute_statement(databases, [&](auto id) -> ErrorOr<void> {
+        auto storage_key = database.result_column<String>(id, 0);
+        auto name = database.result_column<ByteBuffer>(id, 1);
+        auto snapshot = database.result_column<ByteBuffer>(id, 2);
+        storage->m_import_last_write = database.result_column<i64>(id, 3);
+        if (stores.has_value()) {
+            TRY(database.try_execute_statement(*stores, [&](auto row) -> ErrorOr<void> {
+                auto frame = database.result_column<ByteBuffer>(row, 0);
+                return snapshot.try_append(frame.bytes());
+            }, storage_key, name.bytes()));
+        }
+        if (!storage->import_legacy_snapshot(storage_key, name.bytes(), snapshot.bytes()))
+            return Error::from_string_literal("Could not import a legacy IndexedDB database");
+        return {};
+    }));
+
+    TRY(database.execute_raw("DROP TABLE IF EXISTS DerpBirdLegacyIndexedDBStores;"));
+    return database.execute_raw("DROP TABLE DerpBirdLegacyIndexedDBDatabases;");
 }
 
 ErrorOr<NonnullOwnPtr<IndexedDBStore>> IndexedDBStore::create(Database::Database& database)
@@ -202,10 +236,12 @@ bool IndexedDBStore::end_write(bool durable)
                 break;
             }
         }
-        TRY(m_database->try_execute_statement(m_statements.set_last_write, {}, UnixDateTime::now().milliseconds_since_epoch(), m_storage_key, database_name));
+        auto timestamp = m_import_last_write.value_or_lazy_evaluated([] { return UnixDateTime::now().milliseconds_since_epoch(); });
+        TRY(m_database->try_execute_statement(m_statements.set_last_write, {}, timestamp, m_storage_key, database_name));
         return {};
     };
-    auto result = durable ? m_database->durable_transaction(move(write)) : m_database->transaction(move(write));
+    // The schema backfill already holds the write transaction.
+    auto result = m_import_last_write.has_value() ? write() : durable ? m_database->durable_transaction(move(write)) : m_database->transaction(move(write));
     if (result.is_error()) {
         warnln("Unable to persist an IndexedDB change: {}", result.error());
         return false;

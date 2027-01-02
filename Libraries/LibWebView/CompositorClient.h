@@ -25,6 +25,7 @@ class WEBVIEW_API CompositorClient final
 public:
     explicit CompositorClient(NonnullOwnPtr<IPC::Transport>);
 
+    bool skipped_video_super_resolution_setup { false };
     Function<void()> on_death;
     Function<void(Optional<Gfx::GpuDeviceIdentity>, Optional<Gfx::DrmRenderNode>)> on_gpu_device_reported;
     Function<void(Compositing::ScreenshotRequestId, Optional<Gfx::ShareableBitmap>)> on_screenshot_taken;

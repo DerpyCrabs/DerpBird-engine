@@ -1678,6 +1678,8 @@ void ViewImplementation::enqueue_input_event(Web::InputEvent event)
 
     auto* key_event = event.get_pointer<Web::KeyEvent>();
     auto* mouse_event = event.get_pointer<Web::MouseEvent>();
+    if (mouse_event && mouse_event->browser_data && Web::input_latency_tracing_enabled())
+        mouse_event->browser_data->timing.hub_received_ns = MonotonicTime::now().nanoseconds();
 
     // https://w3c.github.io/pointerlock/#dfn-default-unlock-gesture
     // The ESC key is the recommended default unlock gesture for user agents with keyboard input. It is recommended that
@@ -1829,6 +1831,8 @@ void ViewImplementation::send_input_event(size_t index)
 {
     auto& pending = m_pending_input_events[index];
     pending.sent = true;
+    if (auto* mouse = pending.event.get_pointer<Web::MouseEvent>(); mouse && mouse->browser_data && Web::input_latency_tracing_enabled())
+        mouse->browser_data->timing.hub_dispatched_ns = MonotonicTime::now().nanoseconds();
     pending.event.visit(
         [&](Web::KeyEvent const& event) {
             // The compositor scrolls for the event when it may, then forwards the event to WebContent behind the scroll
@@ -2049,7 +2053,7 @@ static bool is_history_traversal_key_event(Web::KeyEvent const& event)
     return event.modifiers == modifier || event.modifiers == (modifier | Web::UIEvents::Mod_Keypad);
 }
 
-void ViewImplementation::did_finish_handling_input_event(Badge<WebContentPage>, WebContentPage const& reporting_page, u64 event_id, Web::EventResult event_result, Optional<Web::HTML::CrossProcessId> scrolling_navigable_id)
+void ViewImplementation::did_finish_handling_input_event(Badge<WebContentPage>, WebContentPage const& reporting_page, u64 event_id, Web::EventResult event_result, Optional<Web::HTML::CrossProcessId> scrolling_navigable_id, Web::RendererInputTiming timing)
 {
     // Adjacent events can be handled by different processes, which finish them in no particular order.
     auto index = m_pending_input_events.find_first_index_if([&](auto const& pending) { return Web::input_event_id(pending.event) == event_id; });
@@ -2121,6 +2125,10 @@ void ViewImplementation::did_finish_handling_input_event(Badge<WebContentPage>, 
     if (auto const* mouse_event = event.get_pointer<Web::MouseEvent>()) {
         if (mouse_event->pointer_data.ptr())
             return;
+        if (mouse_event->browser_data.ptr() && Web::input_latency_tracing_enabled()) {
+            mouse_event->browser_data->timing.renderer = timing;
+            mouse_event->browser_data->timing.hub_finished_ns = MonotonicTime::now().nanoseconds();
+        }
         if (on_finish_handling_mouse_event)
             on_finish_handling_mouse_event(*mouse_event, event_result);
 
@@ -4386,6 +4394,11 @@ bool ViewImplementation::needs_beforeunload_check() const
 
 void ViewImplementation::did_change_background_color(Badge<WebContentPage>, Gfx::Color color)
 {
+    // Recording a new display list reports the current canvas color even
+    // when it is unchanged. Compare against the active view, since pages
+    // may alternate in one view and the UI also sets a fallback color.
+    if (m_page_background_color == color)
+        return;
     set_page_background_color(color);
 }
 

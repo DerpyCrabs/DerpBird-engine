@@ -50,6 +50,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     bool force_fontconfig = false;
     bool disable_sandbox = false;
     StringView gpu_device;
+    StringView vsr_mode;
 
     int crash_report_fd = -1;
     StringView stats_log_directory;
@@ -65,11 +66,14 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     args_parser.add_option(force_fontconfig, "Force using fontconfig for font loading", "force-fontconfig");
     args_parser.add_option(disable_sandbox, "Disable process sandboxing", "disable-sandbox");
     args_parser.add_option(gpu_device, "The GPU to paint on, as the presentation identifies it", "gpu-device", 0, "identity");
+    args_parser.add_option(vsr_mode, "Initial video super resolution mode", "video-super-resolution", 0, "mode");
     StringView presentation_render_node;
     args_parser.add_option(presentation_render_node, "The presentation GPU's render node", "presentation-render-node", 0, "major:minor");
     StringView drm_format_modifiers;
     args_parser.add_option(drm_format_modifiers, "The DRM format modifiers the presentation can import from that GPU", "drm-format-modifiers", 0, "hex,...");
     args_parser.parse(arguments);
+    if (!vsr_mode.is_empty())
+        Compositor::set_video_super_resolution_mode(Compositor::parse_video_super_resolution_mode(vsr_mode));
 
     auto stats_log = TRY(Core::StatsLog::create(stats_log_directory, "ladybird-gpu"sv));
 

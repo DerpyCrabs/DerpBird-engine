@@ -194,12 +194,23 @@ void ConsoleActor::handle_message(Message const& message)
 
         if (auto tab = m_tab.strong_ref()) {
             devtools().delegate().evaluate_javascript(tab->description(), *text,
-                async_handler<ConsoleActor>({}, [result_id, input = *text](auto& self, auto result, auto& response) {
-                    // The console holds the objects of its results, so they stay expandable after the debugger resumes.
-                    auto thread = self.m_thread.strong_ref();
-                    auto serialized = thread ? thread->serialize_debugger_value(result, WebView::DebuggerObjectScope::Console) : JsonValue {};
-                    received_console_result(response, move(result_id), move(input), move(serialized));
-                }));
+                [weak_self = make_weak_ptr<ConsoleActor>(), result_id = move(result_id), input = *text](auto result) mutable {
+                    if (result.is_error()) {
+                        dbgln_if(DEVTOOLS_DEBUG, "Error performing async action: {}", result.error());
+                        return;
+                    }
+                    // Exceptions from console input are already emitted on the console stream.
+                    if (result.value().type == WebView::DebuggerValueType::Uninitialized)
+                        return;
+                    if (auto self = weak_self.strong_ref()) {
+                        // The console holds the objects of its results, so they stay expandable after the debugger resumes.
+                        auto thread = self->m_thread.strong_ref();
+                        auto serialized = thread ? thread->serialize_debugger_value(result.release_value(), WebView::DebuggerObjectScope::Console) : JsonValue {};
+                        JsonObject response;
+                        received_console_result(response, move(result_id), move(input), move(serialized));
+                        self->send_message(move(response));
+                    }
+                });
         }
 
         return;

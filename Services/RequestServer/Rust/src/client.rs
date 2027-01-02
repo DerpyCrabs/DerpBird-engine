@@ -319,23 +319,22 @@ impl Client {
             .collect()
     }
 
-    pub fn count_other_stalled_pre_header_on_connection(
+    pub fn has_other_stalled_pre_header_on_connection(
         &self,
         conn_id: i64,
         exclude_request_id: u64,
         threshold: std::time::Duration,
         now: std::time::Instant,
-    ) -> usize {
+    ) -> bool {
         self.requests
             .borrow()
             .iter()
             .filter(|&(&id, _)| id != exclude_request_id)
-            .filter(|(_, req)| {
+            .any(|(_, req)| {
                 req.try_borrow()
                     .ok()
                     .is_some_and(|r| r.is_stalled_pre_header_on_connection(conn_id, threshold, now))
             })
-            .count()
     }
 
     /// Disconnects a client that sent something a well-behaved client never would.

@@ -1,8 +1,8 @@
 #pragma once
 
 #include "DerpBirdSecretStore.h"
+#include <AK/Random.h>
 #include <LibWebView/WebUI/DerpBirdCredentialStore.h>
-#include <QUuid>
 
 namespace Ladybird {
 
@@ -88,8 +88,7 @@ private:
     }
     static ErrorOr<String> new_id()
     {
-        auto bytes = QUuid::createUuid().toString(QUuid::WithoutBraces).toUtf8();
-        return String::from_utf8(StringView(bytes.constData(), bytes.size()));
+        return AK::generate_random_uuid();
     }
     void retire_preparation(String const& secret_id)
     {

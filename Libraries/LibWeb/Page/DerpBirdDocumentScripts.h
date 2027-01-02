@@ -126,7 +126,10 @@ public:
                     return Error::from_string_literal("Context-menu script is unavailable");
                 if (entry.previous_invocations.size() >= 31)
                     return Error::from_string_literal("Reload the page before running more script instances");
-                if (entry.world) entry.previous_invocations.append(move(entry.world));
+                if (entry.world) {
+                    if (entry.request_rules) entry.request_rules->on_event = nullptr;
+                    entry.previous_invocations.append(move(entry.world));
+                }
             } else if (entry.status != Status::Pending) continue;
             // Mark before invoking script so exceptions or reentrant events can
             // never cause an automatic retry with duplicate DOM side effects.
@@ -143,7 +146,30 @@ public:
             Utf16StringBuilder source;
             // Keep API bindings in a per-script closure even in the shared page
             // realm. Construct JSON data as a literal, never via page JSON.parse.
-            source.append_ascii("(function(GM_info,GM){GM.info=GM_info;"sv);
+            bool has_resource_grant = !entry.page_world && (entry.grants.contains_slow("GM_getResourceText"sv)
+                || entry.grants.contains_slow("GM_getResourceURL"sv) || entry.grants.contains_slow("GM.getResourceText"sv)
+                || entry.grants.contains_slow("GM.getResourceUrl"sv) || entry.grants.contains_slow("GM.getResourceURL"sv));
+            bool needs_entries = !entry.page_world && (entry.grants.contains_slow("GM_addElement"sv) || entry.grants.contains_slow("GM.addElement"sv)
+                || entry.grants.contains_slow("GM.xmlHttpRequest"sv) || entry.grants.contains_slow("GM_xmlhttpRequest"sv));
+            bool needs_json = !entry.page_world && (has_resource_grant
+                || entry.grants.contains_slow("GM.registerMenuCommand"sv) || entry.grants.contains_slow("GM_registerMenuCommand"sv)
+                || entry.grants.contains_slow("GM.unregisterMenuCommand"sv) || entry.grants.contains_slow("GM_unregisterMenuCommand"sv)
+                || entry.grants.contains_slow("GM.cookie"sv) || entry.grants.contains_slow("GM_cookie"sv)
+                || entry.grants.contains_slow("GM.notification"sv) || entry.grants.contains_slow("GM_notification"sv)
+                || entry.grants.contains_slow("GM.download"sv) || entry.grants.contains_slow("GM_download"sv)
+                || entry.grants.contains_slow("GM_webRequest"sv)
+                || entry.grants.contains_slow("GM.audio"sv) || entry.grants.contains_slow("GM_audio"sv)
+                || entry.grants.contains_slow("GM.openInTab"sv) || entry.grants.contains_slow("GM_openInTab"sv)
+                || entry.grants.contains_slow("GM.xmlHttpRequest"sv) || entry.grants.contains_slow("GM_xmlhttpRequest"sv));
+            bool needs_promise = !entry.page_world && (entry.grants.contains_slow("GM.audio"sv) || entry.grants.contains_slow("GM_audio"sv));
+            if (entry.raw_with_grants) {
+                source.append_ascii("__derpbirdCall(function(GM_info,GM){const _defineProperty=Object.defineProperty;_defineProperty(GM,'info',{__proto__:null,value:GM_info,writable:true,enumerable:true,configurable:true});"sv);
+            } else {
+                source.append_ascii("(function(GM_info,GM){GM.info=GM_info;"sv);
+            }
+            if (needs_entries) source.append_ascii("const _entries=Object.entries;"sv);
+            if (needs_json) source.append_ascii("const _jsonParse=JSON.parse,_jsonStringify=JSON.stringify;"sv);
+            if (needs_promise) source.append_ascii("const _Promise=Promise;"sv);
             if (!entry.page_world)
                 source.append_ascii("const scriptIsActive=__derpbirdIsActive;"sv);
             if (entry.raw_with_grants && (entry.grants.contains_slow("window.close"sv) || entry.grants.contains_slow("window.focus"sv))) {
@@ -177,7 +203,7 @@ public:
                         try {
                             if (typeof parent === 'string') { attributes=tag; tag=parent; parent=null; }
                             const element=document.createElement(String(tag));
-                            for (const [key,value] of Object.entries(attributes || {})) {
+                            for (const [key,value] of _entries(attributes || {})) {
                                 __derpbirdConfigureElement(element,key,String(value));
                             }
                             const attach=()=>{
@@ -212,7 +238,7 @@ public:
                         menuWatching=true;
                         try {
                             while(menuCallbacks.size) {
-                                for(const data of JSON.parse(await menuWait('1'))) {
+                                for(const data of _jsonParse(await menuWait('1'))) {
                                     const entry=menuCallbacks.get(data.id);if(!entry)continue;
                                     const event=data.keyboard ? new KeyboardEvent('keydown',data) : new MouseEvent('click',data);
                                     try{entry.callback(event);}catch(error){console.error(error);}
@@ -227,7 +253,7 @@ public:
                         const id=existing&&menuCallbacks.has(existing)?existing:String(nextMenuId++);
                         const previous=menuCallbacks.get(id),entry={callback};menuCallbacks.set(id,entry);
                         const config={name:String(name),title:String(options.title??''),accessKey:String(options.accessKey??''),autoClose:options.autoClose!==false,clickedFrame:!!options.clickedFrame};
-                        const ready=register(JSON.stringify(config),id).then(()=>{void watchMenu().catch(error=>console.error(error));return Number(id);},error=>{
+                        const ready=register(_jsonStringify(config),id).then(()=>{void watchMenu().catch(error=>console.error(error));return Number(id);},error=>{
                             if(menuCallbacks.get(id)===entry){if(previous)menuCallbacks.set(id,previous);else menuCallbacks.delete(id);}throw error;
                         });
                         if(legacy){void ready.catch(error=>console.error(error));return Number(id);}return ready;
@@ -256,7 +282,7 @@ public:
                         for(const operation of ['list','set','delete'])api[operation]=(details={},callback)=>{
                             if(!details||typeof details!=='object')throw new TypeError('Expected cookie details');
                             if(callback!==undefined&&typeof callback!=='function')throw new TypeError('Expected cookie callback');
-                            const ready=send(operation,JSON.stringify(details)).then(JSON.parse).then(value=>operation==='list'?value:undefined);
+                            const ready=send(operation,_jsonStringify(details)).then(_jsonParse).then(value=>operation==='list'?value:undefined);
                             if(callback){void ready.then(value=>operation==='list'?callback(value,null):callback(),error=>operation==='list'?callback([],String(error)):callback(String(error)));return;}
                             return ready;
                         };
@@ -276,9 +302,9 @@ public:
                         if(typeof input==='object'&&typeof title==='function')details.ondone=title;
                         const config={text:String(details.text??''),title:String(details.title??''),tag:String(details.tag??''),
                             silent:!!details.silent,timeout:Number(details.timeout??0),highlight:!!details.highlight,image:details.image?new URL(String(details.image),document.baseURI).href:'',url:details.url?new URL(String(details.url),document.baseURI).href:''};
-                        const id=String(nextNotificationId++),ready=start(JSON.stringify(config),id);
+                        const id=String(nextNotificationId++),ready=start(_jsonStringify(config),id);
                         const call=(name,arg)=>{if(typeof details[name]==='function'){try{details[name].call(details,arg);}catch(error){console.error(error);}}};
-                        const finished=ready.then(async()=>{let clicked=false;for(;;){const state=JSON.parse(await notifyWait(id));
+                        const finished=ready.then(async()=>{let clicked=false;for(;;){const state=_jsonParse(await notifyWait(id));
                             if(state.clicked){clicked=true;const event=new Event('click',{cancelable:true});call('onclick',event);if(state.needsAction)await notifyActivate(id,!event.defaultPrevented);}
                             if(state.done){call('ondone',clicked);if(state.failed)console.error('Desktop notification could not be shown');return clicked;}
                         }});
@@ -307,7 +333,7 @@ public:
                         const ready=(async()=>{
                             if(!blob&&config.url.startsWith('blob:'))blob=await (await fetch(config.url)).blob();
                             if(blob){config.blobSize=blob.size;config.url=document.URL;}
-                            await start(JSON.stringify(config),id);
+                            await start(_jsonStringify(config),id);
                         })();
                         // Share one cancellation between the public handle,
                         // timeout, and producer failure paths. A terminal watch
@@ -320,11 +346,11 @@ public:
                             if(aborted)await cancel();
                             if(blob&&!aborted){
                                 let initial;
-                                do { initial=JSON.parse(await downloadWatch(id)); } while(initial.status==='waiting');
+                                do { initial=_jsonParse(await downloadWatch(id)); } while(initial.status==='waiting');
                                 if(initial.status==='failed'||initial.status==='canceled')throw Object.assign(new Error(initial.message||initial.status),{error:'not_succeeded',details:initial});
                                 const waitForProducer=async()=>{
                                     while(!aborted){
-                                        const state=JSON.parse(await downloadWatch(id));
+                                        const state=_jsonParse(await downloadWatch(id));
                                         if(state.status==='failed'||state.status==='canceled')throw new Error(state.message||state.status);
                                         if(state.status!=='paused'&&state.status!=='waiting')return;
                                     }
@@ -340,7 +366,7 @@ public:
                                 } catch(error){await cancel();throw error;}
                             }
                             for(;;){
-                                const state=JSON.parse(await downloadWatch(id));
+                                const state=_jsonParse(await downloadWatch(id));
                                 if(state.status==='completed'){notify('onload',state);return state;}
                                 if(state.status==='failed'||state.status==='canceled')throw Object.assign(new Error(state.message||state.status),{error:'not_succeeded',details:state});
                                 notify('onprogress',state);
@@ -355,13 +381,13 @@ public:
                 if (entry.grants.contains_slow("GM_download"sv)) source.append_ascii("const GM_download=(input,name)=>downloadFile(input,name,downloadLegacy,true);"sv);
             }
             if (!entry.page_world && entry.grants.contains_slow("GM_webRequest"sv))
-                source.append_ascii("const GM_webRequest=(rules,listener)=>{ if(listener!==undefined&&typeof listener!=='function')throw new TypeError('Expected webRequest listener'); __derpbirdWebRequest(JSON.stringify(rules), listener===undefined?undefined:text=>{const event=JSON.parse(text);const {info,message,...details}=event;listener(info,message,details);}); };"sv);
+                source.append_ascii("const GM_webRequest=(rules,listener)=>{ if(listener!==undefined&&typeof listener!=='function')throw new TypeError('Expected webRequest listener'); __derpbirdWebRequest(_jsonStringify(rules), listener===undefined?undefined:text=>{const event=_jsonParse(text);const {info,message,...details}=event;listener(info,message,details);}); };"sv);
             if (!entry.page_world && (entry.grants.contains_slow("GM.audio"sv) || entry.grants.contains_slow("GM_audio"sv))) {
                 source.append_ascii(R"JS(
                     function createAudioAPI(send) {
                         const listeners = new Set(), pending = new Map();
                         let running = false, previous;
-                        const request = (action, value = {}) => send(action, JSON.stringify(value)).then(JSON.parse);
+                        const request = (action, value = {}) => send(action, _jsonStringify(value)).then(_jsonParse);
                         const callbackResult = (promise, callback, state = false) => {
                             if (typeof callback !== 'function') return promise;
                             void promise.then(value => state ? callback(value) : callback(),
@@ -372,7 +398,7 @@ public:
                             running = true;
                             try {
                                 while (listeners.size) {
-                                    const text = JSON.stringify(previous);
+                                    const text = _jsonStringify(previous);
                                     const next = await request('watch', {previous: text});
                                     const change = {};
                                     if (next.isMuted !== previous.isMuted || next.muteReason !== previous.muteReason)
@@ -389,7 +415,7 @@ public:
                         }
                         return Object.freeze({
                             setMute(details, callback) {
-                                const promise = Promise.resolve().then(() => {
+                                const promise = _Promise.resolve().then(() => {
                                     if (!details || typeof details.isMuted !== 'boolean') throw new TypeError('Expected isMuted boolean');
                                     return request('set', {isMuted: details.isMuted});
                                 }).then(() => undefined);
@@ -397,7 +423,7 @@ public:
                             },
                             getState(callback) { return callbackResult(request('get'), callback, true); },
                             addStateChangeListener(listener, callback) {
-                                const promise = Promise.resolve().then(async () => {
+                                const promise = _Promise.resolve().then(async () => {
                                     if (typeof listener !== 'function') throw new TypeError('Expected audio listener');
                                     if (listeners.has(listener)) return;
                                     if (!pending.has(listener) && listeners.size + pending.size >= 64) throw new Error('Too many audio listeners');
@@ -417,7 +443,7 @@ public:
                             removeStateChangeListener(listener, callback) {
                                 pending.delete(listener);
                                 listeners.delete(listener);
-                                const promise = (listeners.size ? Promise.resolve() : request('cancel')).then(() => undefined);
+                                const promise = (listeners.size ? _Promise.resolve() : request('cancel')).then(() => undefined);
                                 return callbackResult(promise, callback);
                             }
                         });
@@ -443,7 +469,7 @@ public:
                         const id=String(nextTabId++);
                         let closed=false;
                         const handle={close(){void ready.then(()=>tabClose(id)).catch(error=>console.error(error));},onclose:null,get closed(){return closed;}};
-                        const ready=open(JSON.stringify(config),id);
+                        const ready=open(_jsonStringify(config),id);
                         const watch=async()=>{
                             while(!closed) {
                                 if(await tabWatch(id)==='closed') {
@@ -501,8 +527,8 @@ public:
                 if (entry.grants.contains_slow("GM.addStyle"sv))
                     source.append_ascii("GM.addStyle=async (css)=>addStyle(css);"sv);
             }
-            if (!entry.page_world) {
-                source.append_ascii("const resources = JSON.parse("sv);
+            if (has_resource_grant) {
+                source.append_ascii("const resources = _jsonParse("sv);
                 auto resource_json = Utf16String::from_utf8(JsonValue { entry.resources.serialized() }.serialized());
                 source.append(resource_json.utf16_view());
                 source.append_ascii(R"JS();
@@ -524,6 +550,11 @@ public:
                     const networkSync=typeof __derpbirdNetworkSync === 'function' ? __derpbirdNetworkSync : undefined;
                     delete GM.__network; delete GM.__networkLegacy; delete GM.__networkAbort; delete GM.__networkRead;
                     let nextNetworkId = 1;
+                    const decodeBinary = str => {
+                        const len = str.length, out = new Uint8Array(len);
+                        for (let i = 0; i < len; i++) out[i] = str.charCodeAt(i) & 255;
+                        return out;
+                    };
                     function networkRequest(details, nativeRequest, legacy) {
                         if (!details || typeof details !== 'object') throw new TypeError('Expected request details');
                         if(details.synchronous&&details.responseType==='stream')throw new TypeError('A response stream requires an asynchronous request');
@@ -532,7 +563,7 @@ public:
                         const type = details.responseType || 'text';
                         if (!['text','json','arraybuffer','blob','document','stream'].includes(type)) throw new TypeError('Unsupported responseType');
                         const context = details.context;
-                        const headers = Object.fromEntries(Object.entries(details.headers || {}).map(([key,value])=>[key,String(value)]));
+                        const headers = Object.fromEntries(_entries(details.headers || {}).map(([key,value])=>[key,String(value)]));
                         const options = {url: new URL(String(details.url), document.baseURI).href, method: String(details.method || 'GET'), headers,
                             anonymous: !!details.anonymous, stream: type==='stream', timeout: Math.max(0,Math.floor(Number(details.timeout)||0))};
                         let aborted = false, settled = false;
@@ -552,8 +583,8 @@ public:
                                 const response=new ReadableStream({
                                     async pull(controller){
                                         try{
-                                            const chunk=JSON.parse(await networkRead(id));
-                                            const bytes=Uint8Array.from(atob(chunk.body||''),c=>c.charCodeAt(0));
+                                            const chunk=_jsonParse(await networkRead(id));
+                                            const bytes=decodeBinary(atob(chunk.body||''));
                                             loaded+=bytes.length;result.loaded=loaded;result.readyState=3;
                                             if(bytes.length){controller.enqueue(bytes);callback('progress',result);}
                                             if(chunk.event==='data')return;
@@ -572,7 +603,7 @@ public:
                                 return result;
                             }
                             const binary = atob(raw.body || '');
-                            const bytes = Uint8Array.from(binary,c=>c.charCodeAt(0));
+                            const bytes = decodeBinary(binary);
                             const mime = String(details.overrideMimeType || (/^content-type:\s*([^\r\n]+)/im.exec(raw.responseHeaders)?.[1]) || 'text/plain');
                             const charset = /charset\s*=\s*["']?([^;\s"']+)/i.exec(mime)?.[1] || 'utf-8';
                             let text;
@@ -580,7 +611,7 @@ public:
                             let response = text;
                             if (type === 'arraybuffer') response=bytes.buffer;
                             if (type === 'blob') response=new Blob([bytes],{type:mime.split(';')[0]});
-                            if (type === 'json') { try { response=JSON.parse(text); } catch { response=null; } }
+                            if (type === 'json') { try { response=_jsonParse(text); } catch { response=null; } }
                             if (type === 'document') response=new DOMParser().parseFromString(text,/xml/i.test(mime)?'application/xml':'text/html');
                             const result = {status:raw.status,statusText:raw.statusText,finalUrl:raw.finalUrl,responseHeaders:raw.responseHeaders,
                                 readyState:4,response,responseText:text,responseXML:type==='document'?response:null,context,lengthComputable:true,loaded:bytes.length,total:bytes.length};
@@ -596,13 +627,13 @@ public:
                             if(data instanceof Blob||data instanceof FormData)throw new TypeError('Synchronous uploads require text or bytes');
                             if(data!=null){
                                 if(data instanceof URLSearchParams&&!Object.keys(headers).some(k=>k.toLowerCase()==='content-type'))headers['Content-Type']='application/x-www-form-urlencoded;charset=UTF-8';
-                                const bytes=data instanceof ArrayBuffer?new Uint8Array(data):ArrayBuffer.isView(data)?new Uint8Array(data.buffer,data.byteOffset,data.byteLength):details.binary?Uint8Array.from(String(data),c=>c.charCodeAt(0)&255):new TextEncoder().encode(String(data));
+                                const bytes=data instanceof ArrayBuffer?new Uint8Array(data):ArrayBuffer.isView(data)?new Uint8Array(data.buffer,data.byteOffset,data.byteLength):details.binary?decodeBinary(String(data)):new TextEncoder().encode(String(data));
                                 if(bytes.length>700000)throw new RangeError('Userscript upload exceeds limit');
                                 let binary='';for(let i=0;i<bytes.length;i+=8192)binary+=String.fromCharCode(...bytes.subarray(i,i+8192));
                                 options.body=btoa(binary);
                             }
                             callback('loadstart',{readyState:1,context});
-                            try{return deliver(JSON.parse(networkSync(JSON.stringify(options),id)));}
+                            try{return deliver(_jsonParse(networkSync(_jsonStringify(options),id)));}
                             catch(error){if(!error?.reported){const result={error,context,readyState:4,status:0};callback('error',result);callback('loadend',result);}throw error;}
                         }
                         const promise = (async () => {
@@ -627,7 +658,7 @@ public:
                                 } else {
                                     if (data instanceof URLSearchParams && !Object.keys(headers).some(k=>k.toLowerCase()==='content-type')) headers['Content-Type']='application/x-www-form-urlencoded;charset=UTF-8';
                                     const text = String(data);
-                                    bytes = details.binary ? Uint8Array.from(text,c=>c.charCodeAt(0)&255) : new TextEncoder().encode(text);
+                                    bytes = details.binary ? decodeBinary(text) : new TextEncoder().encode(text);
                                 }
                                 if (bytes.length > 700000) throw new RangeError('Userscript upload exceeds limit');
                                 let binary = '';
@@ -636,7 +667,7 @@ public:
                             }
                             if (aborted) return {event:'abort',status:0,statusText:'',responseHeaders:'',finalUrl:options.url,body:''};
                             if(type!=='stream')callback('loadstart',{readyState:1,context});
-                            return JSON.parse(await nativeRequest(JSON.stringify(options),id));
+                            return _jsonParse(await nativeRequest(_jsonStringify(options),id));
                         })().then(deliver).catch(error => {
                             settled=true;
                             if (!error?.reported) { const result={error,context,readyState:4,status:0}; callback('error',result); callback('loadend',result); }
@@ -650,12 +681,20 @@ public:
                 if (entry.grants.contains_slow("GM.xmlHttpRequest"sv)) source.append_ascii("GM.xmlHttpRequest=details=>networkRequest(details,networkModern,false);"sv);
                 if (entry.grants.contains_slow("GM_xmlhttpRequest"sv)) source.append_ascii("const GM_xmlhttpRequest=details=>networkRequest(details,networkLegacy,true);"sv);
             }
-            source.append_ascii("return (function(GM_info,GM){\n"sv);
-            source.append(entry.source.utf16_view());
-            source.append_ascii("\n}).call(this,GM_info,GM);}).call(this,"sv);
             auto info_source = Utf16String::from_utf8(JsonValue { entry.info }.serialized());
-            source.append(info_source.utf16_view());
-            source.append_ascii(entry.page_world ? ",{});"sv : entry.raw_with_grants ? ",__derpbirdGM);"sv : ",globalThis.GM ?? {});"sv);
+            if (entry.raw_with_grants) {
+                source.append_ascii("return __derpbirdCall(function(GM_info,GM){\n"sv);
+                source.append(entry.source.utf16_view());
+                source.append_ascii("\n},this,GM_info,GM);},this,"sv);
+                source.append(info_source.utf16_view());
+                source.append_ascii(",__derpbirdGM)"sv);
+            } else {
+                source.append_ascii("return (function(GM_info,GM){\n"sv);
+                source.append(entry.source.utf16_view());
+                source.append_ascii("\n}).call(this,GM_info,GM);}).call(this,"sv);
+                source.append(info_source.utf16_view());
+                source.append_ascii(entry.page_world ? ",{});"sv : ",globalThis.GM ?? {});"sv);
+            }
             bool succeeded = false;
             if (entry.page_world) {
                 auto result = run_derpbird_page_script(*m_document, entry.id.bytes_as_string_view(), source.view());
@@ -663,7 +702,7 @@ public:
                     warnln("Userscript {} could not run in page: {}", entry.id, result.error());
                 succeeded = !result.is_error() && result.value();
             } else {
-                auto world = DerpBirdScriptWorld::create(*m_document);
+                auto world = DerpBirdScriptWorld::create(*m_document, entry.raw_with_grants);
                 if (!world.is_error()) {
                     entry.world = world.release_value();
                     entry.world->install_element_insertion(entry.grants, entry.raw_with_grants);
@@ -787,6 +826,7 @@ private:
     {
         for (auto& entry : m_entries) {
             if (entry.status == Status::Cancelled) {
+                entry.request_rules = nullptr;
                 entry.world = nullptr;
                 entry.previous_invocations.clear();
             }
@@ -795,6 +835,7 @@ private:
     void release_closed_worlds()
     {
         for (auto& entry : m_entries) {
+            entry.request_rules = nullptr;
             entry.world = nullptr;
             entry.previous_invocations.clear();
             entry.source = {};

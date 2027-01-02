@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <AK/Badge.h>
 #include <AK/Function.h>
 #include <AK/HashMap.h>
 #include <AK/String.h>
@@ -19,6 +20,8 @@
 #include <LibWebView/Forward.h>
 
 namespace WebView {
+
+class StorageAreaRegistry;
 
 using StorageEndpointType = Web::StorageAPI::StorageEndpointType;
 
@@ -94,12 +97,14 @@ public:
     void mark_accessed(StorageEndpointType storage_endpoint, String const& storage_key);
     u64 usage(String const& storage_key);
     ErrorOr<u64> bottle_usage(StorageEndpointType storage_endpoint, String const& storage_key);
+    Optional<i64> data_version(Badge<StorageAreaRegistry>) const;
     Requests::CacheSizes estimate_storage_size_accessed_since(UnixDateTime since) const;
 
     void clone_from(StorageJar const&);
 
 private:
     struct Statements {
+        Database::StatementID data_version { 0 };
         Database::StatementID get_item { 0 };
         Database::StatementID set_item { 0 };
         Database::StatementID delete_item { 0 };
@@ -153,7 +158,7 @@ private:
     struct PersistedStorage {
         ErrorOr<Optional<Utf16String>> get_item(StorageLocation const& key);
         ErrorOr<Vector<StorageItem>> get_items(StorageEndpointType storage_endpoint, String const& storage_key);
-        StorageSetResult set_item(StorageLocation const& key, Utf16String const& value);
+        StorageSetResult set_item(StorageLocation const& key, Utf16String const& value, Optional<u64> usage_excluding_key);
         ErrorOr<void> delete_item(StorageLocation const& key);
         // Returns the bottles that lost at least one item.
         ErrorOr<Vector<StorageBottleLocation>> delete_items_accessed_since(UnixDateTime);

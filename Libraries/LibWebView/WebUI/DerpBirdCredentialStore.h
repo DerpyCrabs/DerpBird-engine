@@ -154,7 +154,7 @@ public:
         if (entry.origin.bytes().size() > 2048 || entry.username.bytes().size() > 1024)
             return Error::from_string_literal("Credential metadata exceeds limit");
         auto url = URL::Parser::basic_parse(entry.origin);
-        if (!url.has_value() || TRY(origin_for(*url)) != entry.origin || entry.username.bytes().size() > 1024 || expected_revision < 0)
+        if (!url.has_value() || TRY(origin_for(*url)) != entry.origin || expected_revision < 0)
             return Error::from_string_literal("Invalid credential metadata");
         i64 revision = 0;
         TRY(m_db->transaction([&]() -> ErrorOr<void> {

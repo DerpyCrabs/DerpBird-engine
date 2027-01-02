@@ -71,7 +71,8 @@ pub const REVALIDATION_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a fetch may stall before response headers arrive on an idle connection before retrying on a fresh connection.
 pub const FETCH_PRE_HEADER_STALL_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long a fixed-length fetch may stall mid-body before failing and closing the stalled connection.
-pub const FETCH_BODY_STALL_TIMEOUT: Duration = Duration::from_secs(20);
+/// Keep a generous finite bound so slow fixed-length responses finish while hung streams still release resources.
+pub const FETCH_BODY_STALL_TIMEOUT: Duration = Duration::from_secs(180);
 const TCP_KEEPIDLE_IN_SECONDS: c_long = 30;
 const TCP_KEEPINTVL_IN_SECONDS: c_long = 10;
 const TCP_KEEPCNT: c_long = 3;
@@ -554,6 +555,7 @@ pub struct Request {
 
     suppress_response_cookies: bool,
     query_response_policy: u8,
+    streaming_response: bool,
     canonical_host_names: String,
     imported_policy_ip_addresses: String,
     cache_canonical_policy_done: bool,
@@ -629,6 +631,7 @@ pub struct FetchParameters {
     pub authentication_entry_id: Option<u64>,
     pub suppress_response_cookies: bool,
     pub query_response_policy: u8,
+    pub streaming_response: bool,
 }
 
 /// Where a webRequest listener redirects a request to: a URL, or a data: URL, whose MIME type and body answer the
@@ -1277,6 +1280,7 @@ impl Request {
                 was_answered_with_supplied_credentials: false,
                 suppress_response_cookies: parameters.suppress_response_cookies,
                 query_response_policy: parameters.query_response_policy,
+                streaming_response: parameters.streaming_response,
                 canonical_host_names: String::new(),
                 imported_policy_ip_addresses: String::new(),
                 cache_canonical_policy_done: false,
@@ -1360,6 +1364,7 @@ impl Request {
             authentication_entry_id: None,
             suppress_response_cookies: false,
             query_response_policy: 0,
+            streaming_response: false,
         };
         let request = Self::new(server, client, RequestType::Imported, parameters);
         {
@@ -1709,6 +1714,7 @@ impl Request {
             authentication_entry_id: None,
             suppress_response_cookies: false,
             query_response_policy: 0,
+            streaming_response: false,
         };
         let request = Self::new(server, client, RequestType::Connect, parameters);
         {
@@ -1788,44 +1794,24 @@ impl Request {
         })
     }
 
-    fn is_static_asset_request(&self) -> bool {
-        if let Some(dest) = self.request_headers.get(b"Sec-Fetch-Dest") {
-            let dest = dest.to_ascii_lowercase();
-            if matches!(
+    fn is_subresource_or_document(&self) -> bool {
+        // A URL extension or Accept header doesn't distinguish fetch() from a
+        // subresource. A single slow API response must never be replayed for it.
+        self.request_headers.get(b"Sec-Fetch-Dest").is_some_and(|dest| {
+            matches!(
                 dest.as_slice(),
-                b"image" | b"style" | b"script" | b"font" | b"audio" | b"video" | b"track" | b"manifest"
-            ) {
-                return true;
-            }
-        }
-        if let Some(accept) = self.request_headers.get(b"Accept") {
-            let accept = accept.to_ascii_lowercase();
-            if accept.starts_with(b"image/") || accept.starts_with(b"text/css") {
-                return true;
-            }
-        }
-        let path = self.url.serialize_path().to_ascii_lowercase();
-        [
-            ".jpg", ".jpeg", ".png", ".gif", ".webp", ".avif", ".svg", ".ico", ".css", ".js", ".mjs", ".woff",
-            ".woff2", ".ttf", ".otf", ".mp4", ".webm", ".m3u8", ".ts",
-        ]
-        .iter()
-        .any(|ext| path.ends_with(ext))
-    }
-
-    fn is_document_request(&self) -> bool {
-        if let Some(dest) = self.request_headers.get(b"Sec-Fetch-Dest") {
-            let dest = dest.to_ascii_lowercase();
-            if matches!(dest.as_slice(), b"document" | b"iframe") {
-                return true;
-            }
-        }
-        if let Some(accept) = self.request_headers.get(b"Accept")
-            && accept.to_ascii_lowercase().starts_with(b"text/html")
-        {
-            return true;
-        }
-        false
+                b"image"
+                    | b"style"
+                    | b"script"
+                    | b"font"
+                    | b"audio"
+                    | b"video"
+                    | b"track"
+                    | b"manifest"
+                    | b"document"
+                    | b"iframe"
+            )
+        })
     }
 
     fn parse_expected_content_length(&self, status_code: u32) -> Option<u64> {
@@ -1945,7 +1931,11 @@ impl Request {
             return;
         }
         let pre_header_timeout = self.server.options.fetch_pre_header_stall_timeout;
-        let body_timeout = self.server.options.fetch_body_stall_timeout;
+        let mut body_timeout = self.server.options.fetch_body_stall_timeout;
+        // Preserve the userscript streaming deadline independently of ordinary fetches.
+        if self.streaming_response && !(pre_header_timeout.is_zero() && body_timeout.is_zero()) {
+            body_timeout = body_timeout.max(Duration::from_secs(60));
+        }
         if pre_header_timeout.is_zero() && body_timeout.is_zero() {
             return;
         }
@@ -1982,12 +1972,11 @@ impl Request {
         }));
     }
 
-    fn evaluate_stall_watchdog(
-        &mut self,
-        pre_header_timeout: Duration,
-        body_timeout: Duration,
-    ) -> StallWatchdogAction {
-        if self.kind != RequestType::Fetch || self.state != State::Fetch || self.easy.is_none() || !self.easy_is_in_multi
+    fn evaluate_stall_watchdog(&mut self, pre_header_timeout: Duration, body_timeout: Duration) -> StallWatchdogAction {
+        if self.kind != RequestType::Fetch
+            || self.state != State::Fetch
+            || self.easy.is_none()
+            || !self.easy_is_in_multi
         {
             return StallWatchdogAction::Stop;
         }
@@ -2007,7 +1996,11 @@ impl Request {
         }
 
         if !self.response_headers_complete {
-            if pre_header_timeout.is_zero() || !self.is_safe_retry_method() || self.accepts_event_stream() {
+            if pre_header_timeout.is_zero()
+                || self.retried_after_stall
+                || !self.is_safe_retry_method()
+                || self.accepts_event_stream()
+            {
                 if body_timeout.is_zero() {
                     return StallWatchdogAction::Stop;
                 }
@@ -2024,25 +2017,36 @@ impl Request {
                 };
                 return StallWatchdogAction::Sleep(sleep);
             }
-            let conn_id = self.current_conn_id();
-            if let Some(id) = conn_id
-                && let Some(conn_activity) = self.client.connection_last_activity(id)
-            {
-                let conn_elapsed = now.duration_since(conn_activity);
-                if conn_elapsed < pre_header_timeout {
-                    return StallWatchdogAction::Sleep(pre_header_timeout - conn_elapsed);
+            // Only recover a pooled connection already known to have spoken H2.
+            // A fresh or HTTP/1.x connection can quite legitimately be waiting
+            // for its first byte, even when the response is a script or document.
+            let pooled = self
+                .easy
+                .as_ref()
+                .is_some_and(|easy| self.multi.is_http2_connection(easy));
+            if pooled && let Some(id) = self.current_conn_id() {
+                if let Some(activity) = self.client.connection_last_activity(id) {
+                    let idle = now.duration_since(activity);
+                    if idle < pre_header_timeout {
+                        return StallWatchdogAction::Sleep(pre_header_timeout - idle);
+                    }
+                }
+                if self.is_subresource_or_document()
+                    || self.client.has_other_stalled_pre_header_on_connection(
+                        id,
+                        self.request_id,
+                        pre_header_timeout,
+                        now,
+                    )
+                {
+                    return StallWatchdogAction::PreHeaderStall(Some(id));
                 }
             }
-            let multi_stream_stall = conn_id.is_some_and(|id| {
-                self.client
-                    .count_other_stalled_pre_header_on_connection(id, self.request_id, pre_header_timeout, now)
-                    >= 1
-            });
-            if self.is_static_asset_request() || self.is_document_request() || multi_stream_stall {
-                return StallWatchdogAction::PreHeaderStall(conn_id);
+            if !pooled && body_timeout.is_zero() {
+                return StallWatchdogAction::Stop;
             }
-            // Re-check periodically in case a second stream later stalls on the same dead connection or headers arrive.
-            return StallWatchdogAction::Sleep(pre_header_timeout.min(Duration::from_secs(2)));
+            // A second stream could later stall on the same connection.
+            return StallWatchdogAction::Sleep(pre_header_timeout.min(Duration::from_secs(10)));
         }
 
         if body_timeout.is_zero() || self.expected_content_length.is_none() {
@@ -2057,7 +2061,7 @@ impl Request {
     }
 
     fn handle_pre_header_stall(request_rc: &RequestRef, conn_id: Option<i64>) {
-        let (client, request_id, already_retried, url_display) = {
+        let (client, request_id, url_display) = {
             let request = request_rc.borrow();
             if request.state != State::Fetch || request.response_headers_complete || request.easy.is_none() {
                 return;
@@ -2065,7 +2069,6 @@ impl Request {
             (
                 request.client.clone(),
                 request.request_id,
-                request.retried_after_stall,
                 request.url.as_str().to_owned(),
             )
         };
@@ -2085,18 +2088,6 @@ impl Request {
                     any_handle_remains_on_conn = true;
                 }
             }
-        }
-
-        if already_retried {
-            ak::warnln!(
-                "Request: Stalled before headers again on conn {:?}; timing out: {url_display}",
-                conn_id
-            );
-            let mut request = request_rc.borrow_mut();
-            request.forbid_connection_reuse();
-            request.free_curl_structs();
-            request.fail_with(Requests_NetworkError::TimeoutReached);
-            return;
         }
 
         ak::warnln!(
@@ -3335,6 +3326,7 @@ impl Request {
                 authentication_entry_id: self.authentication_entry_id,
                 suppress_response_cookies: self.suppress_response_cookies,
                 query_response_policy: self.query_response_policy,
+                streaming_response: self.streaming_response,
             },
             (self.query_response_policy != 0).then_some(self.request_id),
         );

@@ -79,8 +79,11 @@ void run_devtools_console_input(DOM::Document& document, StringView source)
 
     // FIXME: Add parse error printouts back once ClassicScript can report parse errors.
     WebView::DebuggerValue result;
-    if (web_html_devtools_console_run_input(*console, script, result))
-        document.page().client().did_execute_js_console_input(result);
+    // Exceptions are already reported through the console message stream.
+    // Finish this request even when there is no value to display.
+    if (!web_html_devtools_console_run_input(*console, script, result))
+        result.type = WebView::DebuggerValueType::Uninitialized;
+    document.page().client().did_execute_js_console_input(result);
 }
 
 bool devtools_console_has_object(DOM::Document& document, u64 object_id)

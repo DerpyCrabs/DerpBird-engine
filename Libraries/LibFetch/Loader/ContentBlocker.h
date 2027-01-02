@@ -15,6 +15,7 @@
 #include <AK/Utf16FlyString.h>
 #include <AK/Utf16String.h>
 #include <AK/kmalloc.h>
+#include <LibCore/Handle.h>
 #include <LibFetch/Export.h>
 #include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibURL/URL.h>
@@ -65,6 +66,8 @@ public:
 
     bool has_rules() const { return m_engine.load(AK::MemoryOrder::memory_order_relaxed) != nullptr; }
     bool has_cosmetic_rules() const { return m_has_cosmetic_rules.load(AK::MemoryOrder::memory_order_relaxed); }
+    bool has_csp_filters() const { return m_has_csp_filters.load(AK::MemoryOrder::memory_order_relaxed); }
+    bool has_replacement_filters() const { return m_has_replacement_filters.load(AK::MemoryOrder::memory_order_relaxed); }
 
     struct Result {
         bool blocked { false };
@@ -78,7 +81,9 @@ public:
     bool is_filtered(URL::URL const&, URL::URL const& source_url, ResourceType, StringView method = {}) const;
     bool is_filtered(URL::URL const&, URL::URL const& source_url, Optional<Fetch::Infrastructure::Request::Destination> const&, Optional<Fetch::Infrastructure::Request::InitiatorType> const&, Fetch::Infrastructure::Request::Mode, StringView method = {}) const;
     ErrorOr<void> set_patterns(ReadonlySpan<String>);
-    ErrorOr<void> set_rules_from_bytes(ReadonlyBytes);
+    // A snapshot is optional. Only share it with helpers receiving the same prepared bundle.
+    Core::Handle compile_rules(ReadonlyBytes, size_t& compiled_size) const;
+    ErrorOr<void> set_rules_from_bytes(ReadonlyBytes, Core::Handle compiled = {}, size_t compiled_size = 0);
 
     Utf16String html_filter_rules(URL::URL const&) const;
     static Utf16String html_filter_runtime();
@@ -117,6 +122,7 @@ private:
     // for no rules at all skip the lock.
     mutable Mutex m_mutex;
     Atomic<bool> m_has_cosmetic_rules { false };
+    Atomic<bool> m_has_csp_filters { false };
     Atomic<bool> m_has_header_filters { false };
     Atomic<bool> m_has_request_header_filters { false };
     Atomic<bool> m_has_ip_address_filters { false };

@@ -946,11 +946,10 @@
                 }
             }
         </style>
-        <meta name="viewport" content="width=device-width, initial-scale=1">
     </head>
-    <body class="unified preferences-theme">
+    <body>
         <nav class="settings-sidebar">
-            <h1>Settings</h1><label class="search-field">
+            <label class="search-field">
                 <span class="visually-hidden">Search settings</span>
                 <svg
                     viewBox="0 0 16 16"
@@ -968,13 +967,10 @@
                 <button id="tab-button-appearance" class="tab-button active" data-tab="appearance" role="tab">
                     Appearance
                 </button>
-                <button class="tab-button" role="tab" data-tab="tabs" id="tab-button-tabs">Tabs &amp; navigation</button>
-                <button class="tab-button" role="tab" data-tab="workspaces" id="tab-button-workspaces">Workspaces</button>
                 <button id="tab-button-search" class="tab-button" data-tab="search" role="tab">Search</button>
                 <button id="tab-button-browsing" class="tab-button" data-tab="browsing" role="tab">
                     Startup and browsing
                 </button>
-                <button id="tab-button-video" class="tab-button" data-tab="video" role="tab">Video</button>
                 <button id="tab-button-memory" class="tab-button" data-tab="memory" role="tab">Memory</button>
                 <button id="tab-button-privacy" class="tab-button" data-tab="privacy" role="tab">
                     Privacy and security
@@ -996,21 +992,20 @@
             </p>
             <p id="search-empty" class="search-empty" hidden>No settings match this search.</p>
             <div class="tab-panel active" id="tab-appearance" data-title="Appearance">
-                <h2 class="panel-heading">Appearance</h2>
-                <h3 class="card-title">Browser</h3>
                 <div class="card">
                     <div class="card-body">
                         <div class="card-group inline-container">
-                            <span>Browser theme</span>
-                            <div id="interface-theme" class="theme-choices" role="radiogroup" aria-label="Browser theme">
-                                <label><span class="haz-theme-preview theme-system" aria-hidden="true"><i></i><i></i><i></i></span><input type="radio" name="interface-theme" value="system" />System</label>
-                                <label><span class="haz-theme-preview theme-light" aria-hidden="true"><i></i><i></i><i></i></span><input type="radio" name="interface-theme" value="light" />Light</label>
-                                <label><span class="haz-theme-preview theme-dark" aria-hidden="true"><i></i><i></i><i></i></span><input type="radio" name="interface-theme" value="dark" />Dark</label>
+                            <span>Appearance</span>
+                            <div id="interface-theme" class="segmented" role="radiogroup" aria-label="Appearance">
+                                <label><input type="radio" name="interface-theme" value="system" />System</label>
+                                <label><input type="radio" name="interface-theme" value="light" />Light</label>
+                                <label><input type="radio" name="interface-theme" value="dark" />Dark</label>
                             </div>
                         </div>
                         <div class="card-group inline-container">
                             <span id="color-theme-title">
                                 Accent color
+                                <p class="description">The colors of tabs, toolbars, menus and highlights.</p>
                             </span>
                             <div
                                 id="color-theme"
@@ -1048,6 +1043,39 @@
                                 <label class="color-swatch" title="Lavender" style="--swatch: #7563d4">
                                     <input type="radio" name="color-theme" value="lavender" aria-label="Lavender" />
                                 </label>
+                            </div>
+                        </div>
+                        <div class="card-group inline-container">
+                            <span>
+                                Websites
+                                <p id="website-color-scheme-description" class="description">
+                                    Whether websites are asked to show their light or dark design.
+                                </p>
+                            </span>
+                            <div
+                                id="website-color-scheme"
+                                class="segmented"
+                                role="radiogroup"
+                                aria-label="Websites"
+                                aria-describedby="website-color-scheme-description"
+                            >
+                                <label><input type="radio" name="website-color-scheme" value="system" />System</label>
+                                <label><input type="radio" name="website-color-scheme" value="light" />Light</label>
+                                <label><input type="radio" name="website-color-scheme" value="dark" />Dark</label>
+                            </div>
+                        </div>
+                        <div class="card-group inline-container control-row">
+                            <label for="enable-force-dark">
+                                Force dark mode
+                                <p class="description">
+                                    Darken web pages that don’t provide a dark theme of their own.
+                                </p>
+                            </label>
+                            <div class="setting-controls">
+                                <input id="enable-force-dark" type="checkbox" switch />
+                                <button id="force-dark-settings" class="secondary-button row-action" hidden>
+                                    Overrides…
+                                </button>
                             </div>
                         </div>
                         <div id="tab-layout-group" class="card-group">
@@ -1139,44 +1167,6 @@
                                 <option value="onHover">Only when hovering the navigation toolbar</option>
                                 <option value="onNewTabPage">Only on the new tab page</option>
                             </select>
-                        </div>
-                    </div>
-                </div>
-                <h3 class="card-title">Web pages</h3>
-                <div class="card">
-                    <div class="card-body">
-                        <div class="card-group inline-container">
-                            <span>
-                                Websites
-                                <p id="website-color-scheme-description" class="description">
-                                    Whether websites are asked to show their light or dark design.
-                                </p>
-                            </span>
-                            <div
-                                id="website-color-scheme"
-                                class="segmented"
-                                role="radiogroup"
-                                aria-label="Websites"
-                                aria-describedby="website-color-scheme-description"
-                            >
-                                <label><input type="radio" name="website-color-scheme" value="system" />System</label>
-                                <label><input type="radio" name="website-color-scheme" value="light" />Light</label>
-                                <label><input type="radio" name="website-color-scheme" value="dark" />Dark</label>
-                            </div>
-                        </div>
-                        <div class="card-group inline-container control-row">
-                            <label for="enable-force-dark">
-                                Force dark mode
-                                <p class="description">
-                                    Darken web pages that don’t provide a dark theme of their own.
-                                </p>
-                            </label>
-                            <div class="setting-controls">
-                                <input id="enable-force-dark" type="checkbox" switch />
-                                <button id="force-dark-settings" class="secondary-button row-action" hidden>
-                                    Overrides…
-                                </button>
-                            </div>
                         </div>
                         <div class="card-group inline-container control-row">
                             <label for="default-zoom-level">Default page zoom</label>
@@ -1279,32 +1269,11 @@
                         <div class="card-group inline-container control-row" id="enable-primary-paste-group">
                             <label for="enable-primary-paste">
                                 Paste with the middle mouse button
-                            </label>
-                            <input id="enable-primary-paste" type="checkbox" switch />
-                        </div>
-                    </div>
-                </div>
-            </div>
-
-            <div class="tab-panel" id="tab-video" data-title="Video">
-                <h3 class="card-title">Super Resolution</h3>
-                <div class="card">
-                    <div class="card-body">
-                        <div class="card-group inline-container control-row">
-                            <label for="video-super-resolution">
-                                NVIDIA RTX Video Super Resolution
                                 <p class="description">
-                                    Upscale lower-resolution videos with NVIDIA AI super resolution on RTX GPUs. Adaptive automatically balances quality against GPU frame time.
+                                    Paste text from the clipboard when the middle mouse button is clicked.
                                 </p>
                             </label>
-                            <select id="video-super-resolution">
-                                <option value="off">Off</option>
-                                <option value="adaptive" selected>Adaptive (Auto)</option>
-                                <option value="low">Low (1)</option>
-                                <option value="medium">Medium (2)</option>
-                                <option value="high">High (3)</option>
-                                <option value="ultra">Ultra (4)</option>
-                            </select>
+                            <input id="enable-primary-paste" type="checkbox" switch />
                         </div>
                     </div>
                 </div>
@@ -1445,6 +1414,7 @@
                         <div class="card-group inline-container control-row">
                             <label for="autoplay-policy">
                                 Autoplay
+                                <p class="description">Sites can play audio and video on their own.</p>
                             </label>
                             <span id="autoplay-forcibly-enabled" class="forcibly-enabled hidden">
                                 This setting is controlled via the command line
@@ -1723,34 +1693,7 @@
                     </div>
                 </div>
             </div>
-        <div class="tab-panel" id="tab-tabs" data-title="Tabs &amp; navigation"></div>
-<div class="tab-panel" id="tab-workspaces" data-title="Workspaces"></div>
-<template id="tab-controls">
-  <div class="card"><div class="card-body haz-settings" id="layouts"></div></div>
-  <h3 class="card-title">Tab controls</h3><div class="card"><div class="card-body">
-    <div class="card-group inline-container"><label for="always-close">Always show close buttons</label><input type="checkbox" switch id="always-close" checked></div>
-    <div class="card-group inline-container"><label for="wrap-tabs">Wrap horizontal tabs</label><input type="checkbox" switch id="wrap-tabs"></div>
-    <div class="card-group inline-container"><label for="sidebar-width">Sidebar width</label><select id="sidebar-width"><option value="196">Compact · 196 px</option><option value="240">Comfortable · 240 px</option><option value="280">Wide · 280 px</option></select></div>
-  </div></div>
-</template>
-<template id="workspace-controls">
-  <h3 class="card-title">Current workspace</h3>
-  <div class="card"><div class="card-body"><div class="haz-workspace-row card-group">
-    <strong id="current-workspace"></strong><button class="pref-button" id="rename-workspace">Rename workspace</button>
-  </div></div></div>
-  <h3 class="card-title">Switch workspace</h3><div class="card"><div class="card-body" id="workspace-list"></div></div>
-</template>
-<dialog id="workspace-dialog" class="pref-dialog" aria-labelledby="workspace-title">
-  <div class="dialog-header"><h3 id="workspace-title" class="dialog-title">Rename workspace</h3><button class="close-button dialog-button" type="button" aria-label="Close dialog"></button></div>
-  <form id="workspace-form" novalidate>
-    <label for="workspace-name">Workspace name</label>
-    <input id="workspace-name" type="text" maxlength="32" required aria-describedby="workspace-hint">
-    <p class="description" id="workspace-hint">Up to 32 characters.</p>
-    <p class="field-error" id="workspace-error" hidden>Enter a workspace name.</p>
-    <footer><button type="button" class="pref-button ghost" id="workspace-cancel">Cancel</button><button type="submit" class="pref-button primary">Save changes</button></footer>
-  </form>
-</dialog>
-</main>
+        </main>
 
         <dialog id="languages-dialog" closedby="any">
             <div class="dialog-header">
@@ -1775,6 +1718,7 @@
                 <button id="search-close" class="close-button dialog-button">&times;</button>
             </div>
             <div class="dialog-body" style="height: 300px">
+                <p class="description">Manage custom search engines</p>
                 <div id="search-list" class="dialog-list"></div>
             </div>
             <div class="dialog-form">
@@ -1866,6 +1810,7 @@
                     <input id="clear-browsing-data-cached-files" type="checkbox" value="" checked />
                     <label for="clear-browsing-data-cached-files">
                         Cached files<span id="clear-browsing-data-cached-files-size"></span>
+                        <p class="description">Remove items that help pages load faster</p>
                     </label>
                 </div>
                 <div class="input-field-container control-row">
@@ -1940,7 +1885,7 @@
         <script src="resource://ladybird/about-pages/settings/search.js" type="module"></script>
         <script src="resource://ladybird/about-pages/settings/services.js" type="module"></script>
         <script src="resource://ladybird/about-pages/settings/startup.js" type="module"></script>
-        <script src="resource://ladybird/about-pages/derpbird-assets/settings-layout.js" type="module"></script>
+        <script src="resource://ladybird/about-pages/settings/tabs.js" type="module"></script>
 
         <script type="module">
             import { tabForDeepLink } from "resource://ladybird/about-pages/settings/dialog-deep-link.js";

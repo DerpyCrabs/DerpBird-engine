@@ -698,14 +698,14 @@ void PageClient::did_handle_input_event(Web::PageId page_id, Web::InputEvent con
         client().update_input_method_state(page_id);
 }
 
-void PageClient::report_finished_handling_input_event(Web::PageId page_id, u64 event_id, Web::EventResult event_was_handled)
+void PageClient::report_finished_handling_input_event(Web::PageId page_id, u64 event_id, Web::EventResult event_was_handled, Web::RendererInputTiming timing)
 {
     Optional<Web::HTML::CrossProcessId> scrolling_navigable_id;
     if (event_id != 0 && event_id == page().middle_button_scroll_input_event_id()) {
         if (auto navigable = page().middle_button_scrolling_navigable())
             scrolling_navigable_id = navigable->id();
     }
-    client().async_did_finish_handling_input_event(page_id, event_id, event_was_handled, scrolling_navigable_id);
+    client().async_did_finish_handling_input_event(page_id, event_id, event_was_handled, scrolling_navigable_id, timing);
 }
 
 void PageClient::forward_hover_to_remote_navigable(Web::HTML::CrossProcessId frame_id, Optional<Web::CSSPixelPoint> position, Web::CSSPixelPoint screen_position, u32 buttons, u32 modifiers)
@@ -3240,13 +3240,16 @@ void PageClient::derpbird_credential_focus_changed(Web::DOM::Document& document)
     Gfx::IntRect bounds;
     if (!document.navigable()) return;
     if (auto* input = as_if<Web::HTML::HTMLInputElement>(document.focused_area().ptr())) {
-        auto fields = Web::DerpBirdCredentialFields::select_from_focus(*input, true);
+        auto fields = Web::DerpBirdCredentialFields::select_from_focus(*input, true, &m_credential_focus_cache);
         available = !fields.is_error() && fields.value().kind() == Web::DerpBirdCredentialFields::Kind::Login;
         if (available) {
             auto rect = document.navigable()->to_page_rect(Web::WebDriver::bounding_client_rect(*input));
             bounds = page().css_to_device_rect(rect).to_type<int>();
         }
     }
+    if (!available && !m_last_credential_focus_available)
+        return;
+    m_last_credential_focus_available = available;
     client().async_did_focus_derpbird_credential(id(), document.id(), document.navigable()->local_root()->id(), available, bounds);
 }
 

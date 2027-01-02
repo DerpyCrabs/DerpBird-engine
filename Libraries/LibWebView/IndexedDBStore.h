@@ -86,6 +86,7 @@ private:
     };
 
     IndexedDBStore(NonnullRefPtr<Database::Database>, Statements);
+    static ErrorOr<void> import_legacy_snapshots(Database::Database&);
 
     NonnullRefPtr<Database::Database> m_database;
     Statements m_statements;
@@ -93,6 +94,7 @@ private:
     String m_storage_key;
     ByteBuffer m_database_name;
     Vector<PendingWrite> m_pending_writes;
+    Optional<i64> m_import_last_write;
 };
 
 }

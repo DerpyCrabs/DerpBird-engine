@@ -113,6 +113,8 @@ public:
     };
     // Keeps the held wl_buffers alive independently of this surface, until their actual release events arrive.
     void retire_buffers(Function<Function<void()>(HeldBackingStore const&)> make_release_callback);
+    // Destroys any retired or abandoned buffer records tied to a disconnected display.
+    static void release_for_display_disconnect(wl_display*);
 
     Function<void(u64 page_id, i32 bitmap_id)> on_backing_store_released;
     Function<void()> on_ready_to_present;
@@ -128,6 +130,7 @@ protected:
         wl_shm* shm { nullptr };
         // Null if the compositor does not tell when it shows a frame, or tells it in the time of another clock.
         wp_presentation* presentation { nullptr };
+        wl_display* display { nullptr };
     };
 
     enum class BufferState {
@@ -140,6 +143,7 @@ protected:
         AK_ALLOC_WITH_KMALLOC;
 
         WaylandPageSurface* surface { nullptr };
+        wl_display* display { nullptr };
         // Null once the backing store is gone, while the compositor still shows the buffer.
         Gfx::SharedImageBuffer const* shared_image_buffer { nullptr };
         dev_t device { 0 };
@@ -167,6 +171,8 @@ private:
     void destroy_buffer(Buffer&);
     void retire_buffer(size_t index);
     static bool forget_buffer_nobody_waits_for(Buffer&);
+    static void track_orphaned_buffer(Buffer&);
+    static void untrack_orphaned_buffer(Buffer&);
     bool ensure_subsurface(wl_surface*);
 
     static void buffer_created(void*, zwp_linux_buffer_params_v1*, wl_buffer*);

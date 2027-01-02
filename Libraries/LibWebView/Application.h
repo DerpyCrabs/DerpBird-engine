@@ -698,7 +698,8 @@ private:
     // Returns whether the combined rules changed.
     ErrorOr<bool> load_content_blocker_lists();
     void schedule_content_blocker_reload();
-    void install_content_blocker_rules_in_ui_process();
+    ErrorOr<void> install_content_blocker_rules(Core::AnonymousBuffer, Core::Handle, size_t);
+    void send_content_blocker_rules(WebContentClient&);
     void apply_content_blocker_settings();
     void rebuild_content_blocker_list_paths();
     ByteString content_blocker_list_path(StringView identifier) const;
@@ -855,6 +856,8 @@ private:
     OwnPtr<FontServiceHost> m_font_service_host;
     JsonValue m_site_compatibility_data;
     Optional<Core::AnonymousBuffer> m_content_blocker_list_buffer;
+    Core::Handle m_compiled_content_blocker;
+    size_t m_compiled_content_blocker_size { 0 };
     Optional<String> m_content_blocker_input_signature;
     std::shared_ptr<bool> m_content_blocker_reload_alive { std::make_shared<bool>(true) };
     bool m_content_blocker_reload_running { false };

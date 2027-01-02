@@ -12,32 +12,34 @@
 #include <LibURL/Site.h>
 #include <LibWeb/Page/DerpBirdValueProtocol.h>
 #include <LibWebView/Application.h>
-#include <QByteArray>
-#include <QDeadlineTimer>
-#include <QPointer>
-#include <QTimer>
+#include <AK/Base64.h>
+#include <LibCore/EventLoop.h>
+#include <LibCore/Timer.h>
 
 namespace Ladybird {
 
 // Privileged userscript requests remain outside the page's fetch/CORS context.
 // Each redirect and completion rechecks native document and script authority.
-class DerpBirdNetworkRequest final : public QObject {
+class DerpBirdNetworkRequest final : public Core::EventReceiver {
+    C_OBJECT(DerpBirdNetworkRequest)
 public:
     using Completion = Function<void(ErrorOr<ByteBuffer>)>;
     using Active = Function<bool()>;
-    DerpBirdNetworkRequest(QObject* parent, Vector<String> connects, URL::URL origin, WebView::IsPrivate privacy, Active active, Completion completion)
-        : QObject(parent), m_connects(move(connects)), m_origin(move(origin)), m_privacy(privacy), m_active(move(active)), m_completion(move(completion))
+    DerpBirdNetworkRequest(Vector<String> connects, URL::URL origin, WebView::IsPrivate privacy, Active active, Completion completion)
+        : m_connects(move(connects)), m_origin(move(origin)), m_privacy(privacy), m_active(move(active)), m_completion(move(completion))
     {
-        m_timeout.setSingleShot(true);
-        connect(&m_timeout, &QTimer::timeout, this, [this] {
-            if (m_deadline.hasExpired()) finish("timeout"sv);
-            else arm_timeout();
-        });
-        m_liveness.setInterval(100);
-        connect(&m_liveness, &QTimer::timeout, this, [this] { if (!m_active()) finish("abort"sv); });
+        m_timeout->set_single_shot(true);
+        m_timeout->on_timeout = [this] {
+            if (m_done)
+                retire();
+            else
+                finish("timeout"sv);
+        };
     }
+    Function<void()> on_finished;
     ~DerpBirdNetworkRequest() override { m_done = true; if (m_request) m_request->stop(); }
     void cancel() { finish("abort"sv); }
+    bool is_active() const { return !m_done && m_active && m_active(); }
     ErrorOr<void> start(ReadonlyBytes payload)
     {
         auto value = TRY(JsonValue::from_string(StringView { payload }));
@@ -74,20 +76,18 @@ public:
         }
         if (auto body = options.get_string("body"sv); body.has_value()) {
             auto encoded = body->bytes_as_string_view();
-            auto decoded = QByteArray::fromBase64Encoding(QByteArray(encoded.characters_without_null_termination(), encoded.length()), QByteArray::AbortOnBase64DecodingErrors);
-            if (!decoded) return Error::from_string_literal("Invalid userscript request body");
-            m_upload = TRY(ByteBuffer::copy(ReadonlyBytes { reinterpret_cast<u8 const*>(decoded.decoded.data()), static_cast<size_t>(decoded.decoded.size()) }));
+            auto decoded = decode_base64(encoded);
+            if (decoded.is_error())
+                return Error::from_string_literal("Invalid userscript request body");
+            m_upload = decoded.release_value();
         }
         if ((m_method == "GET" || m_method == "HEAD") && !m_upload.is_empty())
             return Error::from_string_literal("GET and HEAD cannot have a body");
         m_stream = options.get_bool("stream"sv).value_or(false);
         m_anonymous = options.get_bool("anonymous"sv).value_or(false);
         auto timeout = options.get_integer<u32>("timeout"sv).value_or(0);
-        if (timeout) {
-            m_deadline.setRemainingTime(timeout, Qt::PreciseTimer);
-            arm_timeout();
-        }
-        m_liveness.start();
+        if (timeout)
+            m_timeout->start(AK::Duration::from_milliseconds(timeout));
         fetch();
         return {};
     }
@@ -96,35 +96,63 @@ public:
         if (!m_stream || !m_headers_sent || !m_active() || m_read)
             return Error::from_string_literal("Response stream is unavailable or already being read");
         m_read = move(completion);
-        if (m_done) { deliver_stream(); return {}; }
-        m_request->resume_body_delivery_up_to(65536);
+        if (m_done || !m_body.is_empty()) { deliver_stream(); return {}; }
+        constexpr size_t stream_cap = 65536;
+        if (m_request)
+            m_request->resume_body_delivery_up_to(stream_cap - m_body.size());
         return {};
     }
 private:
-    void arm_timeout()
+    void retire()
     {
-        // QTimer's interval is signed 32-bit; retain the full request deadline
-        // instead of shortening large unsigned XHR timeouts.
-        m_timeout.start(static_cast<int>(min(m_deadline.remainingTime(), static_cast<qint64>(NumericLimits<int>::max()))));
+        if (on_finished)
+            Core::deferred_invoke(move(on_finished));
+    }
+    bool is_same_origin_target() const
+    {
+        return m_url.scheme() == m_origin.scheme()
+            && m_url.serialized_host().equals_ignoring_ascii_case(m_origin.serialized_host())
+            && m_url.port_or_default() == m_origin.port_or_default();
+    }
+    static bool is_valid_connect_rule(StringView rule)
+    {
+        if (rule.is_empty())
+            return false;
+        for (auto ch : rule) {
+            auto byte = static_cast<u8>(ch);
+            if (byte <= 0x20 || byte == 0x7f || ch == '/' || ch == '?' || ch == '#' || ch == '@' || ch == '\\')
+                return false;
+        }
+        if (rule == "*"sv || rule.equals_ignoring_ascii_case("localhost"sv))
+            return true;
+        if (rule.starts_with('[') && rule.ends_with(']'))
+            return rule.length() > 2;
+        if (rule.contains(':') || rule.starts_with('.') || rule.ends_with('.') || rule.contains(".."sv))
+            return false;
+        return rule.contains('.');
     }
     ErrorOr<void> authorize_url() const
     {
         if (!m_active() || (m_url.scheme() != "http"sv && m_url.scheme() != "https"sv)
-            || !m_url.username().is_empty() || !m_url.password().is_empty())
+            || m_url.includes_credentials())
             return Error::from_string_literal("Userscript network authority or URL denied");
         auto host = m_url.serialized_host();
+        bool is_ip = m_url.host().has_value() && (m_url.host()->has<IPv4Address>() || m_url.host()->has<IPv6Address>());
         for (auto const& entry : m_connects) {
             auto rule = entry.bytes_as_string_view();
             if (rule == "self"sv) {
-                if (host.equals_ignoring_ascii_case(m_origin.serialized_host())) return {};
+                if (is_same_origin_target()) return {};
                 continue;
             }
+            if (!is_valid_connect_rule(rule))
+                continue;
             if (rule == "*"sv || host.equals_ignoring_ascii_case(rule)) return {};
-            if (host.length() > rule.length() && host.ends_with(rule, CaseSensitivity::CaseInsensitive)
+            if (!is_ip && rule.contains('.') && host.length() > rule.length()
+                && host.ends_with(rule, CaseSensitivity::CaseInsensitive)
                 && host[host.length() - rule.length() - 1] == '.') return {};
         }
-        // A script may always request its own host. Cross-host requests require @connect.
-        if (host.equals_ignoring_ascii_case(m_origin.serialized_host())) return {};
+        // A script may always request its own origin. Cross-origin requests require @connect.
+        if (is_same_origin_target()) return {};
         return Error::from_string_literal("Userscript target is not allowed by @connect");
     }
     void fetch()
@@ -135,22 +163,30 @@ private:
         if (client.is_error()) { finish("error"sv); return; }
         m_body.clear();
         m_status = 0;
-        auto same_site = URL::Site::obtain(m_origin.origin()).is_same_site(URL::Site::obtain(m_url.origin()));
+        auto same_site = !m_cross_site_redirect && URL::Site::obtain(m_origin.origin()).is_same_site(URL::Site::obtain(m_url.origin()));
+        if (!same_site)
+            m_cross_site_redirect = true;
         auto cookie_context = same_site ? HTTP::Cookie::SameSiteContext::same_site() : HTTP::Cookie::SameSiteContext {};
         m_request = client.value()->start_request(m_method, m_url, cookie_context, *m_headers, m_upload.bytes(), HTTP::CacheMode::NoStore,
-            m_anonymous ? HTTP::Cookie::IncludeCredentials::No : HTTP::Cookie::IncludeCredentials::Yes);
+            m_anonymous ? HTTP::Cookie::IncludeCredentials::No : HTTP::Cookie::IncludeCredentials::Yes,
+            Requests::RequestClient::TransferLease::No, {}, Requests::RequestClient::CacheMissNotification::No,
+            0, {}, {}, {}, {}, {}, 0, false, {}, false, 0, m_stream);
         if (!m_request) { finish("error"sv); return; }
         if (m_stream) m_request->set_body_delivery_paused(true);
         auto serial = ++m_serial;
-        auto active = [self = QPointer(this), serial] { return self && !self->m_done && self->m_serial == serial; };
+        auto active = [self = make_weak_ptr<DerpBirdNetworkRequest>(), serial] { return self && !self->m_done && self->m_serial == serial; };
         m_request->set_unbuffered_request_callbacks(
             [this, active](auto headers, Optional<u32> status, Optional<String> const& reason, Requests::CacheState) {
                 if (!active()) return;
                 if (status == 301u || status == 302u || status == 303u || status == 307u || status == 308u) {
                     auto location = headers->get("Location"sv);
                     auto target = location.has_value() ? URL::Parser::basic_parse(*location, m_url) : Optional<URL::URL> {};
-                    if (!target.has_value() || ++m_redirects > 20) { finish("error"sv); return; }
-                    if (target->serialized_host() != m_url.serialized_host() || target->scheme() != m_url.scheme() || target->port() != m_url.port())
+                    if (!target.has_value() || ++m_redirects > 20 || (m_url.scheme() == "https"sv && target->scheme() != "https"sv)) {
+                        finish("error"sv); return;
+                    }
+                    if (!URL::Site::obtain(m_origin.origin()).is_same_site(URL::Site::obtain(target->origin())))
+                        m_cross_site_redirect = true;
+                    if (target->serialized_host() != m_url.serialized_host() || target->scheme() != m_url.scheme() || target->port_or_default() != m_url.port_or_default())
                         m_headers->delete_("Authorization"sv);
                     if ((*status == 303 && m_method != "HEAD") || ((*status == 301 || *status == 302) && m_method == "POST")) {
                         m_method = "GET";
@@ -160,7 +196,9 @@ private:
                     m_url = target.release_value();
                     ++m_serial;
                     m_request->stop();
-                    QTimer::singleShot(0, this, [this] { fetch(); });
+                    Core::deferred_invoke([self = make_weak_ptr<DerpBirdNetworkRequest>()] {
+                        if (self && !self->m_done) self->fetch();
+                    });
                     return;
                 }
                 m_status = status.value_or(0);
@@ -210,8 +248,7 @@ private:
         response.set("statusText"sv, m_status_text);
         response.set("finalUrl"sv, m_url.serialize());
         response.set("responseHeaders"sv, m_response_headers);
-        auto base64 = QByteArray(reinterpret_cast<char const*>(m_body.data()), m_body.size()).toBase64();
-        response.set("body"sv, TRY(String::from_utf8(StringView(base64.data(), base64.size()))));
+        response.set("body"sv, TRY(encode_base64(m_body.bytes())));
         auto json = response.serialized();
         using Protocol = Web::DerpBirdValueProtocol;
         return Protocol::encode(Protocol::Response { Protocol::Kind::Network, {}, TRY(ByteBuffer::copy(json.bytes())), {}, 0 });
@@ -222,24 +259,30 @@ private:
         auto completion = move(m_read);
         auto response = packet(m_done ? m_terminal_event.bytes_as_string_view() : "data"sv);
         m_body.clear();
-        if (m_done) deleteLater();
+        if (m_done) retire();
         completion(move(response));
     }
     void finish(StringView event)
     {
         if (m_done) return;
         m_done = true;
-        m_timeout.stop(); m_liveness.stop();
+        RefPtr protector = this;
+        m_timeout->stop();
         if (m_request) m_request->stop();
         if (m_stream && m_headers_sent) {
-            m_terminal_event = MUST(String::from_utf8(event));
+            if (auto parsed_event = String::from_utf8(event); !parsed_event.is_error())
+                m_terminal_event = parsed_event.release_value();
+            else
+                m_terminal_event = "error"_string;
             if (m_read) deliver_stream();
-            else QTimer::singleShot(30000, this, [this] { deleteLater(); });
+            else {
+                m_timeout->start(AK::Duration::from_seconds(30));
+            }
             return;
         }
         auto completion = move(m_completion);
         auto response = packet(event);
-        deleteLater();
+        retire();
         completion(move(response));
     }
     Vector<String> m_connects;
@@ -249,8 +292,7 @@ private:
     Completion m_completion, m_read;
     String m_terminal_event;
     bool m_stream { false }, m_headers_sent { false };
-    QTimer m_timeout, m_liveness;
-    QDeadlineTimer m_deadline;
+    NonnullRefPtr<Core::Timer> m_timeout { Core::Timer::create() };
     RefPtr<Requests::Request> m_request;
     RefPtr<HTTP::HeaderList> m_headers;
     ByteString m_method;
@@ -258,6 +300,6 @@ private:
     String m_response_headers, m_status_text;
     u32 m_status { 0 };
     unsigned m_serial { 0 }, m_redirects { 0 };
-    bool m_anonymous { false }, m_done { false };
+    bool m_anonymous { false }, m_done { false }, m_cross_site_redirect { false };
 };
 }

@@ -87,6 +87,8 @@ pub use connection::{
 pub use dispatcher_slot::{ArrivedMessages, DispatcherSlot};
 #[cfg(unix)]
 pub use libcore_rust::system::create_anonymous_file;
+#[cfg(target_os = "linux")]
+pub use shared_memory::{MappedPayload, seal as seal_file};
 pub use transport_handle::TransportHandle;
 #[cfg(windows)]
 pub use windows_section::{copy_payload_from_section, copy_payload_to_section};

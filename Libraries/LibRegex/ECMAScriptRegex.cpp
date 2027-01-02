@@ -82,14 +82,23 @@ MatchResult ECMAScriptRegex::test(Utf16View input, size_t start_pos) const
     return MatchResult::NoMatch;
 }
 
-MatchResult ECMAScriptRegex::test_anchored_budgeted(Utf16View input, size_t start_pos, u64& remaining) const
+static MatchResult budgeted_result(int result)
 {
-    auto result = m_impl->rust_regex.test_anchored_budgeted(input, start_pos, remaining);
     if (result == 1)
         return MatchResult::Match;
     if (result == -1)
         return MatchResult::LimitExceeded;
     return MatchResult::NoMatch;
+}
+
+MatchResult ECMAScriptRegex::test_anchored_budgeted(Utf16View input, size_t start_pos, u64& remaining) const
+{
+    return budgeted_result(m_impl->rust_regex.test_budgeted(input, start_pos, true, remaining));
+}
+
+MatchResult ECMAScriptRegex::search_budgeted(Utf16View input, size_t start_pos, u64& remaining) const
+{
+    return budgeted_result(m_impl->rust_regex.test_budgeted(input, start_pos, false, remaining));
 }
 
 unsigned int ECMAScriptRegex::capture_count() const

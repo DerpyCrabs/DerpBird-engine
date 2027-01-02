@@ -352,7 +352,7 @@ TEST_CASE(web_request_policies_follow_cross_process_frames_and_revoke)
     auto endpoint_bytes = server.endpoint();
     auto endpoint = MUST(String::from_utf8(endpoint_bytes.view()));
     auto remote = MUST(endpoint.replace("127.0.0.1"sv, "localhost"sv, ReplaceMode::All));
-    auto metadata = MUST(JsonValue::from_string(R"JSON({"runAt":"document-start","grantNone":false,"noFrames":true,"matches":[],"includes":[],"excludeMatches":[],"excludes":[],"grants":["GM_webRequest"],"requires":[],"connects":[],"resources":[]})JSON"sv)).as_object();
+    auto metadata = MUST(JsonValue::from_string(R"JSON({"runAt":"document-start","grantNone":false,"noFrames":true,"matches":[],"includes":[],"excludeMatches":[],"excludes":[],"grants":["GM_webRequest"],"requires":[],"connects":[],"resources":[],"entries":[{"key":"sandbox","value":"raw"}]})JSON"sv)).as_object();
     JsonArray matches;
     matches.must_append(MUST(String::formatted("{}/*", endpoint)));
     matches.must_append(MUST(String::formatted("{}/*", remote)));

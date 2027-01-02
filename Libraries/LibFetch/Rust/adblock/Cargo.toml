@@ -81,6 +81,9 @@ version = "0.22"
 version = "2.10.0"
 features = ["serde"]
 
+[dependencies.bytes]
+version = "1.10"
+
 [dependencies.cssparser]
 version = "0.35"
 optional = true

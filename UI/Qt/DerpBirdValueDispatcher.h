@@ -18,15 +18,20 @@ public:
     {
         if (!completion) return Error::from_string_literal("Missing userscript storage completion");
         auto request = TRY(Protocol::decode_request(payload));
+        return dispatch(authority, context, url, top_level, move(request), move(completion), move(events), move(reserve_events));
+    }
+
+    static ErrorOr<void> dispatch(DerpBirdValueAuthority& authority, DerpBirdValueAuthority::Context context,
+        URL::URL const& url, bool top_level, Protocol::Request request, Completion completion, EventSink events = {}, ReserveEventSink reserve_events = {})
+    {
+        if (!completion) return Error::from_string_literal("Missing userscript storage completion");
         if (request.method == Protocol::Method::Open) {
             auto token = TRY(authority.issue(context, request.identity, url, top_level));
-            auto utf8 = token.toUtf8();
-            Protocol::Response response { Protocol::Kind::Token, TRY(String::from_utf8(StringView(utf8.constData(), utf8.size()))), {}, {}, 0 };
+            Protocol::Response response { Protocol::Kind::Token, move(token), {}, {}, 0 };
             completion(Protocol::encode(response));
             return {};
         }
-        auto identity = request.identity.bytes();
-        auto token = QString::fromUtf8(reinterpret_cast<char const*>(identity.data()), identity.size());
+        auto const& token = request.identity;
         if (request.method == Protocol::Method::Subscribe) {
             if (!events && !reserve_events) return Error::from_string_literal("Userscript event transport is unavailable");
             DerpBirdValueAuthority::ReserveNotification reserve;

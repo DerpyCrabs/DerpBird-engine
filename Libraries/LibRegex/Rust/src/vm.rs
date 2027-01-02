@@ -720,6 +720,62 @@ pub fn execute_anchored_budgeted<I: Input>(
     result
 }
 
+/// Host search with a single instruction budget, including candidate scans. Use
+/// the same compiler hints as the JS search, but keep the caller's step limit
+/// even when a pattern backtracks or the next candidate starts much later.
+pub(crate) fn search_budgeted<I: Input>(
+    program: &Program,
+    input: I,
+    start: usize,
+    hints: &PatternHints,
+    scratch: &mut VmScratch,
+    remaining: &mut u64,
+    out: &mut [i32],
+) -> VmResult {
+    let anchored = hints.starts_with_anchor && !hints.anchor_multiline;
+    let positions = (input.len() - start) as u64 + 1;
+    // Keep this extra scan linear with a small bound on comparisons per unit.
+    // A tight budget can still suffice for an early match, so fall back to
+    // individual positions when there is too little left to pay for a scan.
+    if start == 0
+        && !anchored
+        && *remaining >= positions * 2
+        && let Some(literal) = &hints.required_literal
+        && (3..=32).contains(&literal.literal.len())
+    {
+        *remaining -= positions;
+        if !literal.occurs_in(input, start) {
+            return VmResult::NoMatch;
+        }
+    }
+
+    let mut pos = start;
+    while pos <= input.len() {
+        if *remaining == 0 {
+            return VmResult::LimitExceeded;
+        }
+        let left = (input.len() - pos) as u64 + 1;
+        if !anchored && !program.unicode && *remaining >= left {
+            let Some(candidate) = next_candidate_start(program, input, hints, pos) else {
+                *remaining -= left;
+                return VmResult::NoMatch;
+            };
+            *remaining -= (candidate - pos) as u64;
+            pos = candidate;
+        }
+        let before = *remaining;
+        let result = execute_anchored_budgeted(program, input, pos, scratch, remaining, out);
+        if *remaining == before && *remaining > 0 {
+            *remaining -= 1;
+        }
+        if result != VmResult::NoMatch || anchored {
+            return result;
+        }
+        pos += 1;
+    }
+    VmResult::NoMatch
+}
+
 /// Find the non-overlapping matches, pushing each to `sink` until it is full.
 pub(crate) fn find_all_with_scratch<I: Input>(
     program: &Program,

@@ -24,8 +24,9 @@ use crate::bindings::conversions::{BufferSource, window_proxy_of_realm};
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::dom_node::DomNode;
 use crate::bindings::environment_settings_object::current_settings_object;
-use crate::bindings::realm_data::{realm_data, weak_map_in};
+use crate::bindings::realm_data::{realm_data, weak_map_in, wrapper_world_of};
 use crate::bindings::world::with_call_context;
+use crate::bindings::world_realms::{principal_realm_of_window, window_of_realm};
 use crate::html::exception_reporting::report_the_exception;
 use crate::html::scripts::javascript_state_of;
 use crate::html::structured_serialize::{serialize_storage_record, structured_deserialize_for_storage};
@@ -256,9 +257,50 @@ fn control_filter(vm: &Vm, context: &CppCell) -> ThrowCompletionOr<Value> {
     Ok(Value::UNDEFINED)
 }
 
+// Content scripts use a temporary data property to check that an injected script
+// ran in the page world. Keep the Window and objects in their own realm. Never
+// call page accessors or consult prototypes to answer the isolated world.
+fn page_data_property(vm: &Vm, _context: &CppCell) -> ThrowCompletionOr<Value> {
+    let realm = vm.current_realm().expect("a native function runs in a realm");
+    let world = wrapper_world_of(vm, realm);
+    let remove = vm.argument(1).to_boolean();
+    let missing = if remove {
+        Value::from_bool(true)
+    } else {
+        Value::UNDEFINED
+    };
+    if world.is_main_world() || world.is_detached() || !vm.argument(0).is_string() {
+        return Ok(missing);
+    }
+    let Some(window) = window_of_realm(realm) else {
+        return Ok(missing);
+    };
+    // SAFETY: The native function's realm keeps its own wrapped Window alive.
+    let global = unsafe { principal_realm_of_window(window) }.global_object();
+    let key = vm.argument(0).to_property_key(vm)?;
+    let Some(descriptor) = global.internal_get_own_property(vm, &key)? else {
+        return Ok(missing);
+    };
+    let Some(value) = descriptor.value else {
+        return Ok(missing);
+    };
+    if descriptor.enumerable != Some(true)
+        || descriptor.configurable != Some(true)
+        || value.is_object()
+        || value.is_symbol()
+    {
+        return Ok(missing);
+    }
+    if remove {
+        return Ok(Value::from_bool(global.internal_delete(vm, &key)?));
+    }
+    Ok(value)
+}
+
 // nextMenuItemId(): the ID of a menu item that a page made without one. The pages of an extension run in one process,
 // whose IDs are unique among those of the extension, as the Hub keeps one list of the items of each extension.
 // NB: The counter stops at its end rather than wrap around, so that no ID is given twice.
+
 fn next_menu_item_id(vm: &Vm, _context: &CppCell) -> ThrowCompletionOr<Value> {
     static NEXT_MENU_ITEM_ID: AtomicU32 = AtomicU32::new(1);
     match NEXT_MENU_ITEM_ID.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1)) {
@@ -605,7 +647,7 @@ pub unsafe extern "C" fn web_extensions_run_surface_script(
         arguments.push(Value::from_object(encode_message.upcast::<Object>()));
         let decode_message = NativeFunction::create(
             vm,
-            context,
+            context.clone(),
             decode_message,
             1,
             &PropertyKey::from_utf8("decodeMessage"),
@@ -617,6 +659,17 @@ pub unsafe extern "C" fn web_extensions_run_surface_script(
         if is_content_script {
             let sites = weak_map_in(vm, realm, &realm_data(vm, realm).extension_request_sites);
             arguments.push(Value::from_object(sites.upcast::<Object>()));
+            let property = NativeFunction::create(
+                vm,
+                context,
+                page_data_property,
+                2,
+                &PropertyKey::from_utf8("pageDataProperty"),
+                Some(realm),
+                None,
+                None,
+            );
+            arguments.push(Value::from_object(property.upcast::<Object>()));
         }
         call(vm, function, Value::UNDEFINED, &arguments.values())
     });

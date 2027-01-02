@@ -33,7 +33,7 @@ void install_rules(WebView::WebContentPage& page, Core::AnonymousBuffer const& b
 {
     auto bytes = buffer.bytes();
     MUST(Web::ContentBlocker::the().set_rules_from_bytes(bytes));
-    page.client().async_set_content_blockers(buffer);
+    page.client().async_set_content_blockers(buffer, {}, 0);
 }
 
 void set_blocking_policy(bool enabled, bool disable_localhost = false)

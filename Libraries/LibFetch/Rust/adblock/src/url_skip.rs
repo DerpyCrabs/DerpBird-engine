@@ -1,10 +1,14 @@
 //! Trusted navigation transformations. Matching is delegated to the normal URL
 //! engine; transformations never execute script from a filter list.
 use std::collections::BTreeMap;
+use crate::engine::ModifierIndex;
 use base64::{Engine as _, engine::{GeneralPurpose, GeneralPurposeConfig, DecodePaddingMode}, alphabet};
 use crate::{Engine, FilterSet, lists::ParseOptions, request::Request, regex_manager::{regex_literal_end, capture_first}};
 
-pub struct UrlSkipEngine { groups: Vec<(String, Engine)> }
+pub struct UrlSkipEngine {
+    groups: Vec<(String, Engine)>,
+    index: ModifierIndex,
+}
 impl UrlSkipEngine {
     pub fn new<'a>(sources: impl Iterator<Item = (&'a str, bool)>) -> Self {
         let mut groups = BTreeMap::<String, Vec<String>>::new();
@@ -17,20 +21,24 @@ impl UrlSkipEngine {
                 }
             }
         }
-        Self { groups: groups.into_iter().map(|(steps, rules)| {
+        let groups: Vec<_> = groups.into_iter().map(|(steps, rules)| {
             let mut filters = FilterSet::new(true);
             filters.add_filter_list(rules.join("\n"), ParseOptions::default());
             (steps, Engine::new_with_filter_set_no_optimize(filters))
-        }).collect() }
+        }).collect();
+        let index = ModifierIndex::new(groups.iter().map(|(_, engine)| engine));
+        Self { groups, index }
     }
     pub fn rewrite(&self, request: &Request, url: &str, blocked: bool) -> Option<(String, String)> {
-        // An empty exception cancels every transformation for the request.
-        for (steps, engine) in &self.groups {
-            if steps.is_empty() && engine.check_network_request_subset(request, false, true).exception.is_some() { return None; }
-        }
-        for (steps, engine) in &self.groups {
-            if steps.is_empty() { continue; }
-            let result = engine.check_network_request(request);
+        for index in self.index.candidates(request) {
+            let (steps, engine) = &self.groups[index];
+            if steps.is_empty() {
+                if engine.match_request_rules(request, true).exception.is_some() {
+                    return None;
+                }
+                continue;
+            }
+            let result = engine.match_request_rules(request, false);
             if result.exception.is_some() || result.filter.is_none() { continue; }
             if let Some(value) = transform(url, blocked, steps) {
                 if value != url {

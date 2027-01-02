@@ -1230,7 +1230,7 @@ impl Server {
                 // Whatever connects to the host would bypass a proxy, and a proxy that resolves names would never see
                 // this lookup, so nothing is looked up while one is configured. A lookup in the cache only sends
                 // nothing, so it is answered then too.
-                let is_proxied = !self.proxy_configuration.borrow().is_empty() && !options.cache_only;
+                let is_proxied = !self.proxy_configuration.borrow().is_direct_only() && !options.cache_only;
                 // NB: The task holds the client weakly, so that a slow lookup does not keep a disconnected client and
                 //     its multi handles alive.
                 let (client, resolver) = (Rc::downgrade(&client), client.resolver.clone());
@@ -1451,7 +1451,7 @@ impl Server {
         let host = &request.host.0;
         if client.site_binding != RequestServer_SiteBinding::Unrestricted
             || self.process_top_level_site.borrow().is_some()
-            || !self.proxy_configuration.borrow().is_empty()
+            || !self.proxy_configuration.borrow().is_direct_only()
             || host.is_empty()
             || host.len() > 63
             || host.starts_with(b"-")
@@ -1482,7 +1482,7 @@ impl Server {
         let server = self.clone();
         tokio::task::spawn_local(async move {
             let can_probe =
-                || server.proxy_configuration.borrow().is_empty() && settings == *server.dns_settings.borrow();
+                || server.proxy_configuration.borrow().is_direct_only() && settings == *server.dns_settings.borrow();
             let answer = if can_probe() {
                 Resolver::probe_host(&server, &settings, &host, options).await
             } else {
@@ -1785,6 +1785,7 @@ impl Server {
                 authentication_entry_id: request.authentication_entry_id,
                 suppress_response_cookies: request.suppress_response_cookies,
                 query_response_policy: request.query_response_policy,
+                streaming_response: request.streaming_response,
             },
         );
         self.keep_request(client, request_id, fetch);

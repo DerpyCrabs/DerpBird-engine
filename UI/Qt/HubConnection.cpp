@@ -181,7 +181,7 @@ void HubConnection::view_finish_handling_key_event(u64 view_id, u64 input_id, We
         view->did_finish_handling_key_event(input_id, move(event));
 }
 
-void HubConnection::view_finish_handling_mouse_event(u64 view_id, u64 input_id, Web::MouseEvent event, Web::EventResult result)
+void HubConnection::view_finish_handling_mouse_event(u64 view_id, u64 input_id, Web::MouseEvent event, Web::EventResult result, Web::MouseInputTiming)
 {
     if (auto* view = RemoteView::find(view_id))
         view->did_finish_handling_mouse_event(input_id, move(event), result);

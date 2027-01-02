@@ -291,6 +291,8 @@ void PageHost::derpbird_document_phase(Web::PageId page_id, Web::DOM::Document& 
                 }
             }
         }
+        if (m_script_registry.definitions().is_empty())
+            return;
         auto& sessions = m_script_sessions.ensure(page_id);
         if (!sessions.contains(document.id())) {
             auto session = Web::DerpBirdDocumentScripts::create(document, m_script_registry,
@@ -307,6 +309,8 @@ void PageHost::derpbird_document_phase(Web::PageId page_id, Web::DOM::Document& 
             sessions.set(document.id(), session.release_value());
         }
     }
+    if (m_script_registry.definitions().is_empty())
+        return;
     auto page_sessions = m_script_sessions.find(page_id);
     if (page_sessions == m_script_sessions.end())
         return;

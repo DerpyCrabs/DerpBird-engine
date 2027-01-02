@@ -36,23 +36,42 @@ inline ErrorOr<JsonObject> create_derpbird_script_info(JsonObject const& metadat
     script.set("version"sv, move(version));
     script.set("description"sv, move(description));
     script.set("header"sv, header);
-    for (auto key : { "matches"sv, "includes"sv, "excludes"sv, "connects"sv })
-        script.set(key, metadata.get(key).value());
+    for (auto key : { "matches"sv, "includes"sv, "excludes"sv, "connects"sv }) {
+        auto value = metadata.get(key);
+        if (!value.has_value())
+            return Error::from_string_literal("Missing userscript metadata field");
+        script.set(key, *value);
+    }
+    auto raw_resources = metadata.get_array("resources"sv);
+    if (!raw_resources.has_value())
+        return Error::from_string_literal("Missing userscript resources metadata");
     JsonArray resources;
-    for (auto const& value : metadata.get_array("resources"sv)->values()) {
+    for (auto const& value : raw_resources->values()) {
+        if (!value.is_object())
+            return Error::from_string_literal("Invalid userscript resource metadata");
+        auto resource_name = value.as_object().get("name"sv);
+        auto resource_url = value.as_object().get("url"sv);
+        if (!resource_name.has_value() || !resource_url.has_value())
+            return Error::from_string_literal("Invalid userscript resource metadata");
         JsonObject resource;
-        resource.set("name"sv, value.as_object().get("name"sv).value());
-        resource.set("url"sv, value.as_object().get("url"sv).value());
+        resource.set("name"sv, *resource_name);
+        resource.set("url"sv, *resource_url);
         TRY(resources.append(move(resource)));
     }
     script.set("resources"sv, move(resources));
-    script.set("excludeMatches"sv, metadata.get("excludeMatches"sv).value());
-    auto grant_none = metadata.get_bool("grantNone"sv).value();
+    auto exclude_matches = metadata.get("excludeMatches"sv);
+    auto grant_none = metadata.get_bool("grantNone"sv);
+    auto grants = metadata.get_array("grants"sv);
+    auto run_at = metadata.get("runAt"sv);
+    auto no_frames = metadata.get("noFrames"sv);
+    if (!exclude_matches.has_value() || !grant_none.has_value() || !grants.has_value() || !run_at.has_value() || !no_frames.has_value())
+        return Error::from_string_literal("Missing userscript execution metadata");
+    script.set("excludeMatches"sv, *exclude_matches);
     JsonArray none;
-    if (grant_none)
+    if (*grant_none)
         TRY(none.append("none"sv));
-    script.set("grant"sv, grant_none ? JsonValue { move(none) } : metadata.get("grants"sv).value());
-    script.set("run-at"sv, metadata.get("runAt"sv).value());
+    script.set("grant"sv, *grant_none ? JsonValue { move(none) } : JsonValue { *grants });
+    script.set("run-at"sv, *run_at);
     // Report the installed update policy, not untrusted downloaded metadata.
     auto source_url = installed.get_string("sourceURL"sv);
     auto base = source_url.has_value() ? URL::Parser::basic_parse(*source_url) : Optional<URL::URL> {};
@@ -82,8 +101,8 @@ inline ErrorOr<JsonObject> create_derpbird_script_info(JsonObject const& metadat
     script.set("downloadURL"sv, download_url.has_value() ? JsonValue { *download_url } : JsonValue {});
     script.set("updateURL"sv, update_url.has_value() ? JsonValue { *update_url } : JsonValue {});
     JsonObject options;
-    options.set("run_at"sv, metadata.get("runAt"sv).value());
-    options.set("noframes"sv, metadata.get("noFrames"sv).value());
+    options.set("run_at"sv, *run_at);
+    options.set("noframes"sv, *no_frames);
     options.set("check_for_updates"sv, checks_updates);
     script.set("options"sv, move(options));
     JsonObject info;
@@ -95,8 +114,8 @@ inline ErrorOr<JsonObject> create_derpbird_script_info(JsonObject const& metadat
     info.set("isIncognito"sv, installed.get_bool("derpbirdPrivateContext"sv).value_or(false));
     info.set("scriptUpdateURL"sv, update_url.has_value() ? JsonValue { *update_url } : JsonValue {});
     info.set("downloadMode"sv, "browser"sv);
-    auto mode = "raw"sv;
-    if (!grant_none) {
+    auto mode = (!*grant_none && !grants->is_empty()) ? "dom"sv : "raw"sv;
+    if (!*grant_none) {
         if (auto entries = metadata.get_array("entries"sv); entries.has_value())
             for (auto const& entry : entries->values()) {
                 if (!entry.is_object() || entry.as_object().get_string("key"sv) != "sandbox"sv) continue;

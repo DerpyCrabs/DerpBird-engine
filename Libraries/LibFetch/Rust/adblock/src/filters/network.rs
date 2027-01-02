@@ -740,14 +740,14 @@ impl<'a> NetworkFilter<'a> {
         }
         // If no positive types were set, then the filter should apply to all network types.
         if (cpt_mask_positive & NetworkFilterMask::FROM_ALL_TYPES).is_empty() {
-            // Removeparam is again a special case.
+            // An untyped removeparam applies to subresources as well as
+            // navigations. Explicit types still narrow the filter and negative
+            // types are removed from the mask below.
+            mask |= NetworkFilterMask::FROM_NETWORK_TYPES;
             if features_mask.contains(NetworkFilterFeaturesMask::IS_REMOVEPARAM) {
-                mask |= NetworkFilterMask::FROM_DOCUMENT
-                    | NetworkFilterMask::FROM_SUBDOCUMENT
-                    | NetworkFilterMask::FROM_XMLHTTPREQUEST;
-            } else {
-                mask |= NetworkFilterMask::FROM_NETWORK_TYPES;
+                mask |= NetworkFilterMask::FROM_DOCUMENT;
             }
+
         }
 
         match parsed.pattern.left_anchor {

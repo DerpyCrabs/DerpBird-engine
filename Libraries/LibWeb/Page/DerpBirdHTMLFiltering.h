@@ -12,6 +12,8 @@
 #include <LibWeb/HTML/HTMLLinkElement.h>
 #include <LibWeb/HTML/Parser/HTMLEncodingDetection.h>
 #include <LibWeb/HTML/Parser/HTMLParser.h>
+#include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
+#include <LibWeb/Streams/ReadableStreamDefaultReader.h>
 #include <LibFetch/Loader/ContentBlocker.h>
 #include <LibWeb/Page/DerpBirdScriptWorld.h>
 
@@ -21,7 +23,7 @@ namespace Web {
 // incremental parser remains untouched for every other navigation.
 class DerpBirdHTMLFiltering final : public RefCounted<DerpBirdHTMLFiltering> {
 public:
-    void visit_edges(GC::Cell::Visitor& visitor) { visitor.visit(m_document); visitor.visit(m_container); }
+    void visit_edges(GC::Cell::Visitor& visitor) { visitor.visit(m_document); visitor.visit(m_container); visitor.visit(m_reader); }
     static bool start(GC::Ref<DOM::Document> document, Fetch::Infrastructure::ResponseView const& response, GC::Ptr<DOM::Document> container)
     {
         if (!document->content_blocking_enabled() || !response.body()) return false;
@@ -30,19 +32,32 @@ public:
         auto state = adopt_ref(*new DerpBirdHTMLFiltering(document, container, response.header_list(), move(rules)));
         document->set_navigation_parser_is_pending(true);
         auto& settings = document->relevant_settings_object();
-        response.body()->incrementally_read(settings,
+        auto reader = response.body()->incrementally_read(settings,
             GC::create_function(GC::Heap::the(), GC::captures(state), [](auto& state, ByteBuffer bytes) {
                 if (state->m_failed) return;
                 if (bytes.size() > maximum_body_size - state->m_bytes.size()) {
                     state->m_failed = true;
                     state->m_bytes.clear();
+                    state->cancel_reader();
+                    state->finish();
                     return;
                 }
-                if (state->m_bytes.try_append(bytes).is_error()) state->m_failed = true;
+                if (state->m_bytes.try_append(bytes).is_error()) {
+                    state->m_failed = true;
+                    state->m_bytes.clear();
+                    state->cancel_reader();
+                    state->finish();
+                }
             }),
-            GC::create_function(GC::Heap::the(), GC::captures(state), [](auto& state) { state->finish(); }),
-            GC::create_function(GC::Heap::the(), GC::captures(state), [](auto& state, Streams::StreamError) { state->m_failed = true; state->finish(); }),
+            GC::create_function(GC::Heap::the(), GC::captures(state), [](auto& state) { state->m_reader = {}; state->finish(); }),
+            GC::create_function(GC::Heap::the(), GC::captures(state), [](auto& state, Streams::StreamError) { state->m_reader = {}; state->m_failed = true; state->finish(); }),
             GC::Ref { settings });
+        if (state->m_failed) {
+            state->m_reader = reader;
+            state->cancel_reader();
+        } else if (!state->m_finished) {
+            state->m_reader = reader;
+        }
         return true;
     }
 
@@ -73,10 +88,21 @@ private:
         return output.release_value();
     }
 
+    void cancel_reader()
+    {
+        if (!m_reader)
+            return;
+        auto reader = m_reader;
+        m_reader = {};
+        HTML::TemporaryExecutionContext const execution_context { reader->closed_promise_settings_object(), HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+        (void)reader->cancel();
+    }
+
     void finish()
     {
         if (m_finished) return;
         m_finished = true;
+        m_reader = {};
         auto state = NonnullRefPtr { *this };
         auto parse = GC::create_function(GC::Heap::the(), GC::captures(state), [](auto& state) {
             auto& document = *state->m_document;
@@ -121,7 +147,8 @@ private:
             state->m_bytes.clear();
             document.set_source(source);
             auto source_encoding = document.encoding().value_or("UTF-8"_utf16);
-            auto parser = HTML::HTMLParser::create_for_decoded_string(document, source.utf16_view(), HTML::ParserScriptingMode::Normal, source_encoding.utf16_view());
+            auto scripting_mode = document.is_scripting_enabled() ? HTML::ParserScriptingMode::Normal : HTML::ParserScriptingMode::Disabled;
+            auto parser = HTML::HTMLParser::create_for_decoded_string(document, source.utf16_view(), scripting_mode, source_encoding.utf16_view());
             parser->set_allow_declarative_shadow_roots(HTML::HTMLParser::AllowDeclarativeShadowRoots::Yes);
             parser->run_and_record_source();
             HTML::HTMLLinkElement::process_link_headers(document, state->m_headers, document.url(), HTML::HTMLLinkElement::LinkHeaderPhase::Media);
@@ -132,6 +159,7 @@ private:
 
     GC::Ptr<DOM::Document> m_document;
     GC::Ptr<DOM::Document> m_container;
+    GC::Ptr<Streams::ReadableStreamDefaultReader> m_reader;
     NonnullRefPtr<HTTP::HeaderList> m_headers;
     Utf16String m_rules;
     ByteBuffer m_bytes;

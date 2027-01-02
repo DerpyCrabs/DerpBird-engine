@@ -115,6 +115,10 @@ pub(crate) enum DragAndDropResult {
     /// An end that arrived while the iteration was running ended the operation after it, which the event handler
     /// finishes as it would have finished that end.
     Ended,
+    /// A deferred end finished as an unhandled external drop.
+    EndedUnhandledExternalDrop,
+    /// An external drop reached no accepting target. The browser may handle it.
+    UnhandledExternalDrop,
 }
 
 /// Whether the user ended the drag-and-drop operation by canceling it.
@@ -290,9 +294,12 @@ impl DragAndDropOperation {
             return result;
         };
         if !self.has_ended() {
-            self.stop(vm, document, deferred_end.cancelled, &deferred_end.input);
+            let end_result = self.stop(vm, document, deferred_end.cancelled, &deferred_end.input);
             // NB: Ends that arrived while the last iteration was running have nothing left to end.
             self.deferred_end.take();
+            if end_result == DragAndDropResult::UnhandledExternalDrop {
+                return DragAndDropResult::EndedUnhandledExternalDrop;
+            }
         }
         DragAndDropResult::Ended
     }
@@ -592,6 +599,10 @@ impl DragAndDropOperation {
         //    is "move", and the source of the drag-and-drop operation is a selection in a text control
         //        FIXME: The user agent should delete the dragged selection from the relevant text control.
         // -> If dropped is false or if the current drag operation is "none"
+        // Preserve explicit cancellation, including drop handlers that set dropEffect to none.
+        if !dropped && cancelled == Cancelled::No && self.source_node.is_none() {
+            return DragAndDropResult::UnhandledExternalDrop;
+        }
         if !dropped || *self.current_drag_operation.borrow() == none() {
             // The drag was canceled. If the platform conventions dictate that this be represented to the user (e.g. by
             // animating the dragged selection going back to the source of the drag-and-drop operation), then do so.

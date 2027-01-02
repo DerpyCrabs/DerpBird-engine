@@ -1094,9 +1094,22 @@ void CanonicalTraversable::reconstruct_the_history_to_step(i32 step)
     });
 }
 
-ErrorOr<URL::URL> CanonicalTraversable::restore_session_history_from_ui_snapshot(SessionHistorySnapshot snapshot)
+ErrorOr<URL::URL> CanonicalTraversable::restore_session_history_from_ui_snapshot(SessionHistorySnapshot snapshot, PreserveInitialEntry preserve_initial_entry)
 {
+    if (preserve_initial_entry == PreserveInitialEntry::Yes) {
+        if (!active_session_history_entry() || !active_document().is_initial_about_blank())
+            return Error::from_string_literal("A new navigation needs the initial blank entry");
+        if (snapshot.current_used_step_index >= snapshot.used_steps.size() || snapshot.used_steps[snapshot.current_used_step_index] == NumericLimits<i32>::max())
+            return Error::from_string_literal("No space for a new history step");
+    }
     TRY(m_session_history.restore_from_ui_snapshot(move(snapshot.entries), move(snapshot.used_steps), snapshot.current_used_step_index, [] { return Application::the().allocate_ui_process_cross_process_id(); }, snapshot.document_states_holding_local_file_content));
+    if (preserve_initial_entry == PreserveInitialEntry::Yes) {
+        // The first browser navigation always replaces the live about:blank.
+        // Append that exact entry after the saved position so replacement
+        // preserves Back and drops forward history, including nested steps.
+        auto step = m_session_history.push_session_history_entry(*this, *active_session_history_entry());
+        m_session_history.set_current_session_history_step(step);
+    }
     session_history_changed();
 
     return m_session_history.current_entry().url;

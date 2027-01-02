@@ -67,6 +67,7 @@ public:
     /// Successful matches populate capture_slot(), like exec().
     /// Ordinary JavaScript exec/test retain the upstream limits.
     [[nodiscard]] MatchResult test_anchored_budgeted(Utf16View input, size_t start_pos, u64& remaining) const;
+    [[nodiscard]] MatchResult search_budgeted(Utf16View input, size_t start_pos, u64& remaining) const;
 
     /// Number of numbered capture groups (excluding group 0).
     unsigned int capture_count() const;

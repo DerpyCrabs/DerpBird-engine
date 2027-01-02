@@ -558,7 +558,7 @@ void ResourceLoader::handle_resource_load_request(Fetch::Engine::NetworkLoadRequ
 RefPtr<Fetch::Engine::NetworkTransportHandle> ResourceLoader::load(Fetch::Engine::NetworkLoadRequest& request, GC::Ptr<Page> page, OnHeadersReceived on_headers_received, OnDataReceived on_data_received, OnCachedBodyAvailable on_cached_body_available, OnComplete on_complete, Requests::RequestClient::TransferLease transfer_lease)
 {
     auto const& url = request.url().value();
-    if (request.method() != "HEAD"sv && (!page || page->content_blocking_enabled_for_url(request.top_level_creation_url()))) {
+    if (request.method() != "HEAD"sv && url.scheme().is_one_of("http"sv, "https"sv) && ContentBlocker::the().has_replacement_filters() && (!page || page->content_blocking_enabled_for_url(request.top_level_creation_url()))) {
         auto type = ContentBlocker::resource_type_from_fetch_metadata(request.destination(), request.initiator_type(), request.request_mode());
         if (request.derpbird_subframe_navigation) type = ContentBlocker::ResourceType::Subdocument;
         DerpBirdResponseFiltering::wrap({}, on_headers_received, on_data_received, on_cached_body_available, on_complete,

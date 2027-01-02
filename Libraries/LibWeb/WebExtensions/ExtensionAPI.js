@@ -25,7 +25,8 @@
     controlFilter,
     encodeMessage,
     decodeMessage,
-    requestSites
+    requestSites,
+    pageDataProperty
 ) {
     "use strict";
 
@@ -3392,6 +3393,20 @@
         }
         return members;
     }
+    if (isContentScript) {
+        // Support the Firefox script-injection handshake without giving either
+        // world a reference to the other world's Window or callable values.
+        const data = Object.preventExtensions(ObjectCreate(null));
+        ObjectDefineProperty(globalObject, "wrappedJSObject", {
+            value: new Proxy(data, {
+                get: (_, key) => pageDataProperty(key, false),
+                has: (_, key) => pageDataProperty(key, false) !== undefined,
+                deleteProperty: (_, key) => pageDataProperty(key, true),
+            }),
+            configurable: true,
+        });
+    }
+
     const namespaces = [
         ["browser", false],
         ["chrome", true],

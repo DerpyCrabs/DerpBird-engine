@@ -1,7 +1,9 @@
 #pragma once
 
+#include <AK/Array.h>
 #include <AK/CharacterTypes.h>
 #include <AK/Function.h>
+#include <AK/Vector.h>
 #include <LibGC/Root.h>
 #include <LibGC/Weak.h>
 #include <LibURL/Origin.h>
@@ -36,30 +38,173 @@ public:
     {
         return select_impl(password, require_visible, false);
     }
-    static ErrorOr<DerpBirdCredentialFields> select_from_focus(HTML::HTMLInputElement& focused, bool require_visible = false)
+    // Cache roots that have no eligible/visible formless password fields at a
+    // given dom_tree_version. Form-associated inputs scan only their form's
+    // associated elements directly in O(controls) time.
+    struct FocusCache {
+        struct Entry {
+            GC::Weak<DOM::Node> password_free_root;
+            u64 version { 0 };
+        };
+        Array<Entry, 4> entries {};
+        size_t count { 0 };
+
+        bool contains(DOM::Node const* root, u64 version)
+        {
+            for (size_t i = 0; i < count; ++i) {
+                if (entries[i].password_free_root.ptr().ptr() == root && entries[i].version == version) {
+                    if (i > 0) {
+                        auto hit = move(entries[i]);
+                        for (size_t j = i; j > 0; --j)
+                            entries[j] = move(entries[j - 1]);
+                        entries[0] = move(hit);
+                    }
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        void insert(DOM::Node* root, u64 version)
+        {
+            Optional<size_t> existing;
+            for (size_t i = 0; i < count; ++i) {
+                if (entries[i].password_free_root.ptr().ptr() == root || !entries[i].password_free_root) {
+                    existing = i;
+                    break;
+                }
+            }
+            size_t slot = existing.has_value() ? *existing : (count < entries.size() ? count++ : entries.size() - 1);
+            for (size_t j = slot; j > 0; --j)
+                entries[j] = move(entries[j - 1]);
+            entries[0] = { root, version };
+        }
+    };
+    static ErrorOr<DerpBirdCredentialFields> select_from_focus(HTML::HTMLInputElement& focused, bool require_visible = false, FocusCache* cache = nullptr)
     {
         if (focused.type_state() == HTML::HTMLInputElement::TypeAttributeState::Password)
             return select(focused, require_visible);
         if (!focused.document().is_fully_active() || focused.document().origin().is_opaque()
             || !focused.document().url().scheme().is_one_of("http"sv, "https"sv) || !eligible(focused) || !username_type(focused) || TRY(token(focused, "one-time-code"sv)))
             return Error::from_string_literal("Not a login field");
+        auto* target_form = focused.form();
         auto* root = &focused.root();
-        size_t visited = 0, candidates = 0;
-        Optional<DerpBirdCredentialFields> selected;
-        for (auto* node = root; node; node = node->next_in_pre_order(root)) {
-            if (++visited > 65536) return Error::from_string_literal("Credential field scan exceeds limit");
-            auto* password = as_if<HTML::HTMLInputElement>(node);
-            if (!password || password->form() != focused.form() || password->type_state() != HTML::HTMLInputElement::TypeAttributeState::Password) continue;
-            if (++candidates > 8) return Error::from_string_literal("Too many password fields");
-            auto fields = select(*password, require_visible);
-            if (fields.is_error() || fields.value().kind() != Kind::Login || fields.value().m_username.ptr().ptr() != &focused) continue;
-            if (selected.has_value()) return Error::from_string_literal("Ambiguous login fields");
-            selected = fields.release_value();
+        auto version = target_form ? 0u : root->dom_tree_version();
+        bool known_empty = !target_form && cache && cache->contains(root, version);
+
+        struct Candidate {
+            HTML::HTMLInputElement* password { nullptr };
+            HTML::HTMLInputElement* preceding_username { nullptr };
+            size_t password_index { 0 };
+        };
+        Vector<HTML::HTMLInputElement*, 8> eligible_password_nodes;
+        Vector<Candidate, 8> login_candidates;
+        HTML::HTMLInputElement* explicit_username = nullptr;
+        HTML::HTMLInputElement* last_preceding_username = nullptr;
+        size_t explicit_count = 0;
+        size_t eligible_password_count = 0;
+        bool exceeded_limit = false;
+
+        auto visit_input = [&](HTML::HTMLInputElement& input) -> ErrorOr<void> {
+            if (input.form() != target_form || !eligible(input))
+                return {};
+            if (input.type_state() == HTML::HTMLInputElement::TypeAttributeState::Password) {
+                if (eligible_password_count >= 8)
+                    return Error::from_string_literal("Too many password fields");
+                auto index = eligible_password_count++;
+                eligible_password_nodes.append(&input);
+                if (!TRY(token(input, "new-password"sv)) && !TRY(token(input, "one-time-code"sv)))
+                    login_candidates.append({ &input, last_preceding_username, index });
+                return {};
+            }
+            if (!username_type(input))
+                return {};
+            if (TRY(token(input, "username"sv))) {
+                explicit_username = &input;
+                ++explicit_count;
+            } else if (!TRY(token(input, "one-time-code"sv))) {
+                last_preceding_username = &input;
+            }
+            return {};
+        };
+
+        if (target_form) {
+            size_t visited = 0;
+            for (auto const& member : HTML::form_associated_elements_in_tree_order(*target_form)) {
+                if (++visited > 65536)
+                    return Error::from_string_literal("Credential field scan exceeds limit");
+                auto* input = as_if<HTML::HTMLInputElement>(member.ptr());
+                if (!input) continue;
+                TRY(visit_input(*input));
+            }
+        } else if (!known_empty) {
+            size_t visited = 0;
+            for (auto* node = root; node; node = node->next_in_pre_order(root)) {
+                if (++visited > 65536) {
+                    exceeded_limit = true;
+                    break;
+                }
+                auto* input = as_if<HTML::HTMLInputElement>(node);
+                if (!input) continue;
+                TRY(visit_input(*input));
+            }
+            if (cache && eligible_password_count == 0)
+                cache->insert(root, version);
+            if (exceeded_limit)
+                return Error::from_string_literal("Credential field scan exceeds limit");
         }
-        if (!selected.has_value() && candidates == 0 && TRY(token(focused, "username"sv)) && (!require_visible || visible(focused)))
+
+        bool ambiguous_group = explicit_count > 1 || (!explicit_count && eligible_password_count > 1);
+        u8 invisible_password_mask = 0;
+        Optional<bool> focused_visible;
+        auto is_focused_visible = [&] {
+            if (!focused_visible.has_value())
+                focused_visible = visible(focused);
+            return *focused_visible;
+        };
+
+        if (!ambiguous_group && !login_candidates.is_empty()) {
+            HTML::HTMLInputElement* chosen_password = nullptr;
+            for (auto const& candidate : login_candidates) {
+                auto* matched_username = explicit_username ? explicit_username : candidate.preceding_username;
+                if (matched_username != &focused)
+                    continue;
+                if (require_visible) {
+                    if (!is_focused_visible())
+                        return Error::from_string_literal("Credential fields are not visible");
+                    if (!visible(*candidate.password)) {
+                        invisible_password_mask |= static_cast<u8>(1u << candidate.password_index);
+                        continue;
+                    }
+                }
+                if (chosen_password)
+                    return Error::from_string_literal("Ambiguous login fields");
+                chosen_password = candidate.password;
+            }
+            if (chosen_password)
+                return DerpBirdCredentialFields(focused.document(), chosen_password, &focused, Kind::Login, require_visible);
+        }
+
+        if (require_visible && !eligible_password_nodes.is_empty()) {
+            bool any_visible_password = false;
+            for (size_t i = 0; i < eligible_password_nodes.size(); ++i) {
+                if (invisible_password_mask & (1u << i))
+                    continue;
+                if (visible(*eligible_password_nodes[i])) {
+                    any_visible_password = true;
+                    break;
+                }
+            }
+            if (!any_visible_password) {
+                if (!target_form && cache && !known_empty)
+                    cache->insert(root, version);
+                eligible_password_count = 0;
+            }
+        }
+
+        if (eligible_password_count == 0 && TRY(token(focused, "username"sv)) && (!require_visible || is_focused_visible()))
             return DerpBirdCredentialFields(focused.document(), nullptr, &focused, Kind::Login, require_visible);
-        if (!selected.has_value()) return Error::from_string_literal("No matching login form");
-        return selected.release_value();
+        return Error::from_string_literal("No matching login form");
     }
 private:
     static ErrorOr<DerpBirdCredentialFields> select_impl(HTML::HTMLInputElement& password, bool require_visible, bool validated_password_group)
@@ -72,21 +217,33 @@ private:
         auto kind = TRY(token(password, "new-password"sv)) ? Kind::NewPassword : Kind::Login;
         if (TRY(token(password, "one-time-code"sv)))
             return Error::from_string_literal("One-time codes are not saved passwords");
-        auto* root = &password.root();
+        auto* target_form = password.form();
         HTML::HTMLInputElement* explicit_username = nullptr;
         HTML::HTMLInputElement* preceding = nullptr;
         bool passed_password = false;
         size_t passwords = 0, visited = 0, explicit_count = 0;
-        for (auto* node = root; node; node = node->next_in_pre_order(root)) {
-            if (++visited > 65536) return Error::from_string_literal("Credential field scan exceeds limit");
+        auto visit = [&](DOM::Node* node) -> ErrorOr<void> {
             if (node == &password) passed_password = true;
-            if (!is<HTML::HTMLInputElement>(*node)) continue;
+            if (!is<HTML::HTMLInputElement>(*node)) return {};
             auto& input = as<HTML::HTMLInputElement>(*node);
-            if (input.form() != password.form() || !eligible(input)) continue;
+            if (input.form() != target_form || !eligible(input)) return {};
             if (input.type_state() == HTML::HTMLInputElement::TypeAttributeState::Password) ++passwords;
-            if (!username_type(input)) continue;
+            if (!username_type(input)) return {};
             if (TRY(token(input, "username"sv))) { explicit_username = &input; ++explicit_count; }
             else if (!passed_password && !TRY(token(input, "one-time-code"sv))) preceding = &input;
+            return {};
+        };
+        if (target_form) {
+            for (auto const& member : HTML::form_associated_elements_in_tree_order(*target_form)) {
+                if (++visited > 65536) return Error::from_string_literal("Credential field scan exceeds limit");
+                TRY(visit(member.ptr()));
+            }
+        } else {
+            auto* root = &password.root();
+            for (auto* node = root; node; node = node->next_in_pre_order(root)) {
+                if (++visited > 65536) return Error::from_string_literal("Credential field scan exceeds limit");
+                TRY(visit(node));
+            }
         }
         if (explicit_count > 1 || (!explicit_count && passwords > 1 && !validated_password_group))
             return Error::from_string_literal("Ambiguous credential fields");

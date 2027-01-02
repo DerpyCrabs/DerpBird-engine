@@ -8,14 +8,64 @@
 #include <AK/Optional.h>
 #include <AK/ScopeGuard.h>
 #include <AK/String.h>
+#include <cstddef>
+#include <cstdlib>
+#include <cstring>
+#if defined(__GLIBC__) || defined(AK_OS_LINUX)
+#    include <strings.h>
+#endif
 
 namespace Ladybird {
+
+inline void derpbird_secure_zero(void* ptr, size_t size)
+{
+    if (!ptr || size == 0)
+        return;
+#if defined(__GLIBC__) || defined(AK_OS_LINUX)
+    ::explicit_bzero(ptr, size);
+#else
+    auto volatile* p = static_cast<u8 volatile*>(ptr);
+    for (size_t i = 0; i < size; ++i)
+        p[i] = 0;
+#endif
+}
+
+struct DerpBirdWipedSecretBuffer {
+    size_t size;
+    alignas(std::max_align_t) char data[1];
+};
+
+inline void derpbird_destroy_wiped_secret_buffer(gpointer ptr)
+{
+    if (!ptr)
+        return;
+    auto* base = static_cast<u8*>(ptr) - offsetof(DerpBirdWipedSecretBuffer, data);
+    auto* header = reinterpret_cast<DerpBirdWipedSecretBuffer*>(base);
+    derpbird_secure_zero(header->data, header->size);
+    std::free(header);
+}
+
+inline SecretValue* derpbird_create_wiped_secret_value(ReadonlyBytes bytes)
+{
+    auto* header = static_cast<DerpBirdWipedSecretBuffer*>(std::malloc(offsetof(DerpBirdWipedSecretBuffer, data) + bytes.size() + 1));
+    if (!header)
+        return secret_value_new(bytes.is_empty() ? "" : reinterpret_cast<char const*>(bytes.data()), bytes.size(), "application/octet-stream");
+    header->size = bytes.size();
+    if (!bytes.is_empty())
+        std::memcpy(header->data, bytes.data(), bytes.size());
+    header->data[bytes.size()] = '\0';
+    return secret_value_new_full(header->data, static_cast<gssize>(bytes.size()), "application/octet-stream", derpbird_destroy_wiped_secret_buffer);
+}
 
 // Native secret payloads never enter browser snapshots. Keep libsecret's owned
 // SecretValue instead of copying plaintext into ordinary application buffers.
 class DerpBirdSecret {
 public:
     explicit DerpBirdSecret(SecretValue* value) : m_value(value) { VERIFY(value); }
+    static DerpBirdSecret from_bytes(ReadonlyBytes bytes)
+    {
+        return DerpBirdSecret { derpbird_create_wiped_secret_value(bytes) };
+    }
     DerpBirdSecret(DerpBirdSecret&& other) : m_value(exchange(other.m_value, nullptr)) { }
     DerpBirdSecret& operator=(DerpBirdSecret&& other)
     {
@@ -65,7 +115,7 @@ public:
         if (bytes.size() > max_secret_bytes) return Error::from_string_literal("Credential exceeds limit");
         auto* attributes = attributes_for(profile, credential);
         ScopeGuard release_attributes = [&] { g_hash_table_unref(attributes); };
-        auto* secret = secret_value_new(bytes.is_empty() ? "" : reinterpret_cast<char const*>(bytes.data()), bytes.size(), "application/octet-stream");
+        auto* secret = derpbird_create_wiped_secret_value(bytes);
         ScopeGuard release_secret = [&] { secret_value_unref(secret); };
         GError* error = nullptr;
         auto stored = secret_password_storev_binary_sync(&schema(), attributes, SECRET_COLLECTION_DEFAULT,

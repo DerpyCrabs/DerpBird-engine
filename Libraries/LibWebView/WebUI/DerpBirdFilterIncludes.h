@@ -11,7 +11,11 @@ namespace WebView {
 
 class DerpBirdFilterIncludes final : public RefCounted<DerpBirdFilterIncludes> {
 public:
-    explicit DerpBirdFilterIncludes(URL::URL root) : m_root(move(root)) { }
+    explicit DerpBirdFilterIncludes(URL::URL root)
+        : m_root(move(root))
+    {
+        m_scheduled.set(m_root.serialize());
+    }
     static bool allowed(URL::URL const& base, URL::URL const& target)
     {
         if (!target.scheme().is_one_of("http"sv, "https"sv) || target.includes_credentials() || target.fragment().has_value()) return false;
@@ -24,17 +28,23 @@ public:
     ErrorOr<void> accept(URL::URL const& key, URL::URL const& final_url, StringView text)
     {
         if (m_documents.size() >= 64 || text.length() > 64 * MiB - m_bytes) return Error::from_string_literal("Included filter lists exceed limits");
-        m_bytes += text.length();
         auto processed = TRY(Web::preprocess_derpbird_filter_list(text));
         Document document { final_url, move(processed) };
+        Vector<URL::URL> newly_scheduled;
+        HashTable<String> newly_scheduled_keys;
         for (auto line : document.text.bytes_as_string_view().split_view('\n')) {
             auto target = TRY(include_url(final_url, line));
             if (!target.has_value()) continue;
             auto address = target->serialize();
-            if (m_scheduled.contains(address)) continue;
-            if (m_scheduled.size() >= 64) return Error::from_string_literal("Too many included filter lists");
-            m_scheduled.set(address);
-            m_pending.append(target.release_value());
+            if (m_scheduled.contains(address) || newly_scheduled_keys.contains(address)) continue;
+            if (m_scheduled.size() + newly_scheduled_keys.size() >= 64) return Error::from_string_literal("Too many included filter lists");
+            newly_scheduled_keys.set(move(address));
+            newly_scheduled.append(target.release_value());
+        }
+        m_bytes += text.length();
+        for (auto& target : newly_scheduled) {
+            m_scheduled.set(target.serialize());
+            m_pending.append(move(target));
         }
         m_documents.set(key.serialize(), move(document));
         return {};
@@ -47,11 +57,13 @@ public:
         }
         return {};
     }
+    static constexpr size_t max_expansions = 256;
     ErrorOr<String> finish() const
     {
         StringBuilder output;
         HashTable<String> ancestors;
-        TRY(expand(m_root, ancestors, output));
+        size_t expansions = 0;
+        TRY(expand(m_root, ancestors, expansions, output));
         return output.to_string();
     }
 private:
@@ -67,8 +79,9 @@ private:
         if (!target.has_value() || !allowed(base, *target)) return Error::from_string_literal("Filter include escapes its directory");
         return target;
     }
-    ErrorOr<void> expand(URL::URL const& url, HashTable<String>& ancestors, StringBuilder& output) const
+    ErrorOr<void> expand(URL::URL const& url, HashTable<String>& ancestors, size_t& expansions, StringBuilder& output) const
     {
+        if (++expansions > max_expansions) return Error::from_string_literal("Filter include expansion limit exceeded");
         auto key = url.serialize();
         if (ancestors.size() >= 16 || ancestors.contains(key)) return Error::from_string_literal("Recursive filter include");
         auto document = m_documents.get(key);
@@ -76,7 +89,7 @@ private:
         ancestors.set(key);
         for (auto line : document->text.bytes_as_string_view().split_view('\n', SplitBehavior::KeepEmpty)) {
             auto target = TRY(include_url(document->url, line));
-            if (target.has_value()) TRY(expand(*target, ancestors, output));
+            if (target.has_value()) TRY(expand(*target, ancestors, expansions, output));
             else { output.append(line); output.append('\n'); }
             if (output.length() > 64 * MiB) return Error::from_string_literal("Expanded filter list exceeds limit");
         }

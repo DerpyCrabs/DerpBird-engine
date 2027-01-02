@@ -163,7 +163,20 @@ impl CosmeticFilterCache {
         exceptions: &HashSet<String>,
     ) -> Vec<String> {
         let mut selectors = vec![];
+        self.any_hidden_selector(classes, ids, exceptions, |selector| {
+            selectors.push(selector.to_owned());
+            false
+        });
+        selectors
+    }
 
+    pub(crate) fn any_hidden_selector(
+        &self,
+        classes: impl IntoIterator<Item = impl AsRef<str>>,
+        ids: impl IntoIterator<Item = impl AsRef<str>>,
+        exceptions: &HashSet<String>,
+        mut accept: impl FnMut(&str) -> bool,
+    ) -> bool {
         let cosmetic_filters = self.filter_data_context.memory.root().cosmetic_filters();
         let simple_class_rules = HashSetView::new(cosmetic_filters.simple_class_rules());
         let simple_id_rules = HashSetView::new(cosmetic_filters.simple_id_rules());
@@ -178,51 +191,45 @@ impl CosmeticFilterCache {
 
         let mut scratch = String::new();
 
-        classes.into_iter().for_each(|class| {
+        for class in classes {
             let class = class.as_ref();
-
             if simple_class_rules.contains(class) {
                 scratch.clear();
                 scratch.push('.');
                 scratch.push_str(class);
-                let selector = &scratch;
-
-                if !exceptions.contains(selector) {
-                    selectors.push(selector.to_string());
+                if !exceptions.contains(&scratch) && accept(&scratch) {
+                    return true;
                 }
             }
             if let Some(values) = complex_class_rules.get(class) {
-                for sel in values.data() {
-                    if !exceptions.contains(sel) {
-                        selectors.push(sel.to_string());
+                for selector in values.data() {
+                    if !exceptions.contains(selector) && accept(selector) {
+                        return true;
                     }
                 }
             }
-        });
-        ids.into_iter().for_each(|id| {
+        }
+        for id in ids {
             let id = id.as_ref();
-
             if simple_id_rules.contains(id) {
                 scratch.clear();
                 scratch.push('#');
                 scratch.push_str(id);
-                let selector = &scratch;
-
-                if !exceptions.contains(selector) {
-                    selectors.push(selector.to_string());
+                if !exceptions.contains(&scratch) && accept(&scratch) {
+                    return true;
                 }
             }
             if let Some(values) = complex_id_rules.get(id) {
-                for sel in values.data() {
-                    if !exceptions.contains(sel) {
-                        selectors.push(sel.to_string());
+                for selector in values.data() {
+                    if !exceptions.contains(selector) && accept(selector) {
+                        return true;
                     }
                 }
             }
-        });
-
-        selectors
+        }
+        false
     }
+
 
     /// Any rules that can't be handled by `hidden_class_id_selectors` are returned by
     /// `hostname_cosmetic_resources`. As soon as a page navigation is committed, this method

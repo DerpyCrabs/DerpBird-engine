@@ -69,6 +69,7 @@ use serde::{Deserialize, Serialize};
 ///     content: base64::encode("document.cookie = '...';"),
 ///     dependencies: vec![],
 ///     permission: COOKIE_ACCESS,
+///     isolated: false,
 /// }]);
 /// ```
 #[derive(Serialize, Deserialize, Clone, Copy, Default)]

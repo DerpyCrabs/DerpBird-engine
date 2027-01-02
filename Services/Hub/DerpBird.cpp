@@ -17,7 +17,7 @@
 #include <LibWebView/Profile.h>
 #include <LibWebView/WebContentPage.h>
 #include <LibWebView/WebUI.h>
-#include <QTimer>
+#include <LibCore/EventLoop.h>
 #include <UI/Qt/DerpBirdSourceTask.h>
 #include <UI/Qt/DerpBirdValueHost.h>
 
@@ -54,19 +54,21 @@ static RefPtr<WebView::CanonicalDocument> current_document(View& view, String co
     return result;
 }
 
-class CredentialTask final : public QObject {
+class CredentialTask final : public Core::EventReceiver {
+    C_OBJECT(CredentialTask)
 public:
     using Completion = DerpBird::Completion;
-    CredentialTask(QObject* parent, View& view, RefPtr<WebView::CanonicalDocument> document, Completion completion)
-        : QObject(parent)
-        , m_view(view.make_weak_ptr())
+    CredentialTask(View& view, RefPtr<WebView::CanonicalDocument> document, Completion completion)
+        : m_view(view.make_weak_ptr())
         , m_document(move(document))
         , m_page(m_document->host())
         , m_origin(m_document->origin().serialize())
         , m_completion(move(completion))
     {
-        m_timer.setSingleShot(true);
-        connect(&m_timer, &QTimer::timeout, this, [this] { finish(Error::from_string_literal("Credential request timed out")); });
+        m_timer = Core::Timer::create_single_shot(AK::Duration::from_seconds(25), [self = make_weak_ptr<CredentialTask>()] {
+            if (self)
+                self->finish(Error::from_string_literal("Credential request timed out"));
+        });
     }
     ~CredentialTask() override
     {
@@ -83,10 +85,10 @@ public:
         }
         static u64 next_id = 1;
         m_id = next_id++;
-        m_page->on_derpbird_credential_result = [self = QPointer(this)](auto document_id, u64 id, JsonValue value, Optional<String> error) {
+        m_page->on_derpbird_credential_result = [self = make_weak_ptr<CredentialTask>()](auto document_id, u64 id, JsonValue value, Optional<String> error) {
             if (!self || document_id != self->m_document->id() || id != self->m_id)
                 return;
-            QTimer::singleShot(0, self, [self, value = move(value), error = move(error)]() mutable {
+            Core::deferred_invoke([self, value = move(value), error = move(error)]() mutable {
                 if (!self || !self->m_completion)
                     return;
                 if (!self->valid()) {
@@ -105,7 +107,7 @@ public:
             });
         };
         m_owns_callback = true;
-        m_timer.start(25000);
+        m_timer->start();
         if (operation == "credential.select"sv) {
             m_page->async_request_derpbird_credential_fields(m_document->id(), m_id);
             return;
@@ -141,13 +143,13 @@ private:
     {
         if (!m_completion)
             return;
-        m_timer.stop();
+        m_timer->stop();
         if (m_owns_callback) {
             m_page->on_derpbird_credential_result = nullptr;
             m_owns_callback = false;
         }
         auto completion = move(m_completion);
-        deleteLater();
+        RefPtr protector = this;
         completion(move(result));
     }
     WeakPtr<WebView::ViewImplementation> m_view;
@@ -155,7 +157,7 @@ private:
     RefPtr<WebView::WebContentPage> m_page;
     String m_origin;
     Completion m_completion;
-    QTimer m_timer;
+    RefPtr<Core::Timer> m_timer;
     u64 m_id { 0 };
     bool m_owns_callback { false };
 };
@@ -178,14 +180,14 @@ DerpBird::DerpBird(ConnectionFromUI& connection)
                 completion(Error::from_string_literal("Invalid userscript tab handle"));
                 return;
             }
-            auto key = QString::fromUtf8(handle->bytes_as_string_view().characters_without_null_termination(), handle->bytes().size());
+            auto const& key = *handle;
             if (m_tabs.contains(key)) {
                 completion(Error::from_string_literal("Duplicate userscript tab handle"));
                 return;
             }
-            auto* lifetime = new QObject(this);
-            m_tabs.insert(key, lifetime);
-            completion(Ladybird::DerpBirdScriptTabs::Handle { lifetime, [self = QPointer(this), handle = *handle] {
+            auto lifetime = std::make_shared<Ladybird::DerpBirdScriptTabs::Lifetime>();
+            m_tabs.set(key, lifetime);
+            completion(Ladybird::DerpBirdScriptTabs::Handle { lifetime, [self = make_weak_ptr(), handle = *handle] {
                                                                  if (!self)
                                                                      return;
                                                                  JsonObject payload;
@@ -227,7 +229,6 @@ DerpBird::DerpBird(ConnectionFromUI& connection)
 
 DerpBird::~DerpBird()
 {
-    for (auto session : m_devtools) if (session) delete session;
     m_devtools.clear();
     s_derpbird = nullptr;
     WebView::ViewImplementation::for_each_view([](auto& view) {
@@ -238,9 +239,7 @@ DerpBird::~DerpBird()
         return IterationDecision::Continue;
     });
     auto tasks = move(m_tasks);
-    for (auto const& entry : tasks)
-        if (entry.value)
-            delete entry.value.data();
+    tasks.clear();
 }
 DerpBird* DerpBird::the() { return s_derpbird; }
 
@@ -266,12 +265,17 @@ void DerpBird::request_ui(u64 view_id, String operation, JsonValue payload, Comp
         payload.as_object().set("sourceDocument"sv, document_token(view->traversable().active_document().id()));
     }
     auto id = m_next_ui_request++;
-    m_ui_pending.set(id, move(completion));
-    m_connection.async_derpbird_ui_request(id, view_id, move(operation), move(payload));
-    QTimer::singleShot(25000, this, [this, id] {
-        if (auto completion = m_ui_pending.take(id); completion.has_value())
-            (*completion)(Error::from_string_literal("UI request timed out"));
+    auto timer = Core::Timer::create_single_shot(AK::Duration::from_seconds(25), [self = make_weak_ptr(), id] {
+        if (!self)
+            return;
+        if (auto completion = self->m_ui_pending.take(id); completion.has_value()) {
+            completion->timer->stop();
+            completion->complete(Error::from_string_literal("UI request timed out"));
+        }
     });
+    timer->start();
+    m_ui_pending.set(id, PendingRequest { move(completion), move(timer) });
+    m_connection.async_derpbird_ui_request(id, view_id, move(operation), move(payload));
 }
 
 void DerpBird::ui_response(u64 id, JsonValue result, Optional<String> error)
@@ -279,26 +283,28 @@ void DerpBird::ui_response(u64 id, JsonValue result, Optional<String> error)
     auto completion = m_ui_pending.take(id);
     if (!completion.has_value())
         return;
+    completion->timer->stop();
     if (error.has_value())
-        (*completion)(Error::from_string_view(error->bytes_as_string_view()));
+        completion->complete(Error::from_string_view(error->bytes_as_string_view()));
     else
-        (*completion)(move(result));
+        completion->complete(move(result));
 }
 void DerpBird::shell_response(u64 id, JsonValue result, Optional<String> error)
 {
     auto completion = m_shell_pending.take(id);
     if (!completion.has_value())
         return;
+    completion->timer->stop();
     if (error.has_value())
-        (*completion)(Error::from_string_view(error->bytes_as_string_view()));
+        completion->complete(Error::from_string_view(error->bytes_as_string_view()));
     else
-        (*completion)(move(result));
+        completion->complete(move(result));
 }
 
 void DerpBird::release_devtools(u64 view_id)
 {
     m_cached_commands.remove(view_id);
-    if (auto session = m_devtools.take(view_id)) delete session;
+    m_devtools.remove(view_id);
 }
 
 void DerpBird::install_view_callbacks(View& view)
@@ -315,14 +321,19 @@ void DerpBird::install_view_callbacks(View& view)
         }
         auto request_id = m_next_shell_request++;
         // DerpBirdUI owns the completion and rechecks its channel/document at delivery.
-        m_shell_pending.set(request_id, move(completion));
+        auto timer = Core::Timer::create_single_shot(AK::Duration::from_seconds(30), [self = make_weak_ptr(), request_id] {
+            if (!self)
+                return;
+            if (auto completion = self->m_shell_pending.take(request_id); completion.has_value()) {
+                completion->timer->stop();
+                completion->complete(Error::from_string_literal("Shell request timed out"));
+            }
+        });
+        timer->start();
+        m_shell_pending.set(request_id, PendingRequest { move(completion), move(timer) });
         if (auto* view = find_view(id))
             view->push_state_to_ui();
         m_connection.async_derpbird_shell_request(id, request_id, payload);
-        QTimer::singleShot(30000, this, [this, request_id] {
-            if (auto completion = m_shell_pending.take(request_id); completion.has_value())
-                (*completion)(Error::from_string_literal("Shell request timed out"));
-        });
     };
     view.on_derpbird_credential_focus = [this, id](auto& document, bool available, Gfx::IntRect bounds) {
         JsonObject event;
@@ -430,19 +441,19 @@ void DerpBird::dispatch(u64 request_id, u64 view_id, String const& command, Json
     if (command == "automation.enable"sv) {
         if (!m_automation) {
             if (WebView::WebDriverBiDi::the()) { fail("A WebDriver session is already active"sv); return; }
-            m_automation = new Ladybird::DerpBirdAutomationBackend(this, [this](JsonValue packet) {
+            m_automation = make<Ladybird::DerpBirdAutomationBackend>([this](JsonValue packet) {
                 m_connection.async_derpbird_ui_event(0, "automation"_string, AK::move(packet));
             });
         }
         done(); return;
     }
-    if (command == "automation.disable"sv) { delete m_automation.data(); done(); return; }
+    if (command == "automation.disable"sv) { m_automation.clear(); done(); return; }
     if (command == "automation.command"sv) {
         if (!m_automation || !payload.is_object()) { fail("Automation is disabled"sv); return; }
         auto method = payload.as_object().get_string("method"sv);
         auto params = payload.as_object().get_object("params"sv);
         if (!method.has_value() || !params.has_value()) { fail("Invalid automation command"sv); return; }
-        m_automation->request(*method, JsonValue { *params }, [self = QPointer(this), request_id](JsonValue result) {
+        m_automation->request(*method, JsonValue { *params }, [self = make_weak_ptr(), request_id](JsonValue result) {
             if (self) self->finish(request_id, AK::move(result));
         });
         return;
@@ -489,17 +500,15 @@ void DerpBird::dispatch(u64 request_id, u64 view_id, String const& command, Json
     }
     if (command == "request.cancel"sv) {
         if (auto id = object.get_integer<u64>("requestId"sv); id.has_value()) {
-            if (auto task = m_tasks.take(*id); task.has_value() && *task)
-                delete task->data();
+            (void)m_tasks.take(*id);
         }
         done();
         return;
     }
     if (command == "tab.closed"sv) {
         if (auto handle = object.get_string("handle"sv); handle.has_value()) {
-            auto key = QString::fromUtf8(handle->bytes_as_string_view().characters_without_null_termination(), handle->bytes().size());
-            if (auto lifetime = m_tabs.take(key))
-                delete lifetime.data();
+            auto const& key = *handle;
+            (void)m_tabs.take(key);
         }
         done();
         return;
@@ -512,7 +521,7 @@ void DerpBird::dispatch(u64 request_id, u64 view_id, String const& command, Json
             fail("Invalid source download request"sv);
             return;
         }
-        auto* task = new Ladybird::DerpBirdSourceTask(this, url.release_value(), limit, command == "network.fetch"sv, [self = QPointer(this), request_id](auto result) { if (self) self->finish(request_id, move(result)); });
+        auto task = Ladybird::DerpBirdSourceTask::construct(url.release_value(), limit, command == "network.fetch"sv, [self = make_weak_ptr(), request_id](auto result) { if (self) self->finish(request_id, move(result)); });
         m_tasks.set(request_id, task);
         task->start();
         return;
@@ -558,15 +567,19 @@ void DerpBird::dispatch(u64 request_id, u64 view_id, String const& command, Json
     }
     if (command == "devtools"sv) {
         auto type = object.get_string("type"sv);
-        if (type == "devtools.close"sv) { if (auto session = m_devtools.take(view_id)) delete session; done(); return; }
-        auto& session = m_devtools[view_id];
+        if (type == "devtools.close"sv) { m_devtools.remove(view_id); done(); return; }
+        auto existing = m_devtools.find(view_id);
+        Ladybird::DerpBirdDevToolsSession* session = existing != m_devtools.end() ? existing->value.ptr() : nullptr;
         if (!session) {
             if (view->on_received_dom_tree || view->on_console_message || view->on_network_request_started) { fail("This tab already has a debugger"sv); return; }
-            session = new Ladybird::DerpBirdDevToolsSession(*view, this, [this, view_id](JsonValue packet) {
-                m_connection.async_derpbird_ui_event(view_id, "devtools"_string, AK::move(packet));
+            auto created = make<Ladybird::DerpBirdDevToolsSession>(*view, [self = make_weak_ptr(), view_id](JsonValue packet) {
+                if (self)
+                    self->m_connection.async_derpbird_ui_event(view_id, "devtools"_string, AK::move(packet));
             });
+            session = created.ptr();
+            m_devtools.set(view_id, move(created));
         }
-        session->request(payload, [this, request_id](auto result) { finish(request_id, AK::move(result)); });
+        session->request(payload, [self = make_weak_ptr(), request_id](auto result) { if (self) self->finish(request_id, AK::move(result)); });
         return;
     }
     if (command.bytes_as_string_view().starts_with("credential."sv)) {
@@ -660,7 +673,7 @@ void DerpBird::dispatch(u64 request_id, u64 view_id, String const& command, Json
             fail("Unsupported internal page info"sv);
             return;
         }
-        view->request_internal_page_info(WebView::PageInfoType::DerpBirdStyleStatus)->when_resolved([self = QPointer(this), request_id](auto const& result) { if (self) self->finish(request_id, JsonValue { result }); }).when_rejected([self = QPointer(this), request_id](auto& error) { if (self) self->finish(request_id, move(error)); });
+        view->request_internal_page_info(WebView::PageInfoType::DerpBirdStyleStatus)->when_resolved([self = make_weak_ptr(), request_id](auto const& result) { if (self) self->finish(request_id, JsonValue { result }); }).when_rejected([self = make_weak_ptr(), request_id](auto& error) { if (self) self->finish(request_id, move(error)); });
         return;
     }
     if (command == "shell.message"sv || command == "shell.javascript"sv) {
@@ -724,7 +737,7 @@ void DerpBird::credential_command(u64 request_id, View& view, String const& comm
         finish(request_id, Error::from_string_literal("Unknown credential operation"));
         return;
     }
-    auto* task = new CredentialTask(this, view, move(document), [self = QPointer(this), request_id](auto result) { if (self) self->finish(request_id, move(result)); });
+    auto task = CredentialTask::construct(view, move(document), [self = make_weak_ptr(), request_id](auto result) { if (self) self->finish(request_id, move(result)); });
     m_tasks.set(request_id, task);
     task->start(command, object);
 }

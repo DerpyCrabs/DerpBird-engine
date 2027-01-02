@@ -286,7 +286,7 @@ private:
 
     virtual void set_derpbird_user_styles(Web::PageId page_id, JsonValue sections) override;
     virtual void set_content_blocking_policy(Web::PageId page_id, bool enabled, Vector<String> disabled_sites) override;
-    virtual void set_content_blockers(Core::AnonymousBuffer patterns) override;
+    virtual void set_content_blockers(Core::AnonymousBuffer patterns, Optional<IPC::File> compiled, u64 compiled_size) override;
     virtual void set_urls_that_extensions_observe(Vector<String> patterns) override;
 
     virtual void set_force_dark_settings(Web::PageId page_id, bool enabled, HashMap<String, bool> per_host) override;

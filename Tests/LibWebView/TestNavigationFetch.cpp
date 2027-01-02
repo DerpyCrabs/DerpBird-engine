@@ -594,6 +594,9 @@ TEST_CASE(a_rewritten_url_needs_its_own_read_permission)
     auto origin = URL::Parser::basic_parse("https://b.test/"sv)->origin();
     Web::Fetch::Fetching::set_urls_readable_by_origin(origin, adopt_ref(*new ReadableURLs));
     WebView::Application::settings().set_custom_content_blocker_filters("/page$removeparam=ref"_string);
+    WebView::Application::settings().set_content_blocker_enabled(true);
+    spin_until([&] { return !app->content_blocker_reload_in_progress(); });
+    EXPECT(app->has_content_blocking_rules());
     ScopeGuard clear_settings = [&] {
         WebView::Application::settings().set_custom_content_blocker_filters({});
         Web::Fetch::Fetching::set_urls_readable_by_origin(origin, nullptr);
@@ -626,6 +629,9 @@ TEST_CASE(a_blocked_request_gets_no_client)
     auto app = TRY_OR_FAIL(environment.create_application<TestApplication>());
 
     WebView::Application::settings().set_custom_content_blocker_filters("||blocked.test^"_string);
+    WebView::Application::settings().set_content_blocker_enabled(true);
+    spin_until([&] { return !app->content_blocker_reload_in_progress(); });
+    EXPECT(app->has_content_blocking_rules());
     ScopeGuard clear_filters = [] { WebView::Application::settings().set_custom_content_blocker_filters({}); };
 
     Clients clients;
@@ -659,6 +665,9 @@ TEST_CASE(a_request_under_a_site_without_content_blocking_is_not_filtered)
     auto app = TRY_OR_FAIL(environment.create_application<TestApplication>());
 
     WebView::Application::settings().set_custom_content_blocker_filters("||blocked.test^"_string);
+    WebView::Application::settings().set_content_blocker_enabled(true);
+    spin_until([&] { return !app->content_blocker_reload_in_progress(); });
+    EXPECT(app->has_content_blocking_rules());
     ScopeGuard clear_filters = [] { WebView::Application::settings().set_custom_content_blocker_filters({}); };
 
     WebView::CanonicalTraversable traversable { { 1, 1 }, initial_history_entry() };

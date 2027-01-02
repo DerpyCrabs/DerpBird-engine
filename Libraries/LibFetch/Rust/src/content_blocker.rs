@@ -32,7 +32,7 @@ impl ContentBlockerDecision {
     }
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FilterSource { name: String, trusted: bool, text: String, #[serde(default)] user_owned: bool }
 #[derive(serde::Deserialize)]
@@ -48,6 +48,7 @@ struct FilterBundle {
 
 pub struct ContentBlockerEngine {
     has_cosmetic_rules: bool,
+    has_csp_filters: bool,
     has_ip_addresses: bool,
     ip_address_prefilter: Option<adblock::engine::Engine>,
     ip_address_prefilter_always: bool,
@@ -60,13 +61,22 @@ pub struct ContentBlockerEngine {
     sources: Vec<String>,
     engine: adblock::engine::Engine,
     generic_selector_list_rules: GenericSelectorListRules,
+    generic_policy: std::sync::Mutex<Vec<GenericPolicy>>,
     response_headers: Option<adblock::engine::Engine>,
     header_attribution: HeaderAttribution,
     conditional_headers: adblock::response_headers::ResponseHeaderEngine,
     html_filters: adblock::html_filtering::HtmlFilterEngine,
 }
 
-#[derive(Default)]
+// The hot path sees newly inserted classes and IDs across active documents and
+// subframes. Keep a bounded LRU cache of exception sets; a new engine starts empty.
+struct GenericPolicy {
+    url: String,
+    generichide: bool,
+    exceptions: HashSet<String>,
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct GenericSelectorListRules {
     always_needed: HashSet<String>,
     by_class: HashMap<String, Vec<String>>,
@@ -181,10 +191,10 @@ fn selector_key_from_start(selector: &str) -> Option<SelectorKey> {
 }
 
 impl GenericSelectorListRules {
-    fn from_rules(rules: &str) -> Self {
+    fn from_sources(sources: &[FilterSource]) -> Self {
         let mut selector_list_rules = Self::default();
 
-        for line in rules.lines() {
+        for line in sources.iter().flat_map(|source| source.text.lines()) {
             let trimmed_line = line.trim();
             if trimmed_line.is_empty() || trimmed_line.starts_with('!') || trimmed_line.starts_with('[') || !trimmed_line.contains("##") || !trimmed_line.contains(',') {
                 continue;
@@ -369,25 +379,65 @@ fn cosmetic_css_for_url(engine: &ContentBlockerEngine, url: &str, classes: &[&st
 fn has_generic_cosmetic_selectors_for_url(
     engine: &ContentBlockerEngine,
     url: &str,
-    classes: &[&str],
-    ids: &[&str],
+    classes: &str,
+    ids: &str,
 ) -> bool {
-    let (specific, all) = engine.cosmetic_policy.flags(url);
-    let resources = engine.engine.url_cosmetic_resources_with_policy(url, 0, specific, all);
-    if resources.generichide {
+    const MAX_GENERIC_POLICY_ENTRIES: usize = 16;
+    let mut cache = engine.generic_policy.lock().unwrap();
+    if let Some(pos) = cache.iter().position(|policy| policy.url == url) {
+        let last = cache.len() - 1;
+        if pos != last {
+            let entry = cache.remove(pos);
+            cache.push(entry);
+        }
+    } else {
+        let (specific, all) = engine.cosmetic_policy.flags(url);
+        let resources = engine.engine.url_cosmetic_resources_with_policy(url, 0, specific, all);
+        if cache.len() >= MAX_GENERIC_POLICY_ENTRIES {
+            cache.remove(0);
+        }
+        cache.push(GenericPolicy {
+            url: url.to_owned(),
+            generichide: resources.generichide,
+            exceptions: resources.exceptions,
+        });
+    }
+    let policy = cache.last().unwrap();
+    if policy.generichide {
         return false;
     }
 
-    !engine
-        .engine
-        .hidden_class_id_selectors(classes.iter().copied(), ids.iter().copied(), &resources.exceptions)
-        .is_empty()
+    engine.engine.has_hidden_class_id_selectors(classes.lines(), ids.lines(), &policy.exceptions)
         || engine.generic_selector_list_rules.has_hidden_selectors_for_class_or_id(
-            classes.iter().copied(),
-            ids.iter().copied(),
-            &resources.exceptions,
+            classes.lines(),
+            ids.lines(),
+            &policy.exceptions,
         )
 }
+
+fn line_looks_like_csp_filter(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('[') {
+        return false;
+    }
+    if trimmed.starts_with("!#derpbird-dynamic ") {
+        return true;
+    }
+    if trimmed.starts_with('!') || trimmed.starts_with("@@") {
+        return false;
+    }
+    let Some((_, options)) = trimmed.rsplit_once('$') else {
+        return false;
+    };
+    options.split(',').any(|option| {
+        let option = option.trim();
+        option.eq_ignore_ascii_case("inline-script")
+            || option.eq_ignore_ascii_case("inline-font")
+            || option.eq_ignore_ascii_case("all")
+            || (option.len() >= 4 && option[..4].eq_ignore_ascii_case("csp="))
+    })
+}
+
 
 fn line_looks_like_supported_cosmetic_rule(line: &str) -> bool {
     let trimmed = line.trim();
@@ -466,47 +516,193 @@ fn build_ip_address_prefilter(sources: &[FilterSource]) -> (bool, Option<adblock
     (true, Some(adblock::engine::Engine::new_with_filter_set_no_optimize(filters)), false)
 }
 
-/// An engine for `rules`, which C++ frees with `rust_content_blocker_free`, or null where the rules are not UTF-8.
+/// The descriptor and length of a sealed, read-only snapshot for helpers of the same build.
+#[repr(C)]
+pub struct CompiledContentBlocker {
+    fd: i32,
+    size: usize,
+}
+
+fn filter_sources(rules: &str) -> Option<Vec<FilterSource>> {
+    if rules.trim_start().starts_with('{') {
+        let bundle = serde_json::from_str::<FilterBundle>(rules).ok()?;
+        if bundle.version != 1 || bundle.lists.len() > 1024 || bundle.lists.iter().any(|s| s.name.len() > 4096) {
+            return None;
+        }
+        Some(bundle.lists)
+    } else {
+        // Raw rules remain supported for tests and native embedders, with no
+        // authority to use trusted scriptlets.
+        Some(vec![FilterSource { name: String::new(), trusted: false, text: rules.to_owned(), user_owned: false }])
+    }
+}
+
+fn compile_engine(sources: &[FilterSource]) -> adblock::Engine {
+    let mut filter_set = adblock::lists::FilterSet::new(true);
+    for source in sources {
+        filter_set.add_filter_list(source.text.clone(), adblock::lists::ParseOptions {
+            permissions: adblock::resources::PermissionMask::from_bits(u8::from(source.trusted)),
+            ..Default::default()
+        });
+    }
+    adblock::Engine::new_with_filter_set(filter_set)
+}
+
+// The fork also implements a few modifiers outside adblock-rust's main tables.
+// Serialize their inputs once with the snapshot instead of reparsing every list
+// in each renderer. Never infer permissions or list names from subscription text.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct AuxiliaryRules {
+    sources: Vec<FilterSource>,
+    has_cosmetic_rules: bool,
+    has_csp_filters: bool,
+    generic_selector_list_rules: GenericSelectorListRules,
+}
+
+impl AuxiliaryRules {
+    fn new(sources: Vec<FilterSource>) -> Self {
+        let has_cosmetic_rules = sources.iter().any(|source| source.text.lines().any(line_looks_like_supported_cosmetic_rule));
+        let has_csp_filters = sources.iter().any(|source| source.text.lines().any(line_looks_like_csp_filter));
+        let generic_selector_list_rules = GenericSelectorListRules::from_sources(&sources);
+        Self { sources, has_cosmetic_rules, has_csp_filters, generic_selector_list_rules }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn compact(&mut self) {
+        for source in &mut self.sources {
+            let mut selected = String::new();
+            let mut next_line = 0;
+            for (index, line) in source.text.lines().enumerate() {
+                // Be conservative. Full option parsing (including exception rules)
+                // and all source-specific permission checks stay in the consumers.
+                if !(line.starts_with("!#derpbird-dynamic ")
+                    || line.contains("#^")
+                    || line.contains("header")
+                    || line.contains("ipaddress=")
+                    || line.contains("permissions")
+                    || line.contains("replace")
+                    || line.contains("uritransform")
+                    || line.contains("urlskip")
+                    || (line.trim_start().starts_with("@@") && (line.contains("hide") || line.contains("cname"))))
+                {
+                    continue;
+                }
+                // Headers and response modifiers use the original 1-based line
+                // number for the blocking log. Keep gaps and omit the empty tail.
+                selected.extend(std::iter::repeat_n('\n', index - next_line));
+                selected.push_str(line);
+                selected.push('\n');
+                next_line = index + 1;
+            }
+            source.text = selected;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct RuleMapping {
+    payload: libipc_rust::MappedPayload,
+    table_end: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl AsRef<[u8]> for RuleMapping {
+    fn as_ref(&self) -> &[u8] {
+        &self.payload.as_ref()[8..self.table_end]
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_snapshot(payload: libipc_rust::MappedPayload) -> Option<(adblock::Engine, AuxiliaryRules)> {
+    let bytes = payload.as_ref();
+    let length = usize::try_from(u64::from_le_bytes(bytes.get(..8)?.try_into().ok()?)).ok()?;
+    let table_end = 8usize.checked_add(length)?;
+    let auxiliary = serde_json::from_slice(bytes.get(table_end..)?).ok()?;
+    let engine = adblock::Engine::from_compiled_rules(RuleMapping { payload, table_end }).ok()?;
+    Some((engine, auxiliary))
+}
+
+#[cfg(target_os = "linux")]
+fn share_engine(rules: &str) -> Option<CompiledContentBlocker> {
+    use std::io::Write;
+    use std::os::fd::IntoRawFd;
+
+    let sources = filter_sources(rules)?;
+    let engine = compile_engine(&sources);
+    let bytes = engine.compiled_rules();
+    let mut auxiliary = AuxiliaryRules::new(sources);
+    auxiliary.compact();
+    let extra = serde_json::to_vec(&auxiliary).ok()?;
+    let mut file = std::fs::File::from(libipc_rust::create_anonymous_file().ok()?);
+    // The aligned main tables precede the auxiliary JSON. Neither mapping
+    // nor verification depends on the shared file's seek position.
+    file.write_all(&(bytes.len() as u64).to_le_bytes()).ok()?;
+    file.write_all(bytes).ok()?;
+    file.write_all(&extra).ok()?;
+    libipc_rust::seal_file(&file).ok()?;
+    Some(CompiledContentBlocker { fd: file.into_raw_fd(), size: 8 + bytes.len() + extra.len() })
+}
+
+/// A process-local compilation remains available when the platform cannot seal the file.
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_content_blocker_create(rules: ak::Span<'_, u8>) -> *mut ContentBlockerEngine {
+pub extern "C" fn rust_content_blocker_compile(rules: ak::Span<'_, u8>) -> CompiledContentBlocker {
     abort_on_panic(|| {
         adblock::regex_manager::reset_host_regex_budget();
-        let Some(rules) = as_str(rules) else {
-            return std::ptr::null_mut();
-        };
-
-        let sources = if rules.trim_start().starts_with('{') {
-            let Ok(bundle) = serde_json::from_str::<FilterBundle>(rules) else { return std::ptr::null_mut(); };
-            if bundle.version != 1 || bundle.lists.len() > 1024 || bundle.lists.iter().any(|s| s.name.len() > 4096) {
-                return std::ptr::null_mut();
-            }
-            bundle.lists
-        } else {
-            // Raw rules remain supported for tests and native embedders, with no
-            // authority to use trusted scriptlets.
-            vec![FilterSource { name: String::new(), trusted: false, text: rules.to_owned(), user_owned: false }]
-        };
-        let has_cosmetic_rules = sources.iter().any(|source| source.text.lines().any(line_looks_like_supported_cosmetic_rule));
-        let (has_ip_addresses, ip_address_prefilter, ip_address_prefilter_always) = build_ip_address_prefilter(&sources);
-        let mut filter_set = adblock::lists::FilterSet::new(true);
-        for source in &sources {
-            filter_set.add_filter_list(source.text.clone(), adblock::lists::ParseOptions {
-                permissions: adblock::resources::PermissionMask::from_bits(u8::from(source.trusted)),
-                ..Default::default()
-            });
+        #[cfg(target_os = "linux")]
+        if let Some(compiled) = as_str(rules).and_then(share_engine) {
+            return compiled;
         }
-        let mut engine = adblock::engine::Engine::new_with_filter_set(filter_set);
+        #[cfg(not(target_os = "linux"))]
+        let _ = rules;
+        CompiledContentBlocker { fd: -1, size: 0 }
+    })
+}
+
+/// An engine for `rules`, which C++ frees with `rust_content_blocker_free`, or null for invalid input.
+///
+/// # Safety
+/// On Linux, a nonnegative descriptor transfers ownership of a file built for these same rules.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_content_blocker_create(
+    rules: ak::Span<'_, u8>,
+    compiled: CompiledContentBlocker,
+) -> *mut ContentBlockerEngine {
+    abort_on_panic(|| {
+        adblock::regex_manager::reset_host_regex_budget();
+        #[cfg(target_os = "linux")]
+        let shared = if compiled.fd >= 0 {
+            use std::os::fd::{FromRawFd, OwnedFd};
+            // SAFETY: The caller has relinquished this descriptor, including on failure.
+            let file = unsafe { OwnedFd::from_raw_fd(compiled.fd) };
+            libipc_rust::MappedPayload::map(file, compiled.size).ok().and_then(read_snapshot)
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        let shared = { let _ = compiled; None };
+
+        let (mut engine, auxiliary) = if let Some(shared) = shared {
+            shared
+        } else {
+            let Some(sources) = as_str(rules).and_then(filter_sources) else {
+                return std::ptr::null_mut();
+            };
+            (compile_engine(&sources), AuxiliaryRules::new(sources))
+        };
+        let AuxiliaryRules { sources, has_cosmetic_rules, has_csp_filters, generic_selector_list_rules } = auxiliary;
+        let (has_ip_addresses, ip_address_prefilter, ip_address_prefilter_always) = build_ip_address_prefilter(&sources);
+
         let Ok(resources) = serde_json::from_str::<Vec<adblock::resources::Resource>>(DERPBIRD_REDIRECT_RESOURCES) else {
             return std::ptr::null_mut();
         };
         engine.use_resources(resources);
         let combined = sources.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join("\n");
         let rules = combined.as_str();
-        let generic_selector_list_rules = GenericSelectorListRules::from_rules(rules);
         let dynamic_text = sources.iter().filter(|s| s.trusted && s.user_owned)
             .flat_map(|s| s.text.lines().filter_map(|line| line.strip_prefix("!#derpbird-dynamic "))).collect::<Vec<_>>().join("\n");
         let engine = ContentBlockerEngine {
             has_cosmetic_rules,
+            has_csp_filters,
             has_ip_addresses,
             ip_address_prefilter,
             ip_address_prefilter_always,
@@ -519,6 +715,7 @@ pub extern "C" fn rust_content_blocker_create(rules: ak::Span<'_, u8>) -> *mut C
             sources: sources.iter().map(|s| s.name.clone()).collect(),
             engine,
             generic_selector_list_rules,
+            generic_policy: std::sync::Mutex::new(Vec::new()),
             response_headers: response_header_engine(rules),
             header_attribution: HeaderAttribution::new(&sources),
             conditional_headers: adblock::response_headers::ResponseHeaderEngine::new_for_sources(sources.iter().map(|s| (s.text.as_str(), s.name.as_str())), false),
@@ -583,6 +780,7 @@ pub extern "C" fn rust_content_blocker_check(
     request_type: ak::Span<'_, u8>,
     request_method: ak::Span<'_, u8>, top_context: ak::Span<'_, u8>,
     ip_addresses: ak::Span<'_, u8>,
+    transforms: Option<&mut ContentBlockerString>,
 ) -> ContentBlockerDecision {
     abort_on_panic(|| {
         adblock::regex_manager::reset_host_regex_budget();
@@ -603,7 +801,7 @@ pub extern "C" fn rust_content_blocker_check(
             return ContentBlockerDecision::allow();
         };
         let top_source = as_str(top_context).filter(|value| !value.is_empty()).unwrap_or(source_url);
-        let Ok(request) = adblock::request::Request::new(url, source_url, request_type, request_method).map(|request| request.with_top_url(top_source).with_ip_addresses(as_str(ip_addresses).unwrap_or_default())) else {
+        let Ok(request) = adblock::request::Request::new(url, source_url, request_type, request_method).map(|request| request.with_top_context(source_url, top_source).with_ip_addresses(as_str(ip_addresses).unwrap_or_default())) else {
             return ContentBlockerDecision::allow();
         };
 
@@ -614,7 +812,7 @@ pub extern "C" fn rust_content_blocker_check(
                 adblock::dynamic_filtering::Action::Noop => {},
             }
         }
-        let mut result = engine.engine.check_network_request(&request);
+        let mut result = engine.engine.check_request_actions(&request);
         if request_type == "popunder" && !result.should_block() {
             // Popunders may be described by narrow popup rules. Never apply broad
             // popup/path-only rules to ordinary opener navigation.
@@ -623,14 +821,26 @@ pub extern "C" fn rust_content_blocker_check(
             let origin = format!("{}/", &url[..origin_end]);
             for candidate in [url, origin.as_str()] {
                 let Ok(mut popup) = adblock::request::Request::new(candidate, source_url, "popup", request_method) else { continue; };
-                popup = popup.with_top_url(top_source).with_ip_addresses(as_str(ip_addresses).unwrap_or_default());
+                popup = popup.with_top_context(source_url, top_source).with_ip_addresses(as_str(ip_addresses).unwrap_or_default());
                 popup.hostname_only_filter = true;
                 let matched = engine.engine.check_network_request_subset(&popup, false, true);
                 if matched.filter.is_some() || matched.exception.is_some() { result = matched; break; }
             }
         }
         let blocked = result.should_block();
-        if let Some((rewritten, rule)) = engine.url_skip.rewrite(&request, url, blocked) {
+        let skipped = engine.url_skip.rewrite(&request, url, blocked);
+        // Keep the transform budget independent, as with the previous separate
+        // call. Reuse this request and avoid JSON entirely when nothing matches.
+        if (!blocked || skipped.is_some()) && engine.modifiers.has_transforms()
+            && let Some(output) = transforms
+        {
+            adblock::regex_manager::reset_host_regex_budget();
+            let operations = engine.modifiers.transforms(&request);
+            if !operations.is_empty() {
+                *output = string_to_ffi(serde_json::to_string(&operations).unwrap_or_default());
+            }
+        }
+        if let Some((rewritten, rule)) = skipped {
             return ContentBlockerDecision { trusted_url_skip: true, rewritten_url: string_to_ffi(rewritten), matched_rule: rule_to_ffi(rule), ..ContentBlockerDecision::allow() };
         }
         ContentBlockerDecision {
@@ -667,7 +877,7 @@ pub extern "C" fn rust_content_blocker_csp(
             (engine, as_str(url), as_str(source_url), as_str(request_type), as_str(request_method))
         else { return string_to_ffi(String::new()); };
         let top_source = as_str(top_context).filter(|value| !value.is_empty()).unwrap_or(source_url);
-        let Ok(request) = adblock::request::Request::new(url, source_url, request_type, method).map(|request| request.with_top_url(top_source).with_ip_addresses(as_str(ip_addresses).unwrap_or_default()))
+        let Ok(request) = adblock::request::Request::new(url, source_url, request_type, method).map(|request| request.with_top_context(source_url, top_source).with_ip_addresses(as_str(ip_addresses).unwrap_or_default()))
         else { return string_to_ffi(String::new()); };
         if matches!(engine.dynamic.check(&request, top_source), Some((adblock::dynamic_filtering::Action::Allow, _))) { return string_to_ffi(String::new()); }
         let mut policy = engine.engine.get_csp_directives(&request).unwrap_or_default();
@@ -676,7 +886,7 @@ pub extern "C" fn rust_content_blocker_csp(
             let blocked = match engine.dynamic.check(&inline, top_source) {
                 Some((adblock::dynamic_filtering::Action::Block, _)) => true,
                 Some((adblock::dynamic_filtering::Action::Allow, _)) => false,
-                _ => engine.engine.check_network_request(&inline).should_block(),
+                _ => engine.engine.match_request_rules(&inline, false).should_block(),
             };
             if blocked {
                 if !policy.is_empty() { policy.push_str(", "); }
@@ -775,9 +985,7 @@ pub extern "C" fn rust_content_blocker_has_generic_cosmetic_selectors(
             return false;
         };
 
-        let classes: Vec<_> = classes.lines().collect();
-        let ids: Vec<_> = ids.lines().collect();
-        has_generic_cosmetic_selectors_for_url(engine, url, &classes, &ids)
+        has_generic_cosmetic_selectors_for_url(engine, url, classes, ids)
     })
 }
 
@@ -845,10 +1053,10 @@ pub extern "C" fn rust_content_blocker_block_response(
         else { return ContentBlockerDecision::allow(); };
         if engine.conditional_headers.is_empty() { return ContentBlockerDecision::allow(); }
         let top_source = as_str(top_context).filter(|value| !value.is_empty()).unwrap_or(source);
-        let Ok(request) = adblock::request::Request::new(url, source, request_type, method).map(|request| request.with_top_url(top_source).with_ip_addresses(as_str(ip_addresses).unwrap_or_default())) else { return ContentBlockerDecision::allow(); };
+        let Ok(request) = adblock::request::Request::new(url, source, request_type, method).map(|request| request.with_top_context(source, top_source).with_ip_addresses(as_str(ip_addresses).unwrap_or_default())) else { return ContentBlockerDecision::allow(); };
         let Ok(headers) = serde_json::from_str::<Vec<(String, String)>>(headers) else { return ContentBlockerDecision::allow(); };
         if matches!(engine.dynamic.check(&request, top_source), Some((adblock::dynamic_filtering::Action::Allow, _))) { return ContentBlockerDecision::allow(); }
-        let exception = engine.engine.check_network_request_subset(&request, false, true).exception.is_some();
+        let exception = engine.engine.match_request_rules(&request, true).exception.is_some();
         let (blocked, rule) = engine.conditional_headers.check(&request, &headers, exception);
         ContentBlockerDecision { blocked, matched_rule: rule_to_ffi(rule), ..ContentBlockerDecision::allow() }
     })
@@ -899,16 +1107,16 @@ pub extern "C" fn rust_content_blocker_canonical_url_exempt(
         let (Some(engine), Some(url), Some(source), Some(request_type), Some(method)) =
             (engine, as_str(url), as_str(source), as_str(request_type), as_str(method)) else { return true; };
         let top_source = as_str(top_context).filter(|value| !value.is_empty()).unwrap_or(source);
-        let Ok(request) = adblock::request::Request::new(url, source, request_type, method).map(|request| request.with_top_url(top_source).with_ip_addresses(as_str(ip_addresses).unwrap_or_default())) else { return true; };
+        let Ok(request) = adblock::request::Request::new(url, source, request_type, method).map(|request| request.with_top_context(source, top_source).with_ip_addresses(as_str(ip_addresses).unwrap_or_default())) else { return true; };
         matches!(engine.dynamic.check(&request, top_source), Some((adblock::dynamic_filtering::Action::Allow, _)))
-            || engine.engine.check_network_request_subset(&request, false, true).exception.is_some()
-            || engine.canonical_exceptions.check_network_request_subset(&request, false, true).exception.is_some()
+            || engine.engine.match_request_rules(&request, true).exception.is_some()
+            || engine.canonical_exceptions.match_request_rules(&request, true).exception.is_some()
     })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_content_blocker_install_regex(evaluator: unsafe extern "C" fn(*const u8, usize, bool, *const u8, usize, u8, *mut u64, *mut u8, usize, *mut usize) -> i8) {
-    adblock::regex_manager::install_host_regex(evaluator);
+    abort_on_panic(|| adblock::regex_manager::install_host_regex(evaluator));
 }
 
 #[unsafe(no_mangle)]
@@ -920,7 +1128,7 @@ pub extern "C" fn rust_content_blocker_response_modifiers(
         adblock::regex_manager::reset_host_regex_budget();
         let (Some(engine), Some(url), Some(source), Some(kind), Some(method)) = (engine, as_str(url), as_str(source_url), as_str(request_type), as_str(method)) else { return string_to_ffi(String::new()); };
         let top_source = as_str(top_context).filter(|value| !value.is_empty()).unwrap_or(source);
-        let Ok(request) = adblock::request::Request::new(url, source, kind, method).map(|request| request.with_top_url(top_source).with_ip_addresses(as_str(ip_addresses).unwrap_or_default())) else { return string_to_ffi(String::new()); };
+        let Ok(request) = adblock::request::Request::new(url, source, kind, method).map(|request| request.with_top_context(source, top_source).with_ip_addresses(as_str(ip_addresses).unwrap_or_default())) else { return string_to_ffi(String::new()); };
         if matches!(engine.dynamic.check(&request, top_source), Some((adblock::dynamic_filtering::Action::Allow, _))) { return string_to_ffi(String::new()); }
         string_to_ffi(if permissions { engine.modifiers.permissions(&request) } else { serde_json::to_string(&engine.modifiers.replacements(&request)).unwrap_or_default() })
     })
@@ -938,10 +1146,10 @@ pub extern "C" fn rust_content_blocker_block_request_headers(
         else { return ContentBlockerDecision::allow(); };
         if engine.request_headers.is_empty() { return ContentBlockerDecision::allow(); }
         let top_source = as_str(top_context).filter(|value| !value.is_empty()).unwrap_or(source);
-        let Ok(request) = adblock::request::Request::new(url, source, request_type, method).map(|request| request.with_top_url(top_source).with_ip_addresses(as_str(ip_addresses).unwrap_or_default())) else { return ContentBlockerDecision::allow(); };
+        let Ok(request) = adblock::request::Request::new(url, source, request_type, method).map(|request| request.with_top_context(source, top_source).with_ip_addresses(as_str(ip_addresses).unwrap_or_default())) else { return ContentBlockerDecision::allow(); };
         let Ok(headers) = serde_json::from_str::<Vec<(String, String)>>(headers) else { return ContentBlockerDecision::allow(); };
         if matches!(engine.dynamic.check(&request, top_source), Some((adblock::dynamic_filtering::Action::Allow, _))) { return ContentBlockerDecision::allow(); }
-        let exception = engine.engine.check_network_request_subset(&request, false, true).exception.is_some();
+        let exception = engine.engine.match_request_rules(&request, true).exception.is_some();
         let (blocked, rule) = engine.request_headers.check(&request, &headers, exception);
         ContentBlockerDecision { blocked, matched_rule: rule_to_ffi(rule), ..ContentBlockerDecision::allow() }
     })
@@ -949,20 +1157,6 @@ pub extern "C" fn rust_content_blocker_block_request_headers(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_content_blocker_has_request_header_filters(engine: Option<&ContentBlockerEngine>) -> bool { abort_on_panic(|| engine.is_some_and(|e| !e.request_headers.is_empty())) }
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_content_blocker_uri_transforms(engine: Option<&ContentBlockerEngine>, url: ak::Span<'_, u8>, source: ak::Span<'_, u8>, kind: ak::Span<'_, u8>, method: ak::Span<'_, u8>, top_context: ak::Span<'_, u8>,
-    ip_addresses: ak::Span<'_, u8>,
-) -> ContentBlockerString {
-    abort_on_panic(|| {
-        adblock::regex_manager::reset_host_regex_budget();
-        let (Some(engine), Some(url), Some(source), Some(kind), Some(method)) = (engine, as_str(url), as_str(source), as_str(kind), as_str(method)) else { return string_to_ffi(String::new()); };
-        let top_source = as_str(top_context).filter(|value| !value.is_empty()).unwrap_or(source);
-        let Ok(request) = adblock::request::Request::new(url, source, kind, method).map(|request| request.with_top_url(top_source).with_ip_addresses(as_str(ip_addresses).unwrap_or_default())) else { return string_to_ffi(String::new()); };
-        if matches!(engine.dynamic.check(&request, top_source), Some((adblock::dynamic_filtering::Action::Allow, _))) { return string_to_ffi(String::new()); }
-        string_to_ffi(serde_json::to_string(&engine.modifiers.transforms(&request)).unwrap_or_default())
-    })
-}
 
 fn source_rule(engine: &ContentBlockerEngine, info: &adblock::sourcemap::FilterRuleDebugInfo) -> String {
     let mut rule = info.raw_line.clone().unwrap_or_default();
@@ -1015,7 +1209,7 @@ pub extern "C" fn rust_content_blocker_action_rules(
         adblock::regex_manager::reset_host_regex_budget();
         let (Some(engine), Some(url), Some(source), Some(kind), Some(method)) = (engine, as_str(url_span), as_str(source), as_str(kind), as_str(method)) else { return string_to_ffi(String::new()); };
         let top = as_str(top_context).filter(|v| !v.is_empty()).unwrap_or(source);
-        let Ok(request) = adblock::request::Request::new(url, source, kind, method).map(|r| r.with_top_url(top).with_ip_addresses(as_str(ip_addresses).unwrap_or_default())) else { return string_to_ffi(String::new()); };
+        let Ok(request) = adblock::request::Request::new(url, source, kind, method).map(|r| r.with_top_context(source, top).with_ip_addresses(as_str(ip_addresses).unwrap_or_default())) else { return string_to_ffi(String::new()); };
         let mut rules = Vec::new();
         if action >= 2 && action < 6 {
             let index = usize::from(action - 2);
@@ -1029,11 +1223,11 @@ pub extern "C" fn rust_content_blocker_action_rules(
                     rules.extend(selected.iter().map(|info| source_rule(engine, info)));
                 }
                 for inline_kind in ["inline-script", "inline-font"] {
-                    if let Ok(inline) = adblock::request::Request::new(url, source, inline_kind, method).map(|r| r.with_top_url(top).with_ip_addresses(as_str(ip_addresses).unwrap_or_default())) {
+                    if let Ok(inline) = adblock::request::Request::new(url, source, inline_kind, method).map(|r| r.with_top_context(source, top).with_ip_addresses(as_str(ip_addresses).unwrap_or_default())) {
                         match engine.dynamic.check(&inline, top) {
                             Some((adblock::dynamic_filtering::Action::Block, rule)) => rules.push(format!("dynamic: {rule}")),
                             Some((adblock::dynamic_filtering::Action::Allow, _)) => {},
-                            _ => { let result = engine.engine.check_network_request(&inline); if result.should_block() { if let Some(info) = result.filter { rules.push(source_rule(engine, &info)); } } },
+                            _ => { let result = engine.engine.match_request_rules(&inline, false); if result.should_block() { if let Some(info) = result.filter { rules.push(source_rule(engine, &info)); } } },
                         }
                     }
                 }
@@ -1052,6 +1246,11 @@ pub extern "C" fn rust_content_blocker_has_ip_address_filters(engine: Option<&Co
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_content_blocker_has_cosmetic_rules(engine: Option<&ContentBlockerEngine>) -> bool {
     abort_on_panic(|| engine.is_some_and(|engine| engine.has_cosmetic_rules))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_content_blocker_has_csp_filters(engine: Option<&ContentBlockerEngine>) -> bool {
+    abort_on_panic(|| engine.is_some_and(|engine| engine.has_csp_filters))
 }
 
 #[unsafe(no_mangle)]
@@ -1081,7 +1280,7 @@ pub extern "C" fn rust_content_blocker_may_match_header_filter(
         else { return false; };
         if engine.conditional_headers.is_empty() { return false; }
         let top_source = as_str(top_context).filter(|value| !value.is_empty()).unwrap_or(source);
-        let Ok(request) = adblock::request::Request::new(url, source, request_type, method).map(|r| r.with_top_url(top_source)) else { return false; };
+        let Ok(request) = adblock::request::Request::new(url, source, request_type, method).map(|r| r.with_top_context(source, top_source)) else { return false; };
         if matches!(engine.dynamic.check(&request, top_source), Some((adblock::dynamic_filtering::Action::Allow, _))) { return false; }
         engine.conditional_headers.may_match_request(&request)
     })
@@ -1099,7 +1298,7 @@ pub extern "C" fn rust_content_blocker_may_match_request_header_filter(
         else { return false; };
         if engine.request_headers.is_empty() { return false; }
         let top_source = as_str(top_context).filter(|value| !value.is_empty()).unwrap_or(source);
-        let Ok(request) = adblock::request::Request::new(url, source, request_type, method).map(|r| r.with_top_url(top_source)) else { return false; };
+        let Ok(request) = adblock::request::Request::new(url, source, request_type, method).map(|r| r.with_top_context(source, top_source)) else { return false; };
         if matches!(engine.dynamic.check(&request, top_source), Some((adblock::dynamic_filtering::Action::Allow, _))) { return false; }
         engine.request_headers.may_match_request(&request)
     })
@@ -1119,9 +1318,9 @@ pub extern "C" fn rust_content_blocker_may_match_ip_address_filter(
         if engine.ip_address_prefilter_always { return true; }
         let Some(prefilter) = &engine.ip_address_prefilter else { return false; };
         let top_source = as_str(top_context).filter(|value| !value.is_empty()).unwrap_or(source);
-        let Ok(request) = adblock::request::Request::new(url, source, request_type, method).map(|r| r.with_top_url(top_source)) else { return false; };
+        let Ok(request) = adblock::request::Request::new(url, source, request_type, method).map(|r| r.with_top_context(source, top_source)) else { return false; };
         if matches!(engine.dynamic.check(&request, top_source), Some((adblock::dynamic_filtering::Action::Allow, _))) { return false; }
-        prefilter.check_network_request_subset(&request, false, true).filter.is_some()
+        prefilter.match_request_rules(&request, true).filter.is_some()
     })
 }
 
@@ -1130,8 +1329,10 @@ pub extern "C" fn rust_content_blocker_check_ip_address(
     engine: Option<&ContentBlockerEngine>, url: ak::Span<'_, u8>, source: ak::Span<'_, u8>,
     kind: ak::Span<'_, u8>, method: ak::Span<'_, u8>, address: ak::Span<'_, u8>, top: ak::Span<'_, u8>,
 ) -> ContentBlockerDecision {
-    rust_content_blocker_check(engine, url, source, kind, method, top, address)
+    rust_content_blocker_check(engine, url, source, kind, method, top, address, None)
 }
+
+
 
 #[cfg(test)]
 mod tests {
@@ -1140,6 +1341,92 @@ mod tests {
     use adblock::lists::FilterSet;
     use adblock::request::Request;
     use adblock::resources::Resource;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shared_metadata_preserves_trust_and_original_line_numbers() {
+        let text = concat!(
+            "! comment\n||ads.example^\n##.one,.two\n",
+            "news.example##^responseheader(set-cookie)\n",
+            "||news.example^$requestheader=x-mode:mock\n",
+            "||news.example^$permissions=camera=()\n",
+            "!#derpbird-dynamic news.example * 3p-script block\n",
+            "@@||news.example^$elemhide\n",
+            "||skip.example^$urlskip=?to\n",
+            "||ignored.example^\n",
+        );
+        let input = serde_json::json!({
+            "derpbirdFilterBundle": 1,
+            "lists": [
+                { "name": "Custom", "trusted": true, "user_owned": true, "text": text },
+                { "name": "Subscription", "trusted": false, "text": "||example.net^$replace=/a/b/\n" }
+            ]
+        }).to_string();
+        let snapshot = super::share_engine(&input).unwrap();
+        // SAFETY: share_engine returned a fresh descriptor for exactly this input.
+        let ptr = unsafe { super::rust_content_blocker_create(ak::Span::new(input.as_bytes()), snapshot) };
+        assert!(!ptr.is_null());
+        // SAFETY: No other owner of this Box exists.
+        let engine = unsafe { Box::from_raw(ptr) };
+        let url = "https://news.example/";
+        assert!(engine.has_cosmetic_rules);
+        assert!(engine.response_headers.is_some());
+        assert!(engine.modifiers.has_permissions());
+        assert!(!engine.modifiers.has_replacements());
+        assert!(engine.dynamic.evaluate("news.example", "ads.example", "script", true).is_some());
+        assert_eq!(engine.cosmetic_policy.flags(url), (true, true));
+        assert!(super::has_generic_cosmetic_selectors_for_url(&engine, "https://other.example/", "two", ""));
+        let request = Request::new(url, url, "document", "get").unwrap();
+        let (_, matched) = engine.request_headers.check(&request, &[(String::from("x-mode"), String::from("mock"))], false);
+        assert!(matched.contains("Custom · line 5"), "{matched}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unusable_snapshot_falls_back_to_supplied_rules() {
+        use std::os::fd::IntoRawFd;
+        // A writable file must never back a verified table.
+        let fd = libipc_rust::create_anonymous_file().unwrap().into_raw_fd();
+        let snapshot = super::CompiledContentBlocker { fd, size: 16 };
+        // SAFETY: Transfer ownership of the intentionally incomplete file.
+        let ptr = unsafe { super::rust_content_blocker_create(ak::Span::new(b"||ads.example^"), snapshot) };
+        assert!(!ptr.is_null());
+        // SAFETY: The FFI constructor relinquished the Box.
+        let engine = unsafe { Box::from_raw(ptr) };
+        let request = Request::new("https://ads.example/banner", "https://news.example/", "script", "get").unwrap();
+        assert!(engine.engine.check_network_request(&request).should_block());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sealed_rules_share_pages_and_preserve_local_exceptions() {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let rules = "||ads.example^\n##.sponsor\n##.row > .ad\n## #ad-unit\nnews.example#@#.sponsor\n@@||plain.example^$generichide";
+        let snapshot = super::share_engine(rules).unwrap();
+        // SAFETY: share_engine returned a fresh descriptor and relinquished ownership.
+        let file = unsafe { OwnedFd::from_raw_fd(snapshot.fd) };
+        let map = libipc_rust::MappedPayload::map(file.try_clone().unwrap(), snapshot.size).unwrap();
+        let address = map.as_ref()[8..].as_ptr();
+        let (shared, _) = super::read_snapshot(map).unwrap();
+        assert_eq!(shared.compiled_rules().as_ptr(), address);
+        assert!(Engine::from_compiled_rules(vec![0u8; 8]).is_err());
+        let request = Request::new("https://ads.example/banner", "https://news.example/", "script", "get").unwrap();
+        assert!(shared.check_network_request(&request).should_block());
+
+        use std::os::fd::IntoRawFd;
+        let snapshot = super::CompiledContentBlocker { fd: file.into_raw_fd(), size: snapshot.size };
+        // SAFETY: The descriptor was duplicated from the snapshot for these rules.
+        let ptr = unsafe { super::rust_content_blocker_create(ak::Span::new(rules.as_bytes()), snapshot) };
+        assert!(!ptr.is_null());
+        // SAFETY: The constructor returned this unique Box, and there are no other users.
+        let engine = unsafe { Box::from_raw(ptr) };
+        let has = |url, class| super::has_generic_cosmetic_selectors_for_url(&engine, url, class, "");
+        assert!(!has("https://news.example/", "sponsor"));
+        assert!(has("https://news.example/", "other\nrow"));
+        assert!(has("https://site.example/", "sponsor"));
+        assert!(!has("https://plain.example/", "sponsor"));
+        assert!(!has("https://news.example/", "sponsor"));
+    }
 
     #[test]
     fn redirect_resource_names_and_mime_types() {

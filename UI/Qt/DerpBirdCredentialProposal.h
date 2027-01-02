@@ -4,9 +4,9 @@
 #include <AK/Function.h>
 #include <AK/JsonObject.h>
 #include <LibURL/Parser.h>
-#include <QElapsedTimer>
-#include <QTimer>
-#include <QUuid>
+#include <AK/Random.h>
+#include <LibCore/ElapsedTimer.h>
+#include <LibCore/Timer.h>
 
 namespace Ladybird {
 
@@ -16,18 +16,17 @@ namespace Ladybird {
 class DerpBirdCredentialProposal final {
 public:
     explicit DerpBirdCredentialProposal(int lifetime_ms = 120000)
-        : m_lifetime_ms(lifetime_ms)
+        : m_timer(Core::Timer::create_single_shot(AK::Duration::from_milliseconds(lifetime_ms), [this] { clear(); }))
+        , m_lifetime_ms(lifetime_ms)
     {
         VERIFY(lifetime_ms > 0);
-        m_timer.setSingleShot(true);
-        QObject::connect(&m_timer, &QTimer::timeout, &m_timer, [this] { clear(); });
     }
     ~DerpBirdCredentialProposal() { on_change = {}; clear(); }
     Function<void()> on_change;
     JsonValue metadata()
     {
         if (!m_pending.has_value()) return {};
-        if (m_started.elapsed() >= m_lifetime_ms || !m_authority || !m_authority()) { clear(); return {}; }
+        if (m_started.elapsed_milliseconds() >= m_lifetime_ms || !m_authority || !m_authority()) { clear(); return {}; }
         JsonObject value;
         value.set("token"sv, m_pending->token);
         value.set("origin"sv, m_pending->origin);
@@ -43,9 +42,8 @@ public:
         auto url = URL::Parser::basic_parse(origin);
         if (!url.has_value() || !url->scheme().is_one_of("http"sv, "https"sv) || url->origin().serialize() != origin)
             return Error::from_string_literal("Invalid credential capture origin");
-        auto uuid = QUuid::createUuid().toString(QUuid::WithoutBraces).toUtf8();
-        auto token = TRY(String::from_utf8(StringView { uuid.constData(), static_cast<size_t>(uuid.size()) }));
-        DerpBirdSecret secret { secret_value_new(password.bytes_as_string_view().characters_without_null_termination(), password.bytes().size(), "application/octet-stream") };
+        auto token = AK::generate_random_uuid();
+        auto secret = DerpBirdSecret::from_bytes(password.bytes());
         JsonObject metadata;
         metadata.set("token"sv, token);
         metadata.set("origin"sv, origin);
@@ -53,7 +51,7 @@ public:
         m_pending = Pending { move(token), move(origin), move(username), move(secret) };
         m_authority = move(authority);
         m_started.start();
-        m_timer.start(m_lifetime_ms);
+        m_timer->restart();
         if (on_change) on_change();
         return JsonValue { move(metadata) };
     }
@@ -67,8 +65,8 @@ public:
         auto pending = m_pending.release_value();
         auto authority = move(m_authority);
         if (on_change) on_change();
-        m_timer.stop();
-        if (m_started.elapsed() >= m_lifetime_ms || !authority || !authority())
+        m_timer->stop();
+        if (m_started.elapsed_milliseconds() >= m_lifetime_ms || !authority || !authority())
             return Error::from_string_literal("Credential proposal expired");
         if (revision.bytes().size() > 19 || id.bytes().size() > 64)
             return Error::from_string_literal("Invalid credential update identity");
@@ -92,7 +90,7 @@ public:
     void cancel(String const& token) { if (m_pending.has_value() && m_pending->token == token) clear(); }
     void clear()
     {
-        m_timer.stop();
+        m_timer->stop();
         bool changed = m_pending.has_value();
         m_pending.clear();
         m_authority = {};
@@ -102,8 +100,8 @@ private:
     struct Pending { String token; String origin; String username; DerpBirdSecret secret; };
     Optional<Pending> m_pending;
     Function<bool()> m_authority;
-    QTimer m_timer;
-    QElapsedTimer m_started;
+    NonnullRefPtr<Core::Timer> m_timer;
+    Core::ElapsedTimer m_started;
     int m_lifetime_ms;
 };
 

@@ -83,7 +83,7 @@ public:
     virtual Web::CSS::PreferredMotion preferred_motion() const override { return Web::CSS::PreferredMotion::NoPreference; }
     virtual size_t screen_count() const override { return 1; }
     virtual Queue<Web::QueuedInputEvent>& input_event_queue() override { VERIFY_NOT_REACHED(); }
-    virtual void report_finished_handling_input_event(Web::PageId, u64, Web::EventResult) override { }
+    virtual void report_finished_handling_input_event(Web::PageId, u64, Web::EventResult, Web::RendererInputTiming) override { }
     virtual Web::HTML::CrossProcessId allocate_cross_process_id() override { return { 1, m_next_cross_process_id++ }; }
     virtual void request_frame() override { }
     virtual void request_file(Web::FileRequest) override { }
@@ -156,6 +156,7 @@ TEST_CASE(derpbird_script_world_isolates_globals_prototypes_and_dom_expandos)
         EXPECT(result.value().is_boolean());
         EXPECT(result.value().as_bool());
     };
+    check(*world, "location.origin === 'null'"_utf16);
     check(*world, R"JS(
         const probe = document.querySelector('#probe');
         globalThis.scriptOnly = 789;
@@ -703,6 +704,25 @@ TEST_CASE(derpbird_credential_fields_revalidate_forms_documents_and_script_mutat
         document.getElementById('u').addEventListener('input',e=>inputs.push('u:'+e.isTrusted));
         document.getElementById('p').addEventListener('input',e=>inputs.push('p:'+e.isTrusted));
     )JS"_utf16);
+    Web::DerpBirdCredentialFields::FocusCache cache;
+    auto from_focus = [&] {
+        return Web::DerpBirdCredentialFields::select_from_focus(as<Web::HTML::HTMLInputElement>(*document->get_element_by_id("u"_utf16)), false, &cache);
+    };
+    run(R"JS(
+        globalThis.focusUser = document.getElementById('u');
+        globalThis.focusPassword = document.getElementById('p');
+        focusUser.removeAttribute('autocomplete');
+        focusPassword.remove();
+    )JS"_utf16);
+    EXPECT(from_focus().is_error());
+    EXPECT(from_focus().is_error());
+    run("focusPassword.setAttribute('form', 'f'); document.body.appendChild(focusPassword)"_utf16);
+    EXPECT(!from_focus().is_error());
+    run("focusPassword.type = 'text'"_utf16);
+    EXPECT(from_focus().is_error());
+    run("focusPassword.type = 'password'"_utf16);
+    EXPECT(!from_focus().is_error());
+    run("focusPassword.removeAttribute('form'); focusUser.after(focusPassword); focusUser.autocomplete = 'section-login username'"_utf16);
     auto select = [&] { return Web::DerpBirdCredentialFields::select(as<Web::HTML::HTMLInputElement>(*document->get_element_by_id("p"_utf16))); };
     auto username_fields = MUST(Web::DerpBirdCredentialFields::select_from_focus(as<Web::HTML::HTMLInputElement>(*document->get_element_by_id("u"_utf16))));
     MUST(username_fields.fill("from-focus"_string, "from-focus-secret"_string));
@@ -988,7 +1008,11 @@ TEST_CASE(derpbird_credential_submission_requires_activation_and_valid_form)
     EXPECT(run("submits===2"_utf16).as_bool());
     run("document.getElementById('required').value='ok'; document.getElementById('p').style.display='none'; document.getElementById('f').requestSubmit()"_utf16);
     EXPECT_EQ(client->m_submissions.size(), 1u); // Real layout visibility, not only hidden attribute.
-    run("document.getElementById('p').style.display=''; document.getElementById('p').value='dialog-fixture'; document.getElementById('f').method='dialog'; document.getElementById('f').requestSubmit()"_utf16);
+    run("document.getElementById('p').style.display=''; document.getElementById('p').style.cssText='width:1px;height:1px;padding:0;border:0;'; document.getElementById('f').requestSubmit()"_utf16);
+    EXPECT_EQ(client->m_submissions.size(), 1u); // Reject 1x1 hidden password fields.
+    run("document.getElementById('p').style.cssText='position:fixed;left:-9999px;top:0;width:100px;height:20px;'; document.getElementById('f').requestSubmit()"_utf16);
+    EXPECT_EQ(client->m_submissions.size(), 1u); // Reject offscreen password fields.
+    run("document.getElementById('p').style.cssText=''; document.getElementById('p').value='dialog-fixture'; document.getElementById('f').method='dialog'; document.getElementById('f').requestSubmit()"_utf16);
     EXPECT_EQ(client->m_submissions.size(), 1u);
     client->m_observe_submissions = false;
     run("document.getElementById('f').method='post'; document.getElementById('p').value='opt-out'; document.getElementById('f').requestSubmit()"_utf16);
@@ -1297,4 +1321,67 @@ TEST_CASE(derpbird_module_waiters_do_not_cross_insertion_authorities)
     EXPECT_EQ(page_calls->value, 1u);
     EXPECT_EQ(second_calls->value, 1u);
     vm.pop_execution_context();
+}
+
+TEST_CASE(derpbird_default_sandbox_isolates_privileged_grants_and_hardens_raw)
+{
+    Core::EventLoop event_loop;
+    install_test_fonts();
+    auto& test_window = Web::Bindings::create_a_window_for_testing();
+    auto& vm = Web::derpbird_realm_for_window(test_window, nullptr)->vm();
+    auto client = vm.heap().allocate<TestPageClient>();
+    auto page = Web::Page::create(client);
+    client->m_page = page.ptr();
+    auto traversable = Web::HTML::LocalTraversableNavigable::create_a_new_top_level_traversable(page, nullptr, {});
+    page->set_top_level_traversable(traversable);
+    traversable->set_viewport_size({ 800, 600 });
+    auto document = GC::Ref { *traversable->active_document() };
+    document->set_url(*URL::Parser::basic_parse("https://example.com/sandbox"sv));
+    auto& main_realm = *Web::derpbird_realm_for_window(*document->window(), nullptr);
+    vm.pop_execution_context();
+    auto page_run = [&](Utf16View source) {
+        Web::HTML::TemporaryExecutionContext context(Web::derpbird_settings_for_realm(main_realm));
+        auto script = JS::Script::parse(source, main_realm);
+        VERIFY(!script.is_error());
+        auto result = vm.run(script.value());
+        VERIFY(!result.is_throw_completion());
+        return result.release_value();
+    };
+    page_run(R"JS(
+        if (!document.documentElement) document.appendChild(document.createElement('html'));
+        globalThis.pageMarker = 'host';
+        globalThis.stolenCallArgs = [];
+        const origCall = Function.prototype.call;
+        Function.prototype.call = function(...args) {
+            stolenCallArgs.push(args);
+            return Reflect.apply(this, args[0], args.slice(1));
+        };
+    )JS"_utf16);
+    auto records = MUST(JsonValue::from_string(R"JSON([
+        {
+            "id":"default-dom", "name":"Default DOM", "enabled":true, "fileAccessGranted":false,
+            "source":"document.documentElement.setAttribute('data-default', (GM_info.sandboxMode === 'dom' && typeof pageMarker === 'undefined') ? 'isolated' : 'leaked');",
+            "metadata":{"runAt":"document-start","grantNone":false,"noFrames":false,
+            "matches":["https://example.com/*"],"includes":[],"excludeMatches":[],"excludes":[],
+            "grants":["GM_addStyle"],"requires":[],"connects":[],"resources":[]}
+        },
+        {
+            "id":"explicit-raw", "name":"Explicit Raw", "enabled":true, "fileAccessGranted":false,
+            "source":"document.documentElement.setAttribute('data-raw', (GM_info.sandboxMode === 'raw' && pageMarker === 'host' && this === window && typeof GM_addStyle === 'function') ? 'ok' : 'bad');",
+            "metadata":{"runAt":"document-start","grantNone":false,"noFrames":false,
+            "matches":["https://example.com/*"],"includes":[],"excludeMatches":[],"excludes":[],
+            "grants":["GM_addStyle"],"requires":[],"connects":[],"resources":[],
+            "entries":[{"key":"sandbox","value":"raw"}]}
+        }
+    ])JSON"sv));
+    Web::DerpBirdScriptRegistry registry;
+    MUST(registry.replace(records.as_array()));
+    auto session = TRY_OR_FAIL(Web::DerpBirdDocumentScripts::create(*document, registry));
+    MUST(session->dispatch(Web::DerpBirdScriptRunAt::DocumentStart));
+    EXPECT(session->entries()[0].status == Web::DerpBirdDocumentScripts::Status::Executed);
+    EXPECT(session->entries()[1].status == Web::DerpBirdDocumentScripts::Status::Executed);
+    EXPECT(page_run("document.documentElement.getAttribute('data-default') === 'isolated'"_utf16).as_bool());
+    EXPECT(page_run("document.documentElement.getAttribute('data-raw') === 'ok'"_utf16).as_bool());
+    EXPECT(page_run("stolenCallArgs.length === 0"_utf16).as_bool());
+    session->close();
 }

@@ -116,14 +116,16 @@ u64 video_super_resolution_mode_generation()
     return s_vsr_mode_generation.load();
 }
 
-Gfx::IntSize choose_video_super_resolution_output_size(Gfx::IntSize source_size, Gfx::IntSize target_physical_size)
+Gfx::IntSize choose_video_super_resolution_output_size(Gfx::IntSize source_size, Gfx::IntSize target_physical_size, VideoSuperResolutionMode mode)
 {
     int in_w = source_size.width();
     int in_h = source_size.height();
     int dst_w = target_physical_size.width();
     int dst_h = target_physical_size.height();
 
-    if (in_w <= 0 || in_h <= 0 || dst_w <= 0 || dst_h <= 0)
+    if (mode == VideoSuperResolutionMode::Off || in_w <= 0 || in_h <= 0 || dst_w <= 0 || dst_h <= 0)
+        return {};
+    if (mode == VideoSuperResolutionMode::Adaptive && dst_w <= in_w && dst_h <= in_h)
         return {};
 
     // Skip tiny thumbnails/icons and already-4K (or larger) videos (orientation-agnostic).
@@ -132,16 +134,14 @@ Gfx::IntSize choose_video_super_resolution_output_size(Gfx::IntSize source_size,
     if (long_side < 256 || short_side < 144 || long_side >= 3840 || short_side >= 2160)
         return {};
 
-    // Always supersample sub-4K video using the highest supported NVIDIA VFX scale factor
-    // up to 4x within a 5K (5120x2880, orientation-agnostic) output ceiling:
-    //   360p -> 4x (1440p), 480p -> 4x (3416x1920), 720p -> 4x (5K),
-    //   1080p -> 2x (4K), 1440p -> 2x (5K), portrait 720x1280 -> 4x, 1080x1920 -> 2x.
-    // Even at 1:1 or windowed sizes, supersampling + Catmull-Rom downscaling preserves
-    // the full neural de-artifacting and edge reconstruction benefit.
+    // Fixed quality modes intentionally supersample up to 5K. Auto uses the
+    // smallest supported scale covering the physical target, subject to the
+    // same ceiling. The per-sink GPU budget still controls inference quality.
     static constexpr int k_max_long_side = 5120;
     static constexpr int k_max_short_side = 2880;
-    static constexpr double supported_scales[] = { 4.0, 3.0, 2.0, 1.5, 4.0 / 3.0 };
+    static constexpr double supported_scales[] = { 4.0 / 3.0, 1.5, 2.0, 3.0, 4.0 };
 
+    Gfx::IntSize output;
     for (double factor : supported_scales) {
         int cand_w = (static_cast<int>(round(in_w * factor)) + 1) & ~1;
         int cand_h = (static_cast<int>(round(in_h * factor)) + 1) & ~1;
@@ -151,9 +151,11 @@ Gfx::IntSize choose_video_super_resolution_output_size(Gfx::IntSize source_size,
             continue;
         if (cand_long > k_max_long_side || cand_short > k_max_short_side)
             continue;
-        return { cand_w, cand_h };
+        output = { cand_w, cand_h };
+        if (mode == VideoSuperResolutionMode::Adaptive && cand_w >= dst_w && cand_h >= dst_h)
+            break;
     }
-    return {};
+    return output;
 }
 
 #ifdef DERPBIRD_HAS_VULKAN_CUDA_VSR
@@ -878,6 +880,7 @@ struct VideoSuperResolutionProcessor::Impl {
     VideoSuperResolutionStatus status {};
     Function<void(VideoSuperResolutionStatus const&)> status_callback;
     RefPtr<Core::Timer> idle_timer;
+    RefPtr<Core::Timer> release_timer;
     Optional<MonotonicTime> last_status_emit;
 
     void emit_status(bool force = false)
@@ -895,6 +898,18 @@ struct VideoSuperResolutionProcessor::Impl {
     {
         if (idle_timer)
             idle_timer->stop();
+        // Avoid churn during brief seeks or paused videos. Keep the short 1s
+        // release delay once all video sinks have gone away.
+        if (in_vk_image || vfx_handle || !out_pool.is_empty()) {
+            auto delay = sink_states.is_empty() ? AK::Duration::from_milliseconds(1000) : AK::Duration::from_milliseconds(30000);
+            if (!release_timer) {
+                release_timer = Core::Timer::create_single_shot(delay, [this] {
+                    if (!status.active)
+                        cleanup_vfx_and_buffers();
+                });
+            }
+            release_timer->restart(delay);
+        }
         if (!status.active)
             return;
         status.active = false;
@@ -909,6 +924,8 @@ struct VideoSuperResolutionProcessor::Impl {
 
     void record_active_frame(u8 quality, int in_w, int in_h, int out_w, int out_h, double cost_ms)
     {
+        if (release_timer && release_timer->is_active())
+            release_timer->stop();
         bool important_change = !status.active
             || status.effective_quality != quality
             || status.input_width != static_cast<u32>(in_w)
@@ -988,6 +1005,7 @@ struct VideoSuperResolutionProcessor::Impl {
     {
         wait_frame_in_flight();
         timing_pending = false;
+        last_gpu_cost_ms = 0;
         if (cu_ctx && cuda.cuCtxPushCurrent) {
             cuda.cuCtxPushCurrent(cu_ctx);
             if (cu_stream && cuda.cuStreamSynchronize)
@@ -1012,6 +1030,10 @@ struct VideoSuperResolutionProcessor::Impl {
 
     void cleanup_gpu()
     {
+        if (idle_timer)
+            idle_timer->stop();
+        if (release_timer)
+            release_timer->stop();
         cleanup_vfx_and_buffers();
         if (cu_ctx && cuda.cuCtxPushCurrent) {
             cuda.cuCtxPushCurrent(cu_ctx);
@@ -1469,7 +1491,7 @@ struct VideoSuperResolutionProcessor::Impl {
 
         int in_w = min(source_visible_size.width(), source_image->width());
         int in_h = min(source_visible_size.height(), source_image->height());
-        auto out_size = choose_video_super_resolution_output_size({ in_w, in_h }, target_physical_size);
+        auto out_size = choose_video_super_resolution_output_size({ in_w, in_h }, target_physical_size, mode);
         if (out_size.is_empty())
             return nullptr;
 

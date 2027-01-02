@@ -105,6 +105,7 @@ Process::~Process()
 Vector<ByteString> Process::helper_process_environment(ProcessType type)
 {
     static constexpr Array allowed_names {
+        "DERPBIRD_INPUT_TRACE"sv,
         "HOME"sv,
         "LANG"sv,
         "LANGUAGE"sv,

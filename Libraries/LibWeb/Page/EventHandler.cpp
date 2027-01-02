@@ -108,6 +108,8 @@ enum class DragAndDropResult : u8 {
     Cancelled,
     Skipped,
     Ended,
+    EndedUnhandledExternalDrop,
+    UnhandledExternalDrop,
 };
 
 extern "C" {
@@ -2045,17 +2047,20 @@ EventResult EventHandler::handle_drag_and_drop_event(DragEvent::Type type, CSSPi
         case DragAndDropResult::Handled:
         case DragAndDropResult::Skipped:
             return EventResult::Handled;
+        case DragAndDropResult::UnhandledExternalDrop:
+            VERIFY_NOT_REACHED(); // Only returned by the final drop.
         case DragAndDropResult::Cancelled:
             m_drag_and_drop_operation = nullptr;
             return EventResult::Cancelled;
         case DragAndDropResult::Ended:
+        case DragAndDropResult::EndedUnhandledExternalDrop:
             // NB: An end that arrived while the iteration was running ended the operation after it, which finishes here
             //     as that end would have finished.
             m_drag_and_drop_operation = nullptr;
             m_navigable->page().cursor().request(Gfx::StandardCursor::Arrow);
             clear_mousedown_tracking();
             stop_updating_selection();
-            return EventResult::Cancelled;
+            return result == DragAndDropResult::EndedUnhandledExternalDrop ? EventResult::Accepted : EventResult::Cancelled;
         }
         VERIFY_NOT_REACHED();
     };
@@ -2092,6 +2097,8 @@ EventResult EventHandler::handle_drag_and_drop_event(DragEvent::Type type, CSSPi
     if (result == DragAndDropResult::Skipped)
         return EventResult::Handled;
     m_drag_and_drop_operation = nullptr;
+    if (result == DragAndDropResult::UnhandledExternalDrop)
+        return EventResult::Accepted;
     return result == DragAndDropResult::Handled ? EventResult::Handled : EventResult::Cancelled;
 }
 

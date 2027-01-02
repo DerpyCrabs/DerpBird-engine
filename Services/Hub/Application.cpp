@@ -8,8 +8,6 @@
 #include <AK/MemoryStream.h>
 #include <AK/Queue.h>
 #include <Hub/Application.h>
-#include <QCoreApplication>
-#include <UI/Qt/EventLoopImplementationQt.h>
 #include <Hub/ConnectionFromUI.h>
 #include <Hub/HubReplies.h>
 #include <Hub/HubRustFFI.h>
@@ -25,9 +23,6 @@
 #include <LibWebView/ViewImplementation.h>
 #include <LibWebView/WebContentClient.h>
 #include <LibWebView/WebContentPage.h>
-
-template<>
-constexpr bool AllocatedWithSystemAllocator<QCoreApplication> = true;
 
 namespace Hub {
 
@@ -598,18 +593,6 @@ void Application::destroy_view(u64 view_id)
     if (close_extension_sidebar_view(view_id))
         return;
     FFI::hub_remove_view(m_browser, view_id);
-}
-
-Core::EventLoop& Application::create_platform_event_loop()
-{
-    if (!QCoreApplication::instance()) {
-        Core::EventLoopManager::install(*new Ladybird::EventLoopManagerQt);
-        m_derpbird_core_application = make<QCoreApplication>(arguments().argc, arguments().argv);
-    }
-    auto& event_loop = WebView::Application::create_platform_event_loop();
-    if (m_derpbird_core_application)
-        static_cast<Ladybird::EventLoopImplementationQt&>(event_loop.impl()).set_main_loop();
-    return event_loop;
 }
 
 NonnullOwnPtr<WebView::DefaultBrowser> Application::create_default_browser()

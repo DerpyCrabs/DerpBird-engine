@@ -231,7 +231,43 @@ fn stalled_http2_multi_stream_api_requests_recover_together() {
 }
 
 #[test]
-fn fixed_length_response_stalled_mid_body_times_out() {
+fn delayed_http1_response_is_delivered_once_even_with_a_static_url_and_a_fixed_length() {
+    run_test(
+        Options {
+            fetch_pre_header_stall_timeout: Duration::from_millis(100),
+            ..default_options()
+        },
+        async |mut service| {
+            let server = ScriptedHttpServer::start(|_| {
+                Some(ServerResponse {
+                    pieces: vec![
+                        Vec::new(),
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabc".to_vec(),
+                        b"def".to_vec(),
+                    ],
+                    interval: Duration::from_millis(300),
+                    after_last_piece: AfterLastPiece::Close,
+                })
+            });
+            let mut client = service.connect_client(RequestServer_SiteBinding::Unrestricted).await;
+            assert_eq!(default_options().fetch_body_stall_timeout, Duration::from_secs(180));
+            for (id, dest) in [(1, "empty"), (2, "script"), (3, "document")] {
+                client.post(request_server::messages::StartRequest {
+                    cache_mode: HTTP_CacheMode(CacheMode::NoStore),
+                    include_credentials: HTTP_Cookie_IncludeCredentials::No,
+                    request_headers: vec![header("Sec-Fetch-Dest", dest)],
+                    ..start_request(id, &server.url("/slow.js"))
+                });
+                assert_eq!(client.wait_for_request_to_finish(id).await.network_error, None);
+                assert_eq!(client.read_whole_body(id).await, b"abcdef");
+                assert_eq!(server.received_request_count(), id as usize);
+            }
+        },
+    );
+}
+
+#[test]
+fn explicitly_configured_fixed_length_body_timeout_is_honored() {
     run_test(
         Options {
             fetch_pre_header_stall_timeout: Duration::from_secs(5),

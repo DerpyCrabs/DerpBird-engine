@@ -45,6 +45,8 @@ public:
     // Returns whether the changes were made.
     // A durable write returns only once its changes have reached the disk.
     virtual bool end_write(bool durable) = 0;
+
+    bool import_legacy_snapshot(StringView storage_key, ReadonlyBytes name, ReadonlyBytes snapshot);
 };
 
 class WEBCOMMON_API Backend {

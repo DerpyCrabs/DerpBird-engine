@@ -6,6 +6,8 @@
 
 #include <AK/Debug.h>
 #include <AK/Format.h>
+#include <AK/HashMap.h>
+#include <AK/NeverDestroyed.h>
 #include <LibGfx/SharedImageBuffer.h>
 #include <UI/Qt/WaylandPageSurface.h>
 #include <UI/Qt/WaylandRegistry.h>
@@ -56,6 +58,32 @@ static wp_presentation* bind_presentation_with_monotonic_clock(WaylandRegistry& 
     return nullptr;
 }
 
+static HashMap<wl_display*, HashTable<void*>>& retired_buffers_by_display()
+{
+    static NeverDestroyed<HashMap<wl_display*, HashTable<void*>>> buffers;
+    return *buffers;
+}
+
+void WaylandPageSurface::track_orphaned_buffer(Buffer& buffer)
+{
+    if (!buffer.display)
+        return;
+    retired_buffers_by_display().ensure(buffer.display).set(&buffer);
+}
+
+void WaylandPageSurface::untrack_orphaned_buffer(Buffer& buffer)
+{
+    if (!buffer.display)
+        return;
+    auto& map = retired_buffers_by_display();
+    auto it = map.find(buffer.display);
+    if (it == map.end())
+        return;
+    it->value.remove(&buffer);
+    if (it->value.is_empty())
+        map.remove(it);
+}
+
 Optional<WaylandPageSurface::Globals> WaylandPageSurface::bind_globals(wl_display* display, wl_compositor* compositor)
 {
     if (!compositor)
@@ -72,13 +100,25 @@ Optional<WaylandPageSurface::Globals> WaylandPageSurface::bind_globals(wl_displa
         .dmabuf = registry->bind<zwp_linux_dmabuf_v1>(zwp_linux_dmabuf_v1_interface, 3),
         .shm = registry->bind<wl_shm>(wl_shm_interface, 1),
         .presentation = bind_presentation_with_monotonic_clock(*registry),
+        .display = display,
     };
+    if (!globals.subcompositor || !globals.viewporter || !globals.dmabuf || !globals.shm) {
+        if (globals.presentation)
+            wp_presentation_destroy(globals.presentation);
+        if (globals.shm)
+            wl_shm_destroy(globals.shm);
+        if (globals.dmabuf)
+            zwp_linux_dmabuf_v1_destroy(globals.dmabuf);
+        if (globals.viewporter)
+            wp_viewporter_destroy(globals.viewporter);
+        if (globals.subcompositor)
+            wl_subcompositor_destroy(globals.subcompositor);
+        return {};
+    }
     for (void* proxy : { static_cast<void*>(globals.subcompositor), static_cast<void*>(globals.viewporter), static_cast<void*>(globals.dmabuf), static_cast<void*>(globals.shm), static_cast<void*>(globals.presentation) }) {
         if (proxy)
             WaylandRegistry::move_to_default_queue(proxy);
     }
-    if (!globals.subcompositor || !globals.viewporter || !globals.dmabuf || !globals.shm)
-        return {};
     return globals;
 }
 
@@ -112,6 +152,7 @@ WaylandPageSurface::~WaylandPageSurface()
         // NB: The listener of the request to create the buffer now owns this record, and destroys it with the answer.
         buffer->surface = nullptr;
         buffer->shared_image_buffer = nullptr;
+        track_orphaned_buffer(*buffer);
         (void)buffer.leak_ptr();
     }
 
@@ -229,6 +270,7 @@ WaylandPageSurface::Buffer* WaylandPageSurface::buffer_for(Frame const& frame)
 
     auto buffer = make<Buffer>();
     buffer->surface = this;
+    buffer->display = m_globals.display;
     buffer->shared_image_buffer = &frame.shared_image_buffer;
     buffer->device = object_stat.st_dev;
     buffer->inode = object_stat.st_ino;
@@ -318,9 +360,34 @@ void WaylandPageSurface::retire_buffers(Function<Function<void()>(HeldBackingSto
         buffer->on_retired_buffer_released = make_release_callback({ buffer->page_id, buffer->bitmap_id, buffer->device, buffer->inode });
         buffer->surface = nullptr;
         buffer->shared_image_buffer = nullptr;
+        track_orphaned_buffer(*buffer);
         // NB: The wl_buffer's listener now owns this record. Destroying the surface or the view does not make the
         //     backing store reusable: only wl_buffer.release does. The listener destroys the record after that event.
         (void)buffer.leak_ptr();
+    }
+}
+
+void WaylandPageSurface::release_for_display_disconnect(wl_display* display)
+{
+    if (!display)
+        return;
+    auto buffers = retired_buffers_by_display().take(display);
+    if (!buffers.has_value())
+        return;
+    for (auto* raw_buffer : *buffers) {
+        auto* buffer = static_cast<Buffer*>(raw_buffer);
+        auto owned = adopt_own(*buffer);
+        owned->is_held_by_compositor = false;
+        if (owned->params) {
+            zwp_linux_buffer_params_v1_destroy(owned->params);
+            owned->params = nullptr;
+        }
+        if (owned->buffer) {
+            wl_buffer_destroy(owned->buffer);
+            owned->buffer = nullptr;
+        }
+        if (owned->on_retired_buffer_released)
+            owned->on_retired_buffer_released();
     }
 }
 
@@ -328,6 +395,7 @@ void WaylandPageSurface::retire_buffers(Function<Function<void()>(HeldBackingSto
 bool WaylandPageSurface::forget_buffer_nobody_waits_for(Buffer& buffer)
 {
     if (!buffer.surface) {
+        untrack_orphaned_buffer(buffer);
         auto abandoned_buffer = adopt_own(buffer);
         if (abandoned_buffer->buffer)
             wl_buffer_destroy(abandoned_buffer->buffer);
@@ -377,6 +445,7 @@ void WaylandPageSurface::buffer_released(void* data, wl_buffer*)
 {
     auto& buffer = *static_cast<Buffer*>(data);
     if (!buffer.surface) {
+        untrack_orphaned_buffer(buffer);
         auto retired_buffer = adopt_own(buffer);
         retired_buffer->is_held_by_compositor = false;
         wl_buffer_destroy(retired_buffer->buffer);

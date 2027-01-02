@@ -43,7 +43,7 @@ public:
                     if (scheme_end.has_value() && i < *scheme_end)
                         expression.append("[^:]*"sv);
                     else if (scheme_end.has_value() && i >= *scheme_end + 3
-                        && ((host_end.has_value() && i < *host_end) || (i == *scheme_end + 3 && i + 1 < pattern.length())))
+                        && ((host_end.has_value() && i < *host_end) || (!host_end.has_value() && i + 1 < pattern.length())))
                         expression.append("[^/]*"sv);
                     else
                         expression.append("[\\s\\S]*"sv);

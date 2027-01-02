@@ -48,6 +48,7 @@ impl<'a> FlatPatterns<'a> {
 }
 
 /// Iterator over [FlatPatterns].
+#[derive(Clone)]
 pub(crate) struct FlatPatternsIterator<'a> {
     patterns: &'a FlatPatterns<'a>,
     index: usize,
@@ -235,15 +236,24 @@ impl NetworkFilterMaskHelper for FlatNetworkFilter<'_> {
     }
 }
 
-impl NetworkMatchable for FlatNetworkFilter<'_> {
-    fn matches(&self, request: &Request, regex_manager: &mut RegexManager) -> bool {
-        use crate::filters::network_matchers::{
-            check_options, check_pattern,
-        };
-        if !check_options(self.mask, request) {
-            return false;
-        }
-        if let Some(expressions) = self.fb_filter.domain_regexes() {
+impl FlatNetworkFilter<'_> {
+    #[inline]
+    fn has_context_options(&self) -> bool {
+        // Source and destination occupy four contiguous vtable slots.
+        // Regex and top-level restrictions are trailing fields. A short
+        // vtable or any new trailing fields take the full matching path.
+        use fb::NetworkFilter as Filter;
+        const START: usize = Filter::VT_OPT_DOMAINS as usize;
+        const END: usize = Filter::VT_SINGLE_PATTERN as usize;
+        let table = self.fb_filter._tab.vtable();
+        let fields = table.as_bytes();
+        fields.len() > Filter::VT_DOMAIN_REGEXES as usize
+            || fields.get(START..END) != Some(&[0; END - START])
+    }
+
+    fn matches_context(&self, request: &Request, regex_manager: &mut RegexManager) -> bool {
+        let expressions = self.fb_filter.domain_regexes();
+        if let Some(expressions) = expressions {
             for expression in expressions {
                 if let Some(pattern) = expression.strip_prefix("i+") {
                     if !request.resolved_ip_addresses.iter().any(|address|
@@ -266,7 +276,7 @@ impl NetworkMatchable for FlatNetworkFilter<'_> {
             if exclude.is_some_and(matches) { return false; }
             let mut has_include = include.is_some();
             let mut included = include.is_some_and(matches);
-            if let Some(expressions) = self.fb_filter.domain_regexes() {
+            if let Some(expressions) = expressions {
                 for expression in expressions {
                     let bytes = expression.as_bytes();
                     if bytes.len() < 4 || bytes[0] != context { continue; }
@@ -279,6 +289,22 @@ impl NetworkMatchable for FlatNetworkFilter<'_> {
             }
             if has_include && !included { return false; }
         }
+        true
+    }
+}
+
+impl NetworkMatchable for FlatNetworkFilter<'_> {
+    fn matches(&self, request: &Request, regex_manager: &mut RegexManager) -> bool {
+        use crate::filters::network_matchers::{
+            check_options, check_pattern,
+        };
+        if !check_options(self.mask, request) {
+            return false;
+        }
+        if self.has_context_options() && !self.matches_context(request, regex_manager) {
+            return false;
+        }
+
         if request.hostname_only_filter && !self.hostname().is_some_and(|host| !host.is_empty()) {
             let url = request.get_url(self.mask.match_case());
             let Some(authority) = url.find("://").map(|i| i + 3) else { return false; };
@@ -286,10 +312,31 @@ impl NetworkMatchable for FlatNetworkFilter<'_> {
             let host_area = url[authority..end].rfind('@').map_or(authority, |i| authority + i + 1);
             let Some(host_start) = url[host_area..end].find(&request.hostname).map(|i| host_area + i) else { return false; };
             let host_end = host_start + request.hostname.len();
-            let touches_host = self.patterns().iter().any(|pattern| {
-                let compiled = crate::regex_manager::compile_regex(std::iter::once(pattern), self.mask.is_right_anchor(), self.mask.is_left_anchor(), self.mask.is_complete_regex());
-                compiled.first_range(url).is_some_and(|(start, end)| start >= host_start && start < host_end && end > host_start)
-            });
+            let touches_host = if self.mask.is_regex() || self.mask.is_complete_regex() {
+                regex_manager.any_pattern_range_matches(
+                    self.mask,
+                    self.patterns().iter(),
+                    self.key,
+                    url,
+                    |start, end| start >= host_start && start < host_end && end > host_start,
+                )
+            } else {
+                self.patterns().iter().any(|pattern| {
+                    let range = if pattern.is_empty() {
+                        None
+                    } else if self.mask.is_left_anchor() && self.mask.is_right_anchor() {
+                        (url == pattern).then_some((0, url.len()))
+                    } else if self.mask.is_left_anchor() {
+                        url.starts_with(pattern).then_some((0, pattern.len()))
+                    } else if self.mask.is_right_anchor() {
+                        url.ends_with(pattern).then_some((url.len() - pattern.len(), url.len()))
+                    } else {
+                        memchr::memmem::find(url.as_bytes(), pattern.as_bytes())
+                            .map(|start| (start, start + pattern.len()))
+                    };
+                    range.is_some_and(|(start, end)| start >= host_start && start < host_end && end > host_start)
+                })
+            };
             if !touches_host { return false; }
         }
         check_pattern(

@@ -400,7 +400,7 @@ void View::forward_callbacks_to_ui(bool is_tab)
         if (!input_id.has_value())
             return;
         if (auto* ui = ConnectionFromUI::the())
-            ui->send<Messages::HubClient::ViewFinishHandlingMouseEvent>(view_id(), *input_id, event.clone_without_browser_data(), result);
+            ui->send<Messages::HubClient::ViewFinishHandlingMouseEvent>(view_id(), *input_id, event.clone_without_browser_data(), result, event.browser_data->timing);
     };
 
     on_finish_handling_drag_event = [this](Web::DragEvent const& event) {

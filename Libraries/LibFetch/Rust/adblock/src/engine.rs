@@ -1,6 +1,6 @@
 //! The adblock [`Engine`] is the primary interface for adblocking.
 
-use crate::blocker::{Blocker, BlockerResult};
+use crate::blocker::{Blocker, BlockerResult, Modifiers};
 use crate::cosmetic_filter_cache::{CosmeticFilterCache, UrlSpecificResources};
 use crate::cosmetic_filter_cache_builder::CosmeticFilterCacheBuilder;
 use crate::data_format::{deserialize_dat_file, serialize_dat_file};
@@ -19,7 +19,48 @@ pub use crate::data_format::DeserializationError;
 
 use crate::filters::{cosmetic::CosmeticFilter, network::NetworkFilter};
 
-use std::collections::HashSet;
+use crate::utils::{ShortHash, to_short_hash};
+use rustc_hash::FxBuildHasher;
+use std::collections::{HashMap, HashSet};
+
+/// Each distinct transformation has its own engine to preserve exceptions and
+/// precedence. Probe the union of their actual buckets before entering any of them.
+#[derive(Default)]
+pub(crate) struct ModifierIndex(HashMap<ShortHash, Vec<usize>, FxBuildHasher>);
+
+impl ModifierIndex {
+    pub(crate) fn new<'a>(engines: impl Iterator<Item = &'a Engine>) -> Self {
+        let mut index = Self::default();
+        for (i, engine) in engines.enumerate() {
+            for list in engine.filter_data_context.memory.root().network_rules() {
+                for key in list.filter_map_index().iter().chain(list.opt_domains_map_index()) {
+                    let bucket = index.0.entry(key).or_default();
+                    if bucket.last() != Some(&i) {
+                        bucket.push(i);
+                    }
+                }
+            }
+        }
+        index
+    }
+
+    pub(crate) fn candidates(&self, request: &Request) -> Vec<usize> {
+        let mut indices = Vec::new();
+        if self.0.is_empty() {
+            return indices;
+        }
+        for token in request.get_tokens_for_match().chain(request.get_source_hostname_hashes_for_match()) {
+            if let Some(bucket) = self.0.get(&to_short_hash(*token)) {
+                indices.extend_from_slice(bucket);
+            }
+        }
+        // Keep the original BTreeMap order (empty exception first). Hash
+        // collisions may add work but cannot bypass a full match.
+        indices.sort_unstable();
+        indices.dedup();
+        indices
+    }
+}
 
 /// Drives high-level blocking logic and is responsible for loading filter lists into an optimized
 /// format that can be queried efficiently.
@@ -238,6 +279,23 @@ impl Engine {
     ) -> Self {
         let source_info_vec = FlatSerialize::serialize(source_info_vec, &mut builder);
         let memory = builder.finish(network_rules, cosmetic_rules, source_info_vec, debug);
+        Self::from_memory(memory)
+    }
+
+    /// In-process format for sharing a snapshot between instances of the same build.
+    /// Resources, active tags and regex caches remain local to each engine.
+    pub fn compiled_rules(&self) -> &[u8] {
+        self.filter_data_context.memory.data()
+    }
+
+    pub fn from_compiled_rules(
+        owner: impl AsRef<[u8]> + Send + 'static,
+    ) -> Result<Self, DeserializationError> {
+        let memory = VerifiedFlatbufferMemory::from_owner(owner)?;
+        Ok(Self::from_memory(memory))
+    }
+
+    fn from_memory(memory: VerifiedFlatbufferMemory) -> Self {
         let filter_data_context = FilterDataContext::new(memory);
         Self {
             blocker: Blocker::from_context(FilterDataContextRef::clone(&filter_data_context)),
@@ -253,6 +311,16 @@ impl Engine {
     /// `source_url`, should be blocked.
     pub fn check_network_request(&self, request: &Request) -> BlockerResult {
         self.blocker.check(request, &self.resources)
+    }
+
+    /// Evaluate only transformations that can reach the browser's final action.
+    pub fn check_request_actions(&self, request: &Request) -> BlockerResult {
+        self.blocker.check_with_modifiers(request, &self.resources, false, false, Modifiers::Applicable)
+    }
+
+    /// A secondary check needs just the matched rules, including exceptions if requested.
+    pub fn match_request_rules(&self, request: &Request, include_exceptions: bool) -> BlockerResult {
+        self.blocker.check_with_modifiers(request, &self.resources, false, include_exceptions, Modifiers::None)
     }
 
     #[cfg(test)]
@@ -378,6 +446,16 @@ impl Engine {
             .hidden_class_id_selectors(classes, ids, exceptions)
     }
 
+    pub fn has_hidden_class_id_selectors(
+        &self,
+        classes: impl IntoIterator<Item = impl AsRef<str>>,
+        ids: impl IntoIterator<Item = impl AsRef<str>>,
+        exceptions: &HashSet<String>,
+    ) -> bool {
+        self.cosmetic_cache
+            .any_hidden_selector(classes, ids, exceptions, |_| true)
+    }
+
     /// Returns a set of cosmetic filter resources required for a particular url. Once this has
     /// been called, all CSS ids and classes on a page should be passed to
     /// `hidden_class_id_selectors` to obtain any stylesheets consisting of generic rules (if the
@@ -476,8 +554,7 @@ impl Engine {
         let current_tags = self.blocker.tags_enabled();
 
         let data = deserialize_dat_file(serialized)?;
-        let memory = VerifiedFlatbufferMemory::from_raw(data)
-            .map_err(DeserializationError::FlatBufferParsingError)?;
+        let memory = VerifiedFlatbufferMemory::from_raw(data)?;
 
         let context = FilterDataContext::new(memory);
         self.filter_data_context = context;

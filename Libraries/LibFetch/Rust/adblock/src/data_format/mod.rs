@@ -41,6 +41,9 @@ pub enum DeserializationError {
     /// The serialized data payload was not a valid flatbuffer format.
     #[error("flatbuffer parsing error")]
     FlatBufferParsingError(flatbuffers::InvalidFlatbuffer),
+    /// The flatbuffer parsed structurally, but violated engine invariants.
+    #[error("invalid engine flatbuffer")]
+    InvalidFlatbuffer,
 }
 
 pub(crate) fn serialize_dat_file(data: &[u8]) -> Vec<u8> {

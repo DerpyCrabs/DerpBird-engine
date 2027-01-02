@@ -11,7 +11,14 @@ pub struct Replacement {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub matched_rule: Option<String>,
 }
-pub struct ResponseModifiers { transforms: Vec<(String, Option<Replacement>, ModifierEngine)>, permissions: Vec<(String, ModifierEngine)>, replacements: Vec<(String, Option<Replacement>, ModifierEngine)> }
+pub struct ResponseModifiers {
+    transforms: Vec<(String, Option<Replacement>, ModifierEngine)>,
+    transform_index: crate::engine::ModifierIndex,
+    permissions: Vec<(String, ModifierEngine)>,
+    permission_index: crate::engine::ModifierIndex,
+    replacements: Vec<(String, Option<Replacement>, ModifierEngine)>,
+    replacement_index: crate::engine::ModifierIndex,
+}
 fn replacement(value: &str) -> Option<Replacement> {
     if value.is_empty() { return None; }
     let end = regex_literal_end(value)?;
@@ -101,16 +108,13 @@ fn extract<'a>(line: &'a str, key: &str) -> Option<(String, String)> {
 struct ModifierEngine { engine: Engine, originals: Vec<String> }
 impl ModifierEngine {
     fn check_network_request(&self, request: &Request) -> crate::blocker::BlockerResult {
-        let mut result = self.engine.check_network_request(request);
+        let mut result = self.engine.match_request_rules(request, false);
         if let Some(filter) = result.filter.as_mut() {
             if let Some(original) = filter.source_location.as_ref().and_then(|location| self.originals.get(location.line_number as usize)) {
                 filter.raw_line = Some(original.clone());
             }
         }
         result
-    }
-    fn check_network_request_subset(&self, request: &Request, matched: bool, force: bool) -> crate::blocker::BlockerResult {
-        self.engine.check_network_request_subset(request, matched, force)
     }
 }
 fn engine(rules: Vec<(String, String)>) -> ModifierEngine {
@@ -154,25 +158,47 @@ impl ResponseModifiers {
                 if has_repl { if let Some((value, filter)) = extract(line, "replace") { replacements.entry(value).or_default().push((filter, original())); } }
             }
         }
-        Self { transforms: transforms.into_iter().filter_map(|(value, rules)| {
-                let operation = if value.is_empty() { None } else { Some(replacement(&value)?) };
-                Some((value, operation, engine(rules)))
-            }).collect(), permissions: permissions.into_iter().map(|(value, rules)| (value, engine(rules))).collect(),
-            replacements: replacements.into_iter().filter_map(|(value, rules)| {
-                let operation = if value.is_empty() { None } else { Some(body_replacement(&value)?) };
-                Some((value, operation, engine(rules)))
-            }).collect() }
+        let transforms: Vec<_> = transforms.into_iter().filter_map(|(value, rules)| {
+            let operation = if value.is_empty() { None } else { Some(replacement(&value)?) };
+            Some((value, operation, engine(rules)))
+        }).collect();
+        let transform_index = crate::engine::ModifierIndex::new(transforms.iter().map(|(_, _, e)| &e.engine));
+        let permissions: Vec<_> = permissions.into_iter().map(|(value, rules)| (value, engine(rules))).collect();
+        let permission_index = crate::engine::ModifierIndex::new(permissions.iter().map(|(_, e)| &e.engine));
+        let replacements: Vec<_> = replacements.into_iter().filter_map(|(value, rules)| {
+            let operation = if value.is_empty() { None } else { Some(body_replacement(&value)?) };
+            Some((value, operation, engine(rules)))
+        }).collect();
+        let replacement_index = crate::engine::ModifierIndex::new(replacements.iter().map(|(_, _, e)| &e.engine));
+        Self {
+            transforms,
+            transform_index,
+            permissions,
+            permission_index,
+            replacements,
+            replacement_index,
+        }
     }
     pub fn transforms(&self, request: &Request) -> Vec<Replacement> {
-        let except_all = self.transforms.iter().any(|(value, _, engine)| value.is_empty() && engine.check_network_request_subset(request, false, true).exception.is_some());
-        ordered_operations(self.transforms.iter().filter_map(|(_, operation, engine)| {
+        let candidates = self.transform_index.candidates(request);
+        let except_all = candidates.first().is_some_and(|&index| {
+            let (value, _, engine) = &self.transforms[index];
+            value.is_empty() && engine.engine.match_request_rules(request, true).exception.is_some()
+        });
+        ordered_operations(candidates.into_iter().filter_map(|index| {
+            let (_, operation, engine) = &self.transforms[index];
+            let mut operation = operation.clone()?;
             let result = engine.check_network_request(request);
             if !result.should_block() || except_all && !result.important { return None; }
-            let mut operation = operation.clone()?;
             operation.matched_rule = result.filter.as_ref().and_then(|filter| filter.raw_line.clone());
             if operation.pattern.is_empty() {
                 let raw = result.filter.as_ref()?.raw_line.as_deref()?;
-                let pattern = if let Some(end) = regex_literal_end(raw) { return Some((result.important, Replacement { pattern: raw[1..end].to_owned(), ..operation })); } else { raw.split('$').next()? };
+                let rule = raw.lines().next().unwrap_or(raw);
+                let dollar = crate::filters::network_filter_option_start(rule)?;
+                let pattern = &rule[..dollar];
+                if let Some(end) = regex_literal_end(pattern).filter(|&end| end + 1 == pattern.len()) {
+                    return Some((result.important, Replacement { pattern: pattern[1..end].replace(r"\/", "/"), ..operation }));
+                }
                 let hostname = pattern.starts_with("||");
                 let start = hostname || pattern.starts_with('|');
                 let end = pattern.ends_with('|');
@@ -190,21 +216,32 @@ impl ResponseModifiers {
     }
     pub fn permissions(&self, request: &Request) -> String { self.permission_details(request).0 }
     pub fn permission_details(&self, request: &Request) -> (String, Vec<String>) {
-        let except_all = self.permissions.iter().any(|(value, engine)| value.is_empty() && engine.check_network_request_subset(request, false, true).exception.is_some());
-        let mut selected = self.permissions.iter().filter_map(|(value, engine)| {
+        let candidates = self.permission_index.candidates(request);
+        let except_all = candidates.first().is_some_and(|&index| {
+            let (value, engine) = &self.permissions[index];
+            value.is_empty() && engine.engine.match_request_rules(request, true).exception.is_some()
+        });
+        let mut selected = candidates.into_iter().filter_map(|index| {
+            let (value, engine) = &self.permissions[index];
+            if value.is_empty() { return None; }
             let result = engine.check_network_request(request);
-            if !value.is_empty() && result.should_block() && (!except_all || result.important) && !value.bytes().any(|c| c < 32 || c == 127) { Some((result.important, value.replace('|', ", "), result.filter.and_then(|f| f.raw_line))) } else { None }
+            if result.should_block() && (!except_all || result.important) && !value.bytes().any(|c| c < 32 || c == 127) { Some((result.important, value.replace('|', ", "), result.filter.and_then(|f| f.raw_line))) } else { None }
         }).collect::<Vec<_>>();
         selected.sort_by_key(|(important, _, _)| *important);
         let rules = selected.iter().filter_map(|(_, _, rule)| rule.clone()).collect();
         (selected.into_iter().map(|(_, value, _)| value).collect::<Vec<_>>().join(", "), rules)
     }
     pub fn replacements(&self, request: &Request) -> Vec<Replacement> {
-        let except_all = self.replacements.iter().any(|(value, _, engine)| value.is_empty() && engine.check_network_request_subset(request, false, true).exception.is_some());
-        ordered_operations(self.replacements.iter().filter_map(|(_, operation, engine)| {
+        let candidates = self.replacement_index.candidates(request);
+        let except_all = candidates.first().is_some_and(|&index| {
+            let (value, _, engine) = &self.replacements[index];
+            value.is_empty() && engine.engine.match_request_rules(request, true).exception.is_some()
+        });
+        ordered_operations(candidates.into_iter().filter_map(|index| {
+            let (_, operation, engine) = &self.replacements[index];
+            let mut operation = operation.clone()?;
             let result = engine.check_network_request(request);
             if !result.should_block() || except_all && !result.important { return None; }
-            let mut operation = operation.clone()?;
             operation.matched_rule = result.filter.as_ref().and_then(|filter| filter.raw_line.clone());
             Some((result.important, operation))
         }).collect())

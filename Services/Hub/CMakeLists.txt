@@ -1,12 +1,3 @@
-# QObject-based DerpBird services share Core's event loop in both processes.
-add_library(derpbird_qt_event_loop STATIC
-    ${LADYBIRD_SOURCE_DIR}/UI/Qt/EventLoopImplementationQt.cpp
-    ${LADYBIRD_SOURCE_DIR}/UI/Qt/EventLoopImplementationQtEventTarget.cpp
-    ${LADYBIRD_SOURCE_DIR}/UI/Qt/EventLoopImplementationQtEventTarget.h
-)
-set_target_properties(derpbird_qt_event_loop PROPERTIES AUTOMOC ON)
-target_link_libraries(derpbird_qt_event_loop PUBLIC Qt6::Core LibCore)
-
 set(CMAKE_AUTOMOC OFF)
 set(CMAKE_AUTORCC OFF)
 set(CMAKE_AUTOUIC OFF)
@@ -37,11 +28,10 @@ set(SOURCES
 )
 
 add_executable(Hub ${SOURCES})
-target_compile_definitions(Hub PRIVATE QT_NO_KEYWORDS)
 add_dependencies(Hub hubipc)
 target_include_directories(Hub PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/../..)
 target_include_directories(Hub PRIVATE ${LADYBIRD_SOURCE_DIR}/Services/)
-target_link_libraries(Hub PRIVATE hub_service hubipc LibCore LibGfx LibHTTP LibIPC LibMain LibRequests LibURL LibWebView derpbird_qt_event_loop Qt6::Gui LibRegex LibImageDecoderClient LibDatabase)
+target_link_libraries(Hub PRIVATE hub_service hubipc LibCore LibGfx LibHTTP LibIPC LibMain LibRequests LibURL LibWebView LibFileSystem LibUnicode LibRegex LibImageDecoderClient LibDatabase)
 
 if (WIN32)
     ladybird_windows_bin(Hub CONSOLE)

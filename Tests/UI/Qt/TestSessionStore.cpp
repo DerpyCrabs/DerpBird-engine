@@ -660,7 +660,13 @@ TEST_CASE(close_sequence_orders_actions_with_the_same_timestamp)
         TRY_OR_FAIL(store->window_closing({ .window_id = second_window, .active_tab_index = 0, .closed_at = closed_at }));
     }
 
-    auto store = TRY_OR_FAIL(SessionStore::create(*database));
+    // The final window is reserved for launch even when its last tab is
+    // blank. Restore it before testing the order of the two close actions.
+    auto store = TRY_OR_FAIL(SessionStore::create(*database, SessionLaunchPolicy::Everything));
+    auto plan = store->take_launch_plan();
+    EXPECT_EQ(plan.size(), 1uz);
+    EXPECT_EQ(plan.first().tabs.size(), 1uz);
+    EXPECT_EQ(plan.first().tabs.first().url.serialize(), "about:blank"sv);
     auto window_action = TRY_OR_FAIL(store->take_most_recently_closed());
     EXPECT(window_action.has_value());
     EXPECT(window_action->was_window);
@@ -2002,22 +2008,52 @@ TEST_CASE(clearing_history_cancels_the_last_windows_restore)
     EXPECT(!store->has_closed_units());
 }
 
-TEST_CASE(a_second_unclean_exit_in_a_row_stops_launch_restore)
+TEST_CASE(a_third_unclean_exit_in_a_row_stops_launch_restore)
 {
     auto database = create_session_database();
+    SessionWindowId main_window = 0;
+    SessionTabId selected = 0;
+    constexpr SessionWindowGeometry geometry { .x = 1350, .y = 150, .width = 2400, .height = 1318, .maximized = true };
     {
         auto store = TRY_OR_FAIL(SessionStore::create(*database));
-        auto window = TRY_OR_FAIL(store->window_opened());
-        (void)open_tab(*store, window, "https://a.example/"sv);
-        // Destroyed without mark_clean_exit(): a crash.
+        for (auto name : { "left"sv, "main"sv, "right"sv }) {
+            auto window = TRY_OR_FAIL(store->window_opened());
+            TRY_OR_FAIL(store->set_window_name(window, MUST(String::from_utf8(name))));
+            (void)open_tab(*store, window, "https://a.example/"sv);
+            if (name == "main"sv) {
+                main_window = window;
+                selected = open_tab(*store, window, "https://b.example/"sv);
+                store->active_tab_changed(selected);
+                store->window_geometry_changed(window, geometry);
+            }
+        }
+        store->flush_dirty_state();
+        // Destroyed without mark_clean_exit(): first crash.
     }
-    {
+
+    for (unsigned run = 1; run <= 2; ++run) {
         auto store = TRY_OR_FAIL(SessionStore::create(*database, SessionLaunchPolicy::Everything));
-        EXPECT_EQ(store->take_launch_plan().size(), 1uz);
-        // And a second crash.
+        EXPECT_EQ(store->consecutive_unclean_exits(), run);
+        auto plan = store->take_launch_plan();
+        EXPECT_EQ(plan.size(), 3uz);
+        EXPECT(store->find_window_by_name("left"sv).has_value());
+        EXPECT(store->find_window_by_name("right"sv).has_value());
+        EXPECT_EQ(store->find_window_by_name("main"sv).value_or(0), main_window);
+        auto index = plan.find_first_index_if([&](auto const& window) { return window.window_id == main_window; });
+        if (!index.has_value()) {
+            FAIL("Missing main window");
+            return;
+        }
+        auto const& window = plan[*index];
+        EXPECT_EQ(window.tabs.size(), 2uz);
+        EXPECT_EQ(window.active_tab_index, 1);
+        EXPECT_EQ(window.tabs.last().tab_id, selected);
+        EXPECT(window.geometry.has_value() && *window.geometry == geometry);
+        EXPECT(!store->has_closed_units());
     }
 
     auto store = TRY_OR_FAIL(SessionStore::create(*database, SessionLaunchPolicy::Everything));
+    EXPECT_EQ(store->consecutive_unclean_exits(), 3u);
     EXPECT(store->take_launch_plan().is_empty());
     auto unit = TRY_OR_FAIL(store->take_most_recently_closed());
     EXPECT(unit.has_value());
@@ -2046,8 +2082,8 @@ TEST_CASE(only_the_last_run_counts_as_leaving_windows_open)
 TEST_CASE(a_clean_exit_resumes_launch_restore)
 {
     auto database = create_session_database();
-    // Two crashes in a row.
-    for (int run = 0; run < 2; ++run) {
+    // Three crashes in a row.
+    for (int run = 0; run < 3; ++run) {
         auto store = TRY_OR_FAIL(SessionStore::create(*database, SessionLaunchPolicy::Everything));
         auto window = TRY_OR_FAIL(store->window_opened());
         (void)open_tab(*store, window, "https://a.example/"sv);

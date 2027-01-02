@@ -37,6 +37,7 @@ struct QueuedInputEvent {
     // The local root the event targets when it is not the page's traversable: a navigable whose parent's document
     // another process hosts, which the UI process addresses by id.
     Optional<HTML::CrossProcessId> navigable_id;
+    u64 mouse_received_ns { 0 };
 };
 
 }

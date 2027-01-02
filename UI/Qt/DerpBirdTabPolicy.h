@@ -1,6 +1,7 @@
 #pragma once
 
-#include <QVector>
+#include <algorithm>
+#include <span>
 
 namespace Ladybird::TabPolicy {
 
@@ -17,9 +18,9 @@ struct TabNode {
 // Choose the next active tab within the current workspace (ordered visually)
 // when the active tab at `closing_index` closes. Returns -1 when no tab
 // remains in the workspace.
-inline int successor_index_for_close(QVector<TabNode> const& workspace_tabs, int closing_index, QVector<int> const& active_batch_children = {})
+inline int successor_index_for_close(std::span<TabNode const> workspace_tabs, int closing_index, std::span<int const> active_batch_children = {})
 {
-    auto count = workspace_tabs.size();
+    auto count = static_cast<int>(workspace_tabs.size());
     if (closing_index < 0 || closing_index >= count || count <= 1)
         return -1;
 
@@ -45,9 +46,9 @@ inline int successor_index_for_close(QVector<TabNode> const& workspace_tabs, int
 
     // 3. If the closing tab opened background tabs in the current uninterrupted
     //    batch, advance into the first visual one (reading queue).
-    if (!active_batch_children.isEmpty()) {
+    if (!active_batch_children.empty()) {
         for (int i = 0; i < count; ++i) {
-            if (i != closing_index && active_batch_children.contains(workspace_tabs[i].id))
+            if (i != closing_index && std::find(active_batch_children.begin(), active_batch_children.end(), workspace_tabs[i].id) != active_batch_children.end())
                 return i;
         }
     }
@@ -61,10 +62,12 @@ inline int successor_index_for_close(QVector<TabNode> const& workspace_tabs, int
             return index;
     }
 
-    // 5. Closing a parent tab selects its first visual child.
-    for (int i = closing_index + 1; i < count; ++i) {
-        if (workspace_tabs[i].tree_parent == closing.id)
-            return i;
+    // 5. Closing a parent tab selects its first visual child (anywhere in workspace).
+    if (closing.id) {
+        for (int i = 0; i < count; ++i) {
+            if (i != closing_index && workspace_tabs[i].tree_parent == closing.id)
+                return i;
+        }
     }
 
     // 6. Closing a child inside a group stays inside the group in visual order:

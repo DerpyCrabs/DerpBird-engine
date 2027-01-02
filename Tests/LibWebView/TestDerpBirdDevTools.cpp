@@ -10,9 +10,11 @@
 #include <LibWebView/HeadlessWebView.h>
 #include <LibWebView/Utilities.h>
 #include <LibWebView/WebContentPage.h>
-#include <LibWebView/WebUI.h>
+#include <AK/ScopeGuard.h>
+extern "C" {
+#include <UI/Rune/derpbird_ui.h>
+}
 #include <UI/Qt/DerpBirdDevToolsSession.h>
-#include <QCoreApplication>
 
 namespace {
 class DevToolsHTTPServer {
@@ -69,10 +71,7 @@ private:
 TEST_CASE(native_devtools_capture_and_shipped_ui)
 {
     Test::HeadlessTestEnvironment environment { "TestDerpBirdDevTools"sv, 90 };
-    int argc=1; char name[]="devtools-test"; char* argv[]={name,nullptr}; QCoreApplication qt(argc,argv);
     auto app = TRY_OR_FAIL(environment.create_application());
-    auto pump = Core::Timer::create_repeating(AK::Duration::from_milliseconds(10), [] { QCoreApplication::processEvents(); });
-    pump->start();
     DevToolsHTTPServer server;
     auto theme_path=LexicalPath::join(WebView::s_ladybird_resource_root,"themes"sv,"Default.ini"sv);
     auto theme=TRY_OR_FAIL(Gfx::load_system_theme(theme_path.string()));
@@ -80,17 +79,19 @@ TEST_CASE(native_devtools_capture_and_shipped_ui)
     size_t loads=0; target->on_load_finish=[&](auto const&){++loads;};
     Core::EventLoop::current().spin_until([&]{return loads>0;});
     warnln("Tools phase: target ready");
-    auto ui=WebView::HeadlessWebView::create(theme,{1100,720});
-    size_t ui_loads=0;ui->on_load_finish=[&](auto const& url){if(url.serialize()=="about:derpbird"sv)++ui_loads;};
-
-    warnln("Tools phase: UI view ready");
-    Ladybird::DerpBirdDevToolsSession session(*target,nullptr,[&](JsonValue packet){if(ui->page().web_ui())ui->page().web_ui()->async_send_message("derpbird.devtools"_string,move(packet));});
+    auto* ui = derpbird_ui_create(2, 1100, 720, 1);
+    VERIFY(ui);
+    ScopeGuard destroy_ui = [&] { derpbird_ui_destroy(ui); };
+    auto push = [&](u32 kind, JsonValue const& packet) {
+        auto bytes = packet.serialized();
+        EXPECT_EQ(derpbird_ui_push_json(ui, kind, bytes.bytes().data(), bytes.bytes().size()), 0);
+    };
+    Ladybird::DerpBirdDevToolsSession session(*target, [&](JsonValue packet) { push(1, packet); });
     auto request=[&](StringView json)->JsonValue{
         Optional<JsonValue> result;
         session.request(MUST(JsonValue::from_string(json)),[&](auto value){VERIFY(!value.is_error());result=value.release_value();});
         Core::EventLoop::current().spin_until([&]{return result.has_value();});return result.release_value();
     };
-    ui->on_derpbird_request=[&](JsonValue const& value,auto done){session.request(value,move(done));};
     target->load_from_browser_ui(URL::Parser::basic_parse(server.endpoint()).release_value());
     Core::EventLoop::current().spin_until([&]{return loads>=2;});
     warnln("Tools phase: HTTP page loaded");
@@ -112,39 +113,97 @@ TEST_CASE(native_devtools_capture_and_shipped_ui)
     auto source_id=snapshot.as_object().get_array("sources"sv)->at(0).as_object().get_string("id"sv).value();
     auto source_command=MUST(String::formatted(R"({{"type":"devtools.source","id":"{}"}})",source_id));
     EXPECT(request(source_command.bytes_as_string_view()).as_string().contains("native-console-ready"sv));
-    warnln("Tools phase: native adapter passed");
-    String result;
-    ui->on_console_message=[&](WebView::ConsoleOutput output){
-        if(auto* log=output.output.get_pointer<WebView::ConsoleLog>())for(auto const& argument:log->arguments)if(argument.is_string()&&argument.as_string().bytes_as_string_view().starts_with("TOOLS:"sv))result=argument.as_string();
-        if(auto* error=output.output.get_pointer<WebView::ConsoleError>())warnln("Tools UI: {}",error->message);
+    auto preview = MUST(String::formatted(R"({{"type":"devtools.preview","id":"{}","query":"native-search-result","locate":true}})", response_id));
+    auto page = request(preview.bytes_as_string_view());
+    EXPECT_EQ(page.as_object().get_integer<int>("matches"sv).value(), 1);
+    EXPECT(page.as_object().get_array("rows"sv)->serialized().contains("native-search-result"sv));
+    bool found_image = false;
+    for (auto const& row : snapshot.as_object().get_array("requests"sv)->values()) {
+        auto const& entry = row.as_object();
+        if (!entry.get_string("url"sv)->bytes_as_string_view().ends_with("/image.png"sv))
+            continue;
+        auto command = MUST(String::formatted(R"({{"type":"devtools.response","id":"{}"}})", *entry.get_string("id"sv)));
+        auto image = request(command.bytes_as_string_view());
+        EXPECT_EQ(image.as_object().get_string("mimeType"sv).value(), "image/png"sv);
+        auto png = MUST(decode_base64(image.as_object().get_string("data"sv)->bytes_as_string_view()));
+        VERIFY(png.size() > 24);
+        EXPECT_EQ(png[19], 16);
+        EXPECT_EQ(png[23], 12);
+        found_image = true;
+    }
+    EXPECT(found_image);
+
+    auto probe_id = [](this auto const& find, JsonObject const& node) -> Optional<i64> {
+        if (auto attrs = node.get_object("attributes"sv); attrs.has_value() && attrs->get_string("id"sv) == "probe"sv)
+            return node.get_integer<i64>("id"sv);
+        if (auto children = node.get_array("children"sv); children.has_value()) {
+            for (auto const& child : children->values()) {
+                if (auto id = find(child.as_object()); id.has_value())
+                    return id;
+            }
+        }
+        return {};
     };
-    ui->start_sending_console_output(true,true);
-    ui->load_from_browser_ui(URL::Parser::basic_parse("about:derpbird"sv).release_value());
-    Core::EventLoop::current().spin_until([&]{return ui_loads>=1;});
-    ui->run_javascript(R"JS((async()=>{
-      const wait=async f=>{for(let i=0;i<300;i++){if(f())return;await new Promise(r=>setTimeout(r,20));}throw Error('timeout '+f)};
-      const tab=name=>Array.from(document.querySelectorAll('[role=tab]')).find(b=>b.textContent===name).click();
-      await wait(()=>document.querySelector('.dt-dom-row'));
-      const probe=Array.from(document.querySelectorAll('.dt-dom-row')).find(b=>b.textContent.includes('id="probe"'));if(!probe)throw Error('DOM missing probe');probe.click();
-      await wait(()=>document.querySelector('.dt-rule').textContent.includes('rgb(1, 2, 3)'));
-      tab('Network');await wait(()=>document.querySelector('[aria-label="GET data"]'));document.querySelector('[aria-label="GET data"]').click();
-      await wait(()=>document.querySelector('.dt-preview'));
-      const input=document.querySelector('[aria-label="Search response"]');input.value='native-search-result';input.dispatchEvent(new Event('input',{bubbles:true}));
-      await wait(()=>document.querySelector('.current-match')?.textContent.includes('native-search-result'));
-      await wait(()=>document.querySelector('[aria-label="GET image.png"]'));document.querySelector('[aria-label="GET image.png"]').click();
-      await wait(()=>{const i=document.querySelector('.dt-image-preview img');return i?.complete&&i.naturalWidth===16&&i.naturalHeight===12});
-      if(document.querySelector('[aria-label="Search response"]'))throw Error('Image has text search controls');
-      if(document.querySelector('[aria-label="Refresh DOM"]'))throw Error('Manual DOM refresh remains');
-      tab('Console');const expression=document.querySelector('[aria-label="Console expression"]');expression.value='6 * 7';expression.dispatchEvent(new Event('input',{bubbles:true}));document.querySelector('.dt-console-input').dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}));
-      await wait(()=>Array.from(document.querySelectorAll('.dt-console-line.result')).some(row=>row.textContent.includes('42')));
-      expression.value="document.querySelector('#probe').setAttribute('data-live', 'updated')";expression.dispatchEvent(new Event('input',{bubbles:true}));document.querySelector('.dt-console-input').dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}));
-      tab('Network');await new Promise(r=>setTimeout(r,350));if(document.querySelector('[role=tab][aria-selected=true]').textContent!=='Network')throw Error('Background DOM update switched panels');
-      tab('Elements');await wait(()=>Array.from(document.querySelectorAll('.dt-dom-row')).some(row=>row.textContent.includes('data-live="updated"')));
-      tab('Sources');await wait(()=>document.querySelector('.dt-code').textContent.includes('native-console-ready'));
-      console.log('TOOLS:PASS');
-    })().catch(e=>console.log('TOOLS:FAIL:'+e.message+':'+document.querySelector('.dt-detail')?.outerHTML.slice(-2500))))JS"_string);
-    Core::EventLoop::current().spin_until([&]{return !result.is_empty();});
-    EXPECT_EQ(result,"TOOLS:PASS"sv);
+    auto id = probe_id(*snapshot.as_object().get_object("dom"sv));
+    VERIFY(id.has_value());
+    auto select = MUST(String::formatted(R"({{"type":"devtools.select","id":"{}"}})", *id));
+    request(select.bytes_as_string_view());
+    Core::EventLoop::current().spin_until([&] {
+        auto current = request(R"({"type":"devtools.snapshot"})"sv);
+        return current.as_object().get_object("styles"sv)->serialized().contains("rgb(1, 2, 3)"sv);
+    });
+    push(0, snapshot);
+    EXPECT(derpbird_ui_update(ui));
+    auto select_panel = [&](float x, StringView panel) {
+        derpbird_ui_commands_clear(ui);
+        derpbird_ui_pointer_move(ui, x, 16, 0);
+        derpbird_ui_update(ui);
+        derpbird_ui_pointer_button(ui, x, 16, 0, 1, 0);
+        derpbird_ui_update(ui);
+        derpbird_ui_pointer_button(ui, x, 16, 0, 0, 0);
+        derpbird_ui_update(ui);
+        size_t length = 0;
+        auto* commands = derpbird_ui_commands_ptr(ui, &length);
+        StringView data { reinterpret_cast<char const*>(commands), length };
+        EXPECT(data.contains("devtools.panel"sv));
+        EXPECT(data.contains(panel));
+        u32 width = 0, height = 0;
+        EXPECT(derpbird_ui_pixels(ui, &width, &height));
+        EXPECT_EQ(width, 1100u);
+        EXPECT_EQ(height, 720u);
+        request(data.substring_view(0, data.find('\n').value_or(data.length())));
+    };
+    select_panel(138, "Console"sv);
+    auto suggestions = request(R"({"type":"devtools.complete","expression":"window.docum"})"sv);
+    EXPECT_EQ(suggestions.as_object().get_string("prefix"sv).value(), "docum"sv);
+    EXPECT(suggestions.as_object().get_array("items"sv)->size() > 0);
+    EXPECT(request(R"({"type":"devtools.evaluate","expression":"window."})"sv).is_null());
+    auto result = request(R"({"type":"devtools.evaluate","expression":"6 * 7"})"sv);
+    EXPECT_EQ(result.as_string(), "42"sv);
+    select_panel(280, "Network"sv);
+    request(R"js({"type":"devtools.evaluate","expression":"document.querySelector('#probe').setAttribute('data-live', 'updated')"})js"sv);
+    select_panel(65, "Elements"sv);
+    Core::EventLoop::current().spin_until([&] {
+        auto current = request(R"({"type":"devtools.bootstrap"})"sv);
+        return current.as_object().get_object("dom"sv)->serialized().contains("data-live"sv);
+    });
+    select_panel(207, "Sources"sv);
     request(R"({"type":"devtools.clear"})"sv);
     EXPECT_EQ(request(R"({"type":"devtools.bootstrap"})"sv).as_object().get_array("requests"sv)->size(),0u);
+}
+
+TEST_CASE(devtools_unicode_response_search)
+{
+    StringBuilder body;
+    for (size_t i = 0; i < 2044; ++i)
+        body.append('x');
+    body.append("ПрИвЕт Kомната"sv);
+    Ladybird::DerpBirdJSONPreview preview(MUST(body.to_string()));
+    auto lookup = [&](String query, bool sensitive) {
+        auto page = preview.page(query, sensitive, 0, 0, 64, -1, true);
+        return page.get_integer<int>("matches"sv).value();
+    };
+    EXPECT_EQ(lookup("привет"_string, false), 1);
+    EXPECT_EQ(lookup("привет"_string, true), 0);
+    EXPECT_EQ(lookup("kомната"_string, false), 1);
 }

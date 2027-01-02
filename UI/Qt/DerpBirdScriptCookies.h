@@ -20,7 +20,8 @@ public:
     {
         if (request.method != Protocol::Method::Cookie && request.method != Protocol::Method::CookieLegacy)
             return Error::from_string_literal("Invalid cookie method");
-        TRY(Protocol::encode(request));
+        if (request.updates.is_empty() || !request.updates[0].value.has_value())
+            return Error::from_string_literal("Expected cookie details");
         auto input = TRY(JsonValue::from_string(StringView { request.updates[0].value->bytes() }));
         if (!input.is_object()) return Error::from_string_literal("Expected cookie details");
         auto const& details = input.as_object();
@@ -131,19 +132,23 @@ public:
             return response(JsonValue {});
         }
         if (request.key == "delete"sv && !name.has_value()) return Error::from_string_literal("Cookie name is required");
+        auto filter_secure = details.get_bool("secure"sv);
+        auto filter_http_only = details.get_bool("httpOnly"sv);
         JsonArray result;
-        size_t bytes = 0;
+        size_t estimated_bytes = 2;
         for (auto const& cookie : jar.get_all_cookies()) {
             if ((!all_partitions && cookie.partition_key != partition)
                 || !HTTP::Cookie::cookie_matches_url(cookie, *url, *host, HTTP::Cookie::Source::Http, HTTP::Cookie::SameSiteContext::same_site())
                 || (name.has_value() && cookie.name != *name) || (domain.has_value() && cookie.domain != *domain)
                 || (path.has_value() && cookie.path != *path)
-                || (request.key == "list"sv && details.get_bool("secure"sv).has_value() && cookie.secure != *details.get_bool("secure"sv))
-                || (request.key == "list"sv && details.get_bool("httpOnly"sv).has_value() && cookie.http_only != *details.get_bool("httpOnly"sv))) continue;
+                || (filter_secure.has_value() && cookie.secure != *filter_secure)
+                || (filter_http_only.has_value() && cookie.http_only != *filter_http_only)) continue;
             if (request.key == "delete"sv) {
                 jar.delete_cookie({ cookie.name, cookie.domain, cookie.host_only, cookie.path, cookie.partition_key });
                 continue;
             }
+            if (result.size() >= 4096)
+                return Error::from_string_literal("Cookie result exceeds quota");
             JsonObject item;
             item.set("name"sv, cookie.name);
             item.set("value"sv, cookie.value);
@@ -158,19 +163,28 @@ public:
             item.set("sameSite"sv, cookie.same_site == HTTP::Cookie::SameSite::None ? "no_restriction"sv
                 : cookie.same_site == HTTP::Cookie::SameSite::Strict ? "strict"sv : cookie.same_site == HTTP::Cookie::SameSite::Lax ? "lax"sv : "unspecified"sv);
             if (cookie.persistent) item.set("expirationDate"sv, cookie.expiry_time.to_seconds_f64());
+            size_t partition_estimate = 0;
             if (!cookie.partition_key.is_empty()) {
                 JsonObject key;
                 auto site_text = TRY(cookie.partition_key.utf16_view().to_utf8());
+                partition_estimate = site_text.bytes().size() * 2 + 64;
                 key.set("topLevelSite"sv, site_text);
                 if (auto site = URL::Parser::basic_parse(site_text); site.has_value())
                     item.set("firstPartyDomain"sv, site->serialized_host());
                 item.set("partitionKey"sv, move(key));
             }
-            bytes += item.serialized().byte_count();
-            if (bytes > 1024 * 1024 || result.size() >= 4096) return Error::from_string_literal("Cookie result exceeds quota");
+            estimated_bytes += cookie.name.bytes().size() + cookie.value.bytes().size()
+                + cookie.domain.bytes().size() + cookie.path.bytes().size() + partition_estimate + 180;
+            if (estimated_bytes > 2 * 1024 * 1024)
+                return Error::from_string_literal("Cookie result exceeds quota");
             TRY(result.append(move(item)));
         }
-        return request.key == "list"sv ? response(JsonValue { move(result) }) : response(JsonValue {});
+        if (request.key != "list"sv)
+            return response(JsonValue {});
+        auto json = JsonValue { move(result) }.serialized();
+        if (json.bytes().size() > 1024 * 1024)
+            return Error::from_string_literal("Cookie result exceeds quota");
+        return Protocol::encode(Protocol::Response { Protocol::Kind::Network, {}, TRY(ByteBuffer::copy(json.bytes())), {}, 0 });
     }
 private:
     static ErrorOr<ByteBuffer> response(JsonValue value)

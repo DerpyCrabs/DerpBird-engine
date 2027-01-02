@@ -90,6 +90,7 @@ private:
         HashMap<Utf16String, u64> item_sizes;
         void load_sizes(Vector<StorageItem> const&);
         HashMap<StorageAreaListener*, Web::StorageAPI::StorageAreaId> listener_ids;
+        Optional<i64> data_version;
     };
 
     void refuse_write(StorageAreaListener&, Web::StorageAPI::StorageAreaId, Area const&);

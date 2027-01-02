@@ -1,15 +1,17 @@
 #pragma once
 
+#include "DerpBirdJsonStore.h"
+#include <AK/ByteBuffer.h>
+#include <AK/ByteString.h>
 #include <AK/HashTable.h>
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
+#include <AK/NumericLimits.h>
+#include <AK/String.h>
+#include <AK/Vector.h>
 #include <AK/kmalloc.h>
-#include <LibWeb/Page/DerpBirdStyleRule.h>
 #include <LibURL/Parser.h>
-#include <QDir>
-#include <QFile>
-#include <QFileInfo>
-#include <QSaveFile>
+#include <LibWeb/Page/DerpBirdStyleRule.h>
 
 namespace Ladybird {
 
@@ -18,39 +20,122 @@ namespace Ladybird {
 class DerpBirdStyleStore {
 public:
     AK_ALLOC_WITH_KMALLOC;
-    explicit DerpBirdStyleStore(QString path)
+    struct CompiledSection {
+        Vector<Web::DerpBirdStyleCondition> conditions;
+        Vector<Vector<Web::DerpBirdStyleCondition>> condition_groups;
+
+        bool matches(Web::DerpBirdUrlMatchContext& context, Web::DerpBirdStyleMatchBudget& budget) const
+        {
+            if (!context.allowed)
+                return false;
+            auto matches_group = [&](Vector<Web::DerpBirdStyleCondition> const& group) {
+                if (group.is_empty())
+                    return true;
+                for (auto const& condition : group) {
+                    if (condition.matches(context, budget))
+                        return true;
+                }
+                return false;
+            };
+            if (!matches_group(conditions))
+                return false;
+            for (auto const& group : condition_groups) {
+                if (!matches_group(group))
+                    return false;
+            }
+            return true;
+        }
+    };
+
+    struct CompiledStyle {
+        String id;
+        String name;
+        bool enabled { false };
+        Vector<CompiledSection> sections;
+    };
+
+    explicit DerpBirdStyleStore(String path)
         : m_path(move(path))
     {
     }
 
+    ~DerpBirdStyleStore() { flush(); }
+
     JsonArray const& items() const { return m_items; }
     u64 revision() const { return m_revision; }
 
+    void set_async_persistence(bool enabled) { m_async_persistence = enabled; }
+    void flush() const { m_writer.flush(); }
+
+    ErrorOr<ReadonlySpan<CompiledStyle>> compiled_matchers() const
+    {
+        if (m_compiled_revision == m_revision)
+            return m_compiled_styles.span();
+        Vector<CompiledStyle> compiled;
+        TRY(compiled.try_ensure_capacity(m_items.size()));
+        auto decode_conditions = [](JsonArray const& entries, Vector<Web::DerpBirdStyleCondition>& destination) -> ErrorOr<void> {
+            TRY(destination.try_ensure_capacity(entries.size()));
+            for (auto const& entry : entries.values()) {
+                if (!entry.is_object())
+                    return Error::from_string_literal("Invalid user style condition");
+                auto type = entry.as_object().get_string("type"sv);
+                auto pattern = entry.as_object().get_string("value"sv);
+                if (!type.has_value() || !pattern.has_value())
+                    return Error::from_string_literal("Missing user style condition type or value");
+                destination.append(TRY(Web::DerpBirdStyleCondition::create(type->bytes_as_string_view(), *pattern)));
+            }
+            return {};
+        };
+        for (auto const& raw : m_items.values()) {
+            auto const& item = raw.as_object();
+            CompiledStyle style;
+            style.id = *item.get_string("id"sv);
+            style.name = *item.get_string("name"sv);
+            style.enabled = *item.get_bool("enabled"sv);
+            auto const& sections = *item.get_array("sections"sv);
+            TRY(style.sections.try_ensure_capacity(sections.size()));
+            for (auto const& section_value : sections.values()) {
+                auto const& section_obj = section_value.as_object();
+                CompiledSection section;
+                TRY(decode_conditions(*section_obj.get_array("conditions"sv), section.conditions));
+                if (auto groups = section_obj.get("conditionGroups"sv); groups.has_value() && groups->is_array()) {
+                    TRY(section.condition_groups.try_ensure_capacity(groups->as_array().size()));
+                    for (auto const& group : groups->as_array().values()) {
+                        Vector<Web::DerpBirdStyleCondition> decoded;
+                        TRY(decode_conditions(group.as_array(), decoded));
+                        section.condition_groups.append(move(decoded));
+                    }
+                }
+                style.sections.append(move(section));
+            }
+            compiled.append(move(style));
+        }
+        m_compiled_styles = move(compiled);
+        m_compiled_revision = m_revision;
+        return m_compiled_styles.span();
+    }
+
     ErrorOr<void> load()
     {
-        QFile file(m_path);
-        if (!file.exists())
-            return {};
-        if (!file.open(QIODevice::ReadOnly))
-            return Error::from_string_literal("Cannot read user styles");
-        if (file.size() > max_file_bytes)
-            return Error::from_string_literal("User style file exceeds 8 MiB");
-        auto bytes = file.read(max_file_bytes + 1);
-        if (file.error() != QFile::NoError || bytes.size() > max_file_bytes)
-            return Error::from_string_literal("Cannot read user style file");
-        auto root = TRY(JsonValue::from_string(StringView(bytes.constData(), bytes.size())));
-        if (!root.is_object() || root.as_object().get_integer<int>("version"sv) != 1)
-            return Error::from_string_literal("Unsupported user style file version");
-        auto items = root.as_object().get_array("items"sv);
+        flush();
+        auto items = TRY(DerpBirdJsonStore::read_versioned_items(
+            m_path.bytes_as_string_view(), max_file_bytes,
+            "Cannot read user styles"sv,
+            "User style file exceeds 8 MiB"sv,
+            "Unsupported user style file version"sv,
+            "Missing user styles"sv));
         if (!items.has_value())
-            return Error::from_string_literal("Missing user styles");
+            return {};
         TRY(validate(*items));
-        m_items = *items;
+        m_items = items.release_value();
+        ++m_revision;
         return {};
     }
 
     ErrorOr<void> replace(JsonArray items)
     {
+        if (m_async_persistence)
+            return replace_async(move(items));
         TRY(validate(items));
         JsonObject root;
         root.set("version"sv, 1);
@@ -58,21 +143,30 @@ public:
         auto data = JsonValue(move(root)).serialized();
         if (data.bytes().size() > max_file_bytes)
             return Error::from_string_literal("User style file exceeds 8 MiB");
-        if (!QDir().mkpath(QFileInfo(m_path).absolutePath()))
-            return Error::from_string_literal("Cannot create user style directory");
-        QSaveFile file(m_path);
-        file.setDirectWriteFallback(false);
-        if (!file.open(QIODevice::WriteOnly))
-            return Error::from_string_literal("Cannot save user styles");
-        if (!file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner))
-            return Error::from_string_literal("Cannot set user style file permissions");
-        auto bytes = data.bytes_as_string_view();
-        if (file.write(bytes.characters_without_null_termination(), bytes.length()) != static_cast<qint64>(bytes.length()))
-            return Error::from_string_literal("Cannot write user styles");
-        if (!file.commit())
-            return Error::from_string_literal("Cannot commit user styles");
+        flush();
+        TRY(DerpBirdJsonStore::write_file_atomic(
+            m_path.bytes_as_string_view(), data.bytes(),
+            "Cannot create user style directory"sv,
+            "Cannot save user styles"sv,
+            "Cannot set user style file permissions"sv,
+            "Cannot write user styles"sv,
+            "Cannot commit user styles"sv));
         m_items = move(items);
         ++m_revision;
+        return {};
+    }
+
+    ErrorOr<void> replace_async(JsonArray items)
+    {
+        TRY(validate(items));
+        TRY(DerpBirdJsonStore::validate_writable_path(
+            m_path.bytes_as_string_view(),
+            "Cannot create user style directory"sv,
+            "Cannot save user styles"sv));
+        auto snapshot = items;
+        m_items = move(items);
+        ++m_revision;
+        m_writer.enqueue(ByteString(m_path.bytes_as_string_view()), move(snapshot), max_file_bytes);
         return {};
     }
 
@@ -173,10 +267,14 @@ private:
         return {};
     }
 
-    static constexpr qint64 max_file_bytes = 8 * 1024 * 1024;
-    QString m_path;
+    static constexpr size_t max_file_bytes = 8 * 1024 * 1024;
+    String m_path;
     JsonArray m_items;
     u64 m_revision { 0 };
+    bool m_async_persistence { false };
+    mutable DerpBirdJsonStore::AsyncWriter m_writer;
+    mutable u64 m_compiled_revision { NumericLimits<u64>::max() };
+    mutable Vector<CompiledStyle> m_compiled_styles;
 };
 
 }

@@ -1,0 +1,17 @@
+--- a/src/gpu/ganesh/GrDrawingManager.cpp
++++ b/src/gpu/ganesh/GrDrawingManager.cpp
+@@ -392,6 +392,14 @@
+ bool GrDrawingManager::reorderTasks(GrResourceAllocator* resourceAllocator) {
+     SkASSERT(fReduceOpsTaskSplitting);
++    // A large number of offscreen passes (e.g. CSS filters) makes the nested
++    // dependency scans in GrClusterRenderTasks stall compositor IPC. Keep the
++    // already topologically sorted DAG and use normal allocation in this case.
++    // Bail out before mutating ANY range, including around reorder barriers.
++    constexpr int kMaxTasksToReorder = 2048;
++    if (fDAG.size() > kMaxTasksToReorder) {
++        return false;
++    }
+     // We separately sort the ranges around non-reorderable tasks.
+     bool clustered = false;
+     SkTInternalLList<GrRenderTask> llist;
+     for (size_t i = 0, start = 0, end; start < SkToSizeT(fDAG.size()); ++i, start = end + 1) {

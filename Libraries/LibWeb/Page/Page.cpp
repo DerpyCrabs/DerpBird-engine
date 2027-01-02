@@ -2656,10 +2656,17 @@ void Page::invalidate_user_style()
     //     match. It is attached now, so a style read before the next style update sees it pending. Its rules
     //     match in shadow trees as in the document, and the animations naming its @keyframes, which the document's
     //     scope publishes, are planned again, so no element of a shadow tree restyles for it otherwise.
-    auto invalidate_document = [](DOM::Document& document) {
+    bool invalidated_any = false;
+    auto invalidate_document = [&](DOM::Document& document) {
+        invalidated_any = true;
         document.invalidate_derpbird_user_styles();
         document.invalidate_content_blocker_style_sheet();
         document.style_scope().invalidate_user_style_sheet();
+        // A user sheet can change the canvas background on a static page.
+        // Schedule a frame even when no DOM mutation drives rendering.
+        document.set_needs_to_record_display_list();
+        if (auto navigable = document.navigable())
+            navigable->set_needs_repaint();
         if (document.style_computer_if_created())
             CSS::record_non_author_stylesheets(document);
     };
@@ -2669,6 +2676,9 @@ void Page::invalidate_user_style()
         if (auto document = navigable->active_document())
             invalidate_document(*document);
     }
+
+    if (invalidated_any && !m_is_never_rendered && m_system_visibility_state == HTML::VisibilityState::Visible)
+        client().request_frame();
 }
 
 void Page::invalidate_style_for_preference_change()

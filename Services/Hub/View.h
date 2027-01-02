@@ -65,6 +65,7 @@ public:
 
     using ViewImplementation::rect_fitting_frame;
     using ViewImplementation::set_page_background_color_to_system_canvas;
+    using ViewImplementation::update_navigation_action_state;
 
 private:
     // ^WebView::ViewImplementation

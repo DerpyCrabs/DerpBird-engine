@@ -5,7 +5,7 @@ use std::{collections::HashSet, fmt};
 use flatbuffers::ForwardsUOffset;
 
 use crate::filters::fb_network::FlatNetworkFilter;
-use crate::filters::filter_data_context::FilterDataContext;
+use crate::filters::filter_data_context::{FilterDataContext, ListTokens, TokenPresence};
 use crate::filters::flatbuffer_generated::fb;
 use crate::filters::network::{NetworkFilterMask, NetworkMatchable};
 use crate::flatbuffers::containers::flat_multimap::FlatMultiMapView;
@@ -36,6 +36,7 @@ impl fmt::Display for CheckResult {
 /// Internal structure to keep track of a collection of network filters.
 pub(crate) struct NetworkFilterList<'a> {
     pub(crate) list: fb::NetworkFilterList<'a>,
+    pub(crate) tokens: &'a ListTokens,
     pub(crate) filter_data_context: &'a FilterDataContext,
 }
 
@@ -79,7 +80,7 @@ impl NetworkFilterList<'_> {
 
         let mut found = None;
         self.match_filters(
-            &self.get_opt_domains_map(),
+            (self.get_opt_domains_map(), &self.tokens.domains),
             request.get_source_hostname_hashes_for_match(),
             request,
             active_tags,
@@ -96,7 +97,7 @@ impl NetworkFilterList<'_> {
 
         // Pattern / hostname / catch-all / fallback buckets. Check only for URL tokens.
         self.match_filters(
-            &self.get_filter_map(),
+            (self.get_filter_map(), &self.tokens.patterns),
             request.get_tokens_for_match(),
             request,
             active_tags,
@@ -127,7 +128,7 @@ impl NetworkFilterList<'_> {
         }
 
         self.match_filters(
-            &self.get_opt_domains_map(),
+            (self.get_opt_domains_map(), &self.tokens.domains),
             request.get_source_hostname_hashes_for_match(),
             request,
             active_tags,
@@ -139,7 +140,7 @@ impl NetworkFilterList<'_> {
         );
 
         self.match_filters(
-            &self.get_filter_map(),
+            (self.get_filter_map(), &self.tokens.patterns),
             request.get_tokens_for_match(),
             request,
             active_tags,
@@ -157,7 +158,7 @@ impl NetworkFilterList<'_> {
     /// stop by returning `true`.
     fn match_filters<'a, I>(
         &self,
-        filter_map: &FlatNetworkFilterMap<'_>,
+        (filter_map, presence): (FlatNetworkFilterMap<'_>, &TokenPresence),
         tokens: I,
         request: &Request,
         active_tags: &HashSet<String>,
@@ -168,7 +169,11 @@ impl NetworkFilterList<'_> {
         I: IntoIterator<Item = &'a Hash>,
     {
         for token in tokens {
-            if let Some(iter) = filter_map.get(to_short_hash(*token)) {
+            let key = to_short_hash(*token);
+            if !presence.may_contain(key) {
+                continue;
+            }
+            if let Some(iter) = filter_map.get(key) {
                 for fb_filter in iter {
                     let filter = FlatNetworkFilter::new(&fb_filter, self.filter_data_context);
 

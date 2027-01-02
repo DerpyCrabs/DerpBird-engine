@@ -150,7 +150,6 @@ struct DerpBirdScriptDefinition {
         if (!resource_array.has_value() || directives + resource_array->size() > 1024)
             return Error::from_string_literal("Invalid userscript resources");
         Vector<Resource> resources;
-    JsonObject info;
         HashTable<String> resource_names;
         for (auto const& resource : resource_array->values()) {
             if (!resource.is_object())
@@ -200,7 +199,8 @@ struct DerpBirdScriptDefinition {
                 sandbox = *mode;
             }
         }
-        if (sandbox.is_empty()) sandbox = "raw"_string;
+        if (sandbox.is_empty())
+            sandbox = (!*grant_none && !grants.is_empty()) ? "DOM"_string : "raw"_string;
         auto policy = TRY(DerpBirdScriptURLPolicy::create(matches, exclusions, *no_frames, includes, excludes, run_at == DerpBirdScriptRunAt::ContextMenu));
         // Context is transport metadata for GM_info, not part of the installed
         // script identity checked by the host for webRequest and context menus.

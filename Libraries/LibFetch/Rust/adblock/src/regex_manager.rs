@@ -41,6 +41,8 @@ const DEFAULT_DISCARD_UNUSED_TIME: Duration = Duration::from_secs(180);
 
 // Modifiers use a separate namespace from URL regex IDs.
 const MODIFIER_CACHE_CAPACITY: usize = 64;
+// Aligned with ContentBlocker.cpp and DerpBirdRegexResponseReplacement.h.
+const MAX_PATTERN_LENGTH: usize = 4096;
 
 /// Return the closing slash, respecting escapes and character classes.
 pub(crate) fn regex_literal_end(value: &str) -> Option<usize> {
@@ -108,7 +110,7 @@ fn ascii_ecmascript_fast_path(pattern: &str) -> bool {
 pub struct CompatibleRegex { pattern: String, ignore_case: bool, fast: Option<BytesRegex> }
 impl CompatibleRegex {
     fn compile(pattern: &str, ignore_case: bool) -> Option<Self> {
-        if pattern.len() > 16384 { return None; }
+        if pattern.len() > MAX_PATTERN_LENGTH { return None; }
         let fast = BytesRegexBuilder::new(pattern).unicode(false).case_insensitive(ignore_case)
             .size_limit(128 * 1024).dfa_size_limit(128 * 1024).nest_limit(128).build().ok();
         let mut result = Self { pattern: pattern.to_owned(), ignore_case, fast };
@@ -137,8 +139,13 @@ impl CompatibleRegex {
         // Byte matching differs from JS UTF-16 for non-ASCII input, and JS
         // dot/end assertions differ for line terminators. The standalone crate
         // retains its Rust behavior when no host evaluator is installed.
-        if HOST_REGEX.get().is_some() && (!input.is_ascii() || input.contains(['\r', '\n'])) { return None; }
-        self.fast.as_ref()
+        let fast = self.fast.as_ref()?;
+        if HOST_REGEX.get().is_some()
+            && (!input.is_ascii() || memchr::memchr2(b'\r', b'\n', input.as_bytes()).is_some())
+        {
+            return None;
+        }
+        Some(fast)
     }
     fn first_range(&self, input: &str) -> Option<(usize, usize)> {
         if let Some(regex) = self.fast_for_input(input) { return regex.find(input.as_bytes()).map(|m| (m.start(), m.end())); }
@@ -161,7 +168,7 @@ impl CompatibleRegex {
 }
 
 pub(crate) fn compile_removeparam_regex(value: &str) -> Option<CompatibleRegex> {
-    if value.len() > 16384 { return None; }
+    if value.len() > MAX_PATTERN_LENGTH + 3 { return None; }
     let end = regex_literal_end(value)?;
     let flags = &value[end + 1..];
     if flags != "" && flags != "i" { return None; }
@@ -270,6 +277,7 @@ type RandomState = std::hash::BuildHasherDefault<seahash::SeaHasher>;
 /// The [`RegexManager`] is not thread safe, so any access to it must be synchronized externally.
 pub struct RegexManager {
     map: HashMap<u64, RegexEntry, RandomState>,
+    multi_map: HashMap<(u64, usize), CompiledRegex, RandomState>,
     compiled_regex_count: usize,
     modifier_map: HashMap<String, (Option<CompatibleRegex>, u64)>,
     modifier_clock: u64,
@@ -283,6 +291,7 @@ impl Default for RegexManager {
     fn default() -> Self {
         Self {
             map: Default::default(),
+            multi_map: Default::default(),
             compiled_regex_count: 0,
             modifier_map: HashMap::new(),
             modifier_clock: 0,
@@ -409,6 +418,82 @@ impl RegexManager {
         compiled.as_ref().and_then(|regex| regex.matches(pair))
     }
 
+    /// Check whether any pattern in a cached regex network filter matches `input` with a byte range
+    /// satisfying `predicate`. Reuses the managed `RegexManager` cache entry for `key`.
+    pub(crate) fn any_pattern_range_matches<'a, FiltersIter>(
+        &mut self,
+        mask: NetworkFilterMask,
+        filters: FiltersIter,
+        key: u64,
+        input: &str,
+        mut predicate: impl FnMut(usize, usize) -> bool,
+    ) -> bool
+    where
+        FiltersIter: Iterator<Item = &'a str> + ExactSizeIterator + Clone,
+    {
+        use std::collections::hash_map::Entry;
+        let matched_set_indices = {
+            let compiled = match self.map.entry(key) {
+                Entry::Occupied(e) => {
+                    let v = e.into_mut();
+                    v.usage_count += 1;
+                    v.last_used = self.now;
+                    if v.regex.is_none() {
+                        v.regex = Some(make_regexp(mask, filters.clone()));
+                        self.compiled_regex_count += 1;
+                    }
+                    v.regex.as_ref().unwrap()
+                }
+                Entry::Vacant(e) => {
+                    self.compiled_regex_count += 1;
+                    let new_entry = RegexEntry {
+                        regex: Some(make_regexp(mask, filters.clone())),
+                        last_used: self.now,
+                        usage_count: 1,
+                    };
+                    e.insert(new_entry).regex.as_ref().unwrap()
+                }
+            };
+            match compiled {
+                CompiledRegex::MatchAll | CompiledRegex::RegexParsingError(_) => return false,
+                CompiledRegex::Compiled(r) => {
+                    return r.find(input.as_bytes()).is_some_and(|m| predicate(m.start(), m.end()));
+                }
+                CompiledRegex::Compatible(rs) => {
+                    return rs
+                        .iter()
+                        .any(|r| r.first_range(input).is_some_and(|(s, e)| predicate(s, e)));
+                }
+                CompiledRegex::CompiledSet(set) => {
+                    let matches = set.matches(input.as_bytes());
+                    if !matches.matched_any() {
+                        return false;
+                    }
+                    matches.into_iter().collect::<Vec<_>>()
+                }
+            }
+        };
+
+        for idx in matched_set_indices {
+            let compiled = self.multi_map.entry((key, idx)).or_insert_with(|| {
+                let pattern = filters.clone().nth(idx).unwrap_or("");
+                compile_regex(
+                    std::iter::once(pattern),
+                    mask.is_right_anchor(),
+                    mask.is_left_anchor(),
+                    mask.is_complete_regex(),
+                )
+            });
+            if compiled
+                .first_range(input)
+                .is_some_and(|(s, e)| predicate(s, e))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Check whether or not a regex network filter matches a certain URL pattern, using the
     /// [`RegexManager`]'s managed regex storage.
     pub fn matches<'a, FiltersIter>(
@@ -476,6 +561,8 @@ impl RegexManager {
                 v.regex = None;
             }
         }
+        self.multi_map
+            .retain(|(k, _), _| self.map.get(k).is_some_and(|v| v.regex.is_some()));
     }
 
     /// Customize the discard behavior of this [`RegexManager`].
@@ -492,6 +579,7 @@ impl RegexManager {
             .for_each(|(_, v)| {
                 v.regex = None;
             });
+        self.multi_map.retain(|(k, _), _| *k != regex_id);
     }
 
     #[cfg(feature = "debug-info")]

@@ -44,13 +44,13 @@ Optional<StorageAreaRegistry::Connection> StorageAreaRegistry::connect(StorageAr
 
     // NB: A bottle that cannot be read is unavailable, as one that the jar cannot resolve is, rather than empty.
     jar.mark_accessed(storage_endpoint, storage_key);
+    auto data_version = jar.data_version({});
     auto items = jar.get_all_items(storage_endpoint, storage_key);
-    auto usage = jar.bottle_usage(storage_endpoint, storage_key);
-    if (items.is_error() || usage.is_error())
+    if (items.is_error())
         return {};
 
     StorageBottleLocation location { storage_endpoint, storage_key };
-    auto& area = m_areas.ensure(&jar).ensure(location, [&] { return Area { &jar, storage_endpoint, storage_key, 0, {}, {} }; });
+    auto& area = m_areas.ensure(&jar).ensure(location, [&] { return Area { &jar, storage_endpoint, storage_key, 0, {}, {}, {} }; });
 
     // A listener that connects again to an area it already mirrors has let its old mirror go; anything still
     // addressed to that one is dropped from here on.
@@ -64,6 +64,7 @@ Optional<StorageAreaRegistry::Connection> StorageAreaRegistry::connect(StorageAr
 
     auto resolved_items = items.release_value();
     area.load_sizes(resolved_items);
+    area.data_version = data_version;
     return Connection { id, move(resolved_items), area.usage };
 }
 
@@ -189,9 +190,24 @@ void StorageAreaRegistry::Area::load_sizes(Vector<StorageItem> const& items)
 
 Optional<u64> StorageAreaRegistry::usage_excluding_key(Badge<StorageJar>, StorageJar& jar, StorageLocation const& key)
 {
-    if (auto* area = area_for(jar, { key.storage_endpoint, key.storage_key }))
-        return area->usage - area->item_sizes.get(key.bottle_key).value_or(0);
-    return {};
+    // did_change keeps the sizes current for writes through this jar. A commit
+    // from a different SQLite connection requires a fresh measurement instead.
+    auto* area = area_for(jar, { key.storage_endpoint, key.storage_key });
+    if (!area)
+        return {};
+    auto version = jar.data_version({});
+    if (!version.has_value())
+        return {};
+    if (area->data_version != version) {
+        // Refresh once per external commit. Otherwise the rest of the site's
+        // writes would fall back to a SQL sum until a new listener connected.
+        auto items = jar.get_all_items(key.storage_endpoint, key.storage_key);
+        if (items.is_error())
+            return {};
+        area->load_sizes(items.value());
+        area->data_version = version;
+    }
+    return area->usage - area->item_sizes.get(key.bottle_key).value_or(0);
 }
 
 void StorageAreaRegistry::did_change(Badge<StorageJar>, StorageJar& jar, StorageChange const& change)
@@ -206,9 +222,12 @@ void StorageAreaRegistry::did_change(Badge<StorageJar>, StorageJar& jar, Storage
     if (auto* area = area_for(jar, { change.storage_endpoint, change.storage_key })) {
         Optional<Vector<StorageItem>> reset_items;
         if (change.type == StorageChange::Type::Reset) {
+            area->data_version.clear();
+            auto version = jar.data_version({});
             if (auto items = jar.get_all_items(change.storage_endpoint, change.storage_key); !items.is_error()) {
                 reset_items = items.release_value();
                 area->load_sizes(*reset_items);
+                area->data_version = version;
             }
         } else if (change.type == StorageChange::Type::Cleared) {
             area->item_sizes.clear();

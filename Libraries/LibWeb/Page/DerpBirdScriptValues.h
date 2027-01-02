@@ -138,6 +138,7 @@ public:
         m_pending.clear();
         m_waiting.clear();
         m_reserved = 0;
+        m_realm = {};
     }
     // Installed by native listener bindings, never by page JavaScript.
     Function<bool(Protocol::Event const&)> on_event;
@@ -170,7 +171,8 @@ public:
         auto found = m_listeners.find(event.subscription);
         if (found == m_listeners.end() || found->value->key != event.key) return false;
         if (event.revision <= found->value->revision) return true;
-        HTML::TemporaryExecutionContext context(derpbird_settings_for_realm(*m_realm));
+        GC::Root<JS::Realm> realm { m_realm.ptr() };
+        HTML::TemporaryExecutionContext context(derpbird_settings_for_realm(*realm));
         GC::Root callback { found->value->callback.ptr() };
         auto key = DerpBirdValueKey::decode(event.key);
         if (key.is_error()) return false;
@@ -179,7 +181,7 @@ public:
         for (auto const* value : { &event.old_value, &event.new_value }) {
             if (!value->has_value()) arguments.append(JS::js_undefined());
             else {
-                auto decoded = decode_derpbird_value(m_realm->vm(), (*value)->bytes(), *m_realm);
+                auto decoded = decode_derpbird_value(realm->vm(), (*value)->bytes(), *realm);
                 if (decoded.is_error()) return false;
                 arguments.append(decoded.release_value());
             }
@@ -187,7 +189,7 @@ public:
         arguments.append(JS::Value(event.remote));
         found->value->revision = event.revision;
         auto result = derpbird_call_js(JS::Value(callback.ptr()), JS::js_undefined(), arguments.span());
-        if (result.is_error()) derpbird_report_exception(m_realm.ptr(), JS::HostABI::value_to_abi(result.release_error().value()));
+        if (result.is_error()) derpbird_report_exception(realm.ptr(), JS::HostABI::value_to_abi(result.release_error().value()));
         return true;
 
     }
@@ -423,13 +425,21 @@ private:
         bool timed_out { false };
         Optional<ErrorOr<ByteBuffer>> response;
     };
+    struct DeferredReply final : RefCounted<DeferredReply> {
+        GC_HOLDS_NO_CELL_EDGES;
+        explicit DeferredReply(ErrorOr<ByteBuffer> value) : response(move(value)) { }
+        ErrorOr<ByteBuffer> response;
+    };
     bool wait_for_sync(RefPtr<SyncWait> response = {}, bool transport_timeout = true)
     {
         if (response ? response->response.has_value() : !m_opening) return active();
         auto timeout = adopt_ref(*new SyncWait);
-        GC::Root timer = Platform::Timer::create_single_shot(GC::Heap::the(), AK::Duration::from_seconds(30),
+        // Enforce a hard upper bound (60s) even on synchronous GM_xmlhttpRequest
+        // so an unresponsive server cannot hang the WebContent process forever.
+        auto limit = AK::Duration::from_seconds(transport_timeout ? 30 : 60);
+        GC::Root timer = Platform::Timer::create_single_shot(GC::Heap::the(), limit,
             GC::create_function(GC::Heap::the(), GC::captures(timeout), [](auto& timeout) { timeout->timed_out = true; }));
-        if (transport_timeout) timer->start();
+        timer->start();
         {
             // Follow synchronous XHR: pump platform IPC/timers, not author tasks,
             // rendering callbacks or microtasks. Other browser processes stay live.
@@ -442,11 +452,11 @@ private:
     }
     JS::ThrowCompletionOr<JS::Value> invoke_sync(Protocol::Method method, JS::VM& vm)
     {
-        if (!active()) return derpbird_throw_dom_exception(*m_realm, "InvalidStateError"sv, "Userscript world was revoked"_utf16);
+        if (!active()) return derpbird_throw_dom_exception(*derpbird_js_current_realm(), "InvalidStateError"sv, "Userscript world was revoked"_utf16);
         GC::Root selection = JS::Object::create(*m_realm, nullptr);
         auto request = TRY(prepare(method, vm, *selection));
         // Conversion can execute getters, recursively call APIs or revoke us.
-        if (!active()) return derpbird_throw_dom_exception(*m_realm, "InvalidStateError"sv, "Userscript world was revoked"_utf16);
+        if (!active()) return derpbird_throw_dom_exception(*derpbird_js_current_realm(), "InvalidStateError"sv, "Userscript world was revoked"_utf16);
         if (method == Protocol::Method::Subscribe && listener_slots() >= 128)
             return derpbird_throw_dom_exception(*m_realm, "QuotaExceededError"sv, "Too many value listeners"_utf16);
         GC::RootVector<JS::Value> fallback;
@@ -457,7 +467,7 @@ private:
         if (m_token.is_empty()) {
             if (!m_opening) open();
             if (!wait_for_sync() || m_token.is_empty())
-                return derpbird_throw_dom_exception(*m_realm, "InvalidStateError"sv, "Userscript storage could not open"_utf16);
+                return derpbird_throw_dom_exception(*derpbird_js_current_realm(), "InvalidStateError"sv, "Userscript storage could not open"_utf16);
         }
         request.asynchronous = false;
         request.identity = m_token;
@@ -467,18 +477,18 @@ private:
         auto response = adopt_ref(*new SyncWait);
         auto sent = m_send(encoded.release_value(), [response](ErrorOr<ByteBuffer> result) { response->response = move(result); });
         // Network lifetime is controlled by details.timeout, abort and authority
-        // revocation in the native provider, not the storage RPC deadline.
+        // revocation in the native provider, with a 60s hard ceiling in wait_for_sync.
         bool network = method == Protocol::Method::Network || method == Protocol::Method::NetworkLegacy;
         if (sent.is_error() || !wait_for_sync(response, !network) || response->response->is_error())
-            return derpbird_throw_dom_exception(*m_realm, "InvalidStateError"sv, "Userscript storage request failed"_utf16);
+            return derpbird_throw_dom_exception(*derpbird_js_current_realm(), "InvalidStateError"sv, "Userscript storage request failed"_utf16);
         auto decoded = Protocol::decode_response(response->response->value().bytes());
         if (decoded.is_error()) return derpbird_throw_dom_exception(*m_realm, "InvalidStateError"sv, "Invalid userscript storage reply"_utf16);
         return result_value(request, fallback[0], decoded.release_value());
     }
     JS::Value invoke(Protocol::Method method, JS::VM& vm)
     {
+        if (!active()) return derpbird_js_promise_object(*create_promise(*derpbird_js_current_realm()));
         auto promise = create_promise(*m_realm);
-        if (!active()) return derpbird_js_promise_object(*promise);
         if (m_pending.size() >= 128 || m_next_id == NumericLimits<u64>::max()) {
             derpbird_js_reject_promise(*promise, JS::HostABI::value_to_abi(&derpbird_make_dom_exception(*m_realm, "QuotaExceededError"sv, "Userscript value queue is full"_utf16)));
             return derpbird_js_promise_object(*promise);
@@ -569,6 +579,21 @@ private:
     void fail(u64 id) { finish(id, Error::from_string_literal("Userscript storage request failed")); }
     void finish(u64 id, ErrorOr<ByteBuffer> response)
     {
+        if (!active()) {
+            if (auto pending = m_pending.take(id); pending.has_value())
+                m_reserved -= (*pending)->bytes;
+            return;
+        }
+        if (HTML::main_thread_event_loop().execution_paused()) {
+            auto deferred = make_ref_counted<DeferredReply>(move(response));
+            HTML::queue_global_task(HTML::Task::Source::Unspecified, derpbird_settings_for_realm(*m_realm),
+                GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr(), id, move(deferred)), [](auto& weak, auto& id, auto& deferred) {
+                    if (!weak) return;
+                    NonnullRefPtr owner { *weak };
+                    owner->finish(id, move(deferred->response));
+                }));
+            return;
+        }
         auto pending = m_pending.take(id);
         if (!pending.has_value()) return;
         m_reserved -= (*pending)->bytes;

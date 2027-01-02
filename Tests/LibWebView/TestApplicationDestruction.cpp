@@ -199,7 +199,13 @@ TEST_CASE(test_mode_uses_a_fresh_profile_and_removes_it_on_destruction)
         app->settings().set_content_blocker_enabled(false);
         EXPECT(!app->content_blocking_enabled());
         app->settings().set_custom_content_blocker_filters("example.com##.test-advertisement"_string);
+        EXPECT(!app->has_content_blocking_rules());
+        app->settings().set_content_blocker_enabled(true);
+        Core::EventLoop::current().spin_until([&] { return !app->content_blocker_reload_in_progress(); });
         EXPECT(app->has_content_blocking_rules());
+        app->settings().set_content_blocker_enabled(false);
+        EXPECT(!app->has_content_blocking_rules());
+        EXPECT_EQ(app->settings().custom_content_blocker_filters(), "example.com##.test-advertisement"sv);
     }
     EXPECT(!FileSystem::exists(first_test_root));
 

@@ -13,17 +13,24 @@ public:
     {
         if (input.length() > 4096) return {};
         DerpBirdFilterCondition parser { input };
-        auto result = parser.expression(0);
+        auto result = parser.or_expr(0);
         parser.space();
-        return parser.m_offset == input.length() ? result : Optional<bool> {};
+        if (parser.m_syntax_error || parser.m_offset != input.length())
+            return {};
+        return result;
     }
 private:
     explicit DerpBirdFilterCondition(StringView input) : m_input(input) { }
     void space() { while (m_offset < m_input.length() && is_ascii_space(m_input[m_offset])) ++m_offset; }
+    static bool is_true(Optional<bool> value) { return value.has_value() && *value; }
+    static bool is_false(Optional<bool> value) { return value.has_value() && !*value; }
     Optional<bool> atom(size_t depth)
     {
         space();
-        if (depth >= 64 || m_offset == m_input.length()) return {};
+        if (depth >= 64 || m_offset == m_input.length()) {
+            m_syntax_error = true;
+            return {};
+        }
         if (m_input[m_offset] == '!') {
             ++m_offset;
             auto value = atom(depth + 1);
@@ -31,16 +38,22 @@ private:
         }
         if (m_input[m_offset] == '(') {
             ++m_offset;
-            auto value = expression(depth + 1);
+            auto value = or_expr(depth + 1);
             space();
-            if (m_offset == m_input.length() || m_input[m_offset++] != ')') return {};
+            if (m_offset == m_input.length() || m_input[m_offset++] != ')') {
+                m_syntax_error = true;
+                return {};
+            }
             return value;
         }
         auto start = m_offset;
         while (m_offset < m_input.length() && (is_ascii_alphanumeric(m_input[m_offset]) || m_input[m_offset] == '_')) ++m_offset;
-        if (start == m_offset) return {};
+        if (start == m_offset) {
+            m_syntax_error = true;
+            return {};
+        }
         auto token = m_input.substring_view(start, m_offset - start);
-        if (token.is_one_of("ext_ublock"sv, "cap_html_filtering"sv, "cap_user_stylesheet"sv, "cap_urlskip"sv, "cap_ipaddress"sv)) return true;
+        if (token.is_one_of("true"sv, "ext_ublock"sv, "cap_html_filtering"sv, "cap_user_stylesheet"sv, "cap_urlskip"sv, "cap_ipaddress"sv)) return true;
         if (token.starts_with("cap_"sv) || token.is_one_of("false"sv, "ext_abp"sv, "ext_ubol"sv, "ext_devbuild"sv,
             "env_brave"sv, "env_chromium"sv, "env_edge"sv, "env_firefox"sv, "env_legacy"sv, "env_mobile"sv, "env_mv3"sv, "env_safari"sv,
             "adguard"sv, "adguard_app_android"sv, "adguard_app_cli"sv, "adguard_app_ios"sv, "adguard_app_mac"sv, "adguard_app_windows"sv,
@@ -49,23 +62,43 @@ private:
         // Unknown conditions are ignored, as in uBO: neither branch is discarded.
         return {};
     }
-    Optional<bool> expression(size_t depth)
+    Optional<bool> and_expr(size_t depth)
     {
         auto value = atom(depth);
         for (;;) {
             space();
-            if (m_offset == m_input.length() || m_input[m_offset] == ')') return value;
-            auto tail = m_input.substring_view(m_offset);
-            bool is_and = tail.starts_with("&&"sv);
-            if (!is_and && !tail.starts_with("||"sv)) return {};
+            if (!m_input.substring_view(m_offset).starts_with("&&"sv))
+                return value;
             m_offset += 2;
             auto rhs = atom(depth);
-            if (!value.has_value() || !rhs.has_value()) value.clear();
-            else value = is_and ? *value && *rhs : *value || *rhs;
+            if (is_false(value) || is_false(rhs))
+                value = false;
+            else if (is_true(value) && is_true(rhs))
+                value = true;
+            else
+                value.clear();
+        }
+    }
+    Optional<bool> or_expr(size_t depth)
+    {
+        auto value = and_expr(depth);
+        for (;;) {
+            space();
+            if (!m_input.substring_view(m_offset).starts_with("||"sv))
+                return value;
+            m_offset += 2;
+            auto rhs = and_expr(depth);
+            if (is_true(value) || is_true(rhs))
+                value = true;
+            else if (is_false(value) && is_false(rhs))
+                value = false;
+            else
+                value.clear();
         }
     }
     StringView m_input;
     size_t m_offset { 0 };
+    bool m_syntax_error { false };
 };
 
 inline ErrorOr<String> preprocess_derpbird_filter_list(StringView input)

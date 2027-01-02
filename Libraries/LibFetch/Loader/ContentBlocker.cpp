@@ -9,12 +9,12 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/HashMap.h>
 #include <AK/ScopeGuard.h>
 #include <AK/Utf16String.h>
 #include <AK/NeverDestroyed.h>
 #include <LibRegex/ECMAScriptRegex.h>
 #include <mutex>
-#include <AK/JsonArray.h>
 #include <AK/StringBuilder.h>
 #include <AK/Vector.h>
 #include <LibFetch/ContentBlockerRustFFI.h>
@@ -36,112 +36,121 @@ ContentBlocker& ContentBlocker::the()
 // Fast linear Rust regexes never cross this bridge.
 static i8 evaluate_host_regex(u8 const* source, size_t source_length, bool ignore_case, u8 const* subject, size_t subject_length, u8 mode, u64* remaining, u8* output, size_t output_capacity, size_t* output_length)
 {
-    if (source_length > 4096 || subject_length > 16384)
+    if ((!source && source_length > 0) || source_length > 4096 || subject_length > 16384)
         return -2;
-    // Conservatively cap compilation expansion as well as matching. Nested
-    // counted repetitions otherwise allocate bytecode before the VM budget applies.
-    size_t expansion = max(source_length, static_cast<size_t>(1));
-    size_t depth = 0;
-    bool in_class = false;
-    for (size_t i = 0; i < source_length; ++i) {
-        auto ch = source[i];
-        if (ch == '\\') { ++i; continue; }
-        if (ch == '[') in_class = true;
-        if (ch == ']') in_class = false;
-        if (in_class) continue;
-        if (ch == '(' && ++depth > 64) return -2;
-        if (ch == ')' && depth) --depth;
-        if (ch != '{') continue;
-        size_t count = 0;
-        size_t largest = 1;
-        for (size_t j = i + 1; j < source_length; ++j) {
-            if (source[j] >= '0' && source[j] <= '9') {
-                count = count * 10 + source[j] - '0';
-                if (count > 16384) return -2;
-                largest = max(largest, count);
-            } else if (source[j] == ',') {
-                count = 0;
-            } else {
-                break;
-            }
-        }
-        if (expansion > 16384 / largest) return -2;
-        expansion *= largest;
-    }
-    struct Entry { String pattern; bool ignore_case; Optional<regex::ECMAScriptRegex> compiled; };
+    struct Entry {
+        Optional<regex::ECMAScriptRegex> compiled;
+        size_t expansion;
+    };
+    struct Cache {
+        OrderedHashMap<String, Entry> entries;
+        size_t expansion { 0 };
+    };
+    // A profile may contain more than a hundred frequently used host patterns.
+    // Bound the expanded source as well as the number of entries. Keep the two
+    // case modes separate so lookups can borrow the original UTF-8 bytes.
     static std::mutex mutex;
-    static NeverDestroyed<Vector<Entry>> storage;
-    auto& cache = *storage;
+    static NeverDestroyed<Array<Cache, 2>> caches;
     std::lock_guard lock(mutex);
-    auto pattern = String::from_utf8(StringView { source, source_length });
-    if (pattern.is_error())
-        return -2;
-    Entry* entry = nullptr;
-    for (auto& candidate : cache) {
-        if (candidate.pattern == pattern.value() && candidate.ignore_case == ignore_case) {
-            entry = &candidate;
-            break;
+    auto& cache = (*caches)[ignore_case ? 1 : 0];
+    StringView pattern_view { source, source_length };
+    auto it = cache.entries.find(pattern_view);
+    if (it != cache.entries.end()) {
+        auto next = it;
+        ++next;
+        if (next != cache.entries.end()) {
+            auto key = it->key;
+            auto value = move(it->value);
+            cache.entries.remove(it);
+            cache.entries.set(move(key), move(value));
+            it = cache.entries.find(pattern_view);
         }
-    }
-    if (!entry) {
-        if (cache.size() >= 64)
-            cache.remove(0);
+    } else {
+        auto expansion = filter_regex_expansion(pattern_view.bytes());
+        auto pattern = String::from_utf8(pattern_view);
+        if (pattern.is_error() || expansion.is_error())
+            return -2;
+
+        while (cache.entries.size() >= 192 || cache.expansion + expansion.value() > 256 * KiB) {
+            cache.expansion -= cache.entries.begin()->value.expansion;
+            cache.entries.remove(cache.entries.begin());
+        }
         auto utf16 = Utf16String::from_utf8(pattern.value());
         auto compiled = regex::ECMAScriptRegex::compile(utf16.utf16_view(), { .ignore_case = ignore_case });
-        Optional<regex::ECMAScriptRegex> value;
+        Entry entry { {}, expansion.value() };
         if (!compiled.is_error())
-            value = compiled.release_value();
-        cache.append(Entry { pattern.release_value(), ignore_case, move(value) });
-        entry = &cache.last();
+            entry.compiled = compiled.release_value();
+        cache.expansion += entry.expansion;
+        cache.entries.set(pattern.release_value(), move(entry));
+        it = cache.entries.find(pattern_view);
     }
-    if (!entry->compiled.has_value())
+    auto& entry = it->value;
+    if (!entry.compiled.has_value())
         return -2;
     if (mode == 1)
         return 1;
-    auto input = String::from_utf8(StringView { subject, subject_length });
-    if (input.is_error())
+    if (!remaining || (!subject && subject_length > 0))
         return -2;
-    auto utf16 = Utf16String::from_utf8(input.value());
-    auto view = utf16.utf16_view();
-    // Keep the real subject and offsets: wrapping/slicing changes anchors and lookbehind.
-    for (size_t offset = 0; offset <= view.length_in_code_units(); ++offset) {
-        if (*remaining == 0)
-            return -1;
-        --*remaining;
-        switch (entry->compiled->test_anchored_budgeted(view, offset, *remaining)) {
-        case regex::MatchResult::Match:
-            // Modes: 0 test, 1 validate, 2 first capture, 3 full-match byte range.
-            if (mode == 3) {
-                if (!output || !output_length || output_capacity < 16) return -2;
-                auto start = entry->compiled->capture_slot(0);
-                auto end = entry->compiled->capture_slot(1);
-                if (start < 0 || end < start || static_cast<size_t>(end) > view.length_in_code_units()) return -2;
-                auto prefix = view.substring_view(0, start).to_utf8();
-                auto matched = view.substring_view(start, end - start).to_utf8();
-                if (prefix.is_error() || matched.is_error()) return -2;
-                u64 first = prefix.value().bytes().size();
-                u64 last = first + matched.value().bytes().size();
-                for (size_t i = 0; i < 8; ++i) { output[i] = (first >> (8 * i)) & 255; output[8 + i] = (last >> (8 * i)) & 255; }
-                *output_length = 16;
-                return 1;
-            }
-            if (output) {
-                if (!output_length || entry->compiled->capture_count() < 1) return -2;
-                auto start = entry->compiled->capture_slot(2);
-                auto end = entry->compiled->capture_slot(3);
-                if (start < 0 || end < start || static_cast<size_t>(end) > view.length_in_code_units()) return -2;
-                auto capture = view.substring_view(start, end - start).to_utf8();
-                if (capture.is_error() || capture.value().bytes().size() > output_capacity) return -2;
-                *output_length = capture.value().bytes().size();
-                memcpy(output, capture.value().bytes().data(), *output_length);
-            }
-            return 1;
-        case regex::MatchResult::LimitExceeded: return -1;
-        case regex::MatchResult::NoMatch: break;
-        }
+    StringView input { subject, subject_length };
+    Utf16String storage_for_input;
+    Utf16View view;
+    if (input.is_ascii()) {
+        view = Utf16View::from_latin1(input.bytes(), true);
+    } else {
+        auto utf16 = Utf16String::try_from_utf8(input);
+        if (utf16.is_error())
+            return -2;
+        storage_for_input = utf16.release_value();
+        view = storage_for_input.utf16_view();
     }
-    return 0;
+
+    // Keep the entire subject for anchors, capture offsets and lookbehind.
+    switch (entry.compiled->search_budgeted(view, 0, *remaining)) {
+    case regex::MatchResult::NoMatch:
+        return 0;
+    case regex::MatchResult::LimitExceeded:
+        return -1;
+    case regex::MatchResult::Match:
+        break;
+    }
+    // Modes: 0 test, 1 validate, 2 first capture, 3 full-match byte range.
+    if (mode == 3) {
+        if (!output || !output_length || output_capacity < 16) return -2;
+        auto start = entry.compiled->capture_slot(0);
+        auto end = entry.compiled->capture_slot(1);
+        if (start < 0 || end < start || static_cast<size_t>(end) > view.length_in_code_units()) return -2;
+        auto splits_surrogate_pair = [&](size_t index) {
+            return index > 0 && index < view.length_in_code_units()
+                && view.code_unit_at(index - 1) >= 0xd800 && view.code_unit_at(index - 1) <= 0xdbff
+                && view.code_unit_at(index) >= 0xdc00 && view.code_unit_at(index) <= 0xdfff;
+        };
+        if (splits_surrogate_pair(static_cast<size_t>(start)) || splits_surrogate_pair(static_cast<size_t>(end)))
+            return -2;
+        auto prefix = view.substring_view(0, start).to_utf8();
+        auto matched = view.substring_view(start, end - start).to_utf8();
+        if (prefix.is_error() || matched.is_error()) return -2;
+        u64 first = prefix.value().bytes().size();
+        u64 last = first + matched.value().bytes().size();
+        if (last > subject_length)
+            return -2;
+        for (size_t i = 0; i < 8; ++i) { output[i] = (first >> (8 * i)) & 255; output[8 + i] = (last >> (8 * i)) & 255; }
+        *output_length = 16;
+        return 1;
+    }
+    if (output) {
+        if (!output_length || entry.compiled->capture_count() < 1) return -2;
+        auto start = entry.compiled->capture_slot(2);
+        auto end = entry.compiled->capture_slot(3);
+        if (start < 0 || end < start || static_cast<size_t>(end) > view.length_in_code_units()) return -2;
+        auto capture = view.substring_view(start, end - start).to_utf8();
+        if (capture.is_error() || capture.value().bytes().size() > output_capacity) return -2;
+        *output_length = capture.value().bytes().size();
+        memcpy(output, capture.value().bytes().data(), *output_length);
+    }
+    return 1;
 }
+
+
 
 ContentBlocker::ContentBlocker()
 {
@@ -240,7 +249,24 @@ ErrorOr<void> ContentBlocker::set_patterns(ReadonlySpan<String> patterns)
     return set_rules_from_bytes(patterns_bytes);
 }
 
-ErrorOr<void> ContentBlocker::set_rules_from_bytes(ReadonlyBytes rules_bytes)
+Core::Handle ContentBlocker::compile_rules(ReadonlyBytes rules_bytes, size_t& compiled_size) const
+{
+    compiled_size = 0;
+#if defined(AK_OS_LINUX)
+    if (!rules_bytes.is_empty()) {
+        auto compiled = ContentBlocking::FFI::rust_content_blocker_compile(rules_bytes);
+        if (compiled.fd >= 0) {
+            compiled_size = compiled.size;
+            return Core::Handle::adopt(compiled.fd);
+        }
+    }
+#else
+    (void)rules_bytes;
+#endif
+    return {};
+}
+
+ErrorOr<void> ContentBlocker::set_rules_from_bytes(ReadonlyBytes rules_bytes, [[maybe_unused]] Core::Handle compiled, [[maybe_unused]] size_t compiled_size)
 {
     // OPTIMIZATION: Building an engine costs the same tokenizing and flatbuffer work whether or not there are any
     //               rules to put in it, and every caller already treats a missing engine as "nothing is blocked".
@@ -249,6 +275,7 @@ ErrorOr<void> ContentBlocker::set_rules_from_bytes(ReadonlyBytes rules_bytes)
         MutexLocker locker(m_mutex);
         ContentBlocking::FFI::rust_content_blocker_free(m_engine.exchange(nullptr));
         m_has_cosmetic_rules = false;
+        m_has_csp_filters = false;
         m_has_header_filters = false;
         m_has_request_header_filters = false;
         m_has_ip_address_filters = false;
@@ -285,11 +312,17 @@ ErrorOr<void> ContentBlocker::set_rules_from_bytes(ReadonlyBytes rules_bytes)
         prepared = TRY(preprocess_derpbird_filter_list(input));
         rules_bytes = prepared.bytes();
     }
-    auto* engine = ContentBlocking::FFI::rust_content_blocker_create(rules_bytes);
+    ContentBlocking::FFI::CompiledContentBlocker snapshot { -1, 0 };
+#if defined(AK_OS_LINUX)
+    if (compiled.is_valid())
+        snapshot = { compiled.release(), compiled_size };
+#endif
+    auto* engine = ContentBlocking::FFI::rust_content_blocker_create(rules_bytes, snapshot);
     if (!engine)
         return Error::from_string_literal("Failed to create content blocker");
 
     auto has_cosmetic_rules = ContentBlocking::FFI::rust_content_blocker_has_cosmetic_rules(engine);
+    auto has_csp_filters = ContentBlocking::FFI::rust_content_blocker_has_csp_filters(engine);
     auto has_header_filters = ContentBlocking::FFI::rust_content_blocker_has_header_filters(engine);
     auto has_request_header_filters = ContentBlocking::FFI::rust_content_blocker_has_request_header_filters(engine);
     auto has_ip_address_filters = ContentBlocking::FFI::rust_content_blocker_has_ip_address_filters(engine);
@@ -300,6 +333,7 @@ ErrorOr<void> ContentBlocker::set_rules_from_bytes(ReadonlyBytes rules_bytes)
     MutexLocker locker(m_mutex);
     ContentBlocking::FFI::rust_content_blocker_free(m_engine.exchange(engine));
     m_has_cosmetic_rules = has_cosmetic_rules;
+    m_has_csp_filters = has_csp_filters;
     m_has_header_filters = has_header_filters;
     m_has_request_header_filters = has_request_header_filters;
     m_has_ip_address_filters = has_ip_address_filters;
@@ -365,7 +399,7 @@ ContentBlocker::Result ContentBlocker::check_request(URL::URL const& url, URL::U
 
     auto result = [&] {
         MutexLocker locker(m_mutex);
-        return ContentBlocking::FFI::rust_content_blocker_check(m_engine.load(), url_string.bytes(), source_url_string.bytes(), request_type.bytes(), method.bytes(), top_context.bytes(), {});
+        return ContentBlocking::FFI::rust_content_blocker_check(m_engine.load(), url_string.bytes(), source_url_string.bytes(), request_type.bytes(), method.bytes(), top_context.bytes(), {}, nullptr);
     }();
 
     ContentBlocking::FFI::rust_content_blocker_free_string(result.matched_rule.data, result.matched_rule.length);
@@ -392,17 +426,25 @@ ContentBlocker::Decision ContentBlocker::check(URL::URL const& url, URL::URL con
     auto request_type = resource_type_to_adblock_request_type(resource_type);
 
     auto top_context = serialized_top_context(url, source_url, resource_type, top_url);
-    MutexLocker locker(m_mutex);
-    auto* engine = m_engine.load();
-    if (!engine)
+    ContentBlocking::FFI::ContentBlockerString transforms {};
+    auto maybe_result = [&]() -> Optional<ContentBlocking::FFI::ContentBlockerDecision> {
+        MutexLocker locker(m_mutex);
+        auto* engine = m_engine.load();
+        if (!engine)
+            return {};
+        return ContentBlocking::FFI::rust_content_blocker_check(
+            engine,
+            url_string.bytes(),
+            source_url_string.bytes(),
+            request_type.bytes(),
+            method.bytes(), top_context.bytes(), ip_addresses.bytes(), url.scheme().is_one_of("http"sv, "https"sv) ? &transforms : nullptr);
+    }();
+    if (!maybe_result.has_value())
         return {};
-    auto result = ContentBlocking::FFI::rust_content_blocker_check(
-        engine,
-        url_string.bytes(),
-        source_url_string.bytes(),
-        request_type.bytes(),
-        method.bytes(), top_context.bytes(), ip_addresses.bytes());
+    auto result = maybe_result.release_value();
     ScopeGuard free_url = [&] {
+        if (transforms.data)
+            ContentBlocking::FFI::rust_content_blocker_free_string(transforms.data, transforms.length);
         ContentBlocking::FFI::rust_content_blocker_free_string(result.matched_rule.data, result.matched_rule.length);
         ContentBlocking::FFI::rust_content_blocker_free_string(result.rewritten_url.data, result.rewritten_url.length);
         ContentBlocking::FFI::rust_content_blocker_free_string(result.redirect_data_url.data, result.redirect_data_url.length);
@@ -422,29 +464,29 @@ ContentBlocker::Decision ContentBlocker::check(URL::URL const& url, URL::URL con
             }
         }
     }
-    if (!result.blocked && url.scheme().is_one_of("http"sv, "https"sv)) {
-        auto transforms = ContentBlocking::FFI::rust_content_blocker_uri_transforms(engine, url_string.bytes(), source_url_string.bytes(), request_type.bytes(), method.bytes(), top_context.bytes(), ip_addresses.bytes());
-        ScopeGuard free_transforms = [&] { ContentBlocking::FFI::rust_content_blocker_free_string(transforms.data, transforms.length); };
-        if (transforms.length && transforms.length <= 512 * KiB) {
-            auto parsed = JsonValue::from_string(StringView { transforms.data, transforms.length });
-            if (!parsed.is_error() && parsed.value().is_array()) {
-                for (auto const& operation : parsed.value().as_array().values()) {
-                    JsonArray single;
-                    single.must_append(operation);
-                    auto transformed = replace_derpbird_regex_response(Utf16String::from_utf8(url.serialize()), single);
-                    if (transformed.is_error()) continue;
-                    auto text = transformed.value().to_utf8();
-                    if (text.bytes().size() > 16384) continue;
-                    auto target = URL::Parser::basic_parse(text);
-                    if (!target.has_value() || target == url || target->includes_credentials() || !target->scheme().is_one_of("http"sv, "https"sv)) continue;
-                    decision.rewritten_url = target.release_value();
-                    decision.trusted_url_skip = true;
-                    decision.matched_rule = operation.as_object().get_string("matched_rule"sv).value_or("uritransform"_string);
-                    return decision;
-                }
+    if (transforms.length && transforms.length <= 512 * KiB) {
+        auto parsed = JsonValue::from_string(StringView { transforms.data, transforms.length });
+        if (!parsed.is_error() && parsed.value().is_array()) {
+            u64 transform_budget = 4'000'000;
+            for (auto const& operation : parsed.value().as_array().values()) {
+                if (transform_budget == 0)
+                    break;
+                JsonArray single;
+                single.must_append(operation);
+                auto transformed = replace_derpbird_regex_response(Utf16String::from_utf8(url.serialize()), single, &transform_budget);
+                if (transformed.is_error()) continue;
+                auto text = transformed.value().to_utf8();
+                if (text.bytes().size() > 16384) continue;
+                auto target = URL::Parser::basic_parse(text);
+                if (!target.has_value() || target == url || target->includes_credentials() || !target->scheme().is_one_of("http"sv, "https"sv)) continue;
+                decision.rewritten_url = target.release_value();
+                decision.trusted_url_skip = true;
+                decision.matched_rule = operation.as_object().get_string("matched_rule"sv).value_or("uritransform"_string);
+                return decision;
             }
         }
     }
+
     if (result.blocked || !result.rewritten_url.length || !url.scheme().is_one_of("http"sv, "https"sv))
         return decision;
     auto rewritten = URL::Parser::basic_parse(StringView { result.rewritten_url.data, result.rewritten_url.length });
@@ -466,6 +508,8 @@ ContentBlocker::Decision ContentBlocker::check(URL::URL const& url, URL::URL con
 
 ContentBlocker::Decision ContentBlocker::check_canonical_hosts(URL::URL const& url, URL::URL const& source, ResourceType type, StringView method, StringView names, Optional<URL::URL> const& top_url, StringView ip_addresses) const
 {
+    if (names.is_empty())
+        return {};
     if (canonical_url_exempt(url, source, type, method, top_url, ip_addresses)) return {};
     size_t count = 0;
     Decision combined;
@@ -503,23 +547,28 @@ ContentBlocker::Decision ContentBlocker::check_canonical_hosts(URL::URL const& u
 
 bool ContentBlocker::canonical_url_exempt(URL::URL const& url, URL::URL const& source, ResourceType type, StringView method, Optional<URL::URL> const& top_url, StringView ip_addresses) const
 {
-    MutexLocker locker(m_mutex);
-    auto* engine = m_engine.load();
-    if (!engine) return true;
+    if (!has_rules())
+        return true;
     auto address = serialized_url_for_matching(url);
     auto source_address = serialized_url_for_matching(source_url_for_matching(source));
     auto request_type = resource_type_to_adblock_request_type(type);
     auto top_context = serialized_top_context(url, source, type, top_url);
+    MutexLocker locker(m_mutex);
+    auto* engine = m_engine.load();
+    if (!engine) return true;
     return ContentBlocking::FFI::rust_content_blocker_canonical_url_exempt(engine, address.bytes(), source_address.bytes(), request_type.bytes(), method.bytes(), top_context.bytes(), ip_addresses.bytes());
 }
 
 Utf16String ContentBlocker::html_filter_rules(URL::URL const& url) const
 {
-    MutexLocker locker(m_mutex);
-    auto* engine = m_engine.load();
-    if (!engine || !url.scheme().is_one_of("http"sv, "https"sv)) return {};
+    if (!has_rules() || !url.scheme().is_one_of("http"sv, "https"sv)) return {};
     auto address = serialized_url_for_matching(url);
-    return take_rust_utf16_string(ContentBlocking::FFI::rust_content_blocker_html_rules(engine, address.bytes()));
+    auto raw = [&] {
+        MutexLocker locker(m_mutex);
+        auto* engine = m_engine.load();
+        return engine ? ContentBlocking::FFI::rust_content_blocker_html_rules(engine, address.bytes()) : ContentBlocking::FFI::ContentBlockerString {};
+    }();
+    return take_rust_utf16_string(raw);
 }
 
 Utf16String ContentBlocker::html_filter_runtime()
@@ -541,13 +590,13 @@ bool ContentBlocker::may_match_header_filter(URL::URL const& url, URL::URL const
 {
     if (!has_header_filters() || !url.scheme().is_one_of("http"sv, "https"sv))
         return false;
+    auto address = serialized_url_for_matching(url);
+    auto origin = serialized_url_for_matching(source_url_for_matching(source));
+    auto top_context = serialized_top_context(url, source, type, top_url);
     MutexLocker locker(m_mutex);
     auto* engine = m_engine.load();
     if (!engine)
         return false;
-    auto address = serialized_url_for_matching(url);
-    auto origin = serialized_url_for_matching(source_url_for_matching(source));
-    auto top_context = serialized_top_context(url, source, type, top_url);
     return ContentBlocking::FFI::rust_content_blocker_may_match_header_filter(engine, address.bytes(), origin.bytes(), resource_type_to_adblock_request_type(type).bytes(), method.bytes(), top_context.bytes());
 }
 
@@ -555,13 +604,13 @@ bool ContentBlocker::may_match_request_header_filter(URL::URL const& url, URL::U
 {
     if (!has_request_header_filters() || !url.scheme().is_one_of("http"sv, "https"sv))
         return false;
+    auto address = serialized_url_for_matching(url);
+    auto origin = serialized_url_for_matching(source_url_for_matching(source));
+    auto top_context = serialized_top_context(url, source, type, top_url);
     MutexLocker locker(m_mutex);
     auto* engine = m_engine.load();
     if (!engine)
         return false;
-    auto address = serialized_url_for_matching(url);
-    auto origin = serialized_url_for_matching(source_url_for_matching(source));
-    auto top_context = serialized_top_context(url, source, type, top_url);
     return ContentBlocking::FFI::rust_content_blocker_may_match_request_header_filter(engine, address.bytes(), origin.bytes(), resource_type_to_adblock_request_type(type).bytes(), method.bytes(), top_context.bytes());
 }
 
@@ -569,21 +618,20 @@ bool ContentBlocker::may_match_ip_address_filter(URL::URL const& url, URL::URL c
 {
     if (!has_ip_address_filters() || !url.scheme().is_one_of("http"sv, "https"sv))
         return false;
+    auto address = serialized_url_for_matching(url);
+    auto origin = serialized_url_for_matching(source_url_for_matching(source));
+    auto top_context = serialized_top_context(url, source, type, top_url);
     MutexLocker locker(m_mutex);
     auto* engine = m_engine.load();
     if (!engine)
         return false;
-    auto address = serialized_url_for_matching(url);
-    auto origin = serialized_url_for_matching(source_url_for_matching(source));
-    auto top_context = serialized_top_context(url, source, type, top_url);
     return ContentBlocking::FFI::rust_content_blocker_may_match_ip_address_filter(engine, address.bytes(), origin.bytes(), resource_type_to_adblock_request_type(type).bytes(), method.bytes(), top_context.bytes());
 }
 
 ContentBlocker::Decision ContentBlocker::check_response(URL::URL const& url, URL::URL const& source, ResourceType type, StringView method, HTTP::HeaderList const& headers, Optional<URL::URL> const& top_url, StringView ip_addresses) const
 {
-    MutexLocker locker(m_mutex);
-    auto* engine = m_engine.load();
-    if (!engine || !ContentBlocking::FFI::rust_content_blocker_has_header_filters(engine)) return {};
+    if (!has_header_filters())
+        return {};
     JsonArray pairs;
     for (auto const& header : headers) {
         JsonArray pair;
@@ -595,7 +643,16 @@ ContentBlocker::Decision ContentBlocker::check_response(URL::URL const& url, URL
     auto address = serialized_url_for_matching(url);
     auto origin = serialized_url_for_matching(source_url_for_matching(source));
     auto top_context = serialized_top_context(url, source, type, top_url);
-    auto result = ContentBlocking::FFI::rust_content_blocker_block_response(engine, address.bytes(), origin.bytes(), resource_type_to_adblock_request_type(type).bytes(), method.bytes(), serialized.bytes(), top_context.bytes(), ip_addresses.bytes());
+    auto maybe_result = [&]() -> Optional<ContentBlocking::FFI::ContentBlockerDecision> {
+        MutexLocker locker(m_mutex);
+        auto* engine = m_engine.load();
+        if (!engine || !ContentBlocking::FFI::rust_content_blocker_has_header_filters(engine))
+            return {};
+        return ContentBlocking::FFI::rust_content_blocker_block_response(engine, address.bytes(), origin.bytes(), resource_type_to_adblock_request_type(type).bytes(), method.bytes(), serialized.bytes(), top_context.bytes(), ip_addresses.bytes());
+    }();
+    if (!maybe_result.has_value())
+        return {};
+    auto result = maybe_result.release_value();
     ScopeGuard release = [&] {
         ContentBlocking::FFI::rust_content_blocker_free_string(result.matched_rule.data, result.matched_rule.length);
         ContentBlocking::FFI::rust_content_blocker_free_string(result.rewritten_url.data, result.rewritten_url.length);
@@ -609,9 +666,8 @@ ContentBlocker::Decision ContentBlocker::check_response(URL::URL const& url, URL
 
 ContentBlocker::Decision ContentBlocker::check_request_headers(URL::URL const& url, URL::URL const& source, ResourceType type, StringView method, HTTP::HeaderList const& headers, Optional<URL::URL> const& top_url, StringView ip_addresses) const
 {
-    MutexLocker locker(m_mutex);
-    auto* engine = m_engine.load();
-    if (!engine || !ContentBlocking::FFI::rust_content_blocker_has_request_header_filters(engine)) return {};
+    if (!has_request_header_filters())
+        return {};
     JsonArray pairs;
     for (auto const& header : headers) {
         JsonArray pair;
@@ -623,7 +679,16 @@ ContentBlocker::Decision ContentBlocker::check_request_headers(URL::URL const& u
     auto address = serialized_url_for_matching(url);
     auto origin = serialized_url_for_matching(source_url_for_matching(source));
     auto top_context = serialized_top_context(url, source, type, top_url);
-    auto result = ContentBlocking::FFI::rust_content_blocker_block_request_headers(engine, address.bytes(), origin.bytes(), resource_type_to_adblock_request_type(type).bytes(), method.bytes(), serialized.bytes(), top_context.bytes(), ip_addresses.bytes());
+    auto maybe_result = [&]() -> Optional<ContentBlocking::FFI::ContentBlockerDecision> {
+        MutexLocker locker(m_mutex);
+        auto* engine = m_engine.load();
+        if (!engine || !ContentBlocking::FFI::rust_content_blocker_has_request_header_filters(engine))
+            return {};
+        return ContentBlocking::FFI::rust_content_blocker_block_request_headers(engine, address.bytes(), origin.bytes(), resource_type_to_adblock_request_type(type).bytes(), method.bytes(), serialized.bytes(), top_context.bytes(), ip_addresses.bytes());
+    }();
+    if (!maybe_result.has_value())
+        return {};
+    auto result = maybe_result.release_value();
     ScopeGuard release = [&] {
         ContentBlocking::FFI::rust_content_blocker_free_string(result.matched_rule.data, result.matched_rule.length);
         ContentBlocking::FFI::rust_content_blocker_free_string(result.rewritten_url.data, result.rewritten_url.length);
@@ -642,13 +707,21 @@ bool ContentBlocker::has_ip_address_filters() const
 
 ContentBlocker::Decision ContentBlocker::check_ip_address(URL::URL const& url, URL::URL const& source, ResourceType type, StringView method, StringView ip_address, Optional<URL::URL> const& top_url) const
 {
-    MutexLocker locker(m_mutex);
-    auto* engine = m_engine.load();
-    if (!engine || !ContentBlocking::FFI::rust_content_blocker_has_ip_address_filters(engine)) return {};
+    if (!has_ip_address_filters())
+        return {};
     auto address = serialized_url_for_matching(url);
     auto origin = serialized_url_for_matching(source_url_for_matching(source));
     auto top_context = serialized_top_context(url, source, type, top_url);
-    auto result = ContentBlocking::FFI::rust_content_blocker_check_ip_address(engine, address.bytes(), origin.bytes(), resource_type_to_adblock_request_type(type).bytes(), method.bytes(), ip_address.bytes(), top_context.bytes());
+    auto maybe_result = [&]() -> Optional<ContentBlocking::FFI::ContentBlockerDecision> {
+        MutexLocker locker(m_mutex);
+        auto* engine = m_engine.load();
+        if (!engine || !ContentBlocking::FFI::rust_content_blocker_has_ip_address_filters(engine))
+            return {};
+        return ContentBlocking::FFI::rust_content_blocker_check_ip_address(engine, address.bytes(), origin.bytes(), resource_type_to_adblock_request_type(type).bytes(), method.bytes(), ip_address.bytes(), top_context.bytes());
+    }();
+    if (!maybe_result.has_value())
+        return {};
+    auto result = maybe_result.release_value();
     ScopeGuard release = [&] {
         ContentBlocking::FFI::rust_content_blocker_free_string(result.matched_rule.data, result.matched_rule.length);
         ContentBlocking::FFI::rust_content_blocker_free_string(result.rewritten_url.data, result.rewritten_url.length);
@@ -662,15 +735,17 @@ ContentBlocker::Decision ContentBlocker::check_ip_address(URL::URL const& url, U
 
 Vector<String> ContentBlocker::action_rules(URL::URL const& url, URL::URL const& source, ResourceType type, StringView method, Optional<URL::URL> const& top_url, u8 action, StringView ip_addresses) const
 {
-    MutexLocker locker(m_mutex);
-    auto* engine = m_engine.load();
     Vector<String> rules;
-    if (!engine || !url.scheme().is_one_of("http"sv, "https"sv)) return rules;
+    if (!has_rules() || !url.scheme().is_one_of("http"sv, "https"sv)) return rules;
     auto address = serialized_url_for_matching(url);
     auto initiator = serialized_url_for_matching(source_url_for_matching(source));
     auto kind = resource_type_to_adblock_request_type(type);
     auto top = serialized_top_context(url, source, type, top_url);
-    auto result = ContentBlocking::FFI::rust_content_blocker_action_rules(engine, address.bytes(), initiator.bytes(), kind.bytes(), method.bytes(), top.bytes(), action, ip_addresses.bytes());
+    auto result = [&] {
+        MutexLocker locker(m_mutex);
+        auto* engine = m_engine.load();
+        return engine ? ContentBlocking::FFI::rust_content_blocker_action_rules(engine, address.bytes(), initiator.bytes(), kind.bytes(), method.bytes(), top.bytes(), action, ip_addresses.bytes()) : ContentBlocking::FFI::ContentBlockerString {};
+    }();
     ScopeGuard release = [&] { ContentBlocking::FFI::rust_content_blocker_free_string(result.data, result.length); };
     if (!result.length || result.length > 1 * MiB) return rules;
     auto value = JsonValue::from_string(StringView { result.data, result.length });
@@ -686,10 +761,10 @@ u8 ContentBlocker::response_header_removals(URL::URL const& url, ResourceType ty
     if (!m_has_response_header_removals.load(AK::MemoryOrder::memory_order_relaxed)
         || !url.scheme().is_one_of("http"sv, "https"sv)
         || (type != ResourceType::Document && type != ResourceType::Subdocument)) return 0;
+    auto address = serialized_url_for_matching(url);
     MutexLocker locker(m_mutex);
     auto* engine = m_engine.load();
     if (!engine) return 0;
-    auto address = serialized_url_for_matching(url);
     return ContentBlocking::FFI::rust_content_blocker_response_headers(engine, address.bytes()) & 15;
 }
 
@@ -697,14 +772,15 @@ String ContentBlocker::response_modifiers(URL::URL const& url, URL::URL const& s
 {
     if (!(permissions ? m_has_permissions_filters.load(AK::MemoryOrder::memory_order_relaxed) : m_has_replacement_filters.load(AK::MemoryOrder::memory_order_relaxed))
         || !url.scheme().is_one_of("http"sv, "https"sv)) return {};
-    MutexLocker locker(m_mutex);
-    auto* engine = m_engine.load();
-    if (!engine) return {};
     auto address = serialized_url_for_matching(url);
     auto initiator = serialized_url_for_matching(source_url_for_matching(source));
     auto kind = resource_type_to_adblock_request_type(type);
     auto top_context = serialized_top_context(url, source, type, top_url);
-    auto result = ContentBlocking::FFI::rust_content_blocker_response_modifiers(engine, address.bytes(), initiator.bytes(), kind.bytes(), method.bytes(), permissions, top_context.bytes(), ip_addresses.bytes());
+    auto result = [&] {
+        MutexLocker locker(m_mutex);
+        auto* engine = m_engine.load();
+        return engine ? ContentBlocking::FFI::rust_content_blocker_response_modifiers(engine, address.bytes(), initiator.bytes(), kind.bytes(), method.bytes(), permissions, top_context.bytes(), ip_addresses.bytes()) : ContentBlocking::FFI::ContentBlockerString {};
+    }();
     ScopeGuard release = [&] { ContentBlocking::FFI::rust_content_blocker_free_string(result.data, result.length); };
     if (!result.length || result.length > 512 * KiB) return {};
     auto text = String::from_utf8(StringView { result.data, result.length });
@@ -723,16 +799,18 @@ JsonArray ContentBlocker::response_replacements(URL::URL const& url, URL::URL co
 
 String ContentBlocker::csp_for_response(URL::URL const& url, URL::URL const& source_url, ResourceType type, StringView method, Optional<URL::URL> const& top_url, StringView ip_addresses) const
 {
-    MutexLocker locker(m_mutex);
-    auto* engine = m_engine.load();
-    if (!engine || !url.scheme().is_one_of("http"sv, "https"sv)
+    if (!has_csp_filters() || !url.scheme().is_one_of("http"sv, "https"sv)
         || (type != ResourceType::Document && type != ResourceType::Subdocument))
         return {};
     auto address = serialized_url_for_matching(url);
     auto source = serialized_url_for_matching(source_url_for_matching(source_url));
     auto request_type = resource_type_to_adblock_request_type(type);
     auto top_context = serialized_top_context(url, source_url, type, top_url);
-    auto result = ContentBlocking::FFI::rust_content_blocker_csp(engine, address.bytes(), source.bytes(), request_type.bytes(), method.bytes(), top_context.bytes(), ip_addresses.bytes());
+    auto result = [&] {
+        MutexLocker locker(m_mutex);
+        auto* engine = m_engine.load();
+        return engine ? ContentBlocking::FFI::rust_content_blocker_csp(engine, address.bytes(), source.bytes(), request_type.bytes(), method.bytes(), top_context.bytes(), ip_addresses.bytes()) : ContentBlocking::FFI::ContentBlockerString {};
+    }();
     ScopeGuard release = [&] { ContentBlocking::FFI::rust_content_blocker_free_string(result.data, result.length); };
     if (!result.length || result.length > 64 * KiB)
         return {};
@@ -747,12 +825,15 @@ String ContentBlocker::csp_for_response(URL::URL const& url, URL::URL const& sou
 
 Utf16String ContentBlocker::scriptlets_for_url(URL::URL const& url, bool isolated) const
 {
-    MutexLocker locker(m_mutex);
-    auto* engine = m_engine.load();
-    if (!engine || !url.scheme().is_one_of("http"sv, "https"sv))
+    if (!has_rules() || !url.scheme().is_one_of("http"sv, "https"sv))
         return {};
     auto address = serialized_url(url);
-    return take_rust_utf16_string(ContentBlocking::FFI::rust_content_blocker_scriptlets(engine, address.bytes(), isolated));
+    auto raw = [&] {
+        MutexLocker locker(m_mutex);
+        auto* engine = m_engine.load();
+        return engine ? ContentBlocking::FFI::rust_content_blocker_scriptlets(engine, address.bytes(), isolated) : ContentBlocking::FFI::ContentBlockerString {};
+    }();
+    return take_rust_utf16_string(raw);
 }
 
 Utf16String ContentBlocker::cosmetic_style_sheet_for_url(URL::URL const& url) const

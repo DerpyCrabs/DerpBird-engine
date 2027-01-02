@@ -257,7 +257,7 @@ static sk_sp<SkImage> maybe_super_resolve_video_sink_image(
     auto mode = video_super_resolution_mode();
     auto generation = video_super_resolution_mode_generation();
     if (mode != VideoSuperResolutionMode::Off && !target_physical_size.is_empty()) {
-        auto desired_out_size = choose_video_super_resolution_output_size(cached_image.visible_size, target_physical_size);
+        auto desired_out_size = choose_video_super_resolution_output_size(cached_image.visible_size, target_physical_size, mode);
         if (!desired_out_size.is_empty()) {
             if (cached_image.vsr_image && cached_image.vsr_output_size == desired_out_size && cached_image.vsr_mode_generation == generation) {
                 visible_size = cached_image.vsr_output_size;
@@ -277,6 +277,10 @@ static sk_sp<SkImage> maybe_super_resolve_video_sink_image(
                 return upscaled;
             }
         }
+    }
+    if (mode == VideoSuperResolutionMode::Off || !target_physical_size.is_empty()) {
+        cached_image.vsr_image.reset();
+        cached_image.vsr_output_size = {};
     }
     return nullptr;
 }

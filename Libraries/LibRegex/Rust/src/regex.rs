@@ -170,13 +170,17 @@ impl Regex {
         vm::execute_into_with_scratch(&self.program, input, start, &self.hints, out, scratch)
     }
 
-    /// Budgeted anchored test for host features, independent of JavaScript's limit.
-    pub(crate) fn test_anchored_budgeted<I: vm::Input>(&self, input: I, start: usize, remaining: &mut u64, out: &mut [i32]) -> vm::VmResult {
+    /// Budgeted search or anchored test for host features, independent of JavaScript's limit.
+    pub(crate) fn test_budgeted<I: vm::Input>(&self, input: I, start: usize, anchored: bool, remaining: &mut u64, out: &mut [i32]) -> vm::VmResult {
         if start > input.len() {
             return vm::VmResult::NoMatch;
         }
         let scratch = &mut *self.scratch.borrow_mut();
-        vm::execute_anchored_budgeted(&self.program, input, start, scratch, remaining, out)
+        if anchored {
+            vm::execute_anchored_budgeted(&self.program, input, start, scratch, remaining, out)
+        } else {
+            vm::search_budgeted(&self.program, input, start, &self.hints, scratch, remaining, out)
+        }
     }
 
     /// Test whether the regex matches anywhere in the input.
@@ -553,6 +557,26 @@ fn has_ascii_word_boundaries_at<I: vm::Input>(input: I, match_start: usize, matc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn budgeted_search_preserves_offsets_captures_and_a_shared_limit() {
+        let regex = Regex::compile(r"(https?://)104\.154\..{2,}", Flags::default(), |_| ()).unwrap();
+        let mut out = [-1; 4];
+        let mut remaining = 20_000;
+        let absent = "https://example.test/".repeat(200);
+        assert_eq!(regex.test_budgeted(absent.as_bytes(), 0, false, &mut remaining, &mut out), vm::VmResult::NoMatch);
+        assert!(remaining < 20_000 && remaining > 10_000);
+        let input = "雪 https://104.154.12".encode_utf16().collect::<Vec<_>>();
+        assert_eq!(regex.test_budgeted(input.as_slice(), 0, true, &mut remaining, &mut out), vm::VmResult::NoMatch);
+        assert_eq!(regex.test_budgeted(input.as_slice(), 0, false, &mut remaining, &mut out), vm::VmResult::Match);
+        assert_eq!(out, [2, input.len() as i32, 2, 10]);
+        assert_eq!(regex.test_budgeted(input.as_slice(), 3, false, &mut remaining, &mut out), vm::VmResult::NoMatch);
+
+        remaining = 2;
+        assert_eq!(regex.test_budgeted(input.as_slice(), 0, false, &mut remaining, &mut out), vm::VmResult::LimitExceeded);
+        assert_eq!(remaining, 0);
+        assert_eq!(regex.test_budgeted(input.as_slice(), 2, false, &mut remaining, &mut out), vm::VmResult::LimitExceeded);
+    }
 
     fn search(ignore_case: bool, input: &str, start: usize) -> Option<[usize; 2]> {
         let alts: Vec<Vec<u16>> = ["cat", "dog"].iter().map(|alt| alt.encode_utf16().collect()).collect();

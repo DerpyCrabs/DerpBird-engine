@@ -83,7 +83,7 @@ public:
     virtual bool is_headless() const override { return false; }
     // NB: No input reaches a worker, so its queue stays empty.
     virtual Queue<Web::QueuedInputEvent>& input_event_queue() override { return m_input_event_queue; }
-    virtual void report_finished_handling_input_event([[maybe_unused]] Web::PageId page_id, [[maybe_unused]] u64 event_id, [[maybe_unused]] Web::EventResult event_was_handled) override { }
+    virtual void report_finished_handling_input_event([[maybe_unused]] Web::PageId page_id, [[maybe_unused]] u64 event_id, [[maybe_unused]] Web::EventResult event_was_handled, Web::RendererInputTiming) override { }
     // NB: A worker's event loop schedules its own rendering, and nothing else here asks for a frame.
     virtual void request_frame() override { }
     virtual bool wait_for_display_tick() override;

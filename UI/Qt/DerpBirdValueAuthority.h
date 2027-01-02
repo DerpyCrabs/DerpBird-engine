@@ -7,8 +7,9 @@
 #include <LibWebCommon/Page/PageId.h>
 #include <AK/HashMap.h>
 #include <AK/HashTable.h>
-#include <QHash>
-#include <QUuid>
+#include <AK/Random.h>
+#include <AK/String.h>
+#include <memory>
 
 namespace Ladybird {
 
@@ -50,28 +51,37 @@ public:
     // is atomic; bad snapshots cannot revoke or grant any capability.
     ErrorOr<void> replace_registry(JsonValue const& snapshot)
     {
-        VERIFY(QThread::currentThread() == m_service.thread());
-        // Validate before filtering so a malformed snapshot stays atomic.
-        Web::DerpBirdScriptRegistry validated;
-        TRY(validated.replace(snapshot));
-        TRY(m_registry.replace(Web::derpbird_scripts_for_context(snapshot, m_is_private)));
-        m_state->grants.removeIf([&](auto const& item) {
-            for (auto const& definition : m_registry.definitions()) {
-                if (definition.id == item.value().script_id && definition.enabled && !definition.grant_none
-                    && definition.configuration == item.value().configuration)
+        VERIFY(m_service.is_owner_thread());
+        auto validated = std::make_shared<Web::DerpBirdScriptRegistry>();
+        TRY(validated->replace(snapshot));
+        replace_validated_registry(move(validated));
+        return {};
+    }
+
+    // Share an already-validated registry directly without re-decoding JSON or
+    // copying move-only regex/policy state across sessions.
+    void replace_validated_registry(std::shared_ptr<Web::DerpBirdScriptRegistry const> validated)
+    {
+        VERIFY(m_service.is_owner_thread());
+        m_registry = validated ? move(validated) : std::make_shared<Web::DerpBirdScriptRegistry>();
+        m_state->grants.remove_all_matching([&](auto const&, auto const& grant) {
+            for (auto const& definition : m_registry->definitions()) {
+                if (definition.runs_in(m_is_private) && definition.id == grant.script_id && definition.enabled
+                    && !definition.grant_none && definition.configuration == grant.configuration)
                     return false;
             }
             return true;
         });
         prune_subscriptions();
-        return {};
     }
 
-    ErrorOr<QString> issue(Context context, String const& script_id, URL::URL const& url, bool top_level)
+    ErrorOr<String> issue(Context context, String const& script_id, URL::URL const& url, bool top_level)
     {
-        VERIFY(QThread::currentThread() == m_service.thread());
-        auto definition_it = m_registry.definitions().find_if([&](auto const& item) { return item.id == script_id; });
-        if (definition_it == m_registry.definitions().end())
+        VERIFY(m_service.is_owner_thread());
+        auto definition_it = m_registry->definitions().find_if([&](auto const& item) {
+            return item.runs_in(m_is_private) && item.id == script_id;
+        });
+        if (definition_it == m_registry->definitions().end())
             return Error::from_string_literal("Userscript is not installed");
         auto const& definition = *definition_it;
         if (!definition.enabled || definition.grant_none || !context.connection || context.page == 0
@@ -82,15 +92,15 @@ public:
             return Error::from_string_literal("Userscript storage document is not eligible");
         if (m_state->grants.size() >= 4096)
             return Error::from_string_literal("Too many userscript storage capabilities");
-        auto token = QUuid::createUuid().toString(QUuid::WithoutBraces);
-        m_state->grants.insert(token, Grant { context, definition.id, definition.grants, definition.configuration });
+        auto token = AK::generate_random_uuid();
+        m_state->grants.set(token, Grant { context, definition.id, definition.grants, definition.configuration });
         return token;
     }
 
-    ErrorOr<String> tab_data_permission(Context context, QString const& token, Method method) const
+    ErrorOr<String> tab_data_permission(Context context, String const& token, Method method) const
     {
-        auto found = m_state->grants.constFind(token);
-        if (found == m_state->grants.cend() || found->context != context)
+        auto found = m_state->grants.find(token);
+        if (found == m_state->grants.end() || found->value.context != context)
             return Error::from_string_literal("Invalid userscript tab-data capability");
         StringView permission;
         switch (method) {
@@ -102,14 +112,14 @@ public:
         case Method::TabsGetLegacy: permission="GM_getTabs"sv; break;
         default: return Error::from_string_literal("Invalid userscript tab-data method");
         }
-        if (!found->permissions.contains_slow(permission)) return Error::from_string_literal("Userscript tab-data API was not granted");
-        return found->script_id;
+        if (!found->value.permissions.contains_slow(permission)) return Error::from_string_literal("Userscript tab-data API was not granted");
+        return found->value.script_id;
     }
     struct MenuIdentity { String id; String name; };
-    ErrorOr<MenuIdentity> menu_permission(Context context, QString const& token, Method method) const
+    ErrorOr<MenuIdentity> menu_permission(Context context, String const& token, Method method) const
     {
-        auto found = m_state->grants.constFind(token);
-        if (found == m_state->grants.cend() || found->context != context)
+        auto found = m_state->grants.find(token);
+        if (found == m_state->grants.end() || found->value.context != context)
             return Error::from_string_literal("Invalid userscript menu capability");
         StringView permission;
         switch (method) {
@@ -117,120 +127,120 @@ public:
         case Method::MenuRegisterLegacy: permission="GM_registerMenuCommand"sv; break;
         case Method::MenuRemove: permission="GM.unregisterMenuCommand"sv; break;
         case Method::MenuRemoveLegacy: permission="GM_unregisterMenuCommand"sv; break;
-        case Method::MenuWait: permission=found->permissions.contains_slow("GM.registerMenuCommand"sv) ? "GM.registerMenuCommand"sv : "GM_registerMenuCommand"sv; break;
+        case Method::MenuWait: permission=found->value.permissions.contains_slow("GM.registerMenuCommand"sv) ? "GM.registerMenuCommand"sv : "GM_registerMenuCommand"sv; break;
         default: return Error::from_string_literal("Invalid userscript menu method");
         }
-        if (!found->permissions.contains_slow(permission)) return Error::from_string_literal("Userscript menu API was not granted");
-        for (auto const& definition : m_registry.definitions())
-            if (definition.id == found->script_id && definition.configuration == found->configuration) return MenuIdentity { definition.id, definition.name };
+        if (!found->value.permissions.contains_slow(permission)) return Error::from_string_literal("Userscript menu API was not granted");
+        for (auto const& definition : m_registry->definitions())
+            if (definition.runs_in(m_is_private) && definition.id == found->value.script_id && definition.configuration == found->value.configuration) return MenuIdentity { definition.id, definition.name };
         return Error::from_string_literal("Userscript menu capability expired");
     }
-    ErrorOr<void> cookie_permission(Context context, QString const& token, Method method, URL::URL const& url) const
+    ErrorOr<void> cookie_permission(Context context, String const& token, Method method, URL::URL const& url) const
     {
-        auto found = m_state->grants.constFind(token);
-        if (found == m_state->grants.cend() || found->context != context)
+        auto found = m_state->grants.find(token);
+        if (found == m_state->grants.end() || found->value.context != context)
             return Error::from_string_literal("Invalid userscript cookie capability");
         auto permission = method == Method::Cookie ? "GM.cookie"sv : method == Method::CookieLegacy ? "GM_cookie"sv : ""sv;
-        if (permission.is_empty() || !found->permissions.contains_slow(permission))
+        if (permission.is_empty() || !found->value.permissions.contains_slow(permission))
             return Error::from_string_literal("Userscript cookie API was not granted");
         if ((url.scheme() != "http"sv && url.scheme() != "https"sv) || !url.username().is_empty() || !url.password().is_empty())
             return Error::from_string_literal("Invalid userscript cookie URL");
-        for (auto const& definition : m_registry.definitions()) {
-            if (definition.id != found->script_id || definition.configuration != found->configuration) continue;
+        for (auto const& definition : m_registry->definitions()) {
+            if (!definition.runs_in(m_is_private) || definition.id != found->value.script_id || definition.configuration != found->value.configuration) continue;
             Web::DerpBirdScriptMatchBudget budget;
             if (definition.url_policy.evaluate(url, true, definition.file_access_granted, budget) == Web::DerpBirdScriptEligibility::Allowed)
                 return {};
         }
         return Error::from_string_literal("Cookie URL is outside userscript match permissions");
     }
-    ErrorOr<MenuIdentity> notification_permission(Context context, QString const& token, Method method) const
+    ErrorOr<MenuIdentity> notification_permission(Context context, String const& token, Method method) const
     {
-        auto found=m_state->grants.constFind(token);
-        if(found==m_state->grants.cend() || found->context!=context) return Error::from_string_literal("Invalid notification capability");
-        bool modern=found->permissions.contains_slow("GM.notification"sv), legacy=found->permissions.contains_slow("GM_notification"sv);
+        auto found=m_state->grants.find(token);
+        if(found==m_state->grants.end() || found->value.context!=context) return Error::from_string_literal("Invalid notification capability");
+        bool modern=found->value.permissions.contains_slow("GM.notification"sv), legacy=found->value.permissions.contains_slow("GM_notification"sv);
         if (!(method==Method::Notify ? modern : method==Method::NotifyLegacy ? legacy : (method==Method::NotifyWait || method==Method::NotifyActivate) && (modern||legacy)))
             return Error::from_string_literal("Userscript notification API was not granted");
-        for(auto const& definition:m_registry.definitions())
-            if(definition.id==found->script_id && definition.configuration==found->configuration) return MenuIdentity{definition.id,definition.name};
+        for(auto const& definition:m_registry->definitions())
+            if(definition.runs_in(m_is_private)&&definition.id==found->value.script_id && definition.configuration==found->value.configuration) return MenuIdentity{definition.id,definition.name};
         return Error::from_string_literal("Notification capability expired");
     }
-    ErrorOr<void> download_permission(Context context, QString const& token, Method method) const
+    ErrorOr<void> download_permission(Context context, String const& token, Method method) const
     {
-        auto found = m_state->grants.constFind(token);
-        if (found == m_state->grants.cend() || found->context != context)
+        auto found = m_state->grants.find(token);
+        if (found == m_state->grants.end() || found->value.context != context)
             return Error::from_string_literal("Invalid userscript download capability");
-        bool modern = found->permissions.contains_slow("GM.download"sv);
-        bool legacy = found->permissions.contains_slow("GM_download"sv);
+        bool modern = found->value.permissions.contains_slow("GM.download"sv);
+        bool legacy = found->value.permissions.contains_slow("GM_download"sv);
         if (method == Method::Download ? modern : method == Method::DownloadLegacy ? legacy
             : (method == Method::DownloadAbort || method == Method::DownloadWatch || method == Method::DownloadChunk || method == Method::DownloadFinish) && (modern || legacy)) return {};
         return Error::from_string_literal("Userscript download API was not granted");
     }
-    ErrorOr<void> tab_permission(Context context, QString const& token, Method method) const
+    ErrorOr<void> tab_permission(Context context, String const& token, Method method) const
     {
-        auto found = m_state->grants.constFind(token);
-        if (found == m_state->grants.cend() || found->context != context)
+        auto found = m_state->grants.find(token);
+        if (found == m_state->grants.end() || found->value.context != context)
             return Error::from_string_literal("Invalid userscript tab capability");
-        bool modern = found->permissions.contains_slow("GM.openInTab"sv);
-        bool legacy = found->permissions.contains_slow("GM_openInTab"sv);
+        bool modern = found->value.permissions.contains_slow("GM.openInTab"sv);
+        bool legacy = found->value.permissions.contains_slow("GM_openInTab"sv);
         if (method == Method::TabOpen ? modern : method == Method::TabOpenLegacy ? legacy
             : (method == Method::TabClose || method == Method::TabWatch) && (modern || legacy)) return {};
         return Error::from_string_literal("Userscript tab API was not granted");
     }
-    ErrorOr<void> audio_permission(Context context, QString const& token, Method method) const
+    ErrorOr<void> audio_permission(Context context, String const& token, Method method) const
     {
-        auto found = m_state->grants.constFind(token);
-        if (found == m_state->grants.cend() || found->context != context)
+        auto found = m_state->grants.find(token);
+        if (found == m_state->grants.end() || found->value.context != context)
             return Error::from_string_literal("Invalid userscript audio capability");
         auto permission = method == Method::Audio ? "GM.audio"sv : method == Method::AudioLegacy ? "GM_audio"sv : ""sv;
-        if (permission.is_empty() || !found->permissions.contains_slow(permission))
+        if (permission.is_empty() || !found->value.permissions.contains_slow(permission))
             return Error::from_string_literal("Userscript audio API was not granted");
         return {};
     }
-    ErrorOr<void> window_permission(Context context, QString const& token, Method method) const
+    ErrorOr<void> window_permission(Context context, String const& token, Method method) const
     {
-        auto found = m_state->grants.constFind(token);
-        if (found == m_state->grants.cend() || found->context != context)
+        auto found = m_state->grants.find(token);
+        if (found == m_state->grants.end() || found->value.context != context)
             return Error::from_string_literal("Invalid userscript window capability");
         auto permission = method == Method::WindowClose ? "window.close"sv
             : method == Method::WindowFocus ? "window.focus"sv : ""sv;
-        if (permission.is_empty() || !found->permissions.contains_slow(permission))
+        if (permission.is_empty() || !found->value.permissions.contains_slow(permission))
             return Error::from_string_literal("Userscript window API was not granted");
         return {};
     }
-    ErrorOr<void> clipboard_permission(Context context, QString const& token, Method method) const
+    ErrorOr<void> clipboard_permission(Context context, String const& token, Method method) const
     {
-        auto found = m_state->grants.constFind(token);
-        if (found == m_state->grants.cend() || found->context != context)
+        auto found = m_state->grants.find(token);
+        if (found == m_state->grants.end() || found->value.context != context)
             return Error::from_string_literal("Invalid userscript clipboard capability");
         auto permission = method == Method::Clipboard ? "GM.setClipboard"sv
             : method == Method::ClipboardLegacy ? "GM_setClipboard"sv : ""sv;
-        if (permission.is_empty() || !found->permissions.contains_slow(permission))
+        if (permission.is_empty() || !found->value.permissions.contains_slow(permission))
             return Error::from_string_literal("Userscript clipboard API was not granted");
         return {};
     }
-    ErrorOr<Vector<String>> network_policy(Context context, QString const& token, Method method) const
+    ErrorOr<Vector<String>> network_policy(Context context, String const& token, Method method) const
     {
-        auto found = m_state->grants.constFind(token);
-        if (found == m_state->grants.cend() || found->context != context)
+        auto found = m_state->grants.find(token);
+        if (found == m_state->grants.end() || found->value.context != context)
             return Error::from_string_literal("Invalid userscript network capability");
-        bool allowed = method == Method::Network ? found->permissions.contains_slow("GM.xmlHttpRequest"sv)
-            : method == Method::NetworkLegacy ? found->permissions.contains_slow("GM_xmlhttpRequest"sv)
-            : (method == Method::NetworkAbort || method == Method::NetworkRead) && (found->permissions.contains_slow("GM.xmlHttpRequest"sv) || found->permissions.contains_slow("GM_xmlhttpRequest"sv));
+        bool allowed = method == Method::Network ? found->value.permissions.contains_slow("GM.xmlHttpRequest"sv)
+            : method == Method::NetworkLegacy ? found->value.permissions.contains_slow("GM_xmlhttpRequest"sv)
+            : (method == Method::NetworkAbort || method == Method::NetworkRead) && (found->value.permissions.contains_slow("GM.xmlHttpRequest"sv) || found->value.permissions.contains_slow("GM_xmlhttpRequest"sv));
         if (!allowed) return Error::from_string_literal("Userscript network API was not granted");
-        for (auto const& definition : m_registry.definitions())
-            if (definition.id == found->script_id && definition.configuration == found->configuration)
+        for (auto const& definition : m_registry->definitions())
+            if (definition.runs_in(m_is_private) && definition.id == found->value.script_id && definition.configuration == found->value.configuration)
                 return definition.connects;
         return Error::from_string_literal("Userscript network capability expired");
     }
 
-    ErrorOr<void> submit(Context context, QString const& token, Request request, DerpBirdValueService::Completion completion)
+    ErrorOr<void> submit(Context context, String const& token, Request request, DerpBirdValueService::Completion completion)
     {
-        VERIFY(QThread::currentThread() == m_service.thread());
-        auto found = m_state->grants.constFind(token);
-        if (found == m_state->grants.cend() || found->context != context || !completion)
+        VERIFY(m_service.is_owner_thread());
+        auto found = m_state->grants.find(token);
+        if (found == m_state->grants.end() || found->value.context != context || !completion)
             return Error::from_string_literal("Invalid userscript storage capability");
         auto grant = method_grant(request.method, request.asynchronous);
-        if (grant.is_empty() || !found->permissions.contains_slow(grant))
+        if (grant.is_empty() || !found->value.permissions.contains_slow(grant))
             return Error::from_string_literal("Userscript storage method was not granted");
         using Operation = DerpBirdValueService::Operation;
         Operation operation;
@@ -266,14 +276,15 @@ public:
         }
         default: return Error::from_string_literal("Unknown userscript storage method");
         }
-        auto script_id = found->script_id;
+        auto script_id = found->value.script_id;
         // Values contain no caller-selected storage identity. An accepted write
         // may commit after revocation; it was authorized at submission. Its reply
         // must not disclose data to a later document or a revoked script.
-        auto origin_utf8 = token.toUtf8();
-        auto origin = TRY(String::from_utf8(StringView(origin_utf8.constData(), origin_utf8.size())));
+        auto origin = token;
         auto sequence = m_service.last_sequence() + 1;
         std::shared_ptr<Reservations> reservations;
+        bool has_active_listeners = false;
+        Vector<u64> stalled_remote_listeners;
         if (operation == Operation::Apply) {
             if (request.updates.size() > 256) return Error::from_string_literal("Too many storage updates");
             auto indexed = m_state->index.find(script_id);
@@ -287,25 +298,48 @@ public:
                     if (listeners == indexed->value.end()) continue;
                     for (auto id : listeners->value) {
                         auto subscription = m_state->subscriptions.get(id).value();
-                        if (!subscription->reserve) continue;
+                        if (!subscription->reserve) {
+                            has_active_listeners = true;
+                            continue;
+                        }
                         // Old data may have changed in an earlier queued transaction.
                         // Reserve its maximum plus this write's known new payload.
                         auto bytes = DerpBirdValueService::Store::max_value_bytes + 4096
                             + (update.value.has_value() ? update.value->size() : 0);
-                        auto notification = TRY(subscription->reserve(id, bytes));
-                        if (!notification) return Error::from_string_literal("Missing reserved event delivery");
+                        auto notification = subscription->reserve(id, bytes);
+                        if (notification.is_error() || !notification.value()) {
+                            // A stalled listener in another tab must never DoS
+                            // this tab's GM.setValue: unsubscribe the stalled
+                            // remote listener and allow the write to proceed.
+                            if (subscription->context != context) {
+                                stalled_remote_listeners.append(id);
+                                continue;
+                            }
+                            if (notification.is_error())
+                                return notification.release_error();
+                            return Error::from_string_literal("Missing reserved event delivery");
+                        }
                         if (!reservations) reservations = std::make_shared<Reservations>();
-                        reservations->notifications.set(id, move(notification));
+                        reservations->notifications.set(id, notification.release_value());
+                        has_active_listeners = true;
                     }
                 }
             }
+            if (!stalled_remote_listeners.is_empty()) {
+                for (auto id : stalled_remote_listeners)
+                    remove_subscription(id);
+                release_unused_hook();
+            }
         }
+        Optional<bool> capture_changes;
+        if (m_hook_installed)
+            capture_changes = has_active_listeners;
         if (reservations) m_state->reservations.set(sequence, reservations);
-        auto accepted = m_service.submit({ operation, move(script_id), move(request.key), move(request.updates), {}, move(origin) },
+        auto accepted = m_service.submit({ operation, move(script_id), move(request.key), move(request.updates), {}, move(origin), capture_changes },
             [state = m_state, context, token, sequence, completion = move(completion)](auto result) mutable {
                 state->reservations.remove(sequence);
-                auto active = state->grants.constFind(token);
-                if (active == state->grants.cend() || active->context != context) {
+                auto active = state->grants.find(token);
+                if (active == state->grants.end() || active->value.context != context) {
                     completion(Error::from_string_literal("Userscript storage capability was revoked"));
                     return;
                 }
@@ -321,21 +355,21 @@ public:
     // Factories must only reserve native transport capacity; no nested event loop
     // or authority mutation. The returned callable owns and consumes that lease.
     using ReserveNotification = Function<ErrorOr<Notification>(u64, size_t)>;
-    ErrorOr<u64> subscribe(Context context, QString const& token, String key, bool asynchronous, Notification notify, ReserveNotification reserve = {})
+    ErrorOr<u64> subscribe(Context context, String const& token, String key, bool asynchronous, Notification notify, ReserveNotification reserve = {})
     {
-        VERIFY(QThread::currentThread() == m_service.thread());
-        auto found = m_state->grants.constFind(token);
+        VERIFY(m_service.is_owner_thread());
+        auto found = m_state->grants.find(token);
         auto permission = asynchronous ? "GM.addValueChangeListener"sv : "GM_addValueChangeListener"sv;
-        if (found == m_state->grants.cend() || found->context != context || !found->permissions.contains_slow(permission))
+        if (found == m_state->grants.end() || found->value.context != context || !found->value.permissions.contains_slow(permission))
             return Error::from_string_literal("Userscript value listener was not granted");
         if ((!notify && !reserve) || key.bytes().size() > 1024 || m_state->subscriptions.size() >= 4096
-            || m_state->counts.value(token) >= 128 || m_state->next_subscription == NumericLimits<u64>::max())
+            || m_state->counts.get(token).value_or(0) >= 128 || m_state->next_subscription == NumericLimits<u64>::max())
             return Error::from_string_literal("Userscript value listener exceeds limits");
         auto id = m_state->next_subscription++;
         auto subscription = std::make_shared<Subscription>(Subscription {
-            token, context, found->script_id, move(key), m_service.last_sequence(), move(notify), move(reserve) });
+            token, context, found->value.script_id, move(key), m_service.last_sequence(), move(notify), move(reserve) });
         m_state->index.ensure(subscription->script_id).ensure(subscription->key).append(id);
-        ++m_state->counts[token];
+        ++m_state->counts.ensure(token);
         m_state->subscriptions.set(id, move(subscription));
         if (!m_hook_installed) {
             m_hook_installed = true;
@@ -347,12 +381,12 @@ public:
         return id;
     }
 
-    ErrorOr<bool> unsubscribe(Context context, QString const& token, u64 id, bool asynchronous)
+    ErrorOr<bool> unsubscribe(Context context, String const& token, u64 id, bool asynchronous)
     {
-        VERIFY(QThread::currentThread() == m_service.thread());
-        auto grant = m_state->grants.constFind(token);
+        VERIFY(m_service.is_owner_thread());
+        auto grant = m_state->grants.find(token);
         auto permission = asynchronous ? "GM.removeValueChangeListener"sv : "GM_removeValueChangeListener"sv;
-        if (grant == m_state->grants.cend() || grant->context != context || !grant->permissions.contains_slow(permission))
+        if (grant == m_state->grants.end() || grant->value.context != context || !grant->value.permissions.contains_slow(permission))
             return Error::from_string_literal("Userscript listener removal was not granted");
         auto found = m_state->subscriptions.find(id);
         if (found == m_state->subscriptions.end()) return false;
@@ -362,9 +396,9 @@ public:
         release_unused_hook();
         return true;
     }
-    bool cancel_subscription(Context context, QString const& token, u64 id)
+    bool cancel_subscription(Context context, String const& token, u64 id)
     {
-        VERIFY(QThread::currentThread() == m_service.thread());
+        VERIFY(m_service.is_owner_thread());
         auto found = m_state->subscriptions.find(id);
         if (found == m_state->subscriptions.end() || found->value->token != token || found->value->context != context) return false;
         remove_subscription(id);
@@ -382,20 +416,20 @@ public:
 
     void revoke_document(Context context)
     {
-        VERIFY(QThread::currentThread() == m_service.thread());
-        m_state->grants.removeIf([&](auto const& item) { return item.value().context == context; });
+        VERIFY(m_service.is_owner_thread());
+        m_state->grants.remove_all_matching([&](auto const&, auto const& grant) { return grant.context == context; });
         prune_subscriptions();
     }
     void revoke_connection(u64 connection)
     {
-        VERIFY(QThread::currentThread() == m_service.thread());
-        m_state->grants.removeIf([&](auto const& item) { return item.value().context.connection == connection; });
+        VERIFY(m_service.is_owner_thread());
+        m_state->grants.remove_all_matching([&](auto const&, auto const& grant) { return grant.context.connection == connection; });
         prune_subscriptions();
     }
     void revoke_script(String const& script_id)
     {
-        VERIFY(QThread::currentThread() == m_service.thread());
-        m_state->grants.removeIf([&](auto const& item) { return item.value().script_id == script_id; });
+        VERIFY(m_service.is_owner_thread());
+        m_state->grants.remove_all_matching([&](auto const&, auto const& grant) { return grant.script_id == script_id; });
         prune_subscriptions();
     }
 
@@ -425,7 +459,7 @@ private:
     }
     struct Grant { Context context; String script_id; Vector<String> permissions; String configuration; };
     struct Subscription {
-        QString token;
+        String token;
         Context context;
         String script_id;
         String key;
@@ -436,17 +470,15 @@ private:
     struct Reservations { HashMap<u64, Notification> notifications; };
     struct State {
         HashMap<u64, std::shared_ptr<Reservations>> reservations;
-        QHash<QString, Grant> grants;
+        HashMap<String, Grant> grants;
         HashMap<u64, std::shared_ptr<Subscription>> subscriptions;
         HashMap<String, HashMap<String, Vector<u64>>> index;
-        QHash<QString, size_t> counts;
+        HashMap<String, size_t> counts;
         u64 next_subscription { 1 };
     };
     static void deliver(State& state, String const& script_id, String const& origin,
         DerpBirdValueService::Store::Commit const& commit, u64 sequence)
     {
-        auto origin_bytes = origin.bytes();
-        auto origin_token = QString::fromUtf8(reinterpret_cast<char const*>(origin_bytes.data()), origin_bytes.size());
         for (auto const& change : commit.changes) {
             auto script = state.index.find(script_id);
             if (script == state.index.end()) break;
@@ -460,16 +492,16 @@ private:
                 if (found == state.subscriptions.end()) continue;
                 auto subscription = found->value;
                 if (sequence <= subscription->after_sequence) continue;
-                auto grant = state.grants.constFind(subscription->token);
-                if (grant == state.grants.cend() || grant->context != subscription->context) continue;
+                auto grant = state.grants.find(subscription->token);
+                if (grant == state.grants.end() || grant->value.context != subscription->context) continue;
                 if (subscription->reserve) {
                     auto batch = state.reservations.find(sequence);
                     if (batch == state.reservations.end()) continue;
                     auto notification = batch->value->notifications.take(id);
                     if (!notification.has_value()) continue;
-                    (*notification)(id, commit.revision, change, subscription->token != origin_token);
+                    (*notification)(id, commit.revision, change, subscription->token != origin);
                 } else {
-                    subscription->notify(id, commit.revision, change, subscription->token != origin_token);
+                    subscription->notify(id, commit.revision, change, subscription->token != origin);
                 }
             }
         }
@@ -490,8 +522,8 @@ private:
             if (script->value.is_empty()) m_state->index.remove(subscription.script_id);
         }
         auto count = m_state->counts.find(subscription.token);
-        VERIFY(count != m_state->counts.end() && *count > 0);
-        if (--*count == 0) m_state->counts.erase(count);
+        VERIFY(count != m_state->counts.end() && count->value > 0);
+        if (--count->value == 0) m_state->counts.remove(count);
     }
     void release_unused_hook()
     {
@@ -509,7 +541,7 @@ private:
         for (auto id : removed) remove_subscription(id);
         release_unused_hook();
     }
-    Web::DerpBirdScriptRegistry m_registry;
+    std::shared_ptr<Web::DerpBirdScriptRegistry const> m_registry { std::make_shared<Web::DerpBirdScriptRegistry>() };
     DerpBirdValueService& m_service;
     std::shared_ptr<State> m_state;
     bool m_hook_installed { false };

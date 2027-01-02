@@ -540,7 +540,7 @@ ErrorOr<void> RemoteView::restore_session_history_from_snapshot(WebView::Session
         m_session_history_snapshot_once_opened = move(snapshot);
         return {};
     }
-    if (!HubConnection::the().view_restore_session_history_from_snapshot(view_id(), move(snapshot)))
+    if (!HubConnection::the().view_restore_session_history_from_snapshot(view_id(), move(snapshot), true))
         return Error::from_string_literal("Unable to restore the session history");
     return {};
 }
